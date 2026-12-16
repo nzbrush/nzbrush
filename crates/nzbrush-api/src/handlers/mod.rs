@@ -1125,6 +1125,29 @@ async fn dispatch_api(
         );
     }
 
+    if matches!(mode.as_str(), "history_rerun" | "history_export_nzb") {
+        if !is_post {
+            emit_api_audit_log(
+                api_logging,
+                &mode,
+                StatusCode::METHOD_NOT_ALLOWED,
+                req_start,
+            );
+            return auth_error_response(
+                &params,
+                &client,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "History NZB actions require HTTP POST",
+            );
+        }
+        if mode == "history_export_nzb" {
+            let response =
+                history::export_nzb(engine, params.get("value").cloned().unwrap_or_default()).await;
+            emit_api_audit_log(api_logging, &mode, response.status(), req_start);
+            return response;
+        }
+    }
+
     let caller = ApiCaller {
         scope,
         auth_via,
@@ -1385,6 +1408,13 @@ pub(crate) async fn route_api_mode(
         }
         "warnings" => handle_warnings(&engine, &params),
         "history" => handle_history(&engine, &params, state.sabconnect_compat),
+        "history_rerun" => {
+            history::rerun(
+                &engine,
+                params.get("value").map(String::as_str).unwrap_or_default(),
+            )
+            .await
+        }
         "retry" => handle_retry(&engine, &params, uploaded).await,
         "cancel_pp" => handle_cancel_pp(&engine, &params),
         // RC3 answers with the list of new attempt IDs as `status` (`[]` when none).

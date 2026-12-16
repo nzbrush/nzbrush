@@ -1209,5 +1209,10 @@
   "Paused {n} job(s).": "หยุดชั่วคราว {n} งานแล้ว",
   "Resumed {n} job(s).": "ดำเนินต่อ {n} งานแล้ว",
   "Updated {updated} of {total} job(s); {failed} could not be updated.": "อัปเดตแล้ว {updated} จาก {total} งาน; ไม่สามารถอัปเดตได้ {failed} งาน",
-  "None of the {total} selected job(s) could be updated.": "ไม่สามารถอัปเดตงานที่เลือกทั้ง {total} งานได้"
+  "None of the {total} selected job(s) could be updated.": "ไม่สามารถอัปเดตงานที่เลือกทั้ง {total} งานได้",
+  "Run again": "เรียกใช้อีกครั้ง",
+  "Export NZB": "ส่งออก NZB",
+  "NZB unavailable": "ไม่มี NZB",
+  "Already queued or history entry unavailable.": "อยู่ในคิวแล้วหรือไม่พบรายการในประวัติ",
+  "Download “{name}” again as a new job? The original history entry will be kept.": "ดาวน์โหลด “{name}” อีกครั้งเป็นงานใหม่หรือไม่ รายการเดิมจะยังอยู่ในประวัติ"
 }

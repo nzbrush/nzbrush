@@ -20,6 +20,41 @@ use std::collections::HashSet;
 
 impl StateStore {
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
+        self.insert_new_job(job, nzb, None).map(|_| ())
+    }
+
+    /// Recheck the source and active duplicates under the same writer lock as insertion.
+    pub fn insert_history_rerun(
+        &self,
+        source: &str,
+        job: &JobRecord,
+        nzb: &NzbDocument,
+    ) -> Result<bool> {
+        self.insert_new_job(job, nzb, Some(source))
+    }
+
+    fn insert_new_job(
+        &self,
+        job: &JobRecord,
+        nzb: &NzbDocument,
+        source: Option<&str>,
+    ) -> Result<bool> {
+        // Ordinary ingestion still performs secret storage outside the writer lock.
+        let locked = if let Some(id) = source {
+            let conn = self.conn.lock();
+            let allowed:bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM history h JOIN jobs j USING(nzo_id)
+                   JOIN job_payloads p USING(nzo_id) WHERE h.nzo_id=?1 AND h.status IN ('Completed','Failed')
+                   AND j.status IN ('Completed','Failed'))
+                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE status NOT IN ('Completed','Failed','Deleted')
+                   AND content_hash=?2)", params![id,job.content_hash], |r|r.get(0)).map_err(db_err)?;
+            if !allowed {
+                return Ok(false);
+            }
+            Some(conn)
+        } else {
+            None
+        };
         let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
         let mut ignored = Vec::new();
         let nzb_xml = self.protect_nzb_xml_with_pw_hint(
@@ -29,7 +64,7 @@ impl StateStore {
             &mut ignored,
         )?;
         let enc = EncodedJob::new(job, protected_pw);
-        let mut conn = self.conn.lock();
+        let mut conn = locked.unwrap_or_else(|| self.conn.lock());
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
         upsert_job_payload(&tx, &job.nzo_id, &nzb_xml)?;
@@ -42,7 +77,7 @@ impl StateStore {
             .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Insert a lightweight `Fetching` placeholder job row with empty `nzb_xml` and 0 files/segments.

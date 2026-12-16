@@ -1435,3 +1435,45 @@ test("queue batch mutations report partial success counts instead of generic fai
   assert.match(toasts[1][0], /None of the 2 selected job\(s\) could be updated\./);
   assert.equal(refreshes, 2);
 });
+
+test("history menu confirms reruns, exports a named NZB and disables missing payloads", async () => {
+  let download;
+  const { window, document, getEl, fireDomReady } = createWebUiHarness({
+    URL: { createObjectURL: () => "blob:test", revokeObjectURL() {} },
+    setTimeout() {},
+  });
+  fireDomReady();
+  const app = window.NZB_APP;
+  let menu, modal;
+  const calls = [];
+  app.openMenu = (_, items) => { menu = items.filter(Boolean); };
+  app.openModal = (opts) => { modal = opts; };
+  app.showToast = () => {};
+  app.refreshActiveView = async () => {};
+  document.body.appendChild = (link) => {
+    link.click = () => { download = link.download; };
+    link.remove = () => {};
+  };
+  app.apiRequest = async (mode, params, opts) => {
+    calls.push([mode, params.value, opts.method]);
+    return { ok: true, data: { nzo_id: "new" }, blob: {} };
+  };
+  const job = { nzo_id: "old", status: "Completed", name: "Test/Name.nzb", has_saved_nzb: true };
+  app.state.history = { slots: [job] };
+  const target = { dataset: { hAct: "menu", id: "old" }, closest: (sel) => sel === "button[data-h-act]" ? target : null };
+  const open = () => getEl("history-body").dispatch("click", { target });
+  const find = (label) => menu.find((m) => m.label === label);
+  open();
+  await find("Run again").onSelect(target);
+  assert.equal(calls.length, 0);
+  await modal.actions[1].onClick();
+  await find("Export NZB").onSelect(target);
+  assert.deepEqual(calls, [["history_rerun", "old", "POST"], ["history_export_nzb", "old", "POST"]]);
+  assert.equal(download, "Test_Name.nzb");
+  job.has_saved_nzb = false;
+  open();
+  assert.ok(find("Run again").disabled && find("Export NZB").disabled);
+  job.status = "Verifying";
+  open();
+  assert.ok(!find("Run again") && !find("Export NZB"));
+});

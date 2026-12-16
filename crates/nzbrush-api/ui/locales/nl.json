@@ -1209,5 +1209,10 @@
   "Paused {n} job(s).": "{n} taak/taken gepauzeerd.",
   "Resumed {n} job(s).": "{n} taak/taken hervat.",
   "Updated {updated} of {total} job(s); {failed} could not be updated.": "{updated} van {total} taak/taken bijgewerkt; {failed} konden niet worden bijgewerkt.",
-  "None of the {total} selected job(s) could be updated.": "Geen van de {total} geselecteerde taak/taken kon worden bijgewerkt."
+  "None of the {total} selected job(s) could be updated.": "Geen van de {total} geselecteerde taak/taken kon worden bijgewerkt.",
+  "Run again": "Opnieuw uitvoeren",
+  "Export NZB": "NZB exporteren",
+  "NZB unavailable": "NZB niet beschikbaar",
+  "Already queued or history entry unavailable.": "Staat al in de wachtrij of het geschiedenisitem is niet beschikbaar.",
+  "Download “{name}” again as a new job? The original history entry will be kept.": "‘{name}’ opnieuw downloaden als nieuwe taak? Het oorspronkelijke item blijft in de geschiedenis staan."
 }

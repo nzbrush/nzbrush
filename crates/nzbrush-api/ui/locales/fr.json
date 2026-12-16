@@ -1209,5 +1209,10 @@
   "Paused {n} job(s).": "{n} tâche(s) mise(s) en pause.",
   "Resumed {n} job(s).": "{n} tâche(s) reprise(s).",
   "Updated {updated} of {total} job(s); {failed} could not be updated.": "{updated} tâche(s) sur {total} mise(s) à jour ; {failed} n'ont pas pu être modifiées.",
-  "None of the {total} selected job(s) could be updated.": "Aucune des {total} tâche(s) sélectionnée(s) n'a pu être mise à jour."
+  "None of the {total} selected job(s) could be updated.": "Aucune des {total} tâche(s) sélectionnée(s) n'a pu être mise à jour.",
+  "Run again": "Relancer",
+  "Export NZB": "Exporter le NZB",
+  "NZB unavailable": "NZB indisponible",
+  "Already queued or history entry unavailable.": "Déjà en file d’attente ou entrée d’historique indisponible.",
+  "Download “{name}” again as a new job? The original history entry will be kept.": "Télécharger à nouveau « {name} » dans une nouvelle tâche ? L’entrée d’origine sera conservée dans l’historique."
 }

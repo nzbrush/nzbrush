@@ -244,8 +244,59 @@ impl NzbEngine {
         raw: &[u8],
         opts: AddJobOptions,
     ) -> Result<AddJobOutcome> {
-        self.ingest_single_nzb_inner(entry_name, raw, opts, None)
+        self.ingest_single_nzb_inner(entry_name, raw, opts, None, None)
             .await
+    }
+
+    fn history_source(&self, id: &str) -> Result<Option<(JobRecord, String)>> {
+        let Some(job) = self.store.get_job(id)? else {
+            return Ok(None);
+        };
+        if !matches!(job.status, JobStatus::Completed | JobStatus::Failed)
+            || !self
+                .store
+                .get_history_item(id)?
+                .is_some_and(|h| matches!(h.status.as_str(), "Completed" | "Failed"))
+        {
+            return Ok(None);
+        }
+        Ok(self.store.get_job_nzb_xml(id)?.map(|xml| (job, xml)))
+    }
+
+    /// Reconstruct a portable NZB from stored articles. Private head metadata,
+    /// including passwords, retry secrets and indexer links, stays on the server.
+    pub fn export_history_nzb(&self, id: &str) -> Result<Option<String>> {
+        let Some((_, xml)) = self.history_source(id)? else {
+            return Ok(None);
+        };
+        let mut doc = parse_nzb(xml.as_bytes(), false)?.document;
+        doc.meta = Default::default();
+        Ok(Some(doc.to_xml()))
+    }
+
+    pub async fn rerun_history(&self, id: &str) -> Result<Option<AddJobOutcome>> {
+        let Some((job, xml)) = self.history_source(id)? else {
+            return Ok(None);
+        };
+        let filename = format!("{}.nzb", job.name);
+        let opts = AddJobOptions {
+            name: Some(job.name),
+            category: Some(job.category),
+            pp: Some(job.pp_level),
+            priority: Some(match job.priority {
+                Priority::Duplicate | Priority::Paused | Priority::Stop => Priority::Normal,
+                p => p,
+            }),
+            script: Some(job.script),
+            password: job.password,
+            indexer_header_pw: self.store.get_job_indexer_password(id)?,
+            source_kind: "history".into(),
+            source_origin: id.to_owned(),
+            ..Default::default()
+        };
+        self.ingest_single_nzb_inner(&filename, xml.as_bytes(), opts, None, Some(id))
+            .await
+            .map(Some)
     }
 
     async fn ingest_single_nzb_inner(
@@ -254,6 +305,7 @@ impl NzbEngine {
         raw: &[u8],
         opts: AddJobOptions,
         placeholder: Option<&JobRecord>,
+        rerun_from: Option<&str>,
     ) -> Result<AddJobOutcome> {
         let cfg = self.config_snapshot();
         let ph_nzo_id = placeholder.map(|p| p.nzo_id.as_str()).unwrap_or("");
@@ -482,13 +534,14 @@ impl NzbEngine {
             }
         }
 
-        // Duplicate detection
+        // An explicit rerun intentionally matches History. The insert below
+        // still rejects an identical active download, even for concurrent requests.
         let mut paused = report.recovered_incomplete
             || priority == Priority::Paused
             || placeholder.map(|ph| ph.paused).unwrap_or(false);
         let mut duplicate_of: Option<String> = None;
         let mut dup_audit: Option<(DupAction, String, String)> = None;
-        if fail_immediately.is_none() {
+        if fail_immediately.is_none() && rerun_from.is_none() {
             let mut dup_decision =
                 check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
             // If smart-dedup matched the placeholder being replaced, re-check ignoring it.
@@ -769,7 +822,26 @@ impl NzbEngine {
         }
         let safe_job_name = sanitize_log_filename(&job.name);
 
-        std::fs::create_dir_all(&work_dir)?;
+        if let Some(source) = rerun_from {
+            std::fs::create_dir_all(&cfg.download_dir)?;
+            std::fs::create_dir(&work_dir)?;
+            let inserted = self.store.insert_history_rerun(source, &job, &nzb);
+            if !matches!(inserted, Ok(true)) {
+                let _ = std::fs::remove_dir(&work_dir);
+            }
+            if !inserted? {
+                return Ok(AddJobOutcome {
+                    accepted: false,
+                    nzo_ids: vec![],
+                    warnings: vec![],
+                    rejected_reason: Some(
+                        "NZB already queued or history entry no longer available".into(),
+                    ),
+                });
+            }
+        } else {
+            std::fs::create_dir_all(&work_dir)?;
+        }
         // Persist original NZB into work_dir & nzb_backup_dir for orphan recovery
         let nzb_xml = nzb.to_xml();
         let _ = std::fs::write(work_dir.join("__nzbrush_job.nzb"), &nzb_xml);
@@ -778,7 +850,7 @@ impl NzbEngine {
             let _ = std::fs::write(bdir.join(format!("{nzo_id}.nzb")), &nzb_xml);
         }
 
-        if placeholder.is_none() {
+        if placeholder.is_none() && rerun_from.is_none() {
             self.store.insert_job(&job, &nzb)?;
         }
         if let Some(hpw) = opts.indexer_header_pw {

@@ -601,6 +601,15 @@
       return { stale: true, ok: false, httpStatus: resp.status, error: tr("Stale response ignored") };
     }
 
+    if (opts.nzb && resp.ok && resp.headers.get("content-type")?.split(";")[0] === "application/x-nzb") {
+      try {
+        const blob = await resp.blob();
+        if (idSeq !== state.identitySeq || isTokenStale(tok)) return { stale: true, ok: false };
+        return { ok: true, blob };
+      } catch (err) {
+        return { ok: false, error: tr("Network error: {error}", { error: err.message }) };
+      }
+    }
     let data = null;
     const text = await resp.text();
     if (idSeq !== state.identitySeq || isTokenStale(tok)) {

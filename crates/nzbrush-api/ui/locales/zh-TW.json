@@ -1209,5 +1209,10 @@
   "Paused {n} job(s).": "已暫停 {n} 個任務。",
   "Resumed {n} job(s).": "已恢復 {n} 個任務。",
   "Updated {updated} of {total} job(s); {failed} could not be updated.": "已更新 {updated}/{total} 個任務；{failed} 個未能更新。",
-  "None of the {total} selected job(s) could be updated.": "選取的 {total} 個任務皆未能更新。"
+  "None of the {total} selected job(s) could be updated.": "選取的 {total} 個任務皆未能更新。",
+  "Run again": "重新執行",
+  "Export NZB": "匯出 NZB",
+  "NZB unavailable": "未保留 NZB",
+  "Already queued or history entry unavailable.": "相同工作已在佇列中，或原歷史記錄已無法使用。",
+  "Download “{name}” again as a new job? The original history entry will be kept.": "要建立新工作重新下載「{name}」嗎？原歷史記錄會保留。"
 }

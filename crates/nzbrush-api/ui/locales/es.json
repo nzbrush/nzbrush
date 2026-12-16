@@ -1209,5 +1209,10 @@
   "Paused {n} job(s).": "Se pausaron {n} tarea(s).",
   "Resumed {n} job(s).": "Se reanudaron {n} tarea(s).",
   "Updated {updated} of {total} job(s); {failed} could not be updated.": "Se actualizaron {updated} de {total} tarea(s); {failed} no se pudieron actualizar.",
-  "None of the {total} selected job(s) could be updated.": "No se pudo actualizar ninguna de las {total} tarea(s) seleccionada(s)."
+  "None of the {total} selected job(s) could be updated.": "No se pudo actualizar ninguna de las {total} tarea(s) seleccionada(s).",
+  "Run again": "Volver a ejecutar",
+  "Export NZB": "Exportar NZB",
+  "NZB unavailable": "NZB no disponible",
+  "Already queued or history entry unavailable.": "Ya está en la cola o la entrada del historial no está disponible.",
+  "Download “{name}” again as a new job? The original history entry will be kept.": "¿Descargar «{name}» de nuevo como una tarea nueva? Se conservará la entrada original del historial."
 }

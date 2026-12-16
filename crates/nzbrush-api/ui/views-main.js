@@ -2747,10 +2747,61 @@
     await APP.refreshActiveView(true);
   }
 
+  const historyNzbRequests = new Set();
+
+  async function submitHistoryNzb(item, exportFile, identity) {
+    const mode = exportFile ? "history_export_nzb" : "history_rerun";
+    const key = `${identity}:${mode}:${item.nzo_id}`;
+    if (APP.getIdentitySeq() !== identity || historyNzbRequests.has(key)) return;
+    historyNzbRequests.add(key);
+    try {
+      const res = await APP.apiRequest(mode, { value: item.nzo_id }, { method: "POST", nzb: exportFile });
+      if (res.stale || APP.getIdentitySeq() !== identity || res.httpStatus === 401) return;
+      if (!res.ok || (exportFile && !res.blob)) {
+        const message = res.httpStatus === 404 ? I18N.t("NZB unavailable")
+          : res.httpStatus === 409 ? I18N.t("Already queued or history entry unavailable.")
+          : res.error || I18N.t("NZB unavailable");
+        APP.showToast(message, "danger", true);
+        return;
+      }
+      if (exportFile) {
+        const link = document.createElement("a");
+        const name = String(item.name || "download").replace(/\.nzb$/i, "").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim();
+        link.download = (Array.from(name).slice(0, 60).join("") || "download") + ".nzb";
+        link.href = URL.createObjectURL(res.blob);
+        document.body.appendChild(link);
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        }
+      } else {
+        APP.showToast(I18N.t("Added “{name}” to the queue (ID: {id})", { name: item.name, id: res.data.nzo_id }), "ok");
+        await APP.refreshActiveView(true);
+      }
+    } finally {
+      historyNzbRequests.delete(key);
+    }
+  }
+
   async function runHistoryAction(act, id, trigger) {
     const slots = (APP.state.history && APP.state.history.slots) || [];
     const item = slots.find((s) => s.nzo_id === id);
-    if (act === "toggle") {
+    if (act === "rerun" || act === "export-nzb") {
+      if (!item?.has_saved_nzb) return;
+      const identity = APP.getIdentitySeq();
+      if (act === "export-nzb") return submitHistoryNzb(item, true, identity);
+      APP.openModal({
+        title: I18N.t("Run again"),
+        bodyEl: I18N.t("Download “{name}” again as a new job? The original history entry will be kept.", { name: item.name }),
+        triggerEl: trigger,
+        actions: [
+          { label: I18N.t("cancel"), className: "secondary" },
+          { label: I18N.t("Run again"), className: "ok", onClick: () => submitHistoryNzb(item, false, identity) },
+        ],
+      });
+    } else if (act === "toggle") {
       if (APP.state.expandedHistoryIds.has(id)) {
         APP.state.expandedHistoryIds.delete(id);
         renderHistory();
@@ -2825,6 +2876,8 @@
     const expanded = APP.state.expandedHistoryIds.has(id);
     APP.openMenu(trigger, [
       { label: expanded ? I18N.t("hideDetails") : I18N.t("showDetails"), onSelect: run("toggle") },
+      !isActive && { label: I18N.t("Run again"), disabled: !item.has_saved_nzb, onSelect: run("rerun") },
+      !isActive && { label: I18N.t("Export NZB"), disabled: !item.has_saved_nzb, hint: item.has_saved_nzb ? "" : I18N.t("NZB unavailable"), onSelect: run("export-nzb") },
       isFailed && item.can_repostprocess && { label: I18N.t("Re-run Post-Processing"), onSelect: run("repostprocess") },
       isFailed && { label: `${I18N.t("retryWithOptions")}…`, onSelect: run("retry-opts") },
       !isActive && (item.archive

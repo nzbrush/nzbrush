@@ -1209,5 +1209,10 @@
   "Paused {n} job(s).": "{n} Auftrag/Aufträge pausiert.",
   "Resumed {n} job(s).": "{n} Auftrag/Aufträge fortgesetzt.",
   "Updated {updated} of {total} job(s); {failed} could not be updated.": "{updated} von {total} Auftrag/Aufträgen aktualisiert; {failed} konnten nicht aktualisiert werden.",
-  "None of the {total} selected job(s) could be updated.": "Keiner der {total} ausgewählten Aufträge konnte aktualisiert werden."
+  "None of the {total} selected job(s) could be updated.": "Keiner der {total} ausgewählten Aufträge konnte aktualisiert werden.",
+  "Run again": "Erneut ausführen",
+  "Export NZB": "NZB exportieren",
+  "NZB unavailable": "NZB nicht verfügbar",
+  "Already queued or history entry unavailable.": "Bereits in der Warteschlange oder Verlaufseintrag nicht verfügbar.",
+  "Download “{name}” again as a new job? The original history entry will be kept.": "„{name}“ als neuen Auftrag erneut herunterladen? Der ursprüngliche Verlaufseintrag bleibt erhalten."
 }

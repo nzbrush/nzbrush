@@ -1209,5 +1209,10 @@
   "Paused {n} job(s).": "{n} 件のジョブを一時停止しました。",
   "Resumed {n} job(s).": "{n} 件のジョブを再開しました。",
   "Updated {updated} of {total} job(s); {failed} could not be updated.": "{total} 件中 {updated} 件を更新しました（{failed} 件は更新できませんでした）。",
-  "None of the {total} selected job(s) could be updated.": "選択した {total} 件のジョブはいずれも更新できませんでした。"
+  "None of the {total} selected job(s) could be updated.": "選択した {total} 件のジョブはいずれも更新できませんでした。",
+  "Run again": "再実行",
+  "Export NZB": "NZB をエクスポート",
+  "NZB unavailable": "NZB なし",
+  "Already queued or history entry unavailable.": "すでにキューにあるか、履歴が利用できません。",
+  "Download “{name}” again as a new job? The original history entry will be kept.": "「{name}」を新しいジョブとして再ダウンロードしますか？元の履歴は残ります。"
 }

@@ -1209,5 +1209,10 @@
   "Paused {n} job(s).": "{n} attività messe in pausa.",
   "Resumed {n} job(s).": "{n} attività riprese.",
   "Updated {updated} of {total} job(s); {failed} could not be updated.": "Aggiornate {updated} di {total} attività; {failed} non aggiornabili.",
-  "None of the {total} selected job(s) could be updated.": "Nessuna delle {total} attività selezionate può essere aggiornata."
+  "None of the {total} selected job(s) could be updated.": "Nessuna delle {total} attività selezionate può essere aggiornata.",
+  "Run again": "Esegui di nuovo",
+  "Export NZB": "Esporta NZB",
+  "NZB unavailable": "NZB non disponibile",
+  "Already queued or history entry unavailable.": "Già in coda o voce della cronologia non disponibile.",
+  "Download “{name}” again as a new job? The original history entry will be kept.": "Scaricare di nuovo «{name}» come nuova attività? La voce originale resterà nella cronologia."
 }

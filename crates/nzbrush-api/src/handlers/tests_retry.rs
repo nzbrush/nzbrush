@@ -427,3 +427,74 @@ async fn test_retry_postproc_only_api_and_can_repostprocess_flag() {
         JobStatus::Verifying
     );
 }
+
+#[tokio::test]
+async fn history_rerun_and_export_keep_original_and_reject_active_duplicates() {
+    let api = TestApiHarness::with_custom_state(|_| {}).await;
+    let engine = &api.engine;
+    engine.pause_global(None).await;
+    engine.update_config(|cfg| cfg.no_dupes = nzbrush_core::config::DupAction::Ignore);
+    let xml=sample_nzb().replacen("  <file",r#"  <head><meta type="password">TestSecret789</meta><meta type="retry_password_1">private2</meta><meta type="link">private3</meta></head>
+  <file"#,1);
+    let id = engine
+        .add_nzb_bytes("demo.nzb", xml.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let export = format!("mode=history_export_nzb&value={id}");
+    let again = format!("mode=history_rerun&value={id}");
+    for query in [&again, &export] {
+        assert_eq!(
+            api.raw_post(&format!("{query}&apikey=test-nzb-key"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(api.get_resp(query).await.status(), 405);
+        assert_eq!(api.post_resp(query).await.status(), 404);
+    }
+    let mut job = engine.get_job(&id).unwrap().unwrap();
+    job.status = JobStatus::Completed;
+    job.published = true;
+    engine.update_job_record(&job).unwrap();
+    let mut h = test_history_record(&id, "demo", "Completed", jiff::Timestamp::now().as_second());
+    h.archived = true;
+    engine.upsert_history_record(&h).unwrap();
+    assert_eq!(
+        api.get_json("mode=history&archive=1").await["history"]["slots"][0]["has_saved_nzb"],
+        true
+    );
+    let file = api.post_resp(&export).await;
+    assert_eq!(file.status(), 200);
+    assert_eq!(file.headers()["content-type"], "application/x-nzb");
+    assert!(file.headers()["cache-control"]
+        .to_str()
+        .unwrap()
+        .contains("no-store"));
+    let text = file.text().await.unwrap();
+    assert!(!text.contains("TestSecret789") && !text.contains("private") && !text.contains("sec:"));
+    let reparsed = nzbrush_core::nzb::parse_nzb(text.as_bytes(), false)
+        .unwrap()
+        .document;
+    assert_eq!(reparsed.content_hash, job.content_hash);
+    let (a, b) = tokio::join!(api.post_resp(&again), api.post_resp(&again));
+    let (ok, other) = if a.status() == 200 { (a, b) } else { (b, a) };
+    assert_eq!(ok.status(), 200);
+    assert_eq!(other.status(), 409);
+    let result = ok.json::<Value>().await.unwrap();
+    let new_id = result["nzo_id"].as_str().unwrap();
+    assert_ne!(new_id, id);
+    let new = engine.get_job(new_id).unwrap().unwrap();
+    assert_ne!(new.work_dir, job.work_dir);
+    assert_eq!(new.category, job.category);
+    assert_eq!(new.pp_level, job.pp_level);
+    assert_eq!(new.password.as_deref(), Some("TestSecret789"));
+    assert_eq!(new.bytes_downloaded, 0);
+    assert_eq!(new.status, JobStatus::Queued);
+    assert!(engine.get_history_item(&id).unwrap().unwrap().archived);
+    assert!(engine.get_job(&id).unwrap().unwrap().published);
+    assert_eq!(api.post_resp(&export).await.status(), 200);
+}

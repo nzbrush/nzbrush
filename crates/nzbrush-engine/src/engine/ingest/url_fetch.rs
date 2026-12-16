@@ -637,6 +637,7 @@ impl NzbEngine {
                                     &entry.bytes,
                                     single_opts,
                                     Some(&current_placeholder),
+                                    None,
                                 )
                                 .await
                             {
@@ -653,7 +654,13 @@ impl NzbEngine {
                                 }
                             }
                         } else if let Ok(out) = eng
-                            .ingest_single_nzb_inner(&entry.name, &entry.bytes, single_opts, None)
+                            .ingest_single_nzb_inner(
+                                &entry.name,
+                                &entry.bytes,
+                                single_opts,
+                                None,
+                                None,
+                            )
                             .await
                         {
                             extra_nzo_ids.extend(out.nzo_ids);

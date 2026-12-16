@@ -238,7 +238,11 @@ pub(super) fn handle_history(
             slot["time_added_estimated"] = json!(false);
             slot
         })
-        .chain(items.iter().map(|h| history_to_slot(engine, h)))
+        .chain(items.iter().map(|h| {
+            let mut slot = history_to_slot(engine, h);
+            slot["has_saved_nzb"] = json!(page.saved_nzbs.contains(&h.nzo_id));
+            slot
+        }))
         .collect();
 
     (
@@ -471,4 +475,54 @@ pub(super) fn handle_scriptlog(
             "entries": logs,
         }),
     )
+}
+
+pub(super) async fn export_nzb(engine: Arc<NzbEngine>, id: String) -> axum::response::Response {
+    use axum::{http::header, response::IntoResponse};
+    match tokio::task::spawn_blocking(move || engine.export_history_nzb(&id)).await {
+        Ok(Ok(Some(xml))) => (
+            [
+                (header::CONTENT_TYPE, "application/x-nzb"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"download.nzb\"",
+                ),
+                (header::CACHE_CONTROL, "private, no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            xml,
+        )
+            .into_response(),
+        Ok(Ok(None)) => super::format_api_response(
+            StatusCode::NOT_FOUND,
+            "json",
+            json!({"status":false,"error":"No saved NZB"}),
+        ),
+        _ => super::format_api_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "json",
+            json!({"status":false,"error":"Cannot export NZB"}),
+        ),
+    }
+}
+
+pub(super) async fn rerun(engine: &NzbEngine, id: &str) -> (StatusCode, Value) {
+    match engine.rerun_history(id).await {
+        Ok(Some(out)) if out.accepted => (
+            StatusCode::OK,
+            json!({"status":true,"nzo_id":out.nzo_ids.first()}),
+        ),
+        Ok(Some(_)) => (
+            StatusCode::CONFLICT,
+            json!({"status":false,"error":"NZB already queued or history entry unavailable"}),
+        ),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            json!({"status":false,"error":"No saved NZB"}),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"status":false,"error":"Cannot rerun history entry"}),
+        ),
+    }
 }
