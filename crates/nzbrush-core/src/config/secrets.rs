@@ -1085,6 +1085,7 @@ mod tests {
             api_key: "SentinelKey_9481!+Spec".into(),
             enabled: true,
             categories: Vec::new(),
+            ..Default::default()
         });
         cfg.rss_feeds.push(RssFeedConfig {
             name: "feed-1".into(),
@@ -1163,6 +1164,7 @@ mod tests {
             api_key: "IdxSecretKey!".into(),
             enabled: true,
             categories: Vec::new(),
+            ..Default::default()
         });
         cfg.rss_feeds.push(RssFeedConfig {
             name: "rss1".into(),
@@ -1224,6 +1226,7 @@ mod tests {
             api_key: "FakeKeyA_9001!".into(),
             enabled: true,
             categories: Vec::new(),
+            ..Default::default()
         });
         cfg.indexer_version_counter = 2;
 
@@ -1263,6 +1266,7 @@ mod tests {
             api_key: sec_ref.clone(),
             enabled: true,
             categories: Vec::new(),
+            ..Default::default()
         });
         let res_copy = resolve_config_secret_refs(&mut copied_ref, &store).unwrap();
         assert_eq!(copied_ref.indexers[0].api_key, "FakeKeyA_9001!");

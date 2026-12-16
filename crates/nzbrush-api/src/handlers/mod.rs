@@ -54,8 +54,8 @@ use crate::auth::{
 use crate::format::format_api_response;
 use crate::search_tokens::{
     collect_indexer_secrets, find_valid_indexer_for_entry, is_token_still_valid_in_config,
-    sanitize_search_display_url, sanitize_search_guid, sanitize_upstream_field,
-    scrub_secrets_in_text, TokenResourceRef, SEARCH_TOKEN_INVALID_MSG,
+    sanitize_search_display_url, sanitize_search_guid, sanitize_thumbnail_url,
+    sanitize_upstream_field, scrub_secrets_in_text, TokenResourceRef, SEARCH_TOKEN_INVALID_MSG,
 };
 use crate::web_api;
 use crate::{ApiState, MAX_FORM_TEXT_BYTES, MAX_UPLOAD_FILE_BYTES};
@@ -1486,12 +1486,14 @@ pub(crate) async fn route_api_mode(
                     item_secrets.extend(collect_url_secret_values(&it.download_url));
                     let safe_url =
                         sanitize_search_display_url(&it.indexer, &it.download_url, &item_secrets);
+                    let thumb = sanitize_thumbnail_url(it.thumbnail_url.as_deref(), &item_secrets);
                     safe_items.push(json!({
                         "indexer": sanitize_upstream_field(&it.indexer, &item_secrets),
                         "guid": sanitize_search_guid(&it.guid, &item_secrets),
                         "title": sanitize_upstream_field(&it.title, &item_secrets),
                         "download_url": safe_url,
                         "download_token": tok,
+                        "thumbnail_url": thumb,
                         "category": sanitize_upstream_field(&it.category, &item_secrets),
                         "size_bytes": it.size_bytes,
                         "pub_date": it.pub_date,
@@ -1508,6 +1510,19 @@ pub(crate) async fn route_api_mode(
                     )
                 })
                 .collect();
+            let safe_quota_skipped: Vec<Value> = res
+                .quota_skipped
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "indexer": sanitize_upstream_field(&s.indexer, &all_secrets),
+                        "used": s.used,
+                        "limit": s.limit,
+                        "window_hours": s.window_hours,
+                        "retry_after_secs": s.retry_after_secs,
+                    })
+                })
+                .collect();
             (
                 StatusCode::OK,
                 json!({
@@ -1517,6 +1532,7 @@ pub(crate) async fn route_api_mode(
                         "enabled_indexers": enabled_count,
                         "items": safe_items,
                         "errors": safe_errors,
+                        "quota_skipped": safe_quota_skipped,
                     }
                 }),
             )

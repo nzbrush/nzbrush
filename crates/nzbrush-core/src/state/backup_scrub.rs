@@ -418,6 +418,9 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
         }
     }
 
+    tx.execute("DELETE FROM indexer_api_calls", [])
+        .map_err(db_err)?;
+
     tx.commit().map_err(db_err)?;
 
     dst.execute_batch("PRAGMA secure_delete = ON; VACUUM;")

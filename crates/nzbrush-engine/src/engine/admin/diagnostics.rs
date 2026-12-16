@@ -1,5 +1,21 @@
 use super::super::ingest::sanitize_log_filename;
 use super::super::*;
+use nzbrush_core::config::DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS;
+use nzbrush_core::state::IndexerApiQuotaReservation;
+
+struct TestQuotaAbortGuard {
+    store: Arc<StateStore>,
+    row_id: i64,
+    request_dispatched: Arc<AtomicBool>,
+}
+
+impl Drop for TestQuotaAbortGuard {
+    fn drop(&mut self) {
+        if !self.request_dispatched.load(Ordering::Acquire) {
+            let _ = self.store.release_indexer_api_call(self.row_id);
+        }
+    }
+}
 
 impl From<PoolPipelineTelemetry> for NntpPipelineDiagnostics {
     fn from(snap: PoolPipelineTelemetry) -> Self {
@@ -818,15 +834,63 @@ impl NzbEngine {
         idx: &IndexerConfig,
     ) -> std::result::Result<(usize, u64), String> {
         let cfg = self.config_snapshot();
-        let bound_saved = !idx.id.is_empty()
-            && !idx.api_key.is_empty()
-            && cfg.indexers.iter().any(|saved| {
-                saved.id == idx.id
-                    && saved.credential_version == idx.credential_version
-                    && saved.url == idx.url
-                    && saved.api_key == idx.api_key
-            });
-        let pre_send_check: Option<PreSendCheck> = if bound_saved {
+        let saved_match = if !idx.id.is_empty() {
+            cfg.indexers.iter().find(|saved| saved.id == idx.id)
+        } else {
+            None
+        };
+        let bound_saved = saved_match.is_some_and(|saved| {
+            !idx.api_key.is_empty()
+                && saved.credential_version == idx.credential_version
+                && saved.url == idx.url
+                && saved.api_key == idx.api_key
+        });
+
+        let request_dispatched = Arc::new(AtomicBool::new(false));
+        let _quota_guard = if let Some(live) = saved_match {
+            let window_hours = live
+                .api_limit_window_hours
+                .unwrap_or(DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS);
+            let now_secs = Timestamp::now().as_second();
+            match self.store.try_reserve_indexer_api_call(
+                &live.id,
+                live.api_limit_count,
+                window_hours,
+                "test",
+                now_secs,
+            ) {
+                Ok(IndexerApiQuotaReservation::Exceeded {
+                    used,
+                    limit,
+                    window_hours,
+                    retry_after_secs,
+                }) => {
+                    return Err(format!(
+                        "API call limit reached ({used}/{limit} in {window_hours}h); retry after {retry_after_secs}s"
+                    ));
+                }
+                Ok(IndexerApiQuotaReservation::Allowed { row_id, .. }) => {
+                    Some(TestQuotaAbortGuard {
+                        store: Arc::clone(&self.store),
+                        row_id,
+                        request_dispatched: Arc::clone(&request_dispatched),
+                    })
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        component = "indexer",
+                        indexer = %idx.name,
+                        error = %e,
+                        "Failed to reserve indexer API quota for connection test; proceeding without quota guard"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let base_pre_send_check: Option<PreSendCheck> = if bound_saved {
             let live_cfg = Arc::clone(&self.config);
             let shutdown = Arc::clone(&self.shutdown_requested);
             let expected_id = idx.id.clone();
@@ -855,6 +919,18 @@ impl NzbEngine {
             }))
         } else {
             None
+        };
+        let pre_send_check: Option<PreSendCheck> = if _quota_guard.is_some() {
+            let dispatched = Arc::clone(&request_dispatched);
+            Some(Arc::new(move || {
+                if let Some(ref check) = base_pre_send_check {
+                    check()?;
+                }
+                dispatched.store(true, Ordering::Release);
+                Ok(())
+            }))
+        } else {
+            base_pre_send_check
         };
         test_indexer_scheduled_with_check(
             &cfg,

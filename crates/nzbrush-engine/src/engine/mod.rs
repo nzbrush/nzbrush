@@ -26,8 +26,8 @@ use crate::http_client::{
 };
 use crate::http_redirect::PreSendCheck;
 use crate::indexer::{
-    search_indexers_scheduled_with_checks, test_indexer_scheduled_with_check,
-    IndexerPreSendCheckFactory, IndexerSearchResponse, DEFAULT_SEARCH_BUDGET,
+    test_indexer_scheduled_with_check, IndexerPreSendCheckFactory, IndexerSearchResponse,
+    DEFAULT_SEARCH_BUDGET,
 };
 use crate::notify::{Notice, NotificationDeliveryRecord, Notifier};
 use crate::origin_rate_limit::OriginHttpScheduler;

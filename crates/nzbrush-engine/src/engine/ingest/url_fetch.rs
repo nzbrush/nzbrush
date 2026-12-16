@@ -415,7 +415,30 @@ impl NzbEngine {
             let (proxy, resolved_url) = {
                 let cfg_snap = eng.config_snapshot();
                 match source.resolve_for_outbound(&cfg_snap, &eng.secret_store) {
-                    Ok(u) => (cfg_snap.proxy, u),
+                    Ok(u) => {
+                        let effective_proxy = match &source {
+                            PersistedFetchSource::ManagedIndexer { indexer_id, .. } => {
+                                let use_proxy = cfg_snap
+                                    .indexers
+                                    .iter()
+                                    .find(|idx| {
+                                        idx.enabled && !idx.id.is_empty() && idx.id == *indexer_id
+                                    })
+                                    .map(|idx| idx.use_proxy)
+                                    .unwrap_or(true);
+                                if use_proxy {
+                                    cfg_snap.proxy
+                                } else {
+                                    ProxyConfig {
+                                        no_proxy: vec!["*".to_string()],
+                                        ..ProxyConfig::default()
+                                    }
+                                }
+                            }
+                            _ => cfg_snap.proxy,
+                        };
+                        (effective_proxy, u)
+                    }
                     Err(reason) => {
                         eng.fail_url_placeholder(&bg_nzo_id, "", &safe_url, &reason, None)
                             .await;
@@ -882,6 +905,9 @@ mod tests {
                 categories: None,
                 expected_version: None,
                 expected_revision: None,
+                use_proxy: None,
+                api_limit_count: None,
+                api_limit_window_hours: None,
             })
             .expect("save initial indexer")
             .indexer;
@@ -918,6 +944,9 @@ mod tests {
                 categories: None,
                 expected_version: None,
                 expected_revision: None,
+                use_proxy: None,
+                api_limit_count: None,
+                api_limit_window_hours: None,
             })
             .expect("update indexer while queued")
             .indexer;
@@ -974,6 +1003,9 @@ mod tests {
             categories: None,
             expected_version: None,
             expected_revision: None,
+            use_proxy: None,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         })
         .expect("disable indexer while queued");
 
@@ -1021,6 +1053,9 @@ mod tests {
                 categories: None,
                 expected_version: None,
                 expected_revision: None,
+                use_proxy: None,
+                api_limit_count: None,
+                api_limit_window_hours: None,
             })
             .expect("save search indexer")
             .indexer;
@@ -1048,6 +1083,9 @@ mod tests {
                 categories: None,
                 expected_version: None,
                 expected_revision: None,
+                use_proxy: None,
+                api_limit_count: None,
+                api_limit_window_hours: None,
             })
             .expect("rotate search indexer key")
             .indexer;
@@ -1098,6 +1136,9 @@ mod tests {
             categories: None,
             expected_version: None,
             expected_revision: None,
+            use_proxy: None,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         })
         .expect("clear indexer key while test queued");
 

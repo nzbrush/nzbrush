@@ -598,6 +598,7 @@ async fn test_indexer_concurrency_stale_version_delete_recreate_and_restore() {
         api_key: String::new(),
         enabled: true,
         categories: vec![],
+        ..Default::default()
     }];
     legacy_cfg.save_toml(&backup_path).unwrap();
 
@@ -992,4 +993,227 @@ async fn test_indexer_end_to_end_rebind_search_test_restart_never_leaks_a_key_to
             );
         }
     }
+}
+
+#[tokio::test]
+async fn test_indexer_api_quota_and_use_proxy_config_lifecycle_and_validation() {
+    let srv = MockIndexerServer::spawn("Q").await;
+    let api = TestApiHarness::new(false).await;
+    let url = srv.url("/api");
+
+    // 1. Create indexer with API quota (50 calls / 24h) and use_proxy=0.
+    let created = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "quota-idx"),
+                ("url", &url),
+                ("api_key", FAKE_KEY_A),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "50"),
+                ("api_limit_window_hours", "24"),
+                ("use_proxy", "0"),
+            ],
+        )
+        .await;
+    assert_eq!(created["status"], true);
+    assert_eq!(created["indexer"]["api_limit_count"], 50);
+    assert_eq!(created["indexer"]["api_limit_window_hours"], 24);
+    assert_eq!(created["indexer"]["use_proxy"], false);
+    assert_eq!(created["indexer"]["revision"], 1);
+    let idx_id = created["indexer"]["id"].as_str().unwrap().to_string();
+    let initial_cred_ver = created["indexer"]["credential_version"].as_u64().unwrap();
+
+    // 2. Record 2 live API calls in StateStore and verify get_config exposes live quota telemetry + use_proxy.
+    let now_secs = jiff::Timestamp::now().as_second();
+    api.engine
+        .state_store()
+        .try_reserve_indexer_api_call(&idx_id, Some(50), 24, "search", now_secs - 10)
+        .unwrap();
+    api.engine
+        .state_store()
+        .try_reserve_indexer_api_call(&idx_id, Some(50), 24, "nzb_fetch", now_secs - 5)
+        .unwrap();
+
+    let cfg_json = api.get_json("mode=get_config&section=indexers").await;
+    let cfg_idx = &cfg_json["config"]["indexers"][0];
+    assert_eq!(cfg_idx["use_proxy"], false);
+    assert_eq!(cfg_idx["api_limit_count"], 50);
+    assert_eq!(cfg_idx["api_limit_window_hours"], 24);
+    assert_eq!(cfg_idx["api_calls_used"], 2);
+    assert_eq!(cfg_idx["api_limit_remaining"], 48);
+    assert_eq!(cfg_idx["api_limit_exceeded"], false);
+    assert!(cfg_idx["api_limit_retry_after_secs"].is_null());
+
+    // 3. Editing quota and use_proxy bumps revision WITHOUT bumping credential_version.
+    let edited = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "quota-idx"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "2"),
+                ("api_limit_window_hours", "12"),
+                ("use_proxy", "1"),
+                ("expected_revision", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(edited["status"], true);
+    assert_eq!(edited["indexer"]["api_limit_count"], 2);
+    assert_eq!(edited["indexer"]["api_limit_window_hours"], 12);
+    assert_eq!(edited["indexer"]["use_proxy"], true);
+    assert_eq!(edited["indexer"]["revision"], 2);
+    assert_eq!(
+        edited["indexer"]["credential_version"], initial_cred_ver,
+        "editing quota and use_proxy must NOT bump credential_version"
+    );
+
+    // Since 2 calls were already recorded in the last 12h and limit is now 2, get_config shows exceeded.
+    let cfg_exceeded = api.get_json("mode=get_config&section=indexers").await;
+    let ex_idx = &cfg_exceeded["config"]["indexers"][0];
+    assert_eq!(ex_idx["use_proxy"], true);
+    assert_eq!(ex_idx["api_calls_used"], 2);
+    assert_eq!(ex_idx["api_limit_remaining"], 0);
+    assert_eq!(ex_idx["api_limit_exceeded"], true);
+    assert!(ex_idx["api_limit_retry_after_secs"].as_u64().unwrap() > 0);
+
+    // 4. Partial enable/disable toggle (omitting quota and use_proxy params) preserves all settings!
+    let toggled = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "quota-idx"),
+                ("enabled", "0"),
+                ("expected_revision", "2"),
+            ],
+        )
+        .await;
+    assert_eq!(toggled["status"], true);
+    assert_eq!(toggled["indexer"]["enabled"], false);
+    assert_eq!(toggled["indexer"]["use_proxy"], true);
+    assert_eq!(toggled["indexer"]["api_limit_count"], 2);
+    assert_eq!(toggled["indexer"]["api_limit_window_hours"], 12);
+    assert_eq!(toggled["indexer"]["revision"], 3);
+    assert_eq!(toggled["indexer"]["credential_version"], initial_cred_ver);
+
+    // Toggle use_proxy=0 on partial edit while still preserving quota settings.
+    let proxy_off = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "quota-idx"),
+                ("use_proxy", "0"),
+                ("expected_revision", "3"),
+            ],
+        )
+        .await;
+    assert_eq!(proxy_off["status"], true);
+    assert_eq!(proxy_off["indexer"]["use_proxy"], false);
+    assert_eq!(proxy_off["indexer"]["api_limit_count"], 2);
+    assert_eq!(proxy_off["indexer"]["api_limit_window_hours"], 12);
+    assert_eq!(proxy_off["indexer"]["revision"], 4);
+    assert_eq!(proxy_off["indexer"]["credential_version"], initial_cred_ver);
+
+    // 5. Clearing quota via api_limit_enabled=0 resets limit/window to null while keeping use_proxy.
+    let cleared = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "quota-idx"),
+                ("api_limit_enabled", "0"),
+                ("expected_revision", "4"),
+            ],
+        )
+        .await;
+    assert_eq!(cleared["status"], true);
+    assert!(cleared["indexer"]["api_limit_count"].is_null());
+    assert!(cleared["indexer"]["api_limit_window_hours"].is_null());
+    assert_eq!(cleared["indexer"]["use_proxy"], false);
+    assert_eq!(cleared["indexer"]["revision"], 5);
+    assert_eq!(cleared["indexer"]["credential_version"], initial_cred_ver);
+
+    let cfg_cleared = api.get_json("mode=get_config&section=indexers").await;
+    let cl_idx = &cfg_cleared["config"]["indexers"][0];
+    assert!(cl_idx["api_limit_count"].is_null());
+    assert!(cl_idx["api_limit_window_hours"].is_null());
+    assert_eq!(cl_idx["api_calls_used"], 2);
+    assert!(cl_idx["api_limit_remaining"].is_null());
+    assert_eq!(cl_idx["api_limit_exceeded"], false);
+    assert!(cl_idx["api_limit_retry_after_secs"].is_null());
+
+    // 6. Validation errors return HTTP 400.
+    let bad_cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "zero count with enabled=1",
+            &[
+                ("name", "quota-idx"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "0"),
+            ],
+        ),
+        (
+            "missing count with enabled=1",
+            &[("name", "quota-idx"), ("api_limit_enabled", "1")],
+        ),
+        (
+            "non-numeric count",
+            &[
+                ("name", "quota-idx"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "abc"),
+            ],
+        ),
+        (
+            "window too large (999)",
+            &[
+                ("name", "quota-idx"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "50"),
+                ("api_limit_window_hours", "999"),
+            ],
+        ),
+        (
+            "window zero",
+            &[
+                ("name", "quota-idx"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "50"),
+                ("api_limit_window_hours", "0"),
+            ],
+        ),
+        (
+            "non-numeric window",
+            &[
+                ("name", "quota-idx"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "50"),
+                ("api_limit_window_hours", "abc"),
+            ],
+        ),
+        (
+            "invalid use_proxy boolean",
+            &[("name", "quota-idx"), ("use_proxy", "maybe")],
+        ),
+    ];
+    for (label, form) in bad_cases {
+        let resp = api.post_form_resp("mode=set_indexer", form).await;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected HTTP 400 for case: {label}"
+        );
+    }
+
+    // 7. Deleting the indexer removes its quota history rows from SQLite.
+    let del = api
+        .post_form_json("mode=del_indexer", &[("name", "quota-idx")])
+        .await;
+    assert_eq!(del["status"], true);
+    let post_del_status = api
+        .engine
+        .state_store()
+        .indexer_api_quota_status(&idx_id, None, 24, now_secs)
+        .unwrap();
+    assert_eq!(post_del_status.used, 0);
 }

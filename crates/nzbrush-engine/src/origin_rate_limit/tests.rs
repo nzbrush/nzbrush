@@ -729,6 +729,9 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
             expected_version: None,
             expected_revision: None,
             submitted_masked_key: false,
+            use_proxy: None,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         })
         .unwrap();
     assert!(scheduler.auth_failure_reason(&scope_v1).is_none());
@@ -765,6 +768,9 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
             expected_version: None,
             expected_revision: None,
             submitted_masked_key: false,
+            use_proxy: None,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         })
         .unwrap();
     let ok = engine.search_indexers("q", None, 0, 10).await;

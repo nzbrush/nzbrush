@@ -826,7 +826,8 @@ impl NzbEngine {
                 "Missing indexer 'name'".into(),
             ));
         }
-        self.try_update_config_with(|cfg| {
+        let mut removed_id: Option<String> = None;
+        let removed = self.try_update_config_with(|cfg| {
             normalize_loaded_indexers(cfg);
             let Some(pos) = cfg
                 .indexers
@@ -861,10 +862,43 @@ impl NzbEngine {
                     )));
                 }
             }
-            cfg.indexers.remove(pos);
+            let removed = cfg.indexers.remove(pos);
+            removed_id = Some(removed.id);
             let _ = cfg.next_indexer_credential_version();
             Ok(true)
-        })
+        })?;
+        if let Some(id) = removed_id {
+            let _ = self.store.delete_indexer_api_calls(&id);
+        }
+        Ok(removed)
+    }
+
+    /// Return the durable SQLite state store.
+    pub fn state_store(&self) -> &Arc<StateStore> {
+        &self.store
+    }
+
+    /// Return the current rolling-window API call quota status for `idx`.
+    /// When unlimited, defaults to a 24-hour rolling window so the UI can still display
+    /// recent API usage.
+    pub fn indexer_api_quota_status(
+        &self,
+        idx: &IndexerConfig,
+    ) -> nzbrush_core::state::IndexerApiQuotaStatus {
+        let window_hours = idx
+            .api_limit_window_hours
+            .unwrap_or(nzbrush_core::config::DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS);
+        let now_secs = Timestamp::now().as_second();
+        self.store
+            .indexer_api_quota_status(&idx.id, idx.api_limit_count, window_hours, now_secs)
+            .unwrap_or(nzbrush_core::state::IndexerApiQuotaStatus {
+                used: 0,
+                limit: idx.api_limit_count,
+                window_hours,
+                remaining: idx.api_limit_count,
+                exceeded: false,
+                retry_after_secs: None,
+            })
     }
 
     /// Atomically restore a loaded configuration, preserving the live `admin_dir` so
@@ -968,6 +1002,9 @@ impl NzbEngine {
             expected_version: None,
             expected_revision: None,
             submitted_masked_key,
+            use_proxy: Some(idx.use_proxy),
+            api_limit_count: Some(idx.api_limit_count),
+            api_limit_window_hours: Some(idx.api_limit_window_hours),
         };
         let _ = self.save_indexer_atomic(input);
     }

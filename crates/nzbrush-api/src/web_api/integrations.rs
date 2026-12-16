@@ -13,6 +13,7 @@ use nzbrush_core::config::{
 };
 use nzbrush_core::indexer_policy::{
     parse_indexer_key_intent, resolve_indexer_test_draft, IndexerFormInput, IndexerPolicyError,
+    DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS, MAX_INDEXER_API_LIMIT_WINDOW_HOURS,
 };
 use nzbrush_core::sorting::{parse_media_name, plan_file_sort, ParsedMedia};
 use nzbrush_engine::engine::{IndexerMutationError, NzbEngine};
@@ -1143,6 +1144,74 @@ fn parse_expected_revision_param(
     parse_optional_u64_param(params, "expected_revision")
 }
 
+fn parse_api_limit_window_hours_opt(
+    params: &HashMap<String, String>,
+) -> std::result::Result<Option<u32>, String> {
+    match params.get("api_limit_window_hours").map(|s| s.trim()) {
+        None | Some("") => Ok(None),
+        Some(raw) => {
+            let h = raw
+                .parse::<u32>()
+                .map_err(|_| "Invalid integer value for 'api_limit_window_hours'".to_string())?;
+            if !(1..=MAX_INDEXER_API_LIMIT_WINDOW_HOURS).contains(&h) {
+                return Err(format!(
+                    "API limit window must be between 1 and {MAX_INDEXER_API_LIMIT_WINDOW_HOURS} hours"
+                ));
+            }
+            Ok(Some(h))
+        }
+    }
+}
+
+type ParsedIndexerApiLimit = (Option<Option<u32>>, Option<Option<u32>>);
+
+fn parse_indexer_api_limit_params(
+    params: &HashMap<String, String>,
+) -> std::result::Result<ParsedIndexerApiLimit, String> {
+    match parse_optional_bool_strict(params, "api_limit_enabled")? {
+        Some(false) => Ok((Some(None), Some(None))),
+        Some(true) => {
+            let raw_count = params
+                .get("api_limit_count")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "API call limit ('api_limit_count') is required when API limit is enabled"
+                        .to_string()
+                })?;
+            let count = raw_count
+                .parse::<u32>()
+                .map_err(|_| "Invalid integer value for 'api_limit_count'".to_string())?;
+            if count == 0 {
+                return Err("API call limit must be at least 1".to_string());
+            }
+            let window = parse_api_limit_window_hours_opt(params)?
+                .unwrap_or(DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS);
+            Ok((Some(Some(count)), Some(Some(window))))
+        }
+        None => match params.get("api_limit_count") {
+            None => {
+                let window = parse_api_limit_window_hours_opt(params)?.map(Some);
+                Ok((None, window))
+            }
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed == "0" {
+                    return Ok((Some(None), Some(None)));
+                }
+                let count = trimmed
+                    .parse::<u32>()
+                    .map_err(|_| "Invalid integer value for 'api_limit_count'".to_string())?;
+                if count == 0 {
+                    return Ok((Some(None), Some(None)));
+                }
+                let window = parse_api_limit_window_hours_opt(params)?.map(Some);
+                Ok((Some(Some(count)), window))
+            }
+        },
+    }
+}
+
 fn parse_indexer_form_input(
     params: &HashMap<String, String>,
 ) -> std::result::Result<IndexerFormInput, String> {
@@ -1168,6 +1237,8 @@ fn parse_indexer_form_input(
     });
     let expected_version = parse_expected_version_param(params)?;
     let expected_revision = parse_expected_revision_param(params)?;
+    let use_proxy = parse_optional_bool_strict(params, "use_proxy")?;
+    let (api_limit_count, api_limit_window_hours) = parse_indexer_api_limit_params(params)?;
 
     Ok(IndexerFormInput {
         name,
@@ -1178,6 +1249,9 @@ fn parse_indexer_form_input(
         expected_version,
         expected_revision,
         submitted_masked_key,
+        use_proxy,
+        api_limit_count,
+        api_limit_window_hours,
     })
 }
 
@@ -1236,6 +1310,9 @@ pub(super) fn handle_set_indexer(
                     "api_key_configured": !idx.api_key.is_empty(),
                     "enabled": idx.enabled,
                     "categories": idx.categories,
+                    "use_proxy": idx.use_proxy,
+                    "api_limit_count": idx.api_limit_count,
+                    "api_limit_window_hours": idx.api_limit_window_hours,
                 }
             });
             if let Some(msg) = notice {

@@ -33,6 +33,8 @@ pub struct ParsedRssEntry {
     pub pub_date: i64,
     pub size_bytes: u64,
     pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
 }
 
 /// Evaluation outcome of ordered RSS filter rules.
@@ -85,6 +87,44 @@ fn for_each_xml_attr(e: &quick_xml::events::BytesStart<'_>, mut visit: impl FnMu
     }
 }
 
+fn normalize_http_thumbnail_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_http_scheme = (trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+        || (trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://"));
+    has_http_scheme.then(|| trimmed.to_string())
+}
+
+fn extract_img_src_from_description(desc: &str) -> Option<String> {
+    static IMG_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static IMG_SRC_RE: OnceLock<Regex> = OnceLock::new();
+
+    if desc.is_empty() {
+        return None;
+    }
+    let img_re = IMG_TAG_RE
+        .get_or_init(|| Regex::new(r#"(?is)<img\b(?:[^>"']|"[^"]*"|'[^']*')*>"#).unwrap());
+    let src_re = IMG_SRC_RE
+        .get_or_init(|| Regex::new(r#"(?is)\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+
+    for tag_match in img_re.find_iter(desc) {
+        if let Some(caps) = src_re.captures(tag_match.as_str()) {
+            let raw_src = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            let unescaped = unescape_xml_lenient(raw_src);
+            if let Some(valid) = normalize_http_thumbnail_url(&unescaped) {
+                return Some(valid);
+            }
+        }
+    }
+    None
+}
+
 /// Parse RSS 2.0 / Newznab / Atom XML feed into entries.
 ///
 /// Rejects Newznab `<error .../>` API error responses, non-RSS/HTML documents, empty bodies,
@@ -107,6 +147,9 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
     let mut category = String::new();
     let mut pub_date: i64 = 0;
     let mut size_bytes: u64 = 0;
+    let mut primary_thumb: Option<String> = None;
+    let mut secondary_thumb: Option<String> = None;
+    let mut desc_thumb: Option<String> = None;
     let mut text_buf = String::new();
 
     loop {
@@ -156,6 +199,10 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     } else {
                         final_url.clone()
                     };
+                    let final_thumb = primary_thumb
+                        .take()
+                        .or_else(|| secondary_thumb.take())
+                        .or_else(|| desc_thumb.take());
                     if !final_url.is_empty() && !title.is_empty() {
                         entries.push(ParsedRssEntry {
                             guid: final_guid,
@@ -164,6 +211,7 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                             pub_date,
                             size_bytes,
                             category: category.clone(),
+                            thumbnail_url: final_thumb,
                         });
                     }
                 } else if in_item && depth == item_depth && local == cur_tag {
@@ -206,6 +254,13 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                             if let Ok(sz) = v.parse::<u64>() {
                                 size_bytes = sz;
                             }
+                        }
+                        "description"
+                            if primary_thumb.is_none()
+                                && secondary_thumb.is_none()
+                                && desc_thumb.is_none() =>
+                        {
+                            desc_thumb = extract_img_src_from_description(&v);
                         }
                         _ => {}
                     }
@@ -276,6 +331,9 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                 category.clear();
                 pub_date = 0;
                 size_bytes = 0;
+                primary_thumb = None;
+                secondary_thumb = None;
+                desc_thumb = None;
             }
         } else if in_item {
             let is_direct_child = if is_empty_event {
@@ -287,15 +345,31 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                 continue;
             }
             if local == "enclosure" {
-                for_each_xml_attr(&e, |k, v| {
-                    if k == "url" && !v.is_empty() {
-                        enclosure_url = v;
-                    } else if k == "length" {
+                let mut enc_url = String::new();
+                let mut enc_type = String::new();
+                let mut enc_length: Option<u64> = None;
+                for_each_xml_attr(&e, |k, v| match k {
+                    "url" if !v.is_empty() => enc_url = v,
+                    "type" => enc_type = v.trim().to_ascii_lowercase(),
+                    "length" => {
                         if let Ok(sz) = v.parse::<u64>() {
-                            size_bytes = sz;
+                            enc_length = Some(sz);
                         }
                     }
+                    _ => {}
                 });
+                if enc_type.starts_with("image/") {
+                    if primary_thumb.is_none() {
+                        primary_thumb = normalize_http_thumbnail_url(&enc_url);
+                    }
+                } else {
+                    if !enc_url.is_empty() {
+                        enclosure_url = enc_url;
+                    }
+                    if let Some(sz) = enc_length {
+                        size_bytes = sz;
+                    }
+                }
             } else if local == "link" && root_tag.as_deref() == Some("feed") {
                 let mut href = String::new();
                 let mut rel = String::new();
@@ -348,6 +422,38 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     }
                 } else if aname == "category" && category.is_empty() {
                     category = aval;
+                } else if matches!(
+                    aname.as_str(),
+                    "coverurl" | "poster" | "thumb" | "thumbnail" | "image"
+                ) {
+                    if primary_thumb.is_none() {
+                        primary_thumb = normalize_http_thumbnail_url(&aval);
+                    }
+                } else if aname == "backdropcoverurl" && secondary_thumb.is_none() {
+                    secondary_thumb = normalize_http_thumbnail_url(&aval);
+                }
+            } else if local == "thumbnail" {
+                if primary_thumb.is_none() {
+                    for_each_xml_attr(&e, |k, v| {
+                        if k == "url" && primary_thumb.is_none() {
+                            primary_thumb = normalize_http_thumbnail_url(&v);
+                        }
+                    });
+                }
+            } else if local == "content" {
+                if primary_thumb.is_none() {
+                    let mut media_url = String::new();
+                    let mut medium = String::new();
+                    let mut media_type = String::new();
+                    for_each_xml_attr(&e, |k, v| match k {
+                        "url" => media_url = v,
+                        "medium" => medium = v.trim().to_ascii_lowercase(),
+                        "type" => media_type = v.trim().to_ascii_lowercase(),
+                        _ => {}
+                    });
+                    if medium == "image" || media_type.starts_with("image/") {
+                        primary_thumb = normalize_http_thumbnail_url(&media_url);
+                    }
                 }
             } else if !is_empty_event {
                 cur_tag = local;
@@ -803,6 +909,7 @@ pub fn reevaluate_stored_feed_items(
             pub_date: item.pub_date,
             size_bytes: item.size_bytes,
             category: item.category.clone(),
+            thumbnail_url: None,
         };
         let eval = evaluate_rss_rules(&entry, &feed.filters, now);
         item.status = if eval.accepted {
@@ -948,6 +1055,195 @@ mod tests {
                 .parse::<Timestamp>()
                 .unwrap()
                 .as_second()
+        );
+    }
+
+    #[test]
+    fn parse_rss_xml_prefers_coverurl_over_backdropcoverurl() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Movie.With.Both.Covers</title>
+      <guid>cover-1</guid>
+      <enclosure url="https://idx.example/get?id=1" length="1024" type="application/x-nzb" />
+      <newznab:attr name="backdropcoverurl" value="https://cdn.example/backdrop.jpg" />
+      <newznab:attr name="coverurl" value="https://cdn.example/cover.jpg" />
+    </item>
+    <item>
+      <title>Movie.Backdrop.Only</title>
+      <guid>cover-2</guid>
+      <enclosure url="https://idx.example/get?id=2" length="1024" type="application/x-nzb" />
+      <newznab:attr name="backdropcoverurl" value="https://cdn.example/backdrop-only.jpg" />
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_rss_xml(xml).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].thumbnail_url.as_deref(),
+            Some("https://cdn.example/cover.jpg")
+        );
+        assert_eq!(
+            entries[1].thumbnail_url.as_deref(),
+            Some("https://cdn.example/backdrop-only.jpg")
+        );
+    }
+
+    #[test]
+    fn parse_rss_xml_extracts_media_thumbnail_and_media_content_images() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <item>
+      <title>Media.Thumb.Item</title>
+      <guid>m-1</guid>
+      <enclosure url="https://idx.example/get?id=10" length="2048" type="application/x-nzb" />
+      <media:thumbnail url="https://cdn.example/media-thumb.png" />
+    </item>
+    <item>
+      <title>Media.Content.Image.Medium</title>
+      <guid>m-2</guid>
+      <enclosure url="https://idx.example/get?id=11" length="2048" type="application/x-nzb" />
+      <media:content url="https://cdn.example/video-preview.mp4" medium="video" type="video/mp4" />
+      <media:content url="https://cdn.example/media-image.jpg" medium="image" />
+    </item>
+    <item>
+      <title>Media.Content.Image.Mime</title>
+      <guid>m-3</guid>
+      <enclosure url="https://idx.example/get?id=12" length="2048" type="application/x-nzb" />
+      <media:content url="http://cdn.example/media-mime.webp" type="IMAGE/WEBP" />
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_rss_xml(xml).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0].thumbnail_url.as_deref(),
+            Some("https://cdn.example/media-thumb.png")
+        );
+        assert_eq!(
+            entries[1].thumbnail_url.as_deref(),
+            Some("https://cdn.example/media-image.jpg")
+        );
+        assert_eq!(
+            entries[2].thumbnail_url.as_deref(),
+            Some("http://cdn.example/media-mime.webp")
+        );
+    }
+
+    #[test]
+    fn parse_rss_xml_extracts_image_enclosure_without_clobbering_nzb_enclosure() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>Image.After.Nzb</title>
+      <guid>enc-1</guid>
+      <enclosure url="https://idx.example/get?id=100" length="5242880" type="application/x-nzb" />
+      <enclosure url="https://cdn.example/poster-100.jpg" length="12345" type="image/jpeg" />
+    </item>
+    <item>
+      <title>Image.Before.Nzb</title>
+      <guid>enc-2</guid>
+      <enclosure url="https://cdn.example/poster-200.png" length="9999" type="IMAGE/PNG" />
+      <enclosure url="https://idx.example/get?id=200" length="8388608" type="application/x-nzb" />
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_rss_xml(xml).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].url, "https://idx.example/get?id=100");
+        assert_eq!(entries[0].size_bytes, 5_242_880);
+        assert_eq!(
+            entries[0].thumbnail_url.as_deref(),
+            Some("https://cdn.example/poster-100.jpg")
+        );
+
+        assert_eq!(entries[1].url, "https://idx.example/get?id=200");
+        assert_eq!(entries[1].size_bytes, 8_388_608);
+        assert_eq!(
+            entries[1].thumbnail_url.as_deref(),
+            Some("https://cdn.example/poster-200.png")
+        );
+    }
+
+    #[test]
+    fn parse_rss_xml_falls_back_to_description_img_only_when_structured_absent() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Desc.Fallback.DoubleQuotes</title>
+      <guid>desc-1</guid>
+      <enclosure url="https://idx.example/get?id=1" length="1024" type="application/x-nzb" />
+      <description>&lt;p&gt;&lt;img class="cover" src="https://cdn.example/desc-1.jpg?w=200&amp;amp;q=80" /&gt;&lt;/p&gt;</description>
+    </item>
+    <item>
+      <title>Desc.Fallback.SingleQuotes.CData</title>
+      <guid>desc-2</guid>
+      <enclosure url="https://idx.example/get?id=2" length="1024" type="application/x-nzb" />
+      <description><![CDATA[<div><IMG alt='poster' SRC='http://cdn.example/desc-2.png'/></div>]]></description>
+    </item>
+    <item>
+      <title>Structured.Overrides.Desc</title>
+      <guid>desc-3</guid>
+      <enclosure url="https://idx.example/get?id=3" length="1024" type="application/x-nzb" />
+      <description><![CDATA[<img src="https://cdn.example/desc-ignored.jpg"/>]]></description>
+      <newznab:attr name="coverurl" value="https://cdn.example/structured-wins.jpg" />
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_rss_xml(xml).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0].thumbnail_url.as_deref(),
+            Some("https://cdn.example/desc-1.jpg?w=200&q=80")
+        );
+        assert_eq!(
+            entries[1].thumbnail_url.as_deref(),
+            Some("http://cdn.example/desc-2.png")
+        );
+        assert_eq!(
+            entries[2].thumbnail_url.as_deref(),
+            Some("https://cdn.example/structured-wins.jpg")
+        );
+    }
+
+    #[test]
+    fn parse_rss_xml_rejects_non_http_thumbnail_schemes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <item>
+      <title>Unsafe.Schemes.All.Rejected</title>
+      <guid>bad-1</guid>
+      <enclosure url="https://idx.example/get?id=1" length="1024" type="application/x-nzb" />
+      <newznab:attr name="coverurl" value="javascript:alert(1)" />
+      <newznab:attr name="backdropcoverurl" value="data:image/png;base64,AAAA" />
+      <media:thumbnail url="file:///etc/passwd" />
+      <description><![CDATA[<img src="javascript:alert(2)"/><img src="data:image/gif;base64,R0lGODlh"/>]]></description>
+    </item>
+    <item>
+      <title>Unsafe.Primary.Falls.Through.To.Safe.Desc</title>
+      <guid>bad-2</guid>
+      <enclosure url="https://idx.example/get?id=2" length="1024" type="application/x-nzb" />
+      <newznab:attr name="coverurl" value="javascript:alert(1)" />
+      <description><![CDATA[<img src="data:image/png;base64,AAAA"/><img src="https://cdn.example/safe.jpg"/>]]></description>
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_rss_xml(xml).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].thumbnail_url, None);
+        assert_eq!(
+            entries[1].thumbnail_url.as_deref(),
+            Some("https://cdn.example/safe.jpg")
         );
     }
 }

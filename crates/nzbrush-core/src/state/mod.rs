@@ -10,6 +10,7 @@ mod sql;
 
 pub use batch::{DownloadDbFlushBatch, FileDbFlushUpdate};
 pub use perf::JobPerfTelemetry;
+pub use records::{IndexerApiQuotaReservation, IndexerApiQuotaStatus};
 pub use segments::FileSegmentSummary;
 
 use sql::{collect_par2_flag_updates, db_err, ensure_columns};
@@ -811,6 +812,15 @@ impl StateStore {
             BEGIN
                 DELETE FROM retry_sources WHERE nzo_id = OLD.nzo_id;
             END;
+
+            CREATE TABLE IF NOT EXISTS indexer_api_calls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                indexer_id TEXT NOT NULL,
+                called_at INTEGER NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'search'
+            );
+            CREATE INDEX IF NOT EXISTS idx_indexer_api_calls_lookup
+                ON indexer_api_calls(indexer_id, called_at);
             "#,
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;

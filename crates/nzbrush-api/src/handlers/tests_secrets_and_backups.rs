@@ -934,6 +934,7 @@ async fn test_restore_redacted_config_lists_missing_credentials_and_never_reuses
         api_key: SECRET_MASK.into(),
         enabled: true,
         categories: Vec::new(),
+        ..Default::default()
     }];
     crafted.indexers.push(IndexerConfig {
         id: "old2".into(),
@@ -944,6 +945,7 @@ async fn test_restore_redacted_config_lists_missing_credentials_and_never_reuses
         api_key: "sec:deadbeef".into(),
         enabled: true,
         categories: Vec::new(),
+        ..Default::default()
     });
     let crafted_path = admin_dir.join("crafted_placeholders.toml");
     crafted.save_toml(&crafted_path).unwrap();
@@ -1205,6 +1207,7 @@ async fn test_cross_admin_dir_config_restore_preserves_live_admin_dir_and_keeps_
             api_key: String::new(),
             enabled: true,
             categories: Vec::new(),
+            ..Default::default()
         });
         let backup_path = live_admin_dir.join("cross_admin_backup.toml");
         backup_cfg.save_toml(&backup_path).unwrap();

@@ -324,6 +324,7 @@ mod tests {
             api_key: api_key.into(),
             enabled,
             categories: Vec::new(),
+            ..Default::default()
         });
         cfg
     }

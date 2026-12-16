@@ -4,7 +4,10 @@
 //! GUIDs, titles, or upstream error messages. Download tokens are single-use, TTL-bounded,
 //! capacity-bounded, and strictly bound to an indexer's stable `id` and `credential_version`.
 
-use nzbrush_core::config::{redact_external_download_url, Config, IndexerConfig, SECRET_MASK};
+use nzbrush_core::config::{
+    is_sensitive_or_signed_query_key, redact_external_download_url, Config, IndexerConfig,
+    SECRET_MASK,
+};
 pub use nzbrush_core::config::{sanitize_upstream_field, scrub_secrets_in_text};
 use std::collections::HashMap;
 use url::Url;
@@ -301,6 +304,78 @@ pub fn sanitize_search_guid(raw: &str, secrets: &[String]) -> String {
     sanitize_upstream_field(raw, secrets)
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Sanitize a direct search-result thumbnail URL for safe browser rendering.
+///
+/// Direct thumbnail URLs must never carry credentials, signed query parameters, userinfo,
+/// non-HTTP(S) schemes, or any configured indexer secret (raw or percent/form-encoded).
+/// Strips any URL fragment before returning.
+pub fn sanitize_thumbnail_url(raw: Option<&str>, secrets: &[String]) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    for (k, v) in parsed.query_pairs() {
+        if !v.is_empty() && is_sensitive_or_signed_query_key(&k) {
+            return None;
+        }
+    }
+    parsed.set_fragment(None);
+    let normalized = parsed.to_string();
+
+    if !secrets.is_empty() {
+        let pct_decoded = percent_decode_lossy(trimmed);
+        let form_decoded = percent_decode_lossy(&trimmed.replace('+', " "));
+        for secret in secrets {
+            if secret.len() < 4 || secret == SECRET_MASK {
+                continue;
+            }
+            if trimmed.contains(secret.as_str())
+                || normalized.contains(secret.as_str())
+                || pct_decoded.contains(secret.as_str())
+                || form_decoded.contains(secret.as_str())
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,7 +389,7 @@ mod tests {
             url: url.into(),
             api_key: key.into(),
             enabled: true,
-            categories: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -437,6 +512,98 @@ mod tests {
         assert_eq!(
             sanitize_search_guid("guid-plain-12345", &[]),
             "guid-plain-12345"
+        );
+    }
+
+    #[test]
+    fn sanitize_thumbnail_url_allows_clean_http_urls_and_rejects_unsafe_or_secret_urls() {
+        let secrets = vec![
+            "MY_INDEXER_KEY_999".to_string(),
+            "S3nt/nel+Key 99".to_string(),
+        ];
+
+        assert_eq!(
+            sanitize_thumbnail_url(Some("https://cdn.example/covers/123.jpg"), &secrets).as_deref(),
+            Some("https://cdn.example/covers/123.jpg")
+        );
+        assert_eq!(
+            sanitize_thumbnail_url(
+                Some("  http://images.example/thumb.png?w=200#frag "),
+                &secrets
+            )
+            .as_deref(),
+            Some("http://images.example/thumb.png?w=200")
+        );
+
+        assert_eq!(sanitize_thumbnail_url(None, &secrets), None);
+        assert_eq!(sanitize_thumbnail_url(Some("   "), &secrets), None);
+
+        // Non-http(s) schemes rejected.
+        assert_eq!(
+            sanitize_thumbnail_url(Some("javascript:alert(1)"), &secrets),
+            None
+        );
+        assert_eq!(
+            sanitize_thumbnail_url(Some("data:image/png;base64,iVBORw0KGgo="), &secrets),
+            None
+        );
+        assert_eq!(
+            sanitize_thumbnail_url(Some("ftp://cdn.example/cover.jpg"), &secrets),
+            None
+        );
+
+        // Userinfo rejected.
+        assert_eq!(
+            sanitize_thumbnail_url(Some("https://user:pass@cdn.example/a.jpg"), &secrets),
+            None
+        );
+        assert_eq!(
+            sanitize_thumbnail_url(Some("https://user@cdn.example/a.jpg"), &secrets),
+            None
+        );
+
+        // Credential-bearing or signed query parameters rejected.
+        assert_eq!(
+            sanitize_thumbnail_url(Some("https://cdn.example/a.jpg?apikey=abc"), &secrets),
+            None
+        );
+        assert_eq!(
+            sanitize_thumbnail_url(Some("https://cdn.example/a.jpg?token=xyz"), &secrets),
+            None
+        );
+        assert_eq!(
+            sanitize_thumbnail_url(Some("https://cdn.example/a.jpg?sig=deadbeef"), &secrets),
+            None
+        );
+
+        // Configured indexer secret anywhere in path or query (raw or percent/form-encoded) rejected.
+        assert_eq!(
+            sanitize_thumbnail_url(
+                Some("https://cdn.example/covers/MY_INDEXER_KEY_999/poster.jpg"),
+                &secrets
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_thumbnail_url(
+                Some("https://cdn.example/covers/poster.jpg?ref=MY_INDEXER_KEY_999"),
+                &secrets
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_thumbnail_url(
+                Some("https://cdn.example/covers/S3nt%2Fnel%2BKey%2099.jpg"),
+                &secrets
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_thumbnail_url(
+                Some("https://cdn.example/covers/a.jpg?x=S3nt%2Fnel%2BKey+99"),
+                &secrets
+            ),
+            None
         );
     }
 }

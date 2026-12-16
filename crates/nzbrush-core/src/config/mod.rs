@@ -2,7 +2,10 @@ pub mod indexer_policy;
 pub mod secret_store;
 mod secrets;
 
-pub use indexer_policy::{IndexerConfig, SECRET_MASK};
+pub use indexer_policy::{
+    IndexerConfig, DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS, MAX_INDEXER_API_LIMIT_WINDOW_HOURS,
+    SECRET_MASK,
+};
 pub use secrets::{
     collect_config_secret_refs, collect_config_secrets, collect_url_secret_values,
     external_url_requires_secret_store, is_sensitive_header_name, is_sensitive_or_signed_query_key,

@@ -270,7 +270,8 @@ fn notification_channel_to_config_json(ch: &NotificationChannel) -> Value {
     })
 }
 
-fn indexer_to_config_json(idx: &IndexerConfig) -> Value {
+fn indexer_to_config_json(engine: &NzbEngine, idx: &IndexerConfig) -> Value {
+    let quota = engine.indexer_api_quota_status(idx);
     json!({
         "id": idx.id,
         "credential_version": idx.credential_version,
@@ -281,6 +282,13 @@ fn indexer_to_config_json(idx: &IndexerConfig) -> Value {
         "api_key_configured": !idx.api_key.is_empty(),
         "enabled": idx.enabled,
         "categories": idx.categories,
+        "use_proxy": idx.use_proxy,
+        "api_limit_count": idx.api_limit_count,
+        "api_limit_window_hours": idx.api_limit_window_hours,
+        "api_calls_used": quota.used,
+        "api_limit_remaining": quota.remaining,
+        "api_limit_exceeded": quota.exceeded,
+        "api_limit_retry_after_secs": quota.retry_after_secs,
     })
 }
 
@@ -354,7 +362,7 @@ fn filter_object_keyword(mut val: Value, keyword: Option<&str>) -> Value {
 }
 
 pub(in super::super) fn handle_get_config(
-    _engine: &NzbEngine,
+    engine: &NzbEngine,
     cfg: &Config,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -454,7 +462,7 @@ pub(in super::super) fn handle_get_config(
                 .indexers
                 .iter()
                 .filter(|i| matches_kw(&i.name))
-                .map(indexer_to_config_json)
+                .map(|i| indexer_to_config_json(engine, i))
                 .collect();
             root.insert("indexers".into(), Value::Array(idxs));
         }
@@ -491,7 +499,12 @@ pub(in super::super) fn handle_get_config(
             );
             root.insert(
                 "indexers".into(),
-                Value::Array(cfg.indexers.iter().map(indexer_to_config_json).collect()),
+                Value::Array(
+                    cfg.indexers
+                        .iter()
+                        .map(|i| indexer_to_config_json(engine, i))
+                        .collect(),
+                ),
             );
             root.insert("proxy".into(), web_api::proxy_to_safe_json(&cfg.proxy));
             root.insert("rss".into(), Value::Array(build_rss_config(cfg)));

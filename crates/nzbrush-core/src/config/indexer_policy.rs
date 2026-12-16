@@ -15,6 +15,12 @@ fn default_true() -> bool {
 /// Mask placeholder returned by API endpoints instead of plaintext secrets.
 pub const SECRET_MASK: &str = "**********";
 
+/// Default rolling window in hours when a per-indexer API call quota is enabled.
+pub const DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS: u32 = 24;
+
+/// Maximum supported rolling window in hours for per-indexer API call quotas (30 days).
+pub const MAX_INDEXER_API_LIMIT_WINDOW_HOURS: u32 = 720;
+
 /// Built-in indexer configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexerConfig {
@@ -32,6 +38,12 @@ pub struct IndexerConfig {
     pub enabled: bool,
     #[serde(default)]
     pub categories: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_proxy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_limit_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_limit_window_hours: Option<u32>,
 }
 
 impl Default for IndexerConfig {
@@ -45,6 +57,9 @@ impl Default for IndexerConfig {
             api_key: String::new(),
             enabled: true,
             categories: Vec::new(),
+            use_proxy: true,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         }
     }
 }
@@ -88,6 +103,14 @@ pub struct IndexerFormInput {
     pub expected_revision: Option<u64>,
     /// True when the caller submitted `SECRET_MASK` as the API key value.
     pub submitted_masked_key: bool,
+    /// `None` = preserve existing on update (or default `true` on create / draft test).
+    pub use_proxy: Option<bool>,
+    /// `None` = omitted (preserve existing on update); `Some(None)` = disabled/cleared;
+    /// `Some(Some(n))` = enable/set max API calls in the rolling window (`n >= 1`).
+    pub api_limit_count: Option<Option<u32>>,
+    /// `None` = omitted (preserve existing on update, or default to 24h when enabling limit);
+    /// `Some(None)` = clear; `Some(Some(h))` = rolling window in hours (`1..=720`).
+    pub api_limit_window_hours: Option<Option<u32>>,
 }
 
 /// Result of resolving an indexer save against the current config record.
@@ -307,6 +330,37 @@ fn check_expected_revision(
     Ok(())
 }
 
+fn resolve_indexer_api_limit(
+    existing: Option<&IndexerConfig>,
+    input: &IndexerFormInput,
+) -> std::result::Result<(Option<u32>, Option<u32>), IndexerPolicyError> {
+    let resolved_count = match input.api_limit_count {
+        Some(opt) => opt,
+        None => existing.and_then(|e| e.api_limit_count),
+    };
+    match resolved_count {
+        Some(0) => Err(IndexerPolicyError::Validation(
+            "API call limit must be at least 1".into(),
+        )),
+        Some(count) => {
+            let resolved_window = match input.api_limit_window_hours {
+                Some(Some(h)) => h,
+                Some(None) => DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS,
+                None => existing
+                    .and_then(|e| e.api_limit_window_hours)
+                    .unwrap_or(DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS),
+            };
+            if !(1..=MAX_INDEXER_API_LIMIT_WINDOW_HOURS).contains(&resolved_window) {
+                return Err(IndexerPolicyError::Validation(format!(
+                    "API limit window must be between 1 and {MAX_INDEXER_API_LIMIT_WINDOW_HOURS} hours"
+                )));
+            }
+            Ok((Some(count), Some(resolved_window)))
+        }
+        None => Ok((None, None)),
+    }
+}
+
 /// Resolve an indexer save mutation according to the unified 5-row credential binding table.
 pub fn resolve_indexer_save(
     existing: Option<&IndexerConfig>,
@@ -322,6 +376,12 @@ pub fn resolve_indexer_save(
 
     check_expected_version(name, existing, input.expected_version)?;
     check_expected_revision(name, existing, input.expected_revision)?;
+
+    let (api_limit_count, api_limit_window_hours) = resolve_indexer_api_limit(existing, input)?;
+    let use_proxy = input
+        .use_proxy
+        .or_else(|| existing.map(|e| e.use_proxy))
+        .unwrap_or(true);
 
     let Some(ex) = existing else {
         if input.submitted_masked_key {
@@ -348,6 +408,9 @@ pub fn resolve_indexer_save(
             api_key,
             enabled: input.enabled.unwrap_or(true),
             categories: input.categories.clone().unwrap_or_default(),
+            use_proxy,
+            api_limit_count,
+            api_limit_window_hours,
         };
         return Ok(IndexerSaveResolution {
             indexer,
@@ -415,6 +478,9 @@ pub fn resolve_indexer_save(
                 .categories
                 .clone()
                 .unwrap_or_else(|| ex.categories.clone()),
+            use_proxy,
+            api_limit_count,
+            api_limit_window_hours,
         },
         url_changed,
         key_changed,
@@ -437,6 +503,12 @@ pub fn resolve_indexer_test_draft(
 
     check_expected_version(name, existing, input.expected_version)?;
     check_expected_revision(name, existing, input.expected_revision)?;
+
+    let (api_limit_count, api_limit_window_hours) = resolve_indexer_api_limit(existing, input)?;
+    let use_proxy = input
+        .use_proxy
+        .or_else(|| existing.map(|e| e.use_proxy))
+        .unwrap_or(true);
 
     let Some(ex) = existing else {
         if input.submitted_masked_key {
@@ -463,6 +535,9 @@ pub fn resolve_indexer_test_draft(
             api_key,
             enabled: input.enabled.unwrap_or(true),
             categories: input.categories.clone().unwrap_or_default(),
+            use_proxy,
+            api_limit_count,
+            api_limit_window_hours,
         });
     };
 
@@ -500,6 +575,9 @@ pub fn resolve_indexer_test_draft(
             .categories
             .clone()
             .unwrap_or_else(|| ex.categories.clone()),
+        use_proxy,
+        api_limit_count,
+        api_limit_window_hours,
     })
 }
 
@@ -630,6 +708,22 @@ pub fn normalize_indexer_list(indexers: &mut [IndexerConfig], version_counter: &
                 changed = true;
             }
         }
+
+        let (norm_count, norm_window) = match idx.api_limit_count {
+            None | Some(0) => (None, None),
+            Some(count) => {
+                let w = match idx.api_limit_window_hours {
+                    None | Some(0) => DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS,
+                    Some(h) => h.min(MAX_INDEXER_API_LIMIT_WINDOW_HOURS),
+                };
+                (Some(count), Some(w))
+            }
+        };
+        if idx.api_limit_count != norm_count || idx.api_limit_window_hours != norm_window {
+            idx.api_limit_count = norm_count;
+            idx.api_limit_window_hours = norm_window;
+            changed = true;
+        }
     }
 
     changed
@@ -649,6 +743,9 @@ mod tests {
             api_key: api_key.into(),
             enabled: true,
             categories: vec!["2000".into()],
+            use_proxy: true,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         }
     }
 
@@ -761,6 +858,9 @@ mod tests {
                 expected_version: Some(3),
                 expected_revision: Some(1),
                 submitted_masked_key: masked,
+                use_proxy: None,
+                api_limit_count: None,
+                api_limit_window_hours: None,
             };
             let saved = resolve_indexer_save(Some(&ex), &input, || 99).unwrap();
             assert_eq!(saved.indexer.api_key, "FAKE-KEY-A");
@@ -791,6 +891,9 @@ mod tests {
                 expected_version: Some(3),
                 expected_revision: Some(1),
                 submitted_masked_key: false,
+                use_proxy: None,
+                api_limit_count: None,
+                api_limit_window_hours: None,
             };
             let saved = resolve_indexer_save(Some(&ex), &input_r2, || 4).unwrap();
             assert_eq!(saved.indexer.api_key, "");
@@ -843,6 +946,9 @@ mod tests {
             expected_version: Some(3),
             expected_revision: Some(1),
             submitted_masked_key: false,
+            use_proxy: None,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         };
         let saved_r5 = resolve_indexer_save(Some(&ex), &input_r5, || 7).unwrap();
         assert_eq!(saved_r5.indexer.api_key, "");
@@ -876,6 +982,9 @@ mod tests {
             expected_version: None,
             expected_revision: None,
             submitted_masked_key: true,
+            use_proxy: None,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         };
         assert!(matches!(
             resolve_indexer_save(None, &masked_new, || 1),
@@ -896,6 +1005,9 @@ mod tests {
             expected_version: Some(3),
             expected_revision: None,
             submitted_masked_key: false,
+            use_proxy: None,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         };
         assert!(matches!(
             resolve_indexer_save(Some(&ex), &stale, || 5),
@@ -913,6 +1025,9 @@ mod tests {
             expected_version: Some(4),
             expected_revision: Some(1),
             submitted_masked_key: false,
+            use_proxy: None,
+            api_limit_count: None,
+            api_limit_window_hours: None,
         };
         let toggled = resolve_indexer_save(Some(&ex), &toggle_input, || 99).unwrap();
         assert_eq!(toggled.indexer.credential_version, 4);
@@ -938,6 +1053,9 @@ mod tests {
                 api_key: String::new(),
                 enabled: true,
                 categories: vec![],
+                use_proxy: true,
+                api_limit_count: Some(50),
+                api_limit_window_hours: None,
             },
             // Ambiguous multiple sensitive params -> discarded
             IndexerConfig {
@@ -949,6 +1067,9 @@ mod tests {
                 api_key: String::new(),
                 enabled: true,
                 categories: vec![],
+                use_proxy: true,
+                api_limit_count: Some(0),
+                api_limit_window_hours: Some(12),
             },
             // Literal SECRET_MASK in api_key -> cleared
             IndexerConfig {
@@ -960,6 +1081,9 @@ mod tests {
                 api_key: SECRET_MASK.into(),
                 enabled: true,
                 categories: vec![],
+                use_proxy: false,
+                api_limit_count: Some(100),
+                api_limit_window_hours: Some(999),
             },
         ];
         let mut counter = 0u64;
@@ -970,20 +1094,128 @@ mod tests {
         assert!(!indexers[0].id.is_empty());
         assert!(indexers[0].credential_version >= 1);
         assert_eq!(indexers[0].revision, 1);
+        assert_eq!(indexers[0].api_limit_count, Some(50));
+        assert_eq!(
+            indexers[0].api_limit_window_hours,
+            Some(DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS)
+        );
 
         assert_eq!(indexers[1].url, "http://127.0.0.1:8080/api?keep=ok");
         assert_eq!(indexers[1].api_key, "");
         assert!(!indexers[1].id.is_empty());
         assert_eq!(indexers[1].revision, 1);
+        assert_eq!(indexers[1].api_limit_count, None);
+        assert_eq!(indexers[1].api_limit_window_hours, None);
 
         assert_eq!(indexers[2].url, "http://127.0.0.1:8080/api");
         assert_eq!(indexers[2].api_key, "");
         assert_eq!(indexers[2].revision, 1);
+        assert!(!indexers[2].use_proxy);
+        assert_eq!(indexers[2].api_limit_count, Some(100));
+        assert_eq!(
+            indexers[2].api_limit_window_hours,
+            Some(MAX_INDEXER_API_LIMIT_WINDOW_HOURS)
+        );
         assert!(counter >= indexers[0].credential_version);
         assert!(counter >= indexers[1].credential_version);
         assert!(counter >= indexers[2].credential_version);
 
         // Idempotent on second call
         assert!(!normalize_indexer_list(&mut indexers, &mut counter));
+    }
+
+    #[test]
+    fn api_limit_and_use_proxy_policy_validation_and_preservation() {
+        let ex = sample_existing("http://127.0.0.1:9001/api", "FAKE-KEY", 3);
+
+        // Enable API limit and disable proxy: bumps revision, NOT credential_version.
+        let set_quota = IndexerFormInput {
+            name: "idx-a".into(),
+            url: None,
+            key_intent: IndexerKeyIntent::Keep,
+            enabled: None,
+            categories: None,
+            expected_version: Some(3),
+            expected_revision: Some(1),
+            submitted_masked_key: false,
+            use_proxy: Some(false),
+            api_limit_count: Some(Some(50)),
+            api_limit_window_hours: None,
+        };
+        let saved = resolve_indexer_save(Some(&ex), &set_quota, || 99).unwrap();
+        assert_eq!(saved.indexer.credential_version, 3);
+        assert_eq!(saved.indexer.revision, 2);
+        assert!(!saved.indexer.use_proxy);
+        assert_eq!(saved.indexer.api_limit_count, Some(50));
+        assert_eq!(
+            saved.indexer.api_limit_window_hours,
+            Some(DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS)
+        );
+
+        // Partial update (omitting use_proxy and api_limit_*) preserves both!
+        let partial = IndexerFormInput {
+            name: "idx-a".into(),
+            url: None,
+            key_intent: IndexerKeyIntent::Keep,
+            enabled: Some(false),
+            categories: None,
+            expected_version: None,
+            expected_revision: Some(2),
+            submitted_masked_key: false,
+            use_proxy: None,
+            api_limit_count: None,
+            api_limit_window_hours: None,
+        };
+        let saved2 = resolve_indexer_save(Some(&saved.indexer), &partial, || 99).unwrap();
+        assert!(!saved2.indexer.enabled);
+        assert!(!saved2.indexer.use_proxy);
+        assert_eq!(saved2.indexer.api_limit_count, Some(50));
+        assert_eq!(saved2.indexer.api_limit_window_hours, Some(24));
+        assert_eq!(saved2.indexer.credential_version, 3);
+        assert_eq!(saved2.indexer.revision, 3);
+
+        // Draft test respects toggling use_proxy before saving.
+        let draft_toggle = IndexerFormInput {
+            use_proxy: Some(true),
+            expected_revision: None,
+            ..partial.clone()
+        };
+        let draft = resolve_indexer_test_draft(Some(&saved2.indexer), &draft_toggle).unwrap();
+        assert!(draft.use_proxy);
+
+        // Clearing api_limit_count normalizes api_limit_window_hours to None.
+        let clear = IndexerFormInput {
+            api_limit_count: Some(None),
+            api_limit_window_hours: Some(Some(48)),
+            expected_revision: Some(3),
+            ..partial.clone()
+        };
+        let cleared = resolve_indexer_save(Some(&saved2.indexer), &clear, || 99).unwrap();
+        assert_eq!(cleared.indexer.api_limit_count, None);
+        assert_eq!(cleared.indexer.api_limit_window_hours, None);
+
+        // Invalid count (0) and out-of-range window (0, 721) return Validation error.
+        let zero_count = IndexerFormInput {
+            api_limit_count: Some(Some(0)),
+            expected_revision: None,
+            ..partial.clone()
+        };
+        assert!(matches!(
+            resolve_indexer_save(Some(&ex), &zero_count, || 99),
+            Err(IndexerPolicyError::Validation(_))
+        ));
+
+        for bad_window in [0, MAX_INDEXER_API_LIMIT_WINDOW_HOURS + 1] {
+            let bad = IndexerFormInput {
+                api_limit_count: Some(Some(10)),
+                api_limit_window_hours: Some(Some(bad_window)),
+                expected_revision: None,
+                ..partial.clone()
+            };
+            assert!(matches!(
+                resolve_indexer_save(Some(&ex), &bad, || 99),
+                Err(IndexerPolicyError::Validation(_))
+            ));
+        }
     }
 }

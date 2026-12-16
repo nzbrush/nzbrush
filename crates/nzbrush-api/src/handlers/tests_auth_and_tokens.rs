@@ -1129,3 +1129,468 @@ async fn test_p1_01_signed_search_download_links_stay_bound_to_indexer_version_w
     idx_handle.abort();
     cdn_handle.abort();
 }
+
+#[tokio::test]
+async fn test_search_indexer_quota_enforced_returns_quota_skipped_and_direct_thumbnails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const KEY_A: &str = "QUOTA_MOCK_KEY_ALPHA_991";
+    const KEY_B: &str = "QUOTA_MOCK_KEY_BETA_992";
+
+    let hits_a = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits_b = Arc::new(Mutex::new(Vec::<String>::new()));
+    let count_a = Arc::new(AtomicUsize::new(0));
+    let count_b = Arc::new(AtomicUsize::new(0));
+
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_a = format!(
+        "http://127.0.0.1:{}",
+        listener_a.local_addr().unwrap().port()
+    );
+    let hits_a_srv = Arc::clone(&hits_a);
+    let count_a_srv = Arc::clone(&count_a);
+    let base_a_srv = base_a.clone();
+    let handle_a = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |uri: Uri| {
+            let hits = Arc::clone(&hits_a_srv);
+            let count = Arc::clone(&count_a_srv);
+            let b = base_a_srv.clone();
+            async move {
+                hits.lock().push(uri.to_string());
+                count.fetch_add(1, Ordering::SeqCst);
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Alpha.Clean.Thumb.2026</title>
+      <guid>alpha-clean-1</guid>
+      <enclosure url="{b}/api?t=get&amp;id=a1&amp;apikey={KEY_A}" length="4096" type="application/x-nzb"/>
+      <category>Movies</category>
+      <newznab:attr name="coverurl" value="https://cdn.example/poster-1.jpg"/>
+    </item>
+    <item>
+      <title>Alpha.Unsafe.Thumb.2026</title>
+      <guid>alpha-unsafe-2</guid>
+      <enclosure url="{b}/api?t=get&amp;id=a2&amp;apikey={KEY_A}" length="2048" type="application/x-nzb"/>
+      <category>Movies</category>
+      <newznab:attr name="coverurl" value="https://cdn.example/p.jpg?apikey={KEY_A}"/>
+    </item>
+  </channel>
+</rss>"#
+                );
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                    xml,
+                )
+            }
+        }));
+        let _ = axum::serve(listener_a, app).await;
+    });
+
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_b = format!(
+        "http://127.0.0.1:{}",
+        listener_b.local_addr().unwrap().port()
+    );
+    let hits_b_srv = Arc::clone(&hits_b);
+    let count_b_srv = Arc::clone(&count_b);
+    let base_b_srv = base_b.clone();
+    let handle_b = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |uri: Uri| {
+            let hits = Arc::clone(&hits_b_srv);
+            let count = Arc::clone(&count_b_srv);
+            let b = base_b_srv.clone();
+            async move {
+                hits.lock().push(uri.to_string());
+                count.fetch_add(1, Ordering::SeqCst);
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <item>
+      <title>Beta.Media.Thumb.2026</title>
+      <guid>beta-media-1</guid>
+      <enclosure url="{b}/api?t=get&amp;id=b1&amp;apikey={KEY_B}" length="8192" type="application/x-nzb"/>
+      <category>TV</category>
+      <media:thumbnail url="https://images.example/thumb-b.png"/>
+    </item>
+  </channel>
+</rss>"#
+                );
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                    xml,
+                )
+            }
+        }));
+        let _ = axum::serve(listener_b, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.nzb_key = "test-nzb-key".into();
+    cfg.search_enabled = true;
+    cfg.proxy.no_proxy = vec!["*".into()];
+    let engine = NzbEngine::new(cfg).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(Arc::clone(&engine))).await;
+
+    let set_a = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-quota-a"),
+                ("url", &format!("{base_a}/api")),
+                ("api_key", KEY_A),
+                ("enabled", "1"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "1"),
+                ("api_limit_window_hours", "24"),
+            ],
+        )
+        .await;
+    assert_eq!(set_a["status"], true, "set_a={set_a}");
+
+    let set_b = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-unlimited-b"),
+                ("url", &format!("{base_b}/api")),
+                ("api_key", KEY_B),
+                ("enabled", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(set_b["status"], true, "set_b={set_b}");
+
+    // Search #1: both A and B execute with extended=1; quota_skipped is empty; thumbnails sanitized.
+    let s1 = api.get_json("mode=search_indexers&q=sample").await;
+    assert_eq!(s1["status"], true, "s1={s1}");
+    assert_eq!(count_a.load(Ordering::SeqCst), 1);
+    assert_eq!(count_b.load(Ordering::SeqCst), 1);
+    assert!(
+        hits_a.lock()[0].contains("extended=1"),
+        "expected extended=1 on indexer A: {:?}",
+        *hits_a.lock()
+    );
+    assert!(
+        hits_b.lock()[0].contains("extended=1"),
+        "expected extended=1 on indexer B: {:?}",
+        *hits_b.lock()
+    );
+    assert_eq!(s1["search"]["quota_skipped"].as_array().unwrap().len(), 0);
+    assert!(
+        !s1.to_string().contains(KEY_A) && !s1.to_string().contains(KEY_B),
+        "search response must never leak API keys: {s1}"
+    );
+
+    let items1 = s1["search"]["items"].as_array().unwrap();
+    assert_eq!(items1.len(), 3, "items1={items1:?}");
+    let alpha_clean = items1
+        .iter()
+        .find(|i| i["title"] == "Alpha.Clean.Thumb.2026")
+        .expect("alpha clean item");
+    assert_eq!(
+        alpha_clean["thumbnail_url"],
+        "https://cdn.example/poster-1.jpg"
+    );
+    let alpha_unsafe = items1
+        .iter()
+        .find(|i| i["title"] == "Alpha.Unsafe.Thumb.2026")
+        .expect("alpha unsafe item");
+    assert!(
+        alpha_unsafe["thumbnail_url"].is_null(),
+        "credentialed thumbnail must be stripped: {alpha_unsafe}"
+    );
+    let beta_item = items1
+        .iter()
+        .find(|i| i["title"] == "Beta.Media.Thumb.2026")
+        .expect("beta item");
+    assert_eq!(
+        beta_item["thumbnail_url"],
+        "https://images.example/thumb-b.png"
+    );
+
+    // get_config reflects Indexer A quota exhaustion immediately.
+    let cfg_json = api.get_json("mode=get_config&section=indexers").await;
+    let idx_a_cfg = cfg_json["config"]["indexers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "idx-quota-a")
+        .expect("idx-quota-a in config");
+    assert_eq!(idx_a_cfg["api_calls_used"], 1);
+    assert_eq!(idx_a_cfg["api_limit_remaining"], 0);
+    assert_eq!(idx_a_cfg["api_limit_exceeded"], true);
+    assert!(idx_a_cfg["api_limit_retry_after_secs"].as_u64().unwrap() > 0);
+
+    // Search #2: Indexer A receives 0 additional HTTP hits and appears in quota_skipped; B still runs.
+    let s2 = api.get_json("mode=search_indexers&q=sample").await;
+    assert_eq!(s2["status"], true, "s2={s2}");
+    assert_eq!(
+        count_a.load(Ordering::SeqCst),
+        1,
+        "over-quota indexer A must receive 0 additional HTTP hits"
+    );
+    assert_eq!(count_b.load(Ordering::SeqCst), 2);
+    let skipped = s2["search"]["quota_skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "skipped={skipped:?}");
+    assert_eq!(skipped[0]["indexer"], "idx-quota-a");
+    assert_eq!(skipped[0]["used"], 1);
+    assert_eq!(skipped[0]["limit"], 1);
+    assert_eq!(skipped[0]["window_hours"], 24);
+    assert!(skipped[0]["retry_after_secs"].as_u64().unwrap() > 0);
+    let items2 = s2["search"]["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 1, "only indexer B should return items");
+    assert_eq!(items2[0]["indexer"], "idx-unlimited-b");
+
+    // Testing saved Indexer A while at quota is rejected locally with 0 outbound hits.
+    let test_a = api
+        .post_form_json("mode=test_indexer", &[("name", "idx-quota-a")])
+        .await;
+    assert_eq!(test_a["status"], false, "test_a={test_a}");
+    assert!(
+        test_a["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("API call limit reached"),
+        "expected quota rejection error: {test_a}"
+    );
+    assert_eq!(
+        count_a.load(Ordering::SeqCst),
+        1,
+        "test_indexer while at quota must make 0 outbound HTTP hits"
+    );
+
+    // Polling an RSS feed matching Indexer A's origin while at quota also skips with 0 outbound hits.
+    engine.update_config(|c| {
+        c.rss_feeds.push(nzbrush_core::config::RssFeedConfig {
+            name: "quota-rss-a".into(),
+            uri: format!("{base_a}/rss?t=2000&apikey={KEY_A}"),
+            uris: Vec::new(),
+            enabled: true,
+            category: None,
+            pp: None,
+            script: None,
+            priority: None,
+            filters: Vec::new(),
+            is_cart: false,
+            allow_duplicates: false,
+        });
+    });
+    let rss_report = engine.poll_rss(false).await.unwrap();
+    assert_eq!(
+        count_a.load(Ordering::SeqCst),
+        1,
+        "RSS poll targeting over-quota indexer origin must make 0 outbound HTTP hits"
+    );
+    assert!(
+        rss_report
+            .feeds_failed
+            .iter()
+            .any(|(name, msg)| name == "quota-rss-a" && msg.contains("API limit reached")),
+        "expected quota skip in rss_report: {rss_report:?}"
+    );
+
+    handle_a.abort();
+    handle_b.abort();
+}
+
+#[tokio::test]
+async fn test_indexer_use_proxy_false_bypasses_unreachable_global_proxy_for_search_and_download() {
+    use nzbrush_core::state::JobStatus;
+    use std::time::Duration;
+
+    const DIRECT_KEY: &str = "DIRECT_PROXY_BYPASS_KEY_1";
+    const PROXIED_KEY: &str = "PROXIED_GLOBAL_KEY_2";
+
+    let search_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let nzb_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let search_hits_srv = Arc::clone(&search_hits);
+    let nzb_hits_srv = Arc::clone(&nzb_hits);
+    let base_srv = base.clone();
+    let srv_handle = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |uri: Uri| {
+            let s_hits = Arc::clone(&search_hits_srv);
+            let n_hits = Arc::clone(&nzb_hits_srv);
+            let b = base_srv.clone();
+            async move {
+                let full = uri.to_string();
+                if full.contains("t=get") {
+                    n_hits.lock().push(full);
+                    return (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/x-nzb")],
+                        sample_nzb(),
+                    );
+                }
+                s_hits.lock().push(full.clone());
+                let (title, id, key) = if full.contains(DIRECT_KEY) {
+                    ("Direct.Bypass.NZB.2026", "direct-55", DIRECT_KEY)
+                } else {
+                    ("Proxied.Route.NZB.2026", "proxied-66", PROXIED_KEY)
+                };
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>{title}</title>
+      <guid>{id}</guid>
+      <enclosure url="{b}/api?t=get&amp;id={id}&amp;apikey={key}" length="4096" type="application/x-nzb"/>
+      <category>Movies</category>
+    </item>
+  </channel>
+</rss>"#
+                );
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                    xml,
+                )
+            }
+        }));
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.nzb_key = "test-nzb-key".into();
+    cfg.search_enabled = true;
+    // Unreachable global proxy with empty no_proxy so proxied requests attempt 127.0.0.1:1.
+    cfg.proxy.http_proxy = Some("http://127.0.0.1:1".into());
+    cfg.proxy.https_proxy = Some("http://127.0.0.1:1".into());
+    cfg.proxy.no_proxy = Vec::new();
+    let engine = NzbEngine::new(cfg).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(Arc::clone(&engine))).await;
+
+    let set_direct = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-direct"),
+                ("url", &format!("{base}/api")),
+                ("api_key", DIRECT_KEY),
+                ("enabled", "1"),
+                ("use_proxy", "0"),
+            ],
+        )
+        .await;
+    assert_eq!(set_direct["status"], true, "set_direct={set_direct}");
+
+    let set_proxied = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-proxied"),
+                ("url", &format!("{base}/api")),
+                ("api_key", PROXIED_KEY),
+                ("enabled", "1"),
+                ("use_proxy", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(set_proxied["status"], true, "set_proxied={set_proxied}");
+
+    // 1. Search with unreachable global proxy: idx-direct succeeds directly; idx-proxied fails via proxy.
+    let s1 = api.get_json("mode=search_indexers&q=proxy").await;
+    assert_eq!(s1["status"], true, "s1={s1}");
+    let items = s1["search"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "only idx-direct should succeed: {s1}");
+    assert_eq!(items[0]["indexer"], "idx-direct");
+    let errors = s1["search"]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "idx-proxied should fail via proxy: {s1}");
+    assert_eq!(errors[0][0], "idx-proxied");
+    assert_eq!(
+        search_hits.lock().len(),
+        1,
+        "only idx-direct should reach mock server directly"
+    );
+
+    // 2. Redeem idx-direct download_token via addurl: NZB fetch bypasses unreachable proxy and queues!
+    let direct_tok = items[0]["download_token"].as_str().unwrap().to_string();
+    let add_direct = api
+        .post_form_json("mode=addurl", &[("download_token", &direct_tok)])
+        .await;
+    assert_eq!(add_direct["status"], true, "add_direct={add_direct}");
+    let direct_nzo = add_direct["nzo_ids"][0].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut direct_queued = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(job)) = engine.get_job(&direct_nzo) {
+            if job.status == JobStatus::Queued {
+                direct_queued = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        direct_queued,
+        "use_proxy=0 managed NZB download must succeed despite unreachable global proxy"
+    );
+    assert!(
+        nzb_hits.lock().iter().any(|u| u.contains("id=direct-55")),
+        "expected direct NZB fetch hit, got {:?}",
+        *nzb_hits.lock()
+    );
+
+    // 3. Mint a valid token for idx-proxied while proxy is temporarily disabled, then re-enable the
+    //    unreachable global proxy and verify managed NZB download for use_proxy=1 fails via proxy.
+    engine.update_config(|c| {
+        c.proxy.no_proxy = vec!["*".into()];
+    });
+    let s2 = api.get_json("mode=search_indexers&q=proxy").await;
+    let proxied_tok = s2["search"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["indexer"] == "idx-proxied")
+        .expect("idx-proxied item when proxy bypassed")["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    engine.update_config(|c| {
+        c.proxy.http_proxy = Some("http://127.0.0.1:1".into());
+        c.proxy.https_proxy = Some("http://127.0.0.1:1".into());
+        c.proxy.no_proxy = Vec::new();
+    });
+
+    let add_proxied = api
+        .post_form_json("mode=addurl", &[("download_token", &proxied_tok)])
+        .await;
+    assert_eq!(add_proxied["status"], true, "add_proxied={add_proxied}");
+    let proxied_nzo = add_proxied["nzo_ids"][0].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut proxied_failed = false;
+    while tokio::time::Instant::now() < deadline {
+        let hist = engine.list_history(false, false, None, None).unwrap();
+        if hist
+            .iter()
+            .any(|h| h.nzo_id == proxied_nzo && h.status == "Failed")
+        {
+            proxied_failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        proxied_failed,
+        "use_proxy=1 managed NZB download must fail against unreachable global proxy"
+    );
+    assert!(
+        !nzb_hits.lock().iter().any(|u| u.contains("id=proxied-66")),
+        "use_proxy=1 NZB download must NOT bypass global proxy directly: {:?}",
+        *nzb_hits.lock()
+    );
+
+    srv_handle.abort();
+}
