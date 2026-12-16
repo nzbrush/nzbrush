@@ -108,6 +108,9 @@ pub const MAX_UPLOAD_FILE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum cumulative size of non-file form fields or URL-encoded POST bodies (64 KiB).
 pub const MAX_FORM_TEXT_BYTES: usize = 64 * 1024;
 
+/// Maximum INI payload size accepted by `migrate_preview` and `migrate_apply` (512 KiB).
+pub const MAX_MIGRATE_INI_BYTES: usize = 512 * 1024;
+
 /// Maximum HTTP request body size accepted by the API (260 MiB: 256 MiB max NZB + 4 MiB multipart overhead).
 pub const MAX_API_BODY_BYTES: usize = MAX_UPLOAD_FILE_BYTES + 4 * 1024 * 1024;
 

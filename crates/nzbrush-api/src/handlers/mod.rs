@@ -62,7 +62,7 @@ use crate::search_tokens::{
     sanitize_upstream_field, scrub_secrets_in_text, TokenResourceRef, SEARCH_TOKEN_INVALID_MSG,
 };
 use crate::web_api;
-use crate::{ApiState, MAX_FORM_TEXT_BYTES, MAX_UPLOAD_FILE_BYTES};
+use crate::{ApiState, MAX_FORM_TEXT_BYTES, MAX_MIGRATE_INI_BYTES, MAX_UPLOAD_FILE_BYTES};
 use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
@@ -256,6 +256,28 @@ fn check_auth_log_throttle(client_ip: &str, now: Instant) -> AuthLogDecision {
 }
 
 pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn is_migrate_mode(params: &HashMap<String, String>) -> bool {
+    params.get("mode").is_some_and(|m| {
+        m.eq_ignore_ascii_case("migrate_preview") || m.eq_ignore_ascii_case("migrate_apply")
+    })
+}
+
+fn migrate_body_error_response(
+    params: &HashMap<String, String>,
+    status: StatusCode,
+    msg: &str,
+) -> Response {
+    let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
+    format_api_response(
+        status,
+        output_fmt,
+        json!({
+            "status": false,
+            "error": msg,
+        }),
+    )
+}
 
 fn has_nonempty_apikey(params: &HashMap<String, String>) -> bool {
     params
@@ -594,6 +616,12 @@ pub async fn api_post_handler(
                     }
                 }
 
+                let cur_is_migrate = is_migrate_mode(&params);
+                let max_file_bytes = if cur_is_migrate {
+                    MAX_MIGRATE_INI_BYTES
+                } else {
+                    MAX_UPLOAD_FILE_BYTES
+                };
                 let mut streamed: Option<StreamedUpload> = None;
                 let read_res = read_field_chunks_timed(
                     &mut field,
@@ -605,7 +633,7 @@ pub async fn api_post_handler(
                             streamed_file = None;
                             StreamedUpload::new()
                         });
-                        target.append(chunk, MAX_UPLOAD_FILE_BYTES, &upload_tmp_dir)
+                        target.append(chunk, max_file_bytes, &upload_tmp_dir)
                     },
                 )
                 .await;
@@ -615,7 +643,20 @@ pub async fn api_post_handler(
                     return match err {
                         FieldReadError::Timeout => upload_timeout_response(&params),
                         FieldReadError::Multipart(msg) => {
-                            multipart_error_response(&engine, &params, msg, authenticated)
+                            if cur_is_migrate {
+                                let status = if msg.contains("exceeds maximum size") {
+                                    StatusCode::PAYLOAD_TOO_LARGE
+                                } else {
+                                    StatusCode::BAD_REQUEST
+                                };
+                                migrate_body_error_response(
+                                    &params,
+                                    status,
+                                    &redact_urls_in_text(&msg),
+                                )
+                            } else {
+                                multipart_error_response(&engine, &params, msg, authenticated)
+                            }
                         }
                     };
                 }
@@ -627,6 +668,12 @@ pub async fn api_post_handler(
                     streamed_file = Some((fname, StreamedUpload::new()));
                 }
             } else {
+                let cur_is_migrate = is_migrate_mode(&params);
+                let text_limit = if cur_is_migrate && authenticated {
+                    MAX_MIGRATE_INI_BYTES + MAX_FORM_TEXT_BYTES
+                } else {
+                    MAX_FORM_TEXT_BYTES
+                };
                 let mut text_buf = Vec::new();
                 let read_res = read_field_chunks_timed(
                     &mut field,
@@ -636,10 +683,10 @@ pub async fn api_post_handler(
                     |chunk| {
                         text_bytes_total = text_bytes_total
                             .checked_add(chunk.len())
-                            .filter(|&n| n <= MAX_FORM_TEXT_BYTES)
+                            .filter(|&n| n <= text_limit)
                             .ok_or_else(|| {
                                 format!(
-                                    "Form fields exceed maximum cumulative size of {MAX_FORM_TEXT_BYTES} bytes"
+                                    "Form fields exceed maximum cumulative size of {text_limit} bytes"
                                 )
                             })?;
                         text_buf.extend_from_slice(chunk);
@@ -652,7 +699,20 @@ pub async fn api_post_handler(
                     return match err {
                         FieldReadError::Timeout => upload_timeout_response(&params),
                         FieldReadError::Multipart(msg) => {
-                            multipart_error_response(&engine, &params, msg, authenticated)
+                            if cur_is_migrate {
+                                let status = if msg.contains("exceed maximum cumulative size") {
+                                    StatusCode::PAYLOAD_TOO_LARGE
+                                } else {
+                                    StatusCode::BAD_REQUEST
+                                };
+                                migrate_body_error_response(
+                                    &params,
+                                    status,
+                                    &redact_urls_in_text(&msg),
+                                )
+                            } else {
+                                multipart_error_response(&engine, &params, msg, authenticated)
+                            }
                         }
                     };
                 }
@@ -709,15 +769,42 @@ pub async fn api_post_handler(
     if content_type_lower.starts_with("application/x-www-form-urlencoded") {
         let cfg = engine.config_snapshot();
         let client = resolve_client_access(&cfg, peer, &headers);
-        if let Err((code, msg)) = validate_early_request_auth(&cfg, &params, &headers, &client) {
-            return auth_error_response(&params, &client, code, msg);
-        }
+        let early_authed = match validate_early_request_auth(&cfg, &params, &headers, &client) {
+            Ok(ok) => ok,
+            Err((code, msg)) => return auth_error_response(&params, &client, code, msg),
+        };
+        let session_authed_migrate = if !early_authed && is_migrate_mode(&params) {
+            let mode_l = params
+                .get("mode")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if let Some((_, ref csrf_tok)) = resolve_session_scope(&state, &cfg, &headers) {
+                if let Err(msg) =
+                    verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
+                {
+                    return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                }
+                if let Err(msg) = authorize_api_call(&cfg, &mode_l, KeyScope::ApiKey, &client) {
+                    return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         let query_has_apikey = has_nonempty_apikey(&params);
+        let body_limit = if is_migrate_mode(&params) && (early_authed || session_authed_migrate) {
+            MAX_MIGRATE_INI_BYTES * 3 + MAX_FORM_TEXT_BYTES
+        } else {
+            MAX_FORM_TEXT_BYTES
+        };
 
         let body_bytes = match tokio::time::timeout(
             state.upload_chunk_idle_timeout,
-            to_bytes(req.into_body(), MAX_FORM_TEXT_BYTES),
+            to_bytes(req.into_body(), body_limit),
         )
         .await
         {
@@ -751,6 +838,90 @@ pub async fn api_post_handler(
             );
         }
 
+        return dispatch_api(state, peer, headers, params, None, true).await;
+    }
+
+    if content_type_lower.starts_with("application/json") && is_migrate_mode(&params) {
+        let cfg = engine.config_snapshot();
+        let client = resolve_client_access(&cfg, peer, &headers);
+        let has_explicit_key = extract_provided_key(&params, &headers).is_some();
+        let mode_l = params
+            .get("mode")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if has_explicit_key {
+            if let Err((code, msg)) = validate_early_request_auth(&cfg, &params, &headers, &client)
+            {
+                return auth_error_response(&params, &client, code, msg);
+            }
+        } else if let Some((_, ref csrf_tok)) = resolve_session_scope(&state, &cfg, &headers) {
+            if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
+            {
+                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+            }
+            if let Err(msg) = authorize_api_call(&cfg, &mode_l, KeyScope::ApiKey, &client) {
+                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+            }
+        } else {
+            return auth_error_response(
+                &params,
+                &client,
+                StatusCode::UNAUTHORIZED,
+                "API Key Required",
+            );
+        }
+
+        let query_has_apikey = has_nonempty_apikey(&params);
+        let json_limit = MAX_MIGRATE_INI_BYTES * 2 + MAX_FORM_TEXT_BYTES;
+        let body_bytes = match tokio::time::timeout(
+            state.upload_chunk_idle_timeout,
+            to_bytes(req.into_body(), json_limit),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                let err_str = redact_urls_in_text(&e.to_string());
+                let status = if err_str.contains("length limit exceeded") {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return migrate_body_error_response(
+                    &params,
+                    status,
+                    &format!("JSON body error: {err_str}"),
+                );
+            }
+            Err(_) => return upload_timeout_response(&params),
+        };
+        let parsed_json: Value = match serde_json::from_slice::<Value>(&body_bytes) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                return migrate_body_error_response(
+                    &params,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON object payload",
+                );
+            }
+        };
+        if let Some(obj) = parsed_json.as_object() {
+            for (k, v) in obj {
+                let val_str = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => {
+                        if *b {
+                            "1".to_string()
+                        } else {
+                            "0".to_string()
+                        }
+                    }
+                    Value::Number(n) => n.to_string(),
+                    _ => continue,
+                };
+                merge_form_param(&mut params, k.clone(), val_str, query_has_apikey);
+            }
+        }
         return dispatch_api(state, peer, headers, params, None, true).await;
     }
 
@@ -916,6 +1087,21 @@ async fn dispatch_api(
         };
         emit_api_audit_log(api_logging, &mode, code, req_start);
         return auth_error_response(&params, &client, code, err_msg);
+    }
+
+    if !is_post && matches!(mode.as_str(), "migrate_preview" | "migrate_apply") {
+        emit_api_audit_log(
+            api_logging,
+            &mode,
+            StatusCode::METHOD_NOT_ALLOWED,
+            req_start,
+        );
+        return auth_error_response(
+            &params,
+            &client,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Migration endpoints require HTTP POST",
+        );
     }
 
     let caller = ApiCaller {
@@ -1638,7 +1824,8 @@ pub(crate) async fn route_api_mode(
         }
         _ => {
             if let Some(res) =
-                web_api::dispatch_web_api(&mode, &state, &cfg, &params, &headers).await
+                web_api::dispatch_web_api(&mode, &state, &cfg, &params, &headers, uploaded.as_ref())
+                    .await
             {
                 res
             } else {

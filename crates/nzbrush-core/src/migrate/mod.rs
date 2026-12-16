@@ -8,9 +8,10 @@ pub use queue::{
 };
 
 use crate::config::{
-    CategoryConfig, Config, NotificationChannel, NotificationChannelKind, NotifyEvent,
-    PostProcessLevel, Priority, RssFeedConfig, RssFilterAction, RssFilterRule, ScheduleAction,
-    ScheduleItem, ServerConfig, SmtpTlsMode, TlsVerifyLevel,
+    CategoryConfig, Config, HistoryRetention, NotificationChannel, NotificationChannelKind,
+    NotifyEvent, PostProcessLevel, Priority, QuotaPeriod, RssFeedConfig, RssFilterAction,
+    RssFilterRule, ScheduleAction, ScheduleItem, ServerConfig, SmtpTlsMode, SortType, SortingRule,
+    TlsVerifyLevel,
 };
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,7 @@ pub fn import_legacy_ini_with_context(
     let mut misc: HashMap<String, String> = HashMap::new();
     let mut servers: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut categories: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut sorters: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut rss_feeds: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut rss_filters: HashMap<String, Vec<String>> = HashMap::new();
     let mut apprise: HashMap<String, String> = HashMap::new();
@@ -108,6 +110,12 @@ pub fn import_legacy_ini_with_context(
                 }
                 "categories" if !subsection.is_empty() => {
                     categories
+                        .entry(subsection.clone())
+                        .or_default()
+                        .insert(key, val);
+                }
+                "sorters" | "sorting" if !subsection.is_empty() => {
+                    sorters
                         .entry(subsection.clone())
                         .or_default()
                         .insert(key, val);
@@ -174,6 +182,56 @@ pub fn import_legacy_ini_with_context(
         }),
         ("direct_unpack", "direct_unpack", false, |v, c| {
             c.direct_unpack = parse_ini_bool(v);
+            true
+        }),
+        ("flat_unpack", "flat_unpack", false, |v, c| {
+            c.flat_unpack = parse_ini_bool(v);
+            true
+        }),
+        ("enable_recursive", "recursive_unpack", false, |v, c| {
+            c.recursive_unpack = parse_ini_bool(v);
+            true
+        }),
+        ("recursive_unpack", "recursive_unpack", false, |v, c| {
+            c.recursive_unpack = parse_ini_bool(v);
+            true
+        }),
+        ("pre_check", "pre_check", false, |v, c| {
+            c.pre_check = parse_ini_bool(v);
+            true
+        }),
+        ("top_only", "top_only", false, |v, c| {
+            c.top_only = parse_ini_bool(v);
+            true
+        }),
+        ("max_art_tries", "max_art_tries", false, |v, c| {
+            v.trim()
+                .parse::<u32>()
+                .map(|n| c.max_art_tries = n.max(1))
+                .is_ok()
+        }),
+        ("history_retention", "history_retention", false, |v, c| {
+            if let Some(policy) = parse_legacy_history_retention(v) {
+                c.history_retention = policy.to_string();
+                true
+            } else {
+                false
+            }
+        }),
+        ("quota_period", "quota_period", false, |v, c| {
+            if let Some(period) = parse_legacy_quota_period(v) {
+                c.quota_period = period;
+                true
+            } else {
+                false
+            }
+        }),
+        ("quota_size", "quota_size", true, |v, c| {
+            c.quota_size_bytes = parse_size_or_bps(v);
+            true
+        }),
+        ("quota_size_bytes", "quota_size", true, |v, c| {
+            c.quota_size_bytes = parse_size_or_bps(v);
             true
         }),
         (
@@ -404,6 +462,73 @@ pub fn import_legacy_ini_with_context(
                 groups,
             });
             report.imported_categories.push(cname);
+        }
+    }
+
+    // Apply [sorters]
+    if !sorters.is_empty() {
+        let mut ordered: Vec<(i32, String, &HashMap<String, String>)> = sorters
+            .iter()
+            .map(|(sub, map)| {
+                let order = ini_parsed(map, "order", 0i32);
+                let name = map
+                    .get("name")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(sub.as_str())
+                    .to_string();
+                (order, name, map)
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, name, map) in ordered {
+            let template = map
+                .get("sort_string")
+                .or_else(|| map.get("template"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if template.is_empty() {
+                report
+                    .warnings
+                    .push(format!("Sorter '{name}' missing sort_string; skipped"));
+                continue;
+            }
+            let sort_type = map
+                .get("sort_type")
+                .map(|s| parse_legacy_sort_type(s))
+                .unwrap_or(SortType::Generic);
+            let enabled = map
+                .get("is_active")
+                .or_else(|| map.get("enabled"))
+                .is_none_or(|v| parse_ini_bool(v));
+            let categories = map
+                .get("sort_cats")
+                .or_else(|| map.get("categories"))
+                .map(|s| {
+                    split_comma_trimmed(s)
+                        .into_iter()
+                        .filter(|c| c != "*")
+                        .collect()
+                })
+                .unwrap_or_default();
+            let min_size_bytes = map
+                .get("min_size")
+                .or_else(|| map.get("min_size_bytes"))
+                .map(|s| parse_size_or_bps(s))
+                .unwrap_or(0);
+            let multipart_label = map
+                .get("multipart_label")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            cfg.sorting.push(SortingRule {
+                name,
+                enabled,
+                sort_type,
+                template,
+                categories,
+                min_size_bytes,
+                multipart_label,
+            });
         }
     }
 
@@ -919,4 +1044,51 @@ fn parse_ini_bool(s: &str) -> bool {
         s.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+fn parse_legacy_sort_type(raw: &str) -> SortType {
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match tok.to_ascii_lowercase().as_str() {
+            "1" | "tv" | "series" => return SortType::Tv,
+            "2" | "date" => return SortType::Date,
+            "3" | "movie" | "movies" => return SortType::Movie,
+            "0" | "generic" => return SortType::Generic,
+            _ => {}
+        }
+    }
+    SortType::Generic
+}
+
+fn parse_legacy_quota_period(raw: &str) -> Option<QuotaPeriod> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "x" | "none" => Some(QuotaPeriod::None),
+        "d" | "day" => Some(QuotaPeriod::Day),
+        "w" | "week" => Some(QuotaPeriod::Week),
+        "m" | "month" => Some(QuotaPeriod::Month),
+        _ => None,
+    }
+}
+
+fn parse_legacy_history_retention(raw: &str) -> Option<HistoryRetention> {
+    if let Some(p) = HistoryRetention::parse(raw) {
+        return Some(p);
+    }
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "0" => Some(HistoryRetention::All),
+        "-1" => Some(HistoryRetention::Archive),
+        _ => {
+            if let Some(days) = trimmed.strip_suffix('d') {
+                days.trim()
+                    .parse::<std::num::NonZeroU32>()
+                    .ok()
+                    .map(HistoryRetention::Days)
+            } else {
+                trimmed
+                    .parse::<std::num::NonZeroU32>()
+                    .ok()
+                    .map(HistoryRetention::Keep)
+            }
+        }
+    }
 }

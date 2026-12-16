@@ -1,5 +1,6 @@
 mod auth_and_requests;
 mod config_and_logging;
+mod migrate;
 mod queue_upload;
 mod sse;
 

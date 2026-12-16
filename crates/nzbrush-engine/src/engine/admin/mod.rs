@@ -89,6 +89,13 @@ impl NzbEngine {
                 cfg.servers.push(server.clone());
             }
         }
+        self.upsert_server_live(server);
+        let _ = self.persist_config();
+    }
+
+    /// Sync an already-persisted server configuration into the live `ProviderPool` and clear
+    /// transient provider pause/backoff state without re-writing config.
+    pub fn upsert_server_live(&self, server: ServerConfig) {
         self.pool.upsert_server(server);
         self.provider_auth_paused.store(false, Ordering::SeqCst);
         *self.provider_limit_backoff_until.lock() = None;
@@ -98,7 +105,6 @@ impl NzbEngine {
         self.deferred_jobs.lock().clear();
         self.deferred_job_rounds.lock().clear();
         self.notify_queue();
-        let _ = self.persist_config();
     }
 
     /// Live server removal.

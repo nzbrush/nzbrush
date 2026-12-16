@@ -320,6 +320,8 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "backup_config"
             | "restore"
             | "restore_config"
+            | "migrate_preview"
+            | "migrate_apply"
     )
 }
 

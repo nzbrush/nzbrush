@@ -1,5 +1,6 @@
 mod helpers;
 mod integrations;
+mod migrate;
 
 use helpers::resolve_path_within_roots;
 pub(crate) use helpers::{
@@ -42,6 +43,7 @@ pub(crate) async fn dispatch_web_api(
     cfg: &Config,
     params: &HashMap<String, String>,
     headers: &HeaderMap,
+    uploaded: Option<&(String, Vec<u8>)>,
 ) -> Option<(StatusCode, Value)> {
     let engine = &state.engine;
     let res = match mode {
@@ -80,6 +82,8 @@ pub(crate) async fn dispatch_web_api(
         "restore" => handle_restore_state_db(engine, cfg, params),
         "backup_config" => handle_backup_config(engine, params),
         "restore_config" => handle_restore_config(state, params),
+        "migrate_preview" => migrate::handle_migrate_preview(engine, params, uploaded),
+        "migrate_apply" => migrate::handle_migrate_apply(engine, params, uploaded),
         _ => return None,
     };
     Some(res)

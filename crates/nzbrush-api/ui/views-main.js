@@ -9,6 +9,8 @@
     addurl: "mode=addurl",
     search: "mode=search_indexers",
     moveNzf: "mode=move_nzf_bulk",
+    migratePreview: "mode=migrate_preview",
+    migrateApply: "mode=migrate_apply",
   };
   void MODES;
 
@@ -1759,6 +1761,301 @@
   /* ==================== FIRST-RUN WIZARD ==================== */
   let wizardStep = 1;
   let wizardTestResult = null;
+  let wizardMigrateOpen = false;
+  let wizardMigratePendingFile = null;
+  let wizardMigrateFileName = "";
+  let wizardMigrateIniText = "";
+  let wizardMigratePreview = null;
+  let wizardMigrateError = "";
+  let wizardMigrateBusy = false;
+  let wizardMigrateResult = null;
+  let wizardMigrateFlags = {
+    import_servers: true,
+    import_categories: true,
+    import_sorting: true,
+    import_switches: false,
+    overwrite_existing: false,
+  };
+
+  function renderWizardMigrateCard() {
+    const pv = wizardMigratePreview;
+    const srvs = (pv && pv.servers) || [];
+    const cats = (pv && pv.categories) || [];
+    const sortRules = (pv && pv.sorting) || [];
+    const sw = (pv && pv.switches) || null;
+    const warns = (pv && pv.warnings) || [];
+    const previewHtml = pv
+      ? `<div class="stack" id="wiz-migrate-preview-out">
+           <div class="banner ok">
+             <span>${esc(I18N.t("Dry-run preview: {servers} servers, {categories} categories, {sorting} sorting rules", { servers: srvs.length, categories: cats.length, sorting: sortRules.length }))}</span>
+           </div>
+           ${
+             srvs.length
+               ? `<div class="stack">
+                    <strong>${esc(I18N.t("Servers"))} (${srvs.length})</strong>
+                    <ul class="muted" style="margin:0;padding-left:18px;">
+                      ${srvs
+                        .map((s) => {
+                          const flags = [
+                            s.ssl ? "TLS" : I18N.t("Plain"),
+                            `${s.connections} ${I18N.t("Connections")}`,
+                            `${I18N.t("Priority")} ${s.priority}`,
+                            s.enabled ? I18N.t("Enabled") : I18N.t("Disabled"),
+                            s.has_password ? I18N.t("Password set") : "",
+                            s.exists ? I18N.t("Existing") : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ");
+                          return `<li><strong>${esc(s.name)}</strong> — ${esc(s.host)}:${esc(s.port)} (${esc(flags)})</li>`;
+                        })
+                        .join("")}
+                    </ul>
+                  </div>`
+               : ""
+           }
+           ${
+             cats.length
+               ? `<div class="stack">
+                    <strong>${esc(I18N.t("Categories"))} (${cats.length})</strong>
+                    <ul class="muted" style="margin:0;padding-left:18px;">
+                      ${cats
+                        .map((c) => {
+                          const extra = [c.dir || "", c.exists ? I18N.t("Existing") : ""]
+                            .filter(Boolean)
+                            .join(" · ");
+                          return `<li><strong>${esc(c.name)}</strong>${extra ? ` — ${esc(extra)}` : ""}</li>`;
+                        })
+                        .join("")}
+                    </ul>
+                  </div>`
+               : ""
+           }
+           ${
+             sortRules.length
+               ? `<div class="stack">
+                    <strong>${esc(I18N.t("Sorting"))} (${sortRules.length})</strong>
+                    <ul class="muted" style="margin:0;padding-left:18px;">
+                      ${sortRules
+                        .map((r) => {
+                          const extra = [
+                            r.sort_type || "generic",
+                            r.is_active ? I18N.t("Enabled") : I18N.t("Disabled"),
+                            r.exists ? I18N.t("Existing") : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ");
+                          return `<li><strong>${esc(r.name)}</strong> (${esc(extra)})</li>`;
+                        })
+                        .join("")}
+                    </ul>
+                  </div>`
+               : ""
+           }
+           ${
+             sw
+               ? `<div class="muted" style="font-size:0.9em;">
+                    <strong>${esc(I18N.t("Switches"))}:</strong>
+                    direct_unpack=${esc(sw.direct_unpack ? I18N.t("Yes") : I18N.t("No"))},
+                    flat_unpack=${esc(sw.flat_unpack ? I18N.t("Yes") : I18N.t("No"))},
+                    recursive_unpack=${esc(sw.recursive_unpack ? I18N.t("Yes") : I18N.t("No"))},
+                    pre_check=${esc(sw.pre_check ? I18N.t("Yes") : I18N.t("No"))},
+                    top_only=${esc(sw.top_only ? I18N.t("Yes") : I18N.t("No"))},
+                    max_art_tries=${esc(sw.max_art_tries)},
+                    history_retention=${esc(sw.history_retention)},
+                    quota_period=${esc(sw.quota_period)},
+                    quota_size=${esc(sw.quota_size)}
+                  </div>`
+               : ""
+           }
+           ${
+             warns.length
+               ? `<div class="banner warn">
+                    <div class="stack">
+                      <strong>${esc(I18N.t("Warnings"))}</strong>
+                      <ul style="margin:0;padding-left:18px;">
+                        ${warns.map((w) => `<li>${esc(w)}</li>`).join("")}
+                      </ul>
+                    </div>
+                  </div>`
+               : ""
+           }
+           <div class="stack">
+             ${uiCheck({ id: "wiz-mig-servers", label: I18N.t("Import Servers"), checked: wizardMigrateFlags.import_servers })}
+             ${uiCheck({ id: "wiz-mig-categories", label: I18N.t("Import Categories"), checked: wizardMigrateFlags.import_categories })}
+             ${uiCheck({ id: "wiz-mig-sorting", label: I18N.t("Import Sorting Rules"), checked: wizardMigrateFlags.import_sorting })}
+             ${uiCheck({ id: "wiz-mig-switches", label: I18N.t("Import Switches"), checked: wizardMigrateFlags.import_switches })}
+             ${uiCheck({ id: "wiz-mig-overwrite", label: I18N.t("Overwrite existing entries with same name"), checked: wizardMigrateFlags.overwrite_existing })}
+           </div>
+           <div class="row">
+             <button type="button" class="ok" id="wiz-migrate-apply-btn" ${wizardMigrateBusy ? "disabled" : ""}>${esc(I18N.t("Apply Migration"))}</button>
+           </div>
+         </div>`
+      : "";
+
+    return `
+      <details id="wiz-migrate-card" class="card" style="margin-top:12px;" ${wizardMigrateOpen ? "open" : ""}>
+        <summary style="cursor:pointer;font-weight:600;">${esc(I18N.t("Migrating from SABnzbd?"))}</summary>
+        <div class="stack" style="margin-top:12px;">
+          <p class="muted">${esc(I18N.t("Upload your existing sabnzbd.ini file to preview and selectively import servers, categories, sorting rules, and switches. Passwords and keys are never echoed back in the preview."))}</p>
+          <label class="field">
+            <span>${esc(I18N.t("SABnzbd configuration file (.ini)"))}</span>
+            <input id="wiz-migrate-file" type="file" accept=".ini,.txt" />
+          </label>
+          ${wizardMigrateFileName ? `<div class="muted">${esc(I18N.t("Selected file: {name}", { name: wizardMigrateFileName }))}</div>` : ""}
+          <div class="row">
+            <button type="button" class="secondary" id="wiz-migrate-preview-btn" ${wizardMigrateBusy ? "disabled" : ""}>${esc(I18N.t("Preview Import"))}</button>
+          </div>
+          ${wizardMigrateError ? `<div class="banner danger" role="alert"><span>${esc(wizardMigrateError)}</span></div>` : ""}
+          ${previewHtml}
+        </div>
+      </details>
+    `;
+  }
+
+  function bindWizardMigrateEvents() {
+    const details = document.getElementById("wiz-migrate-card");
+    if (!details) return;
+    details.addEventListener("toggle", () => {
+      wizardMigrateOpen = details.open;
+    });
+
+    const fileInput = document.getElementById("wiz-migrate-file");
+    if (fileInput) {
+      fileInput.addEventListener("change", () => {
+        const picked = fileInput.files && fileInput.files[0];
+        if (!picked) return;
+        wizardMigratePendingFile = picked;
+        wizardMigrateFileName = picked.name;
+        wizardMigrateIniText = "";
+        wizardMigratePreview = null;
+        wizardMigrateError = "";
+        wizardMigrateOpen = true;
+        renderWizard();
+      });
+    }
+
+    const previewBtn = document.getElementById("wiz-migrate-preview-btn");
+    if (previewBtn) {
+      previewBtn.addEventListener("click", async () => {
+        if (wizardMigrateBusy) return;
+        const file = (fileInput && fileInput.files && fileInput.files[0]) || wizardMigratePendingFile;
+        if (!file && !wizardMigrateIniText) {
+          wizardMigrateError = I18N.t("Please select a sabnzbd.ini file first.");
+          wizardMigrateOpen = true;
+          renderWizard();
+          return;
+        }
+        if (file && file.size > 512 * 1024) {
+          wizardMigrateError = I18N.t("INI file exceeds the 512 KiB size limit.");
+          wizardMigratePreview = null;
+          wizardMigrateOpen = true;
+          renderWizard();
+          return;
+        }
+        wizardMigrateBusy = true;
+        wizardMigrateError = "";
+        wizardMigrateOpen = true;
+        renderWizard();
+        try {
+          if (file) {
+            wizardMigrateIniText = await file.text();
+            wizardMigrateFileName = file.name;
+          }
+          const fd = new FormData();
+          fd.append(
+            "ini_file",
+            new Blob([wizardMigrateIniText], { type: "text/plain" }),
+            wizardMigrateFileName || "sabnzbd.ini"
+          );
+          const res = await APP.apiRequest("migrate_preview", {}, { method: "POST", body: fd });
+          if (!res.ok) {
+            wizardMigratePreview = null;
+            wizardMigrateError = res.error || I18N.t("Failed to preview migration");
+          } else {
+            wizardMigratePreview = res.data;
+            wizardMigrateError = "";
+          }
+        } catch (err) {
+          wizardMigratePreview = null;
+          wizardMigrateError = (err && err.message) || I18N.t("Failed to preview migration");
+        } finally {
+          wizardMigrateBusy = false;
+          renderWizard();
+        }
+      });
+    }
+
+    const flagMap = [
+      ["wiz-mig-servers", "import_servers"],
+      ["wiz-mig-categories", "import_categories"],
+      ["wiz-mig-sorting", "import_sorting"],
+      ["wiz-mig-switches", "import_switches"],
+      ["wiz-mig-overwrite", "overwrite_existing"],
+    ];
+    for (const [elId, key] of flagMap) {
+      const cb = document.getElementById(elId);
+      if (cb) {
+        cb.addEventListener("change", () => {
+          wizardMigrateFlags = { ...wizardMigrateFlags, [key]: !!cb.checked };
+        });
+      }
+    }
+
+    const applyBtn = document.getElementById("wiz-migrate-apply-btn");
+    if (applyBtn) {
+      applyBtn.addEventListener("click", async () => {
+        if (wizardMigrateBusy || !wizardMigrateIniText) return;
+        wizardMigrateBusy = true;
+        wizardMigrateError = "";
+        renderWizard();
+        try {
+          const fd = new FormData();
+          fd.append(
+            "ini_file",
+            new Blob([wizardMigrateIniText], { type: "text/plain" }),
+            wizardMigrateFileName || "sabnzbd.ini"
+          );
+          fd.append("import_servers", wizardMigrateFlags.import_servers ? "1" : "0");
+          fd.append("import_categories", wizardMigrateFlags.import_categories ? "1" : "0");
+          fd.append("import_sorting", wizardMigrateFlags.import_sorting ? "1" : "0");
+          fd.append("import_switches", wizardMigrateFlags.import_switches ? "1" : "0");
+          fd.append("overwrite_existing", wizardMigrateFlags.overwrite_existing ? "1" : "0");
+          const res = await APP.apiRequest("migrate_apply", {}, { method: "POST", body: fd });
+          if (!res.ok) {
+            wizardMigrateError = res.error || I18N.t("Failed to apply migration");
+            APP.showToast(wizardMigrateError, "danger", true);
+            return;
+          }
+          const imp = (res.data && res.data.imported) || {};
+          wizardMigrateResult = imp;
+          wizardMigrateIniText = "";
+          wizardMigratePendingFile = null;
+          wizardMigratePreview = null;
+          wizardMigrateError = "";
+          await APP.loadSharedMetadata();
+          if (APP.state.authInfo && Number(imp.servers || 0) > 0) {
+            APP.state.authInfo.needs_setup = false;
+          }
+          APP.showToast(
+            I18N.t("Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.", {
+              servers: imp.servers || 0,
+              categories: imp.categories || 0,
+              sorting: imp.sorting || 0,
+              switches: imp.switches || 0,
+            }),
+            "ok"
+          );
+          wizardStep = 3;
+        } catch (err) {
+          wizardMigrateError = (err && err.message) || I18N.t("Failed to apply migration");
+          APP.showToast(wizardMigrateError, "danger", true);
+        } finally {
+          wizardMigrateBusy = false;
+          renderWizard();
+        }
+      });
+    }
+  }
 
   function renderWizard() {
     const panel = document.getElementById("panel-wizard");
@@ -1770,6 +2067,13 @@
       lang: I18N.getLang(),
       theme: prefs.theme,
       skin: prefs.skin,
+      migOpen: wizardMigrateOpen,
+      migFile: wizardMigrateFileName,
+      migPreview: wizardMigratePreview,
+      migErr: wizardMigrateError,
+      migBusy: wizardMigrateBusy,
+      migFlags: wizardMigrateFlags,
+      migRes: wizardMigrateResult,
     });
     if (wizKey === lastWizardRenderKey) return;
     lastWizardRenderKey = wizKey;
@@ -1803,29 +2107,42 @@
                    </select>
                  </label>
                  <div class="row"><button type="button" id="wiz-next-1">${esc(I18N.t("Next: Configure News Server"))}</button></div>
+                 ${renderWizardMigrateCard()}
                </div>`
             : wizardStep === 2
-            ? `<form id="wiz-srv-form" class="stack">
-                 <p>${esc(I18N.t("Enter your Usenet provider details and test the connection before saving."))}</p>
-                 <div class="grid-2">
-                   <label class="field"><span>${esc(I18N.t("Name"))}</span><input id="wiz-name" type="text" value="primary" required /></label>
-                   <label class="field"><span>${esc(I18N.t("Host"))}</span><input id="wiz-host" type="text" placeholder="news.example.com" required /></label>
-                   <label class="field"><span>${esc(I18N.t("Port"))}</span><input id="wiz-port" type="number" value="563" min="1" max="65535" required /></label>
-                   <label class="field"><span>${esc(I18N.t("Connections"))}</span><input id="wiz-conns" type="number" value="8" min="1" max="100" required /></label>
-                   <label class="field"><span>${esc(I18N.t("Username"))}</span><input id="wiz-user" type="text" /></label>
-                   <label class="field"><span>${esc(I18N.t("Password"))}</span><input id="wiz-pass" type="password" /></label>
-                   <label class="field"><span>TLS</span><select id="wiz-ssl"><option value="1">${esc(I18N.t("Enabled (TLS)"))}</option><option value="0">${esc(I18N.t("Plain"))}</option></select></label>
-                   <label class="field"><span>${esc(I18N.t("Cert Verification"))}</span><select id="wiz-verify"><option value="2">${esc(I18N.t("Medium (Chain + Hostname)"))}</option><option value="3">${esc(I18N.t("Strict"))}</option><option value="1">${esc(I18N.t("Minimal"))}</option><option value="0">${esc(I18N.t("Disabled"))}</option></select></label>
-                 </div>
-                 <div id="wiz-test-out">${wizardTestResult ? `<div class="banner ${wizardTestResult.ok ? "ok" : "danger"}"><span>[${esc(wizardTestResult.category)}] ${esc(wizardTestResult.message)}</span></div>` : ""}</div>
-                 <div class="row">
-                   <button type="button" class="secondary" id="wiz-back-2">${esc(I18N.t("Back"))}</button>
-                   <button type="button" class="secondary" id="wiz-test-btn">${esc(I18N.t("Test Connection"))}</button>
-                   <button type="submit" class="ok" id="wiz-save-btn">${esc(I18N.t("Save Provider & Finish"))}</button>
-                 </div>
-               </form>`
+            ? `<div class="stack">
+                 <form id="wiz-srv-form" class="stack">
+                   <p>${esc(I18N.t("Enter your Usenet provider details and test the connection before saving."))}</p>
+                   <div class="grid-2">
+                     <label class="field"><span>${esc(I18N.t("Name"))}</span><input id="wiz-name" type="text" value="primary" required /></label>
+                     <label class="field"><span>${esc(I18N.t("Host"))}</span><input id="wiz-host" type="text" placeholder="news.example.com" required /></label>
+                     <label class="field"><span>${esc(I18N.t("Port"))}</span><input id="wiz-port" type="number" value="563" min="1" max="65535" required /></label>
+                     <label class="field"><span>${esc(I18N.t("Connections"))}</span><input id="wiz-conns" type="number" value="8" min="1" max="100" required /></label>
+                     <label class="field"><span>${esc(I18N.t("Username"))}</span><input id="wiz-user" type="text" /></label>
+                     <label class="field"><span>${esc(I18N.t("Password"))}</span><input id="wiz-pass" type="password" /></label>
+                     <label class="field"><span>TLS</span><select id="wiz-ssl"><option value="1">${esc(I18N.t("Enabled (TLS)"))}</option><option value="0">${esc(I18N.t("Plain"))}</option></select></label>
+                     <label class="field"><span>${esc(I18N.t("Cert Verification"))}</span><select id="wiz-verify"><option value="2">${esc(I18N.t("Medium (Chain + Hostname)"))}</option><option value="3">${esc(I18N.t("Strict"))}</option><option value="1">${esc(I18N.t("Minimal"))}</option><option value="0">${esc(I18N.t("Disabled"))}</option></select></label>
+                   </div>
+                   <div id="wiz-test-out">${wizardTestResult ? `<div class="banner ${wizardTestResult.ok ? "ok" : "danger"}"><span>[${esc(wizardTestResult.category)}] ${esc(wizardTestResult.message)}</span></div>` : ""}</div>
+                   <div class="row">
+                     <button type="button" class="secondary" id="wiz-back-2">${esc(I18N.t("Back"))}</button>
+                     <button type="button" class="secondary" id="wiz-test-btn">${esc(I18N.t("Test Connection"))}</button>
+                     <button type="submit" class="ok" id="wiz-save-btn">${esc(I18N.t("Save Provider & Finish"))}</button>
+                   </div>
+                 </form>
+                 ${renderWizardMigrateCard()}
+               </div>`
             : `<div class="stack">
-                 <div class="banner ok"><span>${esc(I18N.t("Setup complete! Your provider has been saved and verified."))}</span></div>
+                 <div class="banner ok"><span>${esc(
+                   wizardMigrateResult
+                     ? I18N.t("Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.", {
+                         servers: wizardMigrateResult.servers || 0,
+                         categories: wizardMigrateResult.categories || 0,
+                         sorting: wizardMigrateResult.sorting || 0,
+                         switches: wizardMigrateResult.switches || 0,
+                       })
+                     : I18N.t("Setup complete! Your provider has been saved and verified.")
+                 )}</span></div>
                  <div class="row">
                    <button type="button" class="ok" id="wiz-go-queue">${esc(I18N.t("Open Queue"))}</button>
                    <button type="button" class="secondary" id="wiz-go-servers">${esc(I18N.t("Manage Providers"))}</button>
@@ -1858,6 +2175,7 @@
         wizardStep = 2;
         renderWizard();
       });
+      bindWizardMigrateEvents();
     } else if (wizardStep === 2) {
       document.getElementById("wiz-back-2").addEventListener("click", () => { wizardStep = 1; renderWizard(); });
       const readWizParams = () => ({
@@ -1886,11 +2204,13 @@
           APP.showToast(res.error || I18N.t("Failed to save provider"), "danger", true);
           return;
         }
+        wizardMigrateResult = null;
         await APP.loadSharedMetadata();
         if (APP.state.authInfo) APP.state.authInfo.needs_setup = false;
         wizardStep = 3;
         renderWizard();
       });
+      bindWizardMigrateEvents();
     } else {
       document.getElementById("wiz-go-queue").addEventListener("click", () => APP.navigate("queue"));
       document.getElementById("wiz-go-servers").addEventListener("click", () => APP.navigate("config", "server"));
