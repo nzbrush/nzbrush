@@ -91,6 +91,10 @@ pub fn ensure_rustls_crypto_provider() {
 }
 
 impl NntpConnection {
+    pub(crate) fn response_bytes_received(&self) -> u64 {
+        self.reader.bytes_received()
+    }
+
     pub async fn connect(server: &ServerConfig, proxy: &ProxyConfig) -> NntpResult<Self> {
         Self::connect_with_tls_config(server, proxy, None).await
     }

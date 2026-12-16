@@ -1528,6 +1528,7 @@ impl NzbEngine {
                 last_corrupt_err: None,
                 is_retry: false,
                 awaiting_decode: false,
+                first_dispatched_at: None,
             });
             ready_to_send.push_back((
                 DynamicWorkItem {

@@ -290,6 +290,7 @@ impl NzbEngine {
         let pool_clone = self.pool.clone();
         let tail_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let control_for_stream = control.clone().with_tail_stop(tail_stop.clone());
+        let mut tail_metrics = super::tail_metrics::TailMetrics::new();
         let mut hedges = super::tail_hedges::TailHedges::default();
         let stream_handle = tokio::spawn(async move {
             pool_clone
@@ -691,6 +692,7 @@ impl NzbEngine {
                             break;
                         }
                         let (work, budget) = ready_to_send.pop_front().unwrap();
+                        let work_id = work.item.id;
                         let (date, dispatched_fidx) = {
                             let meta_ref = dispatch_meta.get(work.item.id);
                             (meta_ref.post_date, meta_ref.file_index)
@@ -701,6 +703,17 @@ impl NzbEngine {
                         match tx.try_send((work, date, hint)) {
                             Ok(()) => {
                                 dispatched_this_step += 1;
+                                let sent = Instant::now();
+                                tail_metrics.start(
+                                    segments_total
+                                        .saturating_sub(segments_ok)
+                                        .saturating_sub(segments_missing),
+                                    sent,
+                                );
+                                dispatch_meta
+                                    .get_mut(work_id)
+                                    .first_dispatched_at
+                                    .get_or_insert(sent);
                                 if let Some(af) = active_files.get_mut(&dispatched_fidx) {
                                     af.undispatched_segments =
                                         af.undispatched_segments.saturating_sub(1);
@@ -1762,6 +1775,17 @@ impl NzbEngine {
                                         // they are populated exclusively upon `DiskWriteEvent::BatchFlushed`.
                                         af.verified_segment_count += 1;
                                         segments_ok = segments_ok.saturating_add(1);
+                                        if let Some(sent) = meta.first_dispatched_at {
+                                            tail_metrics.record(
+                                                received_at.saturating_duration_since(sent),
+                                            );
+                                        }
+                                        tail_metrics.advance(
+                                            segments_total
+                                                .saturating_sub(segments_ok)
+                                                .saturating_sub(segments_missing),
+                                            received_at,
+                                        );
                                         job.bytes_downloaded += decoded_len;
                                         af.accepted_unflushed_bytes += decoded_len;
                                         quota_exceeded = self.charge_quota(decoded_len);
@@ -2022,6 +2046,8 @@ impl NzbEngine {
                 && !control.is_stop_sending(),
         );
         telemetry.nntp_pipeline = summary.pipeline_telemetry;
+        telemetry.tail =
+            tail_metrics.snapshot(segments_ok == segments_total && segments_missing == 0);
         telemetry.du_promoted_retries = du_session.promoted_retries();
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
         self.record_provider_warnings_for_job(job, &summary.provider_warnings);

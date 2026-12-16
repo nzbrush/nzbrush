@@ -970,6 +970,10 @@ async fn tail_hedge_uses_only_idle_primary_and_never_fails_over() {
         assert!(normal.outcome.is_ok());
         drop(tx);
         let summary = task.await.unwrap();
+        assert_eq!(
+            summary.pipeline_telemetry.hedge_extra_wire_bytes,
+            copy.wire_bytes + success.wire_bytes
+        );
         assert!(summary.cancelled_items.is_empty());
         assert_eq!(control.idle_connections(), 0);
     })

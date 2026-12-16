@@ -8,6 +8,7 @@ mod prepare;
 mod stream_loop;
 mod summary;
 mod tail_hedges;
+mod tail_metrics;
 
 use async_finalize::PendingFinalizingFile;
 #[cfg(test)]
@@ -260,6 +261,8 @@ struct DownloadPipelineTelemetry {
     hedges_sent: usize,
     hedges_won: usize,
     hedge_estimated_bytes: usize,
+    hedge_first_win_ms: Option<u64>,
+    tail: tail_metrics::TailSnapshot,
     work_chan_full_hits: u64,
     decoded_inline_segs: u64,
     decoded_blocking_segs: u64,
@@ -846,6 +849,15 @@ impl NzbEngine {
             hedges_sent = telemetry.hedges_sent,
             hedges_won = telemetry.hedges_won,
             hedge_estimated_bytes = telemetry.hedge_estimated_bytes,
+            hedge_first_win_ms = telemetry.hedge_first_win_ms,
+            hedge_extra_wire_bytes = nntp_tel.hedge_extra_wire_bytes,
+            last_1pct_ms = telemetry.tail.last_1pct_ms,
+            last_16_articles_ms = telemetry.tail.last_16_articles_ms,
+            article_latency_samples = telemetry.tail.samples,
+            article_latency_p50_ms = telemetry.tail.p50_ms,
+            article_latency_p95_ms = telemetry.tail.p95_ms,
+            article_latency_p99_ms = telemetry.tail.p99_ms,
+            slowest_article_ms = telemetry.tail.slowest_ms,
             work_chan_full_hits = telemetry.work_chan_full_hits,
             decoded_inline_segs = telemetry.decoded_inline_segs,
             decoded_blocking_segs = telemetry.decoded_blocking_segs,
@@ -1139,6 +1151,7 @@ struct SegmentDispatchMeta {
     last_corrupt_err: Option<String>,
     is_retry: bool,
     awaiting_decode: bool,
+    first_dispatched_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -1367,6 +1380,7 @@ mod tests {
             last_corrupt_err: None,
             is_retry: false,
             awaiting_decode: false,
+            first_dispatched_at: None,
         }
     }
 

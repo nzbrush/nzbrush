@@ -852,12 +852,17 @@ impl ProviderPool {
             let c = conn
                 .as_mut()
                 .expect("connection must be active while commands are in flight");
+            let hedge_start = hedge.as_ref().map(|_| c.response_bytes_received());
             let status_step = tokio::select! {
                 biased;
                 _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
                 res = c.begin_body_response() => Some(res),
             };
             let Some((start_wire, status_res)) = status_step else {
+                if let (Some(start), Some(tel)) = (hedge_start, stream_telemetry.as_ref()) {
+                    tel.add_hedge_wire_bytes(c.response_bytes_received().saturating_sub(start));
+                }
+
                 conn = None;
                 provider.record_conn_closed();
                 break;
@@ -933,6 +938,9 @@ impl ProviderPool {
                 }
             };
 
+            if let (Some(start), Some(tel)) = (hedge_start, stream_telemetry.as_ref()) {
+                tel.add_hedge_wire_bytes(c.response_bytes_received().saturating_sub(start));
+            }
             let Some((outcome, wire_bytes, healthy)) = read_res else {
                 drop(body_permit);
                 conn = None;

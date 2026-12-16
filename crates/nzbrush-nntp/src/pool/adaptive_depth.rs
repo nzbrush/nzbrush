@@ -244,6 +244,8 @@ pub struct PoolPipelineTelemetry {
     pub backpressure_active_us: u64,
     pub max_first_byte_rtt_ewma_us: u64,
     pub max_sojourn_ewma_us: u64,
+    /// Response bytes read by speculative copies, including interrupted reads.
+    pub hedge_extra_wire_bytes: u64,
 }
 
 impl PoolPipelineTelemetry {
@@ -429,9 +431,13 @@ pub(super) struct StreamPipelineTelemetry {
     sojourn_ewma_us: AtomicU64,
     max_first_byte_rtt_ewma_us: AtomicU64,
     max_sojourn_ewma_us: AtomicU64,
+    hedge_extra_wire_bytes: AtomicU64,
 }
 
 impl StreamPipelineTelemetry {
+    pub(super) fn add_hedge_wire_bytes(&self, n: u64) {
+        self.hedge_extra_wire_bytes.fetch_add(n, Ordering::Relaxed);
+    }
     pub(super) fn new(backpressure_start_us: u64) -> Self {
         Self {
             max_observed_effective_depth: AtomicUsize::new(0),
@@ -444,6 +450,7 @@ impl StreamPipelineTelemetry {
             sojourn_ewma_us: AtomicU64::new(0),
             max_first_byte_rtt_ewma_us: AtomicU64::new(0),
             max_sojourn_ewma_us: AtomicU64::new(0),
+            hedge_extra_wire_bytes: AtomicU64::new(0),
         }
     }
 
@@ -516,6 +523,7 @@ impl StreamPipelineTelemetry {
                 .saturating_sub(self.backpressure_start_us),
             max_first_byte_rtt_ewma_us: self.max_first_byte_rtt_ewma_us.load(Ordering::Relaxed),
             max_sojourn_ewma_us: self.max_sojourn_ewma_us.load(Ordering::Relaxed),
+            hedge_extra_wire_bytes: self.hedge_extra_wire_bytes.load(Ordering::Relaxed),
         }
     }
 

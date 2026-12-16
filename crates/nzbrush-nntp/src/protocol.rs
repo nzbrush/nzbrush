@@ -455,6 +455,11 @@ impl NntpStreamReader {
         }
     }
 
+    pub(crate) fn bytes_received(&self) -> u64 {
+        self.bytes_consumed
+            .saturating_add((self.filled - self.pos) as u64)
+    }
+
     /// Total wire bytes consumed from the underlying reader so far.
     #[inline]
     pub fn bytes_consumed(&self) -> u64 {

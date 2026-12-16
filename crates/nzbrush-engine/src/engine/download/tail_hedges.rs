@@ -18,6 +18,7 @@ pub(super) struct TailHedges {
 }
 
 struct Pair {
+    sent_at: Instant,
     budget: usize,
     state: Race,
 }
@@ -102,6 +103,7 @@ impl TailHedges {
                 id,
                 Pair {
                     budget: meta.budget_bytes,
+                    sent_at: Instant::now(),
                     state: Race::Pending,
                 },
             );
@@ -133,6 +135,7 @@ impl TailHedges {
         let Some(pair) = self.pairs.get_mut(&result.id) else {
             return (!duplicate).then_some(result);
         };
+        let sent_at = pair.sent_at;
         let previous = std::mem::replace(&mut pair.state, Race::Settled);
         if !matches!(previous, Race::Pending) {
             self.extra -= 1;
@@ -185,6 +188,9 @@ impl TailHedges {
         self.has_winner |= valid;
         if valid && duplicate {
             telemetry.hedges_won += 1;
+            telemetry
+                .hedge_first_win_ms
+                .get_or_insert_with(|| sent_at.elapsed().as_millis() as u64);
         }
         Some(result)
     }
@@ -252,6 +258,7 @@ mod tests {
                     id,
                     Pair {
                         budget: 1024,
+                        sent_at: Instant::now(),
                         state: Race::Pending,
                     },
                 );
@@ -379,6 +386,7 @@ mod tests {
                     id,
                     Pair {
                         budget: 1024,
+                        sent_at: Instant::now(),
                         state: Race::Pending,
                     },
                 );
@@ -410,6 +418,9 @@ mod tests {
                         .map(|r| r.id),
                     (!forward_first).then_some(id)
                 );
+                let copy_won = first_is_copy == forward_first;
+                assert_eq!(stats.hedges_won, usize::from(copy_won));
+                assert_eq!(stats.hedge_first_win_ms.is_some(), copy_won);
                 assert_eq!((races.extra, races.extra_bytes), (0, 0));
             }
         }
