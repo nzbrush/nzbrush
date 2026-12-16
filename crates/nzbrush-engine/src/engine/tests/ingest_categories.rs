@@ -412,28 +412,57 @@ async fn test_recover_pending_fetches_resumes_and_cleans_legacy_placeholders() {
 #[tokio::test]
 async fn queue_timer_cancellation_and_expiry_preserve_automatic_holds() {
     let engine = TestEngine::new_default();
-    for hold in [&engine.quota_paused, &engine.provider_auth_paused] {
-        hold.store(true, Ordering::SeqCst);
-        engine.pause_global(Some("Automatic hold".into())).await;
-        for expire in [false, true] {
-            engine.pause_global_for(120, None).await;
-            if expire {
-                *engine.pause_until.lock() = Some(Timestamp::now());
-                engine.check_timed_pause_expiry();
-            } else {
-                engine.clear_queue_pause().await;
-            }
-            assert!(engine.is_global_paused());
-            assert!(hold.load(Ordering::SeqCst));
-            assert!(engine.pause_until.lock().is_none());
-            assert_eq!(
-                engine.last_pause_reason.lock().as_deref(),
-                Some("Automatic hold")
-            );
+    // Exhaust a real quota. The hold remains independent of a user timer and
+    // cannot be dismissed by Resume until the allowance is replenished.
+    engine.update_config(|cfg| {
+        cfg.quota_period = nzbrush_core::config::QuotaPeriod::Day;
+        cfg.quota_size_bytes = 100;
+        cfg.quota_resume = true;
+    });
+    assert!(engine.charge_quota(100));
+    for expire in [false, true] {
+        engine
+            .pause_global_for(120, Some("Temporary pause".into()))
+            .await;
+        if expire {
+            *engine.pause_until.lock() = Some(Timestamp::now());
+            engine.check_timed_pause_expiry();
+        } else {
+            engine.clear_queue_pause().await;
         }
-        engine.resume_global().await;
-        assert!(!hold.load(Ordering::SeqCst));
+        assert!(engine.is_global_paused());
+        assert!(engine.is_quota_paused());
+        assert!(engine.pause_until.lock().is_none());
+        assert_eq!(
+            engine.diagnostics().last_pause_reason.as_deref(),
+            Some("Global download quota reached")
+        );
     }
+    engine.resume_global().await;
+    assert!(engine.is_quota_paused());
+    engine.reset_quota();
+    assert!(!engine.is_global_paused());
+
+    engine.provider_auth_paused.store(true, Ordering::SeqCst);
+    engine.pause_global(Some("Automatic hold".into())).await;
+    for expire in [false, true] {
+        engine.pause_global_for(120, None).await;
+        if expire {
+            *engine.pause_until.lock() = Some(Timestamp::now());
+            engine.check_timed_pause_expiry();
+        } else {
+            engine.clear_queue_pause().await;
+        }
+        assert!(engine.is_global_paused());
+        assert!(engine.provider_auth_paused.load(Ordering::SeqCst));
+        assert!(engine.pause_until.lock().is_none());
+        assert_eq!(
+            engine.last_pause_reason.lock().as_deref(),
+            Some("Automatic hold")
+        );
+    }
+    engine.resume_global().await;
+    assert!(!engine.provider_auth_paused.load(Ordering::SeqCst));
 
     // An earlier retry deadline can expire while credentials still require attention.
     engine.provider_auth_paused.store(true, Ordering::SeqCst);
