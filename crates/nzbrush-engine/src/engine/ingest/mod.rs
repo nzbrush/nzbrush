@@ -11,6 +11,16 @@ struct WatchContainerIngestOutcome {
     last_rejection: Option<String>,
 }
 
+fn rerun_conflict() -> AddJobOutcome {
+    AddJobOutcome {
+        pre_queue_block: None,
+        accepted: false,
+        nzo_ids: vec![],
+        warnings: vec![],
+        rejected_reason: Some("NZB already queued or history entry no longer available".into()),
+    }
+}
+
 impl NzbEngine {
     fn extract_and_log_container_entries<F>(
         filename: &str,
@@ -249,7 +259,7 @@ impl NzbEngine {
             .await
     }
 
-    fn history_source(&self, id: &str) -> Result<Option<(JobRecord, String)>> {
+    fn history_job(&self, id: &str) -> Result<Option<JobRecord>> {
         let Some(job) = self.store.get_job(id)? else {
             return Ok(None);
         };
@@ -261,13 +271,16 @@ impl NzbEngine {
         {
             return Ok(None);
         }
-        Ok(self.store.get_job_nzb_xml(id)?.map(|xml| (job, xml)))
+        Ok(Some(job))
     }
 
     /// Reconstruct a portable NZB from stored articles. Private head metadata,
     /// including passwords, retry secrets and indexer links, stays on the server.
     pub fn export_history_nzb(&self, id: &str) -> Result<Option<String>> {
-        let Some((_, xml)) = self.history_source(id)? else {
+        if self.history_job(id)?.is_none() {
+            return Ok(None);
+        }
+        let Some(xml) = self.store.get_job_nzb_xml(id)? else {
             return Ok(None);
         };
         let mut doc = parse_nzb(xml.as_bytes(), false)?.document;
@@ -276,7 +289,15 @@ impl NzbEngine {
     }
 
     pub async fn rerun_history(&self, id: &str) -> Result<Option<AddJobOutcome>> {
-        let Some((job, xml)) = self.history_source(id)? else {
+        let Some(job) = self.history_job(id)? else {
+            return Ok(None);
+        };
+        // Avoid external script side effects and credential writes for a known
+        // duplicate. The writer repeats the check under lock after ingestion.
+        if !job.content_hash.is_empty() && self.store.has_active_content_hash(&job.content_hash)? {
+            return Ok(Some(rerun_conflict()));
+        }
+        let Some(xml) = self.store.get_job_nzb_xml(id)? else {
             return Ok(None);
         };
         // Scripts consume this filename as ORIG_NZB_NAME and $2. Never
@@ -860,15 +881,7 @@ impl NzbEngine {
                 let _ = std::fs::remove_dir(&work_dir);
             }
             if !inserted? {
-                return Ok(AddJobOutcome {
-                    pre_queue_block: None,
-                    accepted: false,
-                    nzo_ids: vec![],
-                    warnings: vec![],
-                    rejected_reason: Some(
-                        "NZB already queued or history entry no longer available".into(),
-                    ),
-                });
+                return Ok(rerun_conflict());
             }
         } else {
             std::fs::create_dir_all(&work_dir)?;

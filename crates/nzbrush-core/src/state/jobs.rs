@@ -18,7 +18,22 @@ use super::sql::{
 use super::*;
 use std::collections::HashSet;
 
+fn has_active_content_hash(conn: &Connection, hash: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE status NOT IN ('Completed','Failed','Deleted')
+            AND content_hash=?1)",
+        params![hash],
+        |row| row.get(0),
+    )
+    .map_err(db_err)
+}
+
 impl StateStore {
+    /// Advisory only: a concurrent enqueue may still win before the final insertion.
+    pub fn has_active_content_hash(&self, hash: &str) -> Result<bool> {
+        has_active_content_hash(&self.read_conn(), hash)
+    }
+
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
         self.insert_new_job(job, nzb, None).map(|_| ())
     }
@@ -74,13 +89,13 @@ impl StateStore {
         let enc = EncodedJob::new(job, protected_pw);
         let mut conn = self.conn.lock();
         if let Some(id) = source {
-            let allowed:bool = conn.query_row(
+            let allowed: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM history h JOIN jobs j USING(nzo_id)
                    JOIN job_payloads p USING(nzo_id) WHERE h.nzo_id=?1 AND h.status IN ('Completed','Failed')
-                   AND j.status IN ('Completed','Failed'))
-                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE status NOT IN ('Completed','Failed','Deleted')
-                   AND content_hash=?2)", params![id,job.content_hash], |r|r.get(0)).map_err(db_err)?;
-            if !allowed {
+                   AND j.status IN ('Completed','Failed'))",
+                params![id], |r| r.get(0)
+            ).map_err(db_err)?;
+            if !allowed || has_active_content_hash(&conn, &job.content_hash)? {
                 return Ok(false);
             }
         }

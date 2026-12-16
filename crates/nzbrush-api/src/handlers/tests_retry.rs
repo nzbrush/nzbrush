@@ -577,6 +577,19 @@ async fn history_rerun_reports_pre_queue_decisions() {
             JobStatus::Completed
         );
     }
+    // An existing duplicate must win over the script, including its side effects.
+    let rerun = format!("mode=history_rerun&value={id}");
+    std::fs::write(&script, "#!/bin/sh\necho 1\n").unwrap();
+    assert_eq!(api.post_resp(&rerun).await.status(), 200);
+    std::fs::write(&script, "#!/bin/sh\necho called > called.txt\necho 0\n").unwrap();
+    assert_eq!(api.post_resp(&rerun).await.status(), 409);
+    assert!(!dir.path().join("called.txt").exists());
+    assert_eq!(
+        api.post_resp(&format!("mode=history_export_nzb&value={id}"))
+            .await
+            .status(),
+        200
+    );
 }
 
 #[tokio::test]
