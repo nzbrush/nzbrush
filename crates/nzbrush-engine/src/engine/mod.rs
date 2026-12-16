@@ -21,8 +21,14 @@ mod tests_resume;
 
 use crate::fault::FaultInjector;
 pub use crate::fetch_source::ManagedIndexerFetch;
-use crate::http_client::{explain_http_proxy_route, fetch_nzb_url_scheduled};
-use crate::indexer::{search_indexers_scheduled, test_indexer_scheduled, IndexerSearchResponse};
+use crate::http_client::{
+    explain_http_proxy_route, fetch_nzb_url_scheduled, fetch_nzb_url_scheduled_with_check,
+};
+use crate::http_redirect::PreSendCheck;
+use crate::indexer::{
+    search_indexers_scheduled_with_checks, test_indexer_scheduled_with_check,
+    IndexerPreSendCheckFactory, IndexerSearchResponse, DEFAULT_SEARCH_BUDGET,
+};
 use crate::notify::{Notice, NotificationDeliveryRecord, Notifier};
 use crate::origin_rate_limit::OriginHttpScheduler;
 use crate::postproc::{
@@ -437,7 +443,7 @@ pub(in crate::engine) type PostProcBeforeRunHook =
 /// Core NZBrush orchestration engine coordinating concurrent download & post-processing,
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
-    pub config: Mutex<Config>,
+    pub config: Arc<Mutex<Config>>,
     /// Serializes all config mutations and disk persistence; never held across `.await`.
     config_write_lock: Mutex<()>,
     config_path: Option<PathBuf>,

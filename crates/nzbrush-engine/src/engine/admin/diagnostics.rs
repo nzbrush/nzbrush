@@ -818,11 +818,50 @@ impl NzbEngine {
         idx: &IndexerConfig,
     ) -> std::result::Result<(usize, u64), String> {
         let cfg = self.config_snapshot();
-        test_indexer_scheduled(
+        let bound_saved = !idx.id.is_empty()
+            && !idx.api_key.is_empty()
+            && cfg.indexers.iter().any(|saved| {
+                saved.id == idx.id
+                    && saved.credential_version == idx.credential_version
+                    && saved.url == idx.url
+                    && saved.api_key == idx.api_key
+            });
+        let pre_send_check: Option<PreSendCheck> = if bound_saved {
+            let live_cfg = Arc::clone(&self.config);
+            let shutdown = Arc::clone(&self.shutdown_requested);
+            let expected_id = idx.id.clone();
+            let expected_ver = idx.credential_version;
+            let expected_url = idx.url.clone();
+            let expected_key = idx.api_key.clone();
+            Some(Arc::new(move || {
+                if shutdown.load(Ordering::SeqCst) {
+                    return Err("Test cancelled".to_string());
+                }
+                let cfg_guard = live_cfg.lock();
+                match cfg_guard
+                    .indexers
+                    .iter()
+                    .find(|cur| !cur.id.is_empty() && cur.id == expected_id)
+                {
+                    Some(cur)
+                        if cur.credential_version == expected_ver
+                            && cur.url == expected_url
+                            && cur.api_key == expected_key =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(crate::fetch_source::MANAGED_INDEXER_CHANGED_MSG.to_string()),
+                }
+            }))
+        } else {
+            None
+        };
+        test_indexer_scheduled_with_check(
             &cfg,
             idx,
             Some(self.http_scheduler.as_ref()),
             Some(&self.shutdown_notify),
+            pre_send_check,
         )
         .await
     }

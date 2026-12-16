@@ -2,7 +2,7 @@ use super::super::*;
 use super::{redact_braced_passwords, sanitize_log_filename};
 use crate::fetch_source::{
     protect_failure_url, protect_fetch_opts_fields, resolve_failure_url, resolve_fetch_opts_fields,
-    PersistedFetchSource,
+    PersistedFetchSource, MANAGED_INDEXER_CHANGED_MSG, PROTECTED_FETCH_MISSING_MSG,
 };
 
 #[derive(Debug, Clone)]
@@ -423,6 +423,39 @@ impl NzbEngine {
                 }
             };
             let url = resolved_url;
+            let pre_send_check: PreSendCheck = {
+                let eng_check = Arc::clone(&eng);
+                let nzo_id_check = bg_nzo_id.clone();
+                let source_check = source.clone();
+                let expected_url = url.clone();
+                Arc::new(move || {
+                    if eng_check.is_shutdown_requested()
+                        || eng_check.cancelled_jobs.lock().contains(&nzo_id_check)
+                    {
+                        return Err("Download cancelled".to_string());
+                    }
+                    match &source_check {
+                        PersistedFetchSource::ManagedIndexer { .. } => {
+                            let cfg_snap = eng_check.config_snapshot();
+                            let live_url = source_check
+                                .resolve_for_outbound(&cfg_snap, &eng_check.secret_store)?;
+                            if live_url != expected_url {
+                                return Err(MANAGED_INDEXER_CHANGED_MSG.to_string());
+                            }
+                        }
+                        PersistedFetchSource::ProtectedExternal { .. } => {
+                            let cfg_snap = eng_check.config_snapshot();
+                            let live_url = source_check
+                                .resolve_for_outbound(&cfg_snap, &eng_check.secret_store)?;
+                            if live_url != expected_url {
+                                return Err(PROTECTED_FETCH_MISSING_MSG.to_string());
+                            }
+                        }
+                        PersistedFetchSource::PlainUrl { .. } => {}
+                    }
+                    Ok(())
+                })
+            };
             let fetch_res = {
                 let shutdown = eng.shutdown_notify.notified();
                 tokio::pin!(shutdown);
@@ -431,13 +464,14 @@ impl NzbEngine {
                     return;
                 }
                 tokio::select! {
-                    res = fetch_nzb_url_scheduled(
+                    res = fetch_nzb_url_scheduled_with_check(
                         &url,
                         &proxy,
                         3,
                         50,
                         Some(eng.http_scheduler.as_ref()),
                         Some(&eng.shutdown_notify),
+                        Some(pre_send_check),
                     ) => res,
                     _ = shutdown => return,
                 }
@@ -649,7 +683,10 @@ impl NzbEngine {
                 }
                 Err(e) => {
                     let secrets = collect_config_secrets(&eng.config_snapshot());
-                    let raw_err = e.to_string();
+                    let raw_err = match &e {
+                        NzbError::Config(msg) => msg.clone(),
+                        other => other.to_string(),
+                    };
                     let replaced = if url.is_empty() {
                         raw_err
                     } else {
@@ -741,5 +778,340 @@ impl NzbEngine {
                 Some(&placeholder.nzo_id),
             )
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::origin_rate_limit::{OriginKey, OriginSchedulerConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_counting_mock(
+        body: &'static [u8],
+    ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let port = listener.local_addr().expect("local_addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_c = Arc::clone(&hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, hits, handle)
+    }
+
+    async fn wait_for_waiter(scheduler: &OriginHttpScheduler, origin: &OriginKey) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if scheduler.waiter_count_for(origin) >= 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "timed out waiting for queued waiter on {origin} (active={}, waiters={})",
+            scheduler.active_permits_for(origin),
+            scheduler.waiter_count_for(origin)
+        );
+    }
+
+    async fn wait_for_failed_history(eng: &NzbEngine, nzo_id: &str) -> HistoryRecord {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(item)) = eng.store.get_history_item(nzo_id) {
+                if item.status == "Failed" {
+                    assert!(
+                        eng.store.get_job(nzo_id).ok().flatten().is_none(),
+                        "failed placeholder {nzo_id} must be removed from active queue"
+                    );
+                    return item;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for placeholder {nzo_id} to reach Failed history");
+    }
+
+    #[tokio::test]
+    async fn queued_managed_indexer_fetch_aborts_with_zero_outbound_on_config_change() {
+        const SAMPLE_NZB: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"></nzb>"#;
+        let (port, hits, srv_handle) = spawn_counting_mock(SAMPLE_NZB).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.proxy.no_proxy = vec!["*".into()];
+        let scheduler = Arc::new(OriginHttpScheduler::new(OriginSchedulerConfig {
+            max_concurrency_per_origin: 1,
+            min_start_interval: Duration::ZERO,
+            ..Default::default()
+        }));
+        let eng =
+            NzbEngine::new_with_http_scheduler(cfg, Arc::clone(&scheduler)).expect("engine init");
+
+        let api_url = format!("http://127.0.0.1:{port}/api");
+        let saved = eng
+            .save_indexer_atomic(IndexerFormInput {
+                name: "generic_idx_a".into(),
+                url: Some(api_url.clone()),
+                key_intent: IndexerKeyIntent::Replace("FAKE_SENTINEL_KEY_V1".into()),
+                submitted_masked_key: false,
+                enabled: Some(true),
+                categories: None,
+                expected_version: None,
+                expected_revision: None,
+            })
+            .expect("save initial indexer")
+            .indexer;
+        let origin = OriginKey::from_url_str(&api_url).expect("origin");
+
+        // Case 1: Hold origin permit so queued fetch waits in OriginHttpScheduler, then mutate
+        // indexer URL + API key before releasing the permit.
+        let held_permit = scheduler
+            .acquire(&origin, None, Duration::from_secs(2), None, false)
+            .await
+            .expect("acquire initial permit");
+        let nzo_id = eng
+            .enqueue_managed_indexer_fetch_async(
+                ManagedIndexerFetch {
+                    indexer_id: saved.id.clone(),
+                    credential_version: saved.credential_version,
+                    resource_url_without_key: format!("http://127.0.0.1:{port}/api?t=get&id=rel1"),
+                    key_param: Some("apikey".into()),
+                    display_url: format!("http://127.0.0.1:{port}/api?t=get&id=rel1"),
+                },
+                AddJobOptions::default(),
+            )
+            .expect("enqueue managed fetch");
+
+        wait_for_waiter(&scheduler, &origin).await;
+
+        let updated = eng
+            .save_indexer_atomic(IndexerFormInput {
+                name: "generic_idx_a".into(),
+                url: Some(format!("http://127.0.0.1:{port}/api-v2")),
+                key_intent: IndexerKeyIntent::Replace("FAKE_SENTINEL_KEY_V2".into()),
+                submitted_masked_key: false,
+                enabled: Some(true),
+                categories: None,
+                expected_version: None,
+                expected_revision: None,
+            })
+            .expect("update indexer while queued")
+            .indexer;
+        assert!(updated.credential_version > saved.credential_version);
+
+        held_permit.finish_success();
+
+        let failed_job = wait_for_failed_history(&eng, &nzo_id).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "stale managed indexer fetch must send strictly 0 outbound requests"
+        );
+        assert!(
+            failed_job
+                .fail_message
+                .contains("Indexer configuration changed; please re-run search and re-submit"),
+            "unexpected fail_message: {}",
+            failed_job.fail_message
+        );
+        assert_eq!(scheduler.active_permits_for(&origin), 0);
+        assert_eq!(scheduler.waiter_count_for(&origin), 0);
+        assert!(scheduler.remaining_cooldown(&origin).is_none());
+        assert_eq!(scheduler.tracked_auth_scope_count(), 0);
+
+        // Case 2: Disabling the indexer while queued also aborts with 0 outbound requests.
+        let held_permit_2 = scheduler
+            .acquire(&origin, None, Duration::from_secs(2), None, false)
+            .await
+            .expect("acquire permit 2");
+        let nzo_id_2 = eng
+            .enqueue_managed_indexer_fetch_async(
+                ManagedIndexerFetch {
+                    indexer_id: updated.id.clone(),
+                    credential_version: updated.credential_version,
+                    resource_url_without_key: format!(
+                        "http://127.0.0.1:{port}/api-v2?t=get&id=rel2"
+                    ),
+                    key_param: Some("apikey".into()),
+                    display_url: format!("http://127.0.0.1:{port}/api-v2?t=get&id=rel2"),
+                },
+                AddJobOptions::default(),
+            )
+            .expect("enqueue managed fetch 2");
+
+        wait_for_waiter(&scheduler, &origin).await;
+
+        eng.save_indexer_atomic(IndexerFormInput {
+            name: "generic_idx_a".into(),
+            url: None,
+            key_intent: IndexerKeyIntent::Keep,
+            submitted_masked_key: false,
+            enabled: Some(false),
+            categories: None,
+            expected_version: None,
+            expected_revision: None,
+        })
+        .expect("disable indexer while queued");
+
+        held_permit_2.finish_success();
+
+        let failed_job_2 = wait_for_failed_history(&eng, &nzo_id_2).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(
+            failed_job_2
+                .fail_message
+                .contains("Indexer configuration changed; please re-run search and re-submit"),
+            "unexpected fail_message 2: {}",
+            failed_job_2.fail_message
+        );
+        assert_eq!(scheduler.active_permits_for(&origin), 0);
+        assert_eq!(scheduler.waiter_count_for(&origin), 0);
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn queued_managed_indexer_search_and_test_abort_with_zero_outbound_on_config_change() {
+        const EMPTY_RSS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Mock</title></channel></rss>"#;
+        let (port, hits, srv_handle) = spawn_counting_mock(EMPTY_RSS).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.proxy.no_proxy = vec!["*".into()];
+        cfg.search_enabled = true;
+        let scheduler = Arc::new(OriginHttpScheduler::new(OriginSchedulerConfig {
+            max_concurrency_per_origin: 1,
+            min_start_interval: Duration::ZERO,
+            ..Default::default()
+        }));
+        let eng =
+            NzbEngine::new_with_http_scheduler(cfg, Arc::clone(&scheduler)).expect("engine init");
+
+        let api_url = format!("http://127.0.0.1:{port}/api");
+        let saved = eng
+            .save_indexer_atomic(IndexerFormInput {
+                name: "generic_search_idx".into(),
+                url: Some(api_url.clone()),
+                key_intent: IndexerKeyIntent::Replace("FAKE_SEARCH_KEY_V1".into()),
+                submitted_masked_key: false,
+                enabled: Some(true),
+                categories: None,
+                expected_version: None,
+                expected_revision: None,
+            })
+            .expect("save search indexer")
+            .indexer;
+        let origin = OriginKey::from_url_str(&api_url).expect("origin");
+
+        // 1. Queued search_indexers aborts cleanly when API key is rotated while waiting for permit.
+        let held_permit = scheduler
+            .acquire(&origin, None, Duration::from_secs(2), None, false)
+            .await
+            .expect("acquire permit");
+        let search_task = tokio::spawn({
+            let eng_c = Arc::clone(&eng);
+            async move { eng_c.search_indexers("sample", None, 0, 10).await }
+        });
+
+        wait_for_waiter(&scheduler, &origin).await;
+
+        let rotated = eng
+            .save_indexer_atomic(IndexerFormInput {
+                name: "generic_search_idx".into(),
+                url: None,
+                key_intent: IndexerKeyIntent::Replace("FAKE_SEARCH_KEY_V2".into()),
+                submitted_masked_key: false,
+                enabled: Some(true),
+                categories: None,
+                expected_version: None,
+                expected_revision: None,
+            })
+            .expect("rotate search indexer key")
+            .indexer;
+        assert!(rotated.credential_version > saved.credential_version);
+
+        held_permit.finish_success();
+
+        let search_resp = search_task.await.expect("search task join");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "queued search must send strictly 0 outbound requests after credential rotation"
+        );
+        assert!(search_resp.items.is_empty());
+        assert_eq!(search_resp.errors.len(), 1);
+        assert_eq!(search_resp.errors[0].0, "generic_search_idx");
+        assert!(
+            search_resp.errors[0]
+                .1
+                .contains("Indexer configuration changed"),
+            "unexpected search error: {}",
+            search_resp.errors[0].1
+        );
+        assert_eq!(scheduler.active_permits_for(&origin), 0);
+        assert_eq!(scheduler.waiter_count_for(&origin), 0);
+        assert!(scheduler.remaining_cooldown(&origin).is_none());
+        assert_eq!(scheduler.tracked_auth_scope_count(), 0);
+
+        // 2. Queued test_indexer_config bound to saved credentials aborts if key is cleared while waiting.
+        let held_permit_2 = scheduler
+            .acquire(&origin, None, Duration::from_secs(2), None, false)
+            .await
+            .expect("acquire permit 2");
+        let saved_for_test = rotated.clone();
+        let test_task = tokio::spawn({
+            let eng_c = Arc::clone(&eng);
+            async move { eng_c.test_indexer_config(&saved_for_test).await }
+        });
+
+        wait_for_waiter(&scheduler, &origin).await;
+
+        eng.save_indexer_atomic(IndexerFormInput {
+            name: "generic_search_idx".into(),
+            url: None,
+            key_intent: IndexerKeyIntent::Clear,
+            submitted_masked_key: false,
+            enabled: Some(true),
+            categories: None,
+            expected_version: None,
+            expected_revision: None,
+        })
+        .expect("clear indexer key while test queued");
+
+        held_permit_2.finish_success();
+
+        let test_err = test_task
+            .await
+            .expect("test task join")
+            .expect_err("bound test must abort after key clear");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(
+            test_err.contains("Indexer configuration changed"),
+            "unexpected test error: {test_err}"
+        );
+        assert_eq!(scheduler.active_permits_for(&origin), 0);
+        assert_eq!(scheduler.waiter_count_for(&origin), 0);
+
+        srv_handle.abort();
     }
 }

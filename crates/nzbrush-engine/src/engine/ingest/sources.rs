@@ -1140,7 +1140,49 @@ impl NzbEngine {
         limit: usize,
     ) -> IndexerSearchResponse {
         let cfg = self.config_snapshot();
-        search_indexers_scheduled(
+        let live_config = Arc::clone(&self.config);
+        let shutdown_flag = Arc::clone(&self.shutdown_requested);
+        let check_factory: IndexerPreSendCheckFactory = Arc::new(move |pre_idx: &IndexerConfig| {
+            let live_cfg = Arc::clone(&live_config);
+            let shutdown = Arc::clone(&shutdown_flag);
+            let expected_id = pre_idx.id.clone();
+            let expected_name = pre_idx.name.clone();
+            let expected_url = pre_idx.url.clone();
+            let expected_key = pre_idx.api_key.clone();
+            let expected_ver = pre_idx.credential_version;
+            Some(Arc::new(move || {
+                if shutdown.load(Ordering::SeqCst) {
+                    return Err("Search cancelled".to_string());
+                }
+                let cfg_guard = live_cfg.lock();
+                if !cfg_guard.search_enabled {
+                    return Err(crate::fetch_source::MANAGED_INDEXER_CHANGED_MSG.to_string());
+                }
+                let live_idx = if !expected_id.is_empty() {
+                    cfg_guard
+                        .indexers
+                        .iter()
+                        .find(|i| !i.id.is_empty() && i.id == expected_id)
+                } else {
+                    cfg_guard
+                        .indexers
+                        .iter()
+                        .find(|i| i.name.eq_ignore_ascii_case(&expected_name))
+                };
+                match live_idx {
+                    Some(cur)
+                        if cur.enabled
+                            && cur.credential_version == expected_ver
+                            && cur.url == expected_url
+                            && cur.api_key == expected_key =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(crate::fetch_source::MANAGED_INDEXER_CHANGED_MSG.to_string()),
+                }
+            }))
+        });
+        search_indexers_scheduled_with_checks(
             &cfg,
             query,
             category,
@@ -1148,6 +1190,8 @@ impl NzbEngine {
             limit,
             Some(&self.http_scheduler),
             Some(&self.shutdown_notify),
+            DEFAULT_SEARCH_BUDGET,
+            Some(check_factory),
         )
         .await
     }

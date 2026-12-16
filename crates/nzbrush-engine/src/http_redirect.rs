@@ -28,8 +28,14 @@ pub enum RedirectMode {
     CrossOriginGuarded,
 }
 
+/// Callback invoked immediately before each outbound HTTP hop (after acquiring any
+/// origin rate-limit permit and before opening the network request). Returning
+/// `Err(reason)` releases the permit cleanly without recording auth/429 penalties
+/// and aborts the request with a non-retryable [`ScheduledHttpError::PreSendAborted`].
+pub type PreSendCheck = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
+
 /// Configuration for guarded HTTP GET requests with manual hop-by-hop redirects.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RedirectRequestConfig {
     pub mode: RedirectMode,
     pub timeout_secs: u64,
@@ -38,6 +44,25 @@ pub struct RedirectRequestConfig {
     pub extra_secrets: Vec<String>,
     pub extra_headers: Option<HeaderMap>,
     pub auth_scope: Option<AuthScopeKey>,
+    pub pre_send_check: Option<PreSendCheck>,
+}
+
+impl std::fmt::Debug for RedirectRequestConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedirectRequestConfig")
+            .field("mode", &self.mode)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_hops", &self.max_hops)
+            .field(
+                "enforce_https_for_credentials",
+                &self.enforce_https_for_credentials,
+            )
+            .field("extra_secrets_len", &self.extra_secrets.len())
+            .field("has_extra_headers", &self.extra_headers.is_some())
+            .field("auth_scope", &self.auth_scope)
+            .field("has_pre_send_check", &self.pre_send_check.is_some())
+            .finish()
+    }
 }
 
 impl RedirectRequestConfig {
@@ -50,6 +75,7 @@ impl RedirectRequestConfig {
             extra_secrets: Vec::new(),
             extra_headers: None,
             auth_scope: None,
+            pre_send_check: None,
         }
     }
 
@@ -62,15 +88,18 @@ impl RedirectRequestConfig {
             extra_secrets: Vec::new(),
             extra_headers: None,
             auth_scope: None,
+            pre_send_check: None,
         }
     }
 }
 
 /// Error returned by scheduled guarded HTTP GET execution, distinguishing
-/// rate-limiter / circuit-breaker rejections from transport/policy errors.
+/// rate-limiter / circuit-breaker rejections and pre-send validation aborts
+/// from transport/policy errors.
 #[derive(Debug)]
 pub enum ScheduledHttpError {
     Scheduler(OriginSchedulerError),
+    PreSendAborted(String),
     Http(NzbError),
 }
 
@@ -78,6 +107,7 @@ impl From<ScheduledHttpError> for NzbError {
     fn from(err: ScheduledHttpError) -> Self {
         match err {
             ScheduledHttpError::Scheduler(e) => NzbError::from(e),
+            ScheduledHttpError::PreSendAborted(reason) => NzbError::Config(reason),
             ScheduledHttpError::Http(e) => e,
         }
     }
@@ -656,6 +686,13 @@ where
         } else {
             None
         };
+
+        if let Some(check) = config.pre_send_check.as_ref() {
+            if let Err(reason) = check() {
+                drop(permit);
+                return Err(ScheduledHttpError::PreSendAborted(reason));
+            }
+        }
 
         let client = build_hop_client(current_url.as_str(), config.timeout_secs)
             .map_err(ScheduledHttpError::Http)?;
@@ -1547,5 +1584,176 @@ mod tests {
             assert!(url_has_credentials_or_signature(&u));
             assert!(validate_credentialed_http_scheme(&u, true).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn pre_send_check_aborts_redirect_hop_with_zero_target_requests_and_no_permit_leak() {
+        use crate::http_client::{build_http_client_no_redirect, FIXED_USER_AGENT};
+        use crate::origin_rate_limit::OriginSchedulerConfig;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let target_srv = spawn_mock_http(|_, _| {
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<nzb/>".to_vec()
+        })
+        .await;
+        let allow_send = Arc::new(AtomicBool::new(true));
+        let allow_flip = Arc::clone(&allow_send);
+        let target_url = format!("http://127.0.0.1:{}/final.nzb", target_srv.port);
+        let target_url_for_hop1 = target_url.clone();
+        let hop1_srv = spawn_mock_http(move |_, _| {
+            allow_flip.store(false, Ordering::SeqCst);
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url_for_hop1}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+        })
+        .await;
+
+        let scheduler = OriginHttpScheduler::new(OriginSchedulerConfig {
+            max_concurrency_per_origin: 1,
+            min_start_interval: Duration::ZERO,
+            ..Default::default()
+        });
+        let hop1_url = format!("http://127.0.0.1:{}/start.nzb", hop1_srv.port);
+        let origin_a = OriginKey::from_url_str(&hop1_url).unwrap();
+        let origin_b = OriginKey::from_url_str(&target_url).unwrap();
+
+        let check_calls = Arc::new(AtomicUsize::new(0));
+        let check_calls_c = Arc::clone(&check_calls);
+        let allow_c = Arc::clone(&allow_send);
+        let mut cfg = RedirectRequestConfig::cross_origin_guarded(10, true);
+        cfg.pre_send_check = Some(Arc::new(move || {
+            check_calls_c.fetch_add(1, Ordering::SeqCst);
+            if allow_c.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("Indexer configuration changed; please re-run search and re-submit".into())
+            }
+        }));
+
+        let proxy = local_no_proxy();
+        let res = execute_guarded_get_with_redirects_scheduled(
+            &hop1_url,
+            &cfg,
+            FIXED_USER_AGENT,
+            Some(&scheduler),
+            None,
+            false,
+            |u, t| build_http_client_no_redirect(&proxy, u, t),
+        )
+        .await;
+
+        match res {
+            Err(ScheduledHttpError::PreSendAborted(msg)) => {
+                assert!(
+                    msg.contains("Indexer configuration changed"),
+                    "unexpected abort message: {msg}"
+                );
+            }
+            Ok(_) => panic!("expected PreSendAborted before hop 2, got Ok"),
+            Err(other) => panic!("expected PreSendAborted before hop 2, got {other:?}"),
+        }
+        assert_eq!(hop1_srv.hit_count(), 1, "hop 1 should execute once");
+        assert_eq!(
+            target_srv.hit_count(),
+            0,
+            "redirect target must receive strictly 0 requests after pre_send_check failure"
+        );
+        assert_eq!(
+            check_calls.load(Ordering::SeqCst),
+            2,
+            "pre_send_check must run once per hop (hop 1 + hop 2)"
+        );
+        assert_eq!(scheduler.active_permits_for(&origin_a), 0);
+        assert_eq!(scheduler.active_permits_for(&origin_b), 0);
+        assert_eq!(scheduler.waiter_count_for(&origin_b), 0);
+        assert!(scheduler.remaining_cooldown(&origin_b).is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_nzb_url_does_not_retry_pre_send_check_abort() {
+        use crate::http_client::fetch_nzb_url_scheduled_with_check;
+        use crate::origin_rate_limit::OriginSchedulerConfig;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let srv = spawn_mock_http(|_, _| {
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<nzb/>".to_vec()
+        })
+        .await;
+        let url = format!("http://127.0.0.1:{}/item.nzb", srv.port);
+        let origin = OriginKey::from_url_str(&url).unwrap();
+        let scheduler = OriginHttpScheduler::new(OriginSchedulerConfig {
+            max_concurrency_per_origin: 1,
+            min_start_interval: Duration::ZERO,
+            ..Default::default()
+        });
+        let proxy = local_no_proxy();
+
+        // Subcase A: failing pre_send_check on attempt 1 aborts immediately with 0 retries.
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_a_c = Arc::clone(&calls_a);
+        let err_a = fetch_nzb_url_scheduled_with_check(
+            &url,
+            &proxy,
+            3,
+            5_000,
+            Some(&scheduler),
+            None,
+            Some(Arc::new(move || {
+                calls_a_c.fetch_add(1, Ordering::SeqCst);
+                Err("Indexer configuration changed; please re-run search and re-submit".into())
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_a, NzbError::Config(_)), "got {err_a:?}");
+        assert!(err_a.to_string().contains("Indexer configuration changed"));
+        assert_eq!(srv.hit_count(), 0);
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.active_permits_for(&origin), 0);
+        assert!(scheduler.remaining_cooldown(&origin).is_none());
+
+        // Subcase B: attempt 1 gets retryable HTTP 500, pre_send_check flips during attempt 1 ->
+        // retry loop aborts immediately BEFORE the 5s retry backoff sleep with 0 extra attempts.
+        let allow_b = Arc::new(AtomicBool::new(true));
+        let allow_b_flip = Arc::clone(&allow_b);
+        let srv_500 = spawn_mock_http(move |_, _| {
+            allow_b_flip.store(false, Ordering::SeqCst);
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        })
+        .await;
+        let url_500 = format!("http://127.0.0.1:{}/retry.nzb", srv_500.port);
+        let origin_500 = OriginKey::from_url_str(&url_500).unwrap();
+        let allow_b_check = Arc::clone(&allow_b);
+        let started = Instant::now();
+        let err_b = fetch_nzb_url_scheduled_with_check(
+            &url_500,
+            &proxy,
+            3,
+            5_000,
+            Some(&scheduler),
+            None,
+            Some(Arc::new(move || {
+                if allow_b_check.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err("Indexer configuration changed; please re-run search and re-submit".into())
+                }
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "retry loop must abort before sleeping on backoff (took {:?})",
+            started.elapsed()
+        );
+        assert!(matches!(err_b, NzbError::Config(_)), "got {err_b:?}");
+        assert!(err_b.to_string().contains("Indexer configuration changed"));
+        assert_eq!(srv_500.hit_count(), 1, "attempt 2 must never be sent");
+        assert_eq!(scheduler.active_permits_for(&origin_500), 0);
     }
 }

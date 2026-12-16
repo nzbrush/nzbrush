@@ -10,9 +10,9 @@ use nzbrush_core::{is_secret_ref, SecretStore};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-const MANAGED_INDEXER_CHANGED_MSG: &str =
+pub(crate) const MANAGED_INDEXER_CHANGED_MSG: &str =
     "Indexer configuration changed; please re-run search and re-submit";
-const PROTECTED_FETCH_MISSING_MSG: &str =
+pub(crate) const PROTECTED_FETCH_MISSING_MSG: &str =
     "Saved download credentials are no longer available; please re-submit the URL";
 
 /// Managed Newznab indexer fetch descriptor passed from search-token redemption to the engine.

@@ -2,7 +2,8 @@ use crate::http_client::{
     parse_retry_after_header, read_bounded_response_text, send_http_get_scheduled,
 };
 use crate::http_redirect::{
-    url_has_credentials_or_signature, validate_credentialed_http_scheme, RedirectRequestConfig,
+    url_has_credentials_or_signature, validate_credentialed_http_scheme, PreSendCheck,
+    RedirectRequestConfig,
 };
 use crate::origin_rate_limit::{duration_ceil_secs, AuthScopeKey, OriginHttpScheduler};
 use crate::rss::{
@@ -37,6 +38,11 @@ pub struct IndexerSearchResponse {
     pub items: Vec<IndexerSearchItem>,
     pub errors: Vec<(String, String)>,
 }
+
+/// Factory producing an optional [`PreSendCheck`] for each enabled saved indexer before
+/// sending an outbound search request (and before any redirect hop).
+pub type IndexerPreSendCheckFactory =
+    Arc<dyn Fn(&IndexerConfig) -> Option<PreSendCheck> + Send + Sync>;
 
 /// Query all enabled configured indexers concurrently with pagination and partial-failure tolerance.
 pub async fn search_indexers(
@@ -91,6 +97,35 @@ pub async fn search_indexers_scheduled_with_budget(
     cancel: Option<&Arc<Notify>>,
     search_budget: Duration,
 ) -> IndexerSearchResponse {
+    search_indexers_scheduled_with_checks(
+        cfg,
+        query,
+        category,
+        offset,
+        limit,
+        scheduler,
+        cancel,
+        search_budget,
+        None,
+    )
+    .await
+}
+
+/// Query all enabled configured indexers concurrently through the shared per-origin scheduler
+/// within `search_budget`, attaching an optional per-indexer [`PreSendCheck`] re-validated
+/// immediately after acquiring each origin permit and before every redirect hop.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_indexers_scheduled_with_checks(
+    cfg: &Config,
+    query: &str,
+    category: Option<&str>,
+    offset: usize,
+    limit: usize,
+    scheduler: Option<&Arc<OriginHttpScheduler>>,
+    cancel: Option<&Arc<Notify>>,
+    search_budget: Duration,
+    pre_send_check_factory: Option<IndexerPreSendCheckFactory>,
+) -> IndexerSearchResponse {
     let mut resp = IndexerSearchResponse::default();
     if !cfg.search_enabled {
         return resp;
@@ -110,6 +145,7 @@ pub async fn search_indexers_scheduled_with_budget(
         let cat = category.map(|s| s.to_string());
         let sched_clone = scheduler.cloned();
         let cancel_clone = cancel.cloned();
+        let pre_send_check = pre_send_check_factory.as_ref().and_then(|f| f(&idx));
         join_set.spawn(async move {
             let name = idx.name.clone();
             let auth_scope = AuthScopeKey::for_indexer(&idx.id, &idx.name, idx.credential_version);
@@ -123,6 +159,7 @@ pub async fn search_indexers_scheduled_with_budget(
                 sched_clone.as_deref(),
                 cancel_clone.as_ref(),
                 Some(auth_scope),
+                pre_send_check,
             )
             .await;
             (order_idx, name, result)
@@ -189,10 +226,32 @@ pub async fn test_indexer_scheduled(
     scheduler: Option<&OriginHttpScheduler>,
     cancel: Option<&Arc<Notify>>,
 ) -> Result<(usize, u64), String> {
+    test_indexer_scheduled_with_check(cfg, idx, scheduler, cancel, None).await
+}
+
+/// Test a single indexer configuration through the shared per-origin HTTP scheduler with an
+/// optional [`PreSendCheck`] re-validated after permit acquisition and before redirect hops.
+pub async fn test_indexer_scheduled_with_check(
+    cfg: &Config,
+    idx: &IndexerConfig,
+    scheduler: Option<&OriginHttpScheduler>,
+    cancel: Option<&Arc<Notify>>,
+    pre_send_check: Option<PreSendCheck>,
+) -> Result<(usize, u64), String> {
     let started = std::time::Instant::now();
-    let items =
-        query_single_indexer_scheduled(cfg, idx, "test", None, 0, 5, scheduler, cancel, None)
-            .await?;
+    let items = query_single_indexer_scheduled(
+        cfg,
+        idx,
+        "test",
+        None,
+        0,
+        5,
+        scheduler,
+        cancel,
+        None,
+        pre_send_check,
+    )
+    .await?;
     Ok((items.len(), started.elapsed().as_millis() as u64))
 }
 
@@ -207,6 +266,7 @@ async fn query_single_indexer_scheduled(
     scheduler: Option<&OriginHttpScheduler>,
     cancel: Option<&Arc<Notify>>,
     auth_scope: Option<AuthScopeKey>,
+    pre_send_check: Option<PreSendCheck>,
 ) -> Result<Vec<IndexerSearchItem>, String> {
     let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
     let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
@@ -238,11 +298,12 @@ async fn query_single_indexer_scheduled(
         redirect_cfg.extra_secrets.push(idx.api_key.clone());
     }
     redirect_cfg.auth_scope = auth_scope.clone();
+    redirect_cfg.pre_send_check = pre_send_check;
     let mut guarded =
         send_http_get_scheduled(&cfg.proxy, &url_str, &redirect_cfg, scheduler, cancel, true)
             .await
             .map_err(|e| match e {
-                NzbError::Storage(msg) => redact_urls_in_text(&msg),
+                NzbError::Storage(msg) | NzbError::Config(msg) => redact_urls_in_text(&msg),
                 other => redact_urls_in_text(&other.to_string()),
             })?;
 

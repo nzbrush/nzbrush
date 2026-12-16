@@ -2,7 +2,7 @@ use crate::http_redirect::{
     decode_percent_hex_pair, execute_guarded_get_with_redirects,
     execute_guarded_get_with_redirects_scheduled, percent_decode_bytes, sanitize_reqwest_error,
     url_has_credentials_or_signature, validate_credentialed_http_scheme, GuardedHttpResponse,
-    RedirectRequestConfig, ScheduledHttpError,
+    PreSendCheck, RedirectRequestConfig, ScheduledHttpError,
 };
 use crate::origin_rate_limit::{
     detect_newznab_xml_error_bytes, duration_ceil_secs, parse_retry_after, NewznabErrorKind,
@@ -710,6 +710,29 @@ pub async fn fetch_nzb_url_scheduled(
     scheduler: Option<&OriginHttpScheduler>,
     cancel: Option<&Arc<Notify>>,
 ) -> Result<FetchedNzb> {
+    fetch_nzb_url_scheduled_with_check(
+        url,
+        proxy,
+        max_attempts,
+        base_backoff_ms,
+        scheduler,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// Scheduled NZB URL fetch with a per-hop/pre-retry [`PreSendCheck`].
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_nzb_url_scheduled_with_check(
+    url: &str,
+    proxy: &ProxyConfig,
+    max_attempts: usize,
+    base_backoff_ms: u64,
+    scheduler: Option<&OriginHttpScheduler>,
+    cancel: Option<&Arc<Notify>>,
+    pre_send_check: Option<PreSendCheck>,
+) -> Result<FetchedNzb> {
     fetch_nzb_url_with_limit_scheduled(
         url,
         proxy,
@@ -718,6 +741,7 @@ pub async fn fetch_nzb_url_scheduled(
         MAX_FETCH_NZB_BYTES,
         scheduler,
         cancel,
+        pre_send_check,
     )
     .await
 }
@@ -738,10 +762,12 @@ async fn fetch_nzb_url_with_limit(
         max_bytes,
         None,
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_nzb_url_with_limit_scheduled(
     url: &str,
     proxy: &ProxyConfig,
@@ -750,6 +776,7 @@ async fn fetch_nzb_url_with_limit_scheduled(
     max_bytes: usize,
     scheduler: Option<&OriginHttpScheduler>,
     cancel: Option<&Arc<Notify>>,
+    pre_send_check: Option<PreSendCheck>,
 ) -> Result<FetchedNzb> {
     let url = url.trim();
     let safe_url = redact_url_secrets(url);
@@ -770,7 +797,8 @@ async fn fetch_nzb_url_with_limit_scheduled(
     let _ = build_http_client_no_redirect(proxy, url, 30).inspect_err(|e| {
         tracing::warn!(component = "http", url = %safe_url, proxy_mode = %route.mode, error = %e, "Failed creating HTTP client for NZB URL fetch");
     })?;
-    let redirect_cfg = RedirectRequestConfig::cross_origin_guarded(30, true);
+    let mut redirect_cfg = RedirectRequestConfig::cross_origin_guarded(30, true);
+    redirect_cfg.pre_send_check = pre_send_check.clone();
     let max_attempts = max_attempts.max(1);
     let mut last_err = String::new();
 
@@ -938,6 +966,10 @@ async fn fetch_nzb_url_with_limit_scheduled(
                 tracing::warn!(component = "http", url = %safe_url, attempt, error = %err, "Origin scheduler stopped NZB URL fetch");
                 return Err(NzbError::from(err));
             }
+            Err(ScheduledHttpError::PreSendAborted(reason)) => {
+                tracing::warn!(component = "http", url = %safe_url, attempt, reason = %reason, "Pre-send validation aborted NZB URL fetch");
+                return Err(NzbError::Config(reason));
+            }
             Err(ScheduledHttpError::Http(
                 e @ (NzbError::Config(_) | NzbError::SecurityBoundary(_) | NzbError::Cancelled),
             )) => {
@@ -955,15 +987,23 @@ async fn fetch_nzb_url_with_limit_scheduled(
             }
         }
 
-        if attempt < max_attempts && !skip_extra_backoff {
-            let backoff = Duration::from_millis(base_backoff_ms.saturating_mul(attempt as u64));
-            tracing::warn!(component = "http", url = %safe_url, attempt, next_attempt = attempt + 1, max_attempts, backoff_ms = backoff.as_millis() as u64, reason = %last_err, "Retrying NZB URL fetch after backoff");
-            if let Some(sched) = scheduler {
-                if !sched.sleep_cancellable(backoff, cancel).await {
-                    return Err(NzbError::Cancelled);
+        if attempt < max_attempts {
+            if let Some(check) = pre_send_check.as_ref() {
+                if let Err(reason) = check() {
+                    tracing::warn!(component = "http", url = %safe_url, attempt, reason = %reason, "Pre-send validation aborted NZB URL retry");
+                    return Err(NzbError::Config(reason));
                 }
-            } else {
-                tokio::time::sleep(backoff).await;
+            }
+            if !skip_extra_backoff {
+                let backoff = Duration::from_millis(base_backoff_ms.saturating_mul(attempt as u64));
+                tracing::warn!(component = "http", url = %safe_url, attempt, next_attempt = attempt + 1, max_attempts, backoff_ms = backoff.as_millis() as u64, reason = %last_err, "Retrying NZB URL fetch after backoff");
+                if let Some(sched) = scheduler {
+                    if !sched.sleep_cancellable(backoff, cancel).await {
+                        return Err(NzbError::Cancelled);
+                    }
+                } else {
+                    tokio::time::sleep(backoff).await;
+                }
             }
         }
     }

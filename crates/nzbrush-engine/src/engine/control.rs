@@ -1444,7 +1444,7 @@ impl NzbEngine {
         let invalidated_secret_refs = resolved_secrets.invalidated_secret_refs;
 
         let engine = Arc::new(Self {
-            config: Mutex::new(cfg),
+            config: Arc::new(Mutex::new(cfg)),
             config_write_lock: Mutex::new(()),
             config_path,
             secret_store,
