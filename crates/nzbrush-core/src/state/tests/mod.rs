@@ -1770,3 +1770,121 @@ fn orphan_scan_skips_only_matching_published_scratch_after_recovery() {
     );
     assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
 }
+
+fn script_log(nzo_id: &str, output: &str) -> ScriptLogRecord {
+    ScriptLogRecord {
+        id: 0,
+        nzo_id: nzo_id.into(),
+        script_name: "post.sh".into(),
+        stage: "post".into(),
+        exit_code: 0,
+        output: output.into(),
+        started_at: 1,
+        finished_at: 2,
+    }
+}
+
+#[test]
+fn last_script_line_prefers_newest_log_with_content() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+    // No logs at all yields an empty string.
+    assert_eq!(store.get_last_script_line("job").unwrap(), "");
+
+    store
+        .insert_script_log(&script_log("job", "first\nolder last line\n"))
+        .unwrap();
+    store
+        .insert_script_log(&script_log("other", "unrelated\n"))
+        .unwrap();
+    assert_eq!(
+        store.get_last_script_line("job").unwrap(),
+        "older last line"
+    );
+
+    // Trailing blank lines and surrounding whitespace are ignored.
+    store
+        .insert_script_log(&script_log("job", "a\n  newest line  \n\n   \n\n"))
+        .unwrap();
+    assert_eq!(store.get_last_script_line("job").unwrap(), "newest line");
+
+    // A whitespace-only newest log falls back to the previous log.
+    store
+        .insert_script_log(&script_log("job", " \n\t\n\n"))
+        .unwrap();
+    store.insert_script_log(&script_log("job", "")).unwrap();
+    assert_eq!(store.get_last_script_line("job").unwrap(), "newest line");
+
+    // Only blank logs: nothing to report.
+    store
+        .insert_script_log(&script_log("blank", " \n\n"))
+        .unwrap();
+    assert_eq!(store.get_last_script_line("blank").unwrap(), "");
+}
+
+fn index_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+        [name],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        == 1
+}
+
+#[test]
+fn script_logs_job_index_exists_and_serves_lookup() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+    let conn = store.conn.lock();
+    assert!(index_exists(&conn, "idx_script_logs_job"));
+
+    let plan: String = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT output FROM script_logs WHERE nzo_id = ?1 ORDER BY id DESC",
+        )
+        .unwrap()
+        .query_map(["job"], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("idx_script_logs_job"), "plan: {plan}");
+    assert!(!plan.contains("TEMP B-TREE"), "plan: {plan}");
+}
+
+#[test]
+fn script_logs_job_index_is_added_to_existing_database() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    // A database created before the index existed, already holding log rows.
+    seed_legacy_sqlite(
+        &db_path,
+        "CREATE TABLE script_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nzo_id TEXT NOT NULL,
+            script_name TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            exit_code INTEGER NOT NULL,
+            output TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            finished_at INTEGER NOT NULL
+        );
+        INSERT INTO script_logs (nzo_id, script_name, stage, exit_code, output, started_at, finished_at)
+        VALUES ('old', 's', 'post', 0, 'x\nlegacy line\n', 1, 2);",
+    );
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        assert!(!index_exists(&raw, "idx_script_logs_job"));
+    }
+
+    let store = StateStore::open(&db_path).unwrap();
+    assert!(index_exists(&store.conn.lock(), "idx_script_logs_job"));
+    assert_eq!(store.get_last_script_line("old").unwrap(), "legacy line");
+    drop(store);
+
+    // Reopening is idempotent.
+    let store = StateStore::open(&db_path).unwrap();
+    assert!(index_exists(&store.conn.lock(), "idx_script_logs_job"));
+}

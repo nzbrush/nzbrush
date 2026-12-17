@@ -671,6 +671,11 @@ impl StateStore {
                 finished_at INTEGER NOT NULL
             );
 
+            -- Per-job lookups (`WHERE nzo_id = ? ORDER BY id`); created with IF NOT EXISTS so
+            -- databases that predate it gain the index on the next open.
+            CREATE INDEX IF NOT EXISTS idx_script_logs_job
+                ON script_logs(nzo_id, id);
+
             CREATE TABLE IF NOT EXISTS clean_restart_files (
                 nzo_id TEXT NOT NULL,
                 file_index INTEGER NOT NULL,

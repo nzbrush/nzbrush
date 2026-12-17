@@ -438,16 +438,19 @@ impl StateStore {
         )
     }
 
+    /// Returns the last non-empty trimmed output line of the newest script log that has one.
+    ///
+    /// Reads only the `output` column, newest first, and stops at the first match so the cost
+    /// does not grow with the number of logs per job.
     pub fn get_last_script_line(&self, nzo_id: &str) -> Result<String> {
-        let logs = self.get_script_logs(nzo_id)?;
-        for log in logs.iter().rev() {
-            if let Some(line) = log
-                .output
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-            {
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached("SELECT output FROM script_logs WHERE nzo_id = ?1 ORDER BY id DESC")
+            .map_err(db_err)?;
+        let mut rows = stmt.query(params![nzo_id]).map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let output: String = row.get(0).map_err(db_err)?;
+            if let Some(line) = output.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
                 return Ok(line.to_string());
             }
         }
