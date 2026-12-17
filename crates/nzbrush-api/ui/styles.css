@@ -919,6 +919,31 @@ strong {
   word-break: break-all;
 }
 
+/* Give typical NNTP endpoints room without forcing long hostnames off-screen. */
+td.server-host {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+td.server-host .server-port {
+  white-space: nowrap;
+}
+
+@media (min-width: 641px) {
+  table:has(td.server-host) th {
+    white-space: normal;
+  }
+
+  td.server-policy {
+    min-width: 8em;
+  }
+
+  td.server-host {
+    width: 31ch;
+    min-width: 16ch;
+  }
+}
+
 code.mono {
   font-size: 0.8rem;
 }

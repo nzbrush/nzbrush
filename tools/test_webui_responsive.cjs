@@ -548,6 +548,12 @@ test("views-config.js renders responsive cards with data-labels across config se
       win.NZB_VIEWS_CONFIG.renderConfig();
       const html = getEl("config-content").innerHTML;
       const translated = (key) => app.esc(win.NZB_I18N.t(key));
+      if (section === "server") {
+        assert.ok(html.includes(`data-label="${translated("Host")}"`), lang);
+        assert.match(html, /news\.example\.test<span class="server-port">:563<\/span>/);
+        const policy = html.split('class="server-policy">')[1].split("</td>")[0];
+        assert.equal(policy.match(/<div>/g).length, 3, lang);
+      }
       if (section === "special") {
         assert.ok(html.includes(translated("Comma-separated")), lang);
         assert.ok(html.includes(translated("Disabled")), lang);

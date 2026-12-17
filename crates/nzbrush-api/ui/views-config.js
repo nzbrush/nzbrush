@@ -877,7 +877,7 @@
           </div>
         </div>
         ${uiTable({
-          headers: [I18N.t("Provider"), I18N.t("Host:Port"), I18N.t("Status / Live Conns"), I18N.t("Priority / Policy"), I18N.t("Usage & Articles"), I18N.t("Actions")],
+          headers: [I18N.t("Provider"), I18N.t("Host"), I18N.t("Status / Live Conns"), I18N.t("Priority / Policy"), I18N.t("Usage & Articles"), I18N.t("Actions")],
           emptyText: I18N.t("No NNTP providers configured yet. Use the form below or Setup Wizard to add one."),
           rows: servers.map((sv) => {
             const st = sStats[sv.name] || {};
@@ -900,13 +900,17 @@
             return `
               <tr>
                 <td data-label="${esc(I18N.t("Provider"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div>${sv.expire_date ? `<div class="muted mono">${esc(I18N.t("Expiry date"))} ${esc(sv.expire_date)}</div>` : ""}</td>
-                <td data-label="${esc(I18N.t("Host:Port"))}" class="mono">${esc(sv.host)}:${esc(sv.port)}</td>
+                <td data-label="${esc(I18N.t("Host"))}" class="mono server-host"><span>${esc(sv.host)}<span class="server-port">:${esc(sv.port)}</span></span></td>
                 <td data-label="${esc(I18N.t("Live Conns"))}">
                   <div>${policyTags}</div>
                   <div class="muted">${esc(I18N.t("Active"))}: ${Number(live.serveractiveconn || 0)}/${sv.connections} (${esc(I18N.t("Idle"))} ${Number(live.serveridleconn || 0)}) · ${esc(I18N.formatSpeed(live.serverbps || 0))}</div>
                   ${live.servererror ? `<div class="field-error">${esc(live.servererror)}</div>` : ""}
                 </td>
-                <td data-label="${esc(I18N.t("Priority"))}">${esc(I18N.t("Priority"))} ${esc(sv.priority)} · ${esc(I18N.t("Retention"))} ${esc(sv.retention ? days.format(sv.retention) : I18N.t("No retention limit"))} · ${esc(I18N.t("Timeout"))} ${esc(seconds.format(sv.timeout ?? 30))}</td>
+                <td data-label="${esc(I18N.t("Priority / Policy"))}" class="server-policy">
+                  <div>${esc(I18N.t("Priority"))} ${esc(sv.priority)}</div>
+                  <div>${esc(I18N.t("Retention"))} ${esc(sv.retention ? days.format(sv.retention) : I18N.t("No retention limit"))}</div>
+                  <div>${esc(I18N.t("Timeout"))} ${esc(seconds.format(sv.timeout ?? 30))}</div>
+                </td>
                 <td data-label="${esc(I18N.t("Usage"))}"><div>${esc(I18N.t("Total"))} ${esc(I18N.formatBytes(st.total || 0))} (${esc(I18N.t("Today"))} ${esc(I18N.formatBytes(st.day || 0))})</div><div class="muted">${esc(availText)}</div></td>
                 <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                   <div class="action-group">
