@@ -879,6 +879,40 @@ async fn misc_batch_validates_all_entries_before_publishing_or_saving() {
 }
 
 #[tokio::test]
+async fn disable_web_login_persists_both_fields_or_keeps_both() {
+    for fail in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("settings.toml");
+        if fail {
+            std::fs::create_dir(&path).unwrap();
+        }
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.api_key = "test-api-key".into();
+        cfg.web_username = "operator".into();
+        cfg.web_password = "test-password".into();
+        let engine = NzbEngine::with_config_path(cfg, path.clone()).unwrap();
+        let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+        let response = api
+            .post_form_resp(
+                "mode=set_config&section=misc&keyword=disable_web_login",
+                &[("value", "1")],
+            )
+            .await;
+        let live = api.engine.config_snapshot();
+        if fail {
+            assert_eq!(response.status(), 500);
+            assert_eq!(live.web_username, "operator");
+            assert_eq!(live.web_password, "test-password");
+        } else {
+            assert_eq!(response.status(), 200);
+            assert!(live.web_username.is_empty() && live.web_password.is_empty());
+            let saved = Config::load_toml(&path).unwrap();
+            assert!(saved.web_username.is_empty() && saved.web_password.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn misc_batch_special_save_and_reset_keep_live_config_on_disk_error() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("directory-not-toml");

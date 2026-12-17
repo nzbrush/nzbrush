@@ -1323,5 +1323,10 @@
   "Write WAL to database": "WAL をデータベースに反映",
   "Reclaim space (VACUUM)": "空き領域を回収（VACUUM）",
   "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "P95 は測定時間の 95% が収まる上限です。追加リクエストの受信量には先に完了した分も含みます。",
-  "Host (domain or IP)": "ホスト（ドメイン名または IP アドレス）"
+  "Host (domain or IP)": "ホスト（ドメイン名または IP アドレス）",
+  "This will replace the current settings. You may need to enter passwords and API keys again.": "現在の設定を置き換えます。パスワードや API キーの再入力が必要になる場合があります。",
+  "The old key will stop working immediately. Update any apps that use it.": "現在のキーはすぐに無効になります。使用中のアプリでキーを更新してください。",
+  "This will sign out all web sessions. You will need the admin API key to sign in.": "すべての Web セッションを終了します。ログインには管理者 API キーが必要です。",
+  "This cannot be undone.": "この操作は取り消せません。",
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "保存したプロキシ設定を削除します。新しい接続は宛先に直接接続する場合があります。"
 }

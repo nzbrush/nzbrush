@@ -159,6 +159,24 @@ pub(super) fn handle_set_config(
                 json!({ "status": true, "config": { sec_key: { "nscript_parameters": v } } }),
             );
         }
+        "disable_web_login" if value == "1" => {
+            // Clearing just one field can invalidate the session before the next request.
+            let result = engine.try_update_config_with(|cfg| {
+                let changed = !cfg.web_username.is_empty() || !cfg.web_password.is_empty();
+                cfg.web_username.clear();
+                cfg.web_password.clear();
+                Ok::<_, SaveError>(changed)
+            });
+            return match result {
+                Ok(changed) => {
+                    if changed {
+                        state.sessions.lock().clear();
+                    }
+                    misc_ok("has_web_login", false)
+                }
+                Err(SaveError(status, body)) => (status, body),
+            };
+        }
         "web_username" => {
             let u = value.trim().to_string();
             let changed = engine.config_snapshot().web_username != u;

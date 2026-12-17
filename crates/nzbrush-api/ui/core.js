@@ -1034,6 +1034,7 @@
     for (const b of bindings) {
       root.querySelectorAll(b.selector).forEach((btn) => {
         btn.addEventListener("click", async (ev) => {
+          if (b.confirm && !(await b.confirm(btn))) return;
           if (typeof b.onClick === "function") {
             await b.onClick(btn, ev);
             return;

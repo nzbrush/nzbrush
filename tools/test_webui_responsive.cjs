@@ -592,16 +592,30 @@ test("views-config.js renders responsive cards with data-labels across config se
   // The last general form retains the same identity even after an ordinary refresh.
   const request = app.apiRequest;
   let notice;
-  app.openModal = opts => { notice = opts; };
+  let approveRestore = false;
+  let restoreRequests = 0;
+  app.openModal = opts => {
+    if (opts.actions.length === 1) notice = opts;
+    else if (approveRestore) opts.actions[1].onClick();
+    else opts.onClose();
+  };
   app.refreshActiveView = async () => {};
-  app.apiRequest = async () => ({ ok: true, data: {
+  app.apiRequest = async () => {
+    restoreRequests++;
+    return { ok: true, data: {
     path: "settings.toml", missing_credentials: [
       { section: "servers", name: "A<B", reason: "do not display raw details" },
       { section: "servers", name: "A<B" },
       { section: "indexers", name: "Indexer 2" },
     ],
-  } });
+    } };
+  };
   await getEl("btn-rs-cfg").trigger("click");
+  await getEl("btn-rs-db").trigger("click");
+  assert.equal(restoreRequests, 0);
+  approveRestore = true;
+  await getEl("btn-rs-cfg").trigger("click");
+  assert.ok(restoreRequests > 0);
   assert.match(notice.title, /settings\.toml/);
   assert.equal(notice.bodyEl.innerHTML.split("A&lt;B").length, 2);
   assert.match(notice.bodyEl.innerHTML, /Indexer 2/);

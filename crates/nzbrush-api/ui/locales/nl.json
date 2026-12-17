@@ -1323,5 +1323,10 @@
   "Write WAL to database": "WAL naar database schrijven",
   "Reclaim space (VACUUM)": "Ruimte vrijmaken (VACUUM)",
   "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "95% van de gemeten tijden lag op of onder P95. De gegevens van extra verzoeken omvatten ook kopieën die als eerste klaar waren.",
-  "Host (domain or IP)": "Host (domein of IP-adres)"
+  "Host (domain or IP)": "Host (domein of IP-adres)",
+  "This will replace the current settings. You may need to enter passwords and API keys again.": "De huidige instellingen worden vervangen. Mogelijk moet u wachtwoorden en API-sleutels opnieuw invoeren.",
+  "The old key will stop working immediately. Update any apps that use it.": "De oude sleutel werkt direct niet meer. Pas de sleutel aan in alle apps die deze gebruiken.",
+  "This will sign out all web sessions. You will need the admin API key to sign in.": "Alle websessies worden beëindigd. U hebt de API-sleutel van de beheerder nodig om in te loggen.",
+  "This cannot be undone.": "Dit kan niet ongedaan worden gemaakt.",
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "De opgeslagen proxyinstellingen worden verwijderd. Nieuwe verbindingen kunnen rechtstreeks naar de bestemming gaan."
 }

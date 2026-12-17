@@ -1102,6 +1102,8 @@ button.warn {
    with .secondary, so every theme's secondary look applies) and only turn red
    under the pointer or keyboard focus: a page of red buttons reads as alarm,
    not as information. :root outranks the themes' secondary hover rules. */
+/* Final confirmation must also be recognizable without hover on touchscreens. */
+:root .modal-footer button.danger:not(:disabled),
 :root button.danger:not(.plain):not(:disabled):focus-visible {
   background: var(--danger-hover-bg, var(--danger));
   color: var(--danger-hover-text, var(--danger-contrast));

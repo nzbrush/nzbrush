@@ -1323,5 +1323,10 @@
   "Write WAL to database": "将 WAL 写回数据库",
   "Reclaim space (VACUUM)": "回收空间（VACUUM）",
   "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "P95 表示 95% 的耗时不超过该值。备用请求接收的数据量也包括比原请求更早完成的部分。",
-  "Host (domain or IP)": "主机（域名或 IP）"
+  "Host (domain or IP)": "主机（域名或 IP）",
+  "This will replace the current settings. You may need to enter passwords and API keys again.": "将覆盖当前设置，可能需要重新输入密码和 API 密钥。",
+  "The old key will stop working immediately. Update any apps that use it.": "旧密钥将立即失效。请在使用它的应用中更新密钥。",
+  "This will sign out all web sessions. You will need the admin API key to sign in.": "所有网页会话都将退出。之后需使用管理员 API 密钥登录。",
+  "This cannot be undone.": "此操作无法撤销。",
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "将清除已保存的代理设置，新连接可能改为直连。"
 }

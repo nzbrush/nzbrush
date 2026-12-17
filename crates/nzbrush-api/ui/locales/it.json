@@ -1323,5 +1323,10 @@
   "Write WAL to database": "Applica il WAL al database",
   "Reclaim space (VACUUM)": "Recupera spazio (VACUUM)",
   "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "Il 95% dei tempi misurati non supera il P95. I dati delle richieste aggiuntive includono le copie completate per prime.",
-  "Host (domain or IP)": "Host (dominio o IP)"
+  "Host (domain or IP)": "Host (dominio o IP)",
+  "This will replace the current settings. You may need to enter passwords and API keys again.": "Le impostazioni attuali verranno sostituite. Potrebbe essere necessario reinserire password e chiavi API.",
+  "The old key will stop working immediately. Update any apps that use it.": "La vecchia chiave smetterà subito di funzionare. Aggiornala nelle app che la usano.",
+  "This will sign out all web sessions. You will need the admin API key to sign in.": "Tutte le sessioni web verranno chiuse. Per accedere servirà la chiave API di amministrazione.",
+  "This cannot be undone.": "L’operazione è irreversibile.",
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "Le impostazioni di questo proxy verranno rimosse. Le nuove connessioni potrebbero essere dirette."
 }

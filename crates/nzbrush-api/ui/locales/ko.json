@@ -1323,5 +1323,10 @@
   "Write WAL to database": "WAL을 데이터베이스에 반영",
   "Reclaim space (VACUUM)": "공간 확보(VACUUM)",
   "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "측정 시간의 95%가 P95 이하입니다. 추가 요청 수신량에는 먼저 완료된 요청도 포함됩니다.",
-  "Host (domain or IP)": "호스트(도메인 또는 IP)"
+  "Host (domain or IP)": "호스트(도메인 또는 IP)",
+  "This will replace the current settings. You may need to enter passwords and API keys again.": "현재 설정을 덮어씁니다. 비밀번호와 API 키를 다시 입력해야 할 수 있습니다.",
+  "The old key will stop working immediately. Update any apps that use it.": "기존 키는 즉시 무효화됩니다. 이 키를 사용하는 앱에서 키를 변경하세요.",
+  "This will sign out all web sessions. You will need the admin API key to sign in.": "모든 웹 세션이 종료됩니다. 로그인하려면 관리자 API 키가 필요합니다.",
+  "This cannot be undone.": "이 작업은 되돌릴 수 없습니다.",
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "저장된 프록시 설정을 삭제합니다. 새 연결은 대상에 직접 연결될 수 있습니다."
 }

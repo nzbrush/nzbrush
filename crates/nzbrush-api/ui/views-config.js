@@ -79,6 +79,32 @@
     return true;
   }
 
+  function confirmChange(btn, message, detail = "", action = "") {
+    const identity = APP.getIdentitySeq();
+    const title = btn.textContent.trim();
+    const body = document.createElement("div");
+    body.className = "stack";
+    body.innerHTML = (detail ? `<p class="mono">${esc(detail)}</p>` : "") + `<p>${esc(message)}</p>`;
+    return new Promise(resolve => {
+      APP.openModal({
+        title, bodyEl: body, triggerEl: btn,
+        onClose: () => resolve(false),
+        actions: [
+          { label: I18N.t("cancel"), className: "secondary" },
+          { label: action || title, className: "secondary danger", onClick: () => {
+            APP.closeModal();
+            resolve(identity === APP.getIdentitySeq());
+            return true;
+          } },
+        ],
+      });
+    });
+  }
+
+  const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
+  const confirmProxyRemoval = btn => confirmChange(btn,
+    I18N.t("This removes the saved proxy settings. New connections may go directly to the destination."));
+
   async function saveMiscPair(keyword, value) {
     const res = await APP.apiRequest("set_config", { section: "misc", keyword, value }, { method: "POST" });
     if (!res.ok) APP.showToast(I18N.t("Failed to save {key}: {error}", { key: res.data?.keyword || keyword, error: res.error }), "danger", true);
@@ -251,8 +277,8 @@
         <div class="card stack">
           <h2>${esc(I18N.t("API Credentials"))}</h2>
           <p class="muted">${esc(I18N.t("Admin API Key grants full control; NZB Key can only submit NZBs (returns HTTP 403 on queue/history/config)."))}</p>
-          <div class="row-between"><span>${esc(I18N.t("Admin API Key:"))} <code class="mono">${esc(m.api_key || I18N.t("Not set"))}</code></span><button type="button" class="warn sm" id="btn-rot-api">${esc(I18N.t("Rotate Admin Key"))}</button></div>
-          <div class="row-between"><span>${esc(I18N.t("Add-Only NZB Key:"))} <code class="mono">${esc(m.nzb_key || I18N.t("Not set"))}</code></span><button type="button" class="secondary sm" id="btn-rot-nzb">${esc(I18N.t("Rotate NZB Key"))}</button></div>
+          <div class="row-between"><span>${esc(I18N.t("Admin API Key:"))} <code class="mono">${esc(m.api_key || I18N.t("Not set"))}</code></span><button type="button" class="secondary caution sm" id="btn-rot-api">${esc(I18N.t("Rotate Admin Key"))}</button></div>
+          <div class="row-between"><span>${esc(I18N.t("Add-Only NZB Key:"))} <code class="mono">${esc(m.nzb_key || I18N.t("Not set"))}</code></span><button type="button" class="secondary caution sm" id="btn-rot-nzb">${esc(I18N.t("Rotate NZB Key"))}</button></div>
           <div id="rotated-key-box" class="banner ok" hidden></div>
         </div>
 
@@ -266,7 +292,7 @@
             </div>
             <div class="row">
               <button type="submit" class="sm">${esc(I18N.t("Save Web Login"))}</button>
-              <button type="button" class="secondary sm" id="btn-disable-weblogin">${esc(I18N.t("Disable Web Login"))}</button>
+              <button type="button" class="secondary caution sm" id="btn-disable-weblogin">${esc(I18N.t("Disable Web Login"))}</button>
               <button type="button" class="secondary danger sm" id="btn-revoke-all-sessions">${esc(I18N.t("Revoke All Sessions"))}</button>
             </div>
           </form>
@@ -376,6 +402,7 @@
 
     const bindRotate = (btnId, keyword, field, label, applyKey = false) => {
       document.getElementById(btnId).addEventListener("click", async () => {
+        if (!await confirmChange(document.getElementById(btnId), I18N.t("The old key will stop working immediately. Update any apps that use it."))) return;
         const r = await saveMiscPair(keyword, "1");
         if (r.ok && r.data[field]) {
           const box = document.getElementById("rotated-key-box");
@@ -401,15 +428,16 @@
     APP.bindActionButtons(host, [
       {
         selector: "#btn-disable-weblogin",
+        confirm: btn => confirmChange(btn, I18N.t("This will sign out all web sessions. You will need the admin API key to sign in.")),
         onClick: async () => {
-          await saveMiscPair("web_username", "");
-          await saveMiscPair("web_password", "");
+          if (!(await saveMiscPair("disable_web_login", "1")).ok) return;
           APP.showToast(I18N.t("Web login disabled."), "ok");
           await APP.refreshActiveView(true);
         },
       },
       {
         selector: "#btn-revoke-all-sessions",
+        confirm: btn => confirmClear(btn),
         onClick: async () => {
           const r = await APP.apiRequest("revoke_session", { id: "all" }, { method: "POST" });
           if (r.ok) APP.showToast(I18N.t("Sessions revoked: {n}", { n: r.data.revoked }), "ok");
@@ -436,7 +464,16 @@
     ]) {
       document.getElementById(btnId).addEventListener("click", async () => {
         const identity = APP.getIdentitySeq();
-        const r = await APP.apiRequest(mode, getParams(), { method: "POST" });
+        const params = getParams();
+        if (mode === "restore_config" || mode === "restore") {
+          const config = mode === "restore_config";
+          const message = config
+            ? I18N.t("This will replace the current settings. You may need to enter passwords and API keys again.") +
+              " " + I18N.t("Keep current API and NZB keys and web login on restore") + " · " + I18N.t(params.preserve_keys === "1" ? "Yes" : "No")
+            : I18N.t("This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed.");
+          if (!await confirmChange(document.getElementById(btnId), message, params.value, I18N.t("Restore"))) return;
+        }
+        const r = await APP.apiRequest(mode, params, { method: "POST" });
         if (r.stale || identity !== APP.getIdentitySeq() || r.httpStatus === 401) return;
         bkOut.innerHTML = r.ok
           ? `<div class="banner ok"><span>${renderOk(r.data)}</span></div>`
@@ -837,7 +874,7 @@
           <h2>${esc(I18N.t("NNTP Providers"))} (${servers.length})</h2>
           <div class="row">
             <button type="button" class="secondary sm" id="btn-srv-new">${esc(I18N.t("Add Provider"))}</button>
-            <button type="button" class="secondary sm" id="btn-srv-reset-all">${esc(I18N.t("Reset All Stats"))}</button>
+            <button type="button" class="secondary caution sm" id="btn-srv-reset-all">${esc(I18N.t("Reset All Stats"))}</button>
           </div>
         </div>
         ${uiTable({
@@ -877,7 +914,7 @@
                     <button type="button" class="secondary sm" data-srv-edit="${sn}">${esc(I18N.t("editJob"))}</button>
                     <button type="button" class="secondary sm" data-srv-toggle="${sn}" data-enabled="${sv.enabled ? "1" : "0"}">${sv.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
                     <button type="button" class="secondary sm" data-srv-test="${sn}">${esc(I18N.t("Test"))}</button>
-                    <button type="button" class="secondary sm" data-srv-reset="${sn}">${esc(I18N.t("Clear Stats"))}</button>
+                    <button type="button" class="secondary caution sm" data-srv-reset="${sn}">${esc(I18N.t("Clear Stats"))}</button>
                     <button type="button" class="secondary danger sm" data-srv-del="${sn}">${esc(I18N.t("delete"))}</button>
                   </div>
                 </td>
@@ -968,7 +1005,7 @@
           invalidateAndRender();
         },
       },
-      { selector: "#btn-srv-reset-all", mode: "reset_server_stats", params: { server: "all", scope: "all" }, okMsg: I18N.t("Reset all server statistics.") },
+      { selector: "#btn-srv-reset-all", confirm: btn => confirmClear(btn), mode: "reset_server_stats", params: { server: "all", scope: "all" }, okMsg: I18N.t("Reset all server statistics.") },
       {
         selector: "[data-srv-edit]",
         onClick: (btn) => {
@@ -995,6 +1032,7 @@
       },
       {
         selector: "[data-srv-reset]",
+        confirm: btn => confirmClear(btn, serverLabel(btn.dataset.srvReset)),
         mode: "reset_server_stats",
         params: (btn) => ({ server: btn.dataset.srvReset, scope: "all" }),
         okMsg: (_r, btn) => I18N.t("Statistics cleared for {name}.", { name: serverLabel(btn.dataset.srvReset) }),
@@ -1730,7 +1768,7 @@
                   <button type="button" class="secondary sm" data-rss-preview="${fn}">${esc(I18N.t("Preview"))}</button>
                   <button type="button" class="secondary sm" data-rss-read="${fn}">${esc(I18N.t("Read Now"))}</button>
                   <button type="button" class="ok sm" data-rss-force="${fn}">${esc(I18N.t("Download matching items"))}</button>
-                  <button type="button" class="secondary sm" data-rss-clear="${fn}">${esc(I18N.t("Clear RSS item history"))}</button>
+                  <button type="button" class="secondary caution sm" data-rss-clear="${fn}">${esc(I18N.t("Clear RSS item history"))}</button>
                   <button type="button" class="secondary danger sm" data-rss-del="${fn}">${esc(I18N.t("delete"))}</button>
                 </div>
               </td>
@@ -1877,7 +1915,7 @@
       { selector: "[data-rss-preview]", onClick: (b) => runRssPreview({ name: b.dataset.rssPreview }) },
       { selector: "[data-rss-read]", mode: "rss_read", params: (b) => ({ name: b.dataset.rssRead }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — RSS items seen: {seen}, queued: {queued}", { name: b.dataset.rssRead, seen: r.data.report.items_seen, queued: (r.data.report.items_enqueued || []).length }) },
       { selector: "[data-rss-force]", mode: "rss_force_download", params: (b) => ({ name: b.dataset.rssForce }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — matching items queued: {n}", { name: b.dataset.rssForce, n: (r.data.report.items_enqueued || []).length }) },
-      { selector: "[data-rss-clear]", mode: "rss_clear_downloaded", params: (b) => ({ name: b.dataset.rssClear }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — RSS history entries cleared: {n}", { name: b.dataset.rssClear, n: r.data.cleared }) },
+      { selector: "[data-rss-clear]", confirm: btn => confirmClear(btn, btn.dataset.rssClear), mode: "rss_clear_downloaded", params: (b) => ({ name: b.dataset.rssClear }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — RSS history entries cleared: {n}", { name: b.dataset.rssClear, n: r.data.cleared }) },
       delBinding("[data-rss-del]", "rssDel", I18N.t("RSS feed"), "del_rss", {
         onDeleted: (name) => { if (editingRssName === name) editingRssName = null; },
       }),
@@ -2478,8 +2516,8 @@
           })}
           <div class="row">
             <button type="submit">${esc(I18N.t("save"))}</button>
-            <button type="button" class="secondary" id="btn-px-clear-socks">${esc(I18N.t("Clear SOCKS5"))}</button>
-            <button type="button" class="secondary" id="btn-px-clear-http">${esc(I18N.t("Clear HTTP/HTTPS"))}</button>
+            <button type="button" class="secondary caution" id="btn-px-clear-socks">${esc(I18N.t("Clear SOCKS5"))}</button>
+            <button type="button" class="secondary caution" id="btn-px-clear-http">${esc(I18N.t("Clear HTTP/HTTPS"))}</button>
           </div>
         </form>
       </div>
@@ -2532,9 +2570,9 @@
     });
 
     APP.bindActionButtons(host, [
-      { selector: "#btn-px-clear-socks", mode: "set_proxy", params: { clear_socks5: "1" }, refreshOnError: false, okMsg: I18N.t("SOCKS5 proxy cleared.") },
+      { selector: "#btn-px-clear-socks", confirm: confirmProxyRemoval, mode: "set_proxy", params: { clear_socks5: "1" }, refreshOnError: false, okMsg: I18N.t("SOCKS5 proxy cleared.") },
       {
-        selector: "#btn-px-clear-http",
+        selector: "#btn-px-clear-http", confirm: confirmProxyRemoval,
         mode: "set_proxy",
         params: { clear_http_proxy: "1", clear_https_proxy: "1" },
         refreshOnError: false,
