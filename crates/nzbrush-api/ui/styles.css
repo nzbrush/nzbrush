@@ -998,7 +998,8 @@ textarea {
 
 input::placeholder,
 textarea::placeholder {
-  color: var(--faint);
+  color: color-mix(in srgb, var(--muted) 80%, var(--text));
+  opacity: 1;
 }
 
 input[type="text"]:focus-visible,
@@ -3519,4 +3520,11 @@ tr.q-drop-invalid td {
   .history-perf.paired dl > div { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .history-perf.paired dt { grid-column: 1 / -1; }
   .history-perf.paired dd:first-of-type { text-align: start; }
+}
+
+/* Keep form focus from triggering automatic viewport zoom on phones. */
+@media (max-width: 768px) {
+  :root body :is(input:not([type=checkbox], [type=radio]), textarea, select, .select-trigger) {
+    font-size: max(16px, 1rem);
+  }
 }
