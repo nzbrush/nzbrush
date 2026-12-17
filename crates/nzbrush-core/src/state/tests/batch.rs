@@ -1394,3 +1394,91 @@ fn legacy_unversioned_backup_db_is_rescrubbed_on_download_without_mutating_file(
         .unwrap();
     assert_eq!(v2_dl, v2_disk);
 }
+
+#[test]
+fn run_sqlite_maintenance_checkpoint_truncates_wal_and_vacuum_reclaims_freelist_and_keeps_trigger()
+{
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("maintenance.db");
+    let store = StateStore::open(&db_path).unwrap();
+
+    // Seed enough jobs/segments to allocate multiple pages and grow the WAL sidecar.
+    let mut seeded_ids = Vec::new();
+    for idx in 0..24 {
+        let id = format!("maint_job_{idx:02}");
+        let doc = nzb_doc(
+            &format!("hash_maint_{idx:02}"),
+            vec![nzb_file(
+                &format!("payload_{idx:02}.bin"),
+                &format!("maint-seg-padding-{idx:02}-0123456789abcdef0123456789abcdef"),
+                60,
+                4096,
+                1_700_000_000,
+            )],
+        );
+        store
+            .insert_job(&JobRecord::test_new(&id, dir.path().join(&id)), &doc)
+            .unwrap();
+        seeded_ids.push(id);
+    }
+
+    // 1. Checkpoint-only maintenance truncates the WAL without requiring VACUUM.
+    let checkpoint_report = store.run_sqlite_maintenance(false).unwrap();
+    assert_eq!(checkpoint_report.action, "checkpoint");
+    assert!(
+        checkpoint_report.before.wal_bytes > 0,
+        "expected non-empty WAL before checkpoint, got {checkpoint_report:?}"
+    );
+    assert_eq!(checkpoint_report.after.wal_bytes, 0);
+    assert_eq!(checkpoint_report.wal_busy_frames, 0);
+    assert!(checkpoint_report.wal_log_frames >= 0);
+    assert_eq!(
+        checkpoint_report.wal_checkpointed_frames,
+        checkpoint_report.wal_log_frames
+    );
+
+    // 2. Delete almost all jobs to create substantial freelist pages, keeping `maint_job_00`
+    //    so we can verify read-pool consistency and the `temp.reclaim_published_segments` trigger.
+    let keep_id = seeded_ids.remove(0);
+    let deleted = store.delete_jobs_batch(&seeded_ids).unwrap();
+    assert_eq!(deleted, 23);
+
+    // Warm up reader pool prepared statement caches before VACUUM.
+    assert!(store.get_job(&keep_id).unwrap().is_some());
+    assert_eq!(store.get_file_segments(&keep_id, 0).unwrap().len(), 60);
+
+    let vacuum_report = store.run_sqlite_maintenance(true).unwrap();
+    assert_eq!(vacuum_report.action, "vacuum");
+    assert!(
+        vacuum_report.before.freelist_count > 0,
+        "expected free pages before VACUUM, got {vacuum_report:?}"
+    );
+    assert_eq!(vacuum_report.after.freelist_count, 0);
+    assert!(
+        vacuum_report.after.page_count < vacuum_report.before.page_count,
+        "expected VACUUM to shrink page_count: {vacuum_report:?}"
+    );
+    assert!(
+        vacuum_report.after.main_bytes < vacuum_report.before.main_bytes,
+        "expected VACUUM to shrink main_bytes: {vacuum_report:?}"
+    );
+    assert_eq!(vacuum_report.after.wal_bytes, 0);
+    assert_eq!(vacuum_report.wal_busy_frames, 0);
+
+    // Verify JSON round-trip serialization of SqliteMaintenanceReport.
+    let encoded = serde_json::to_string(&vacuum_report).unwrap();
+    let decoded: SqliteMaintenanceReport = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, vacuum_report);
+
+    // 3. Verify reader connections and `temp.reclaim_published_segments` trigger still work
+    //    after VACUUM + prepared-statement cache flush + trigger reinstall.
+    let mut kept = store.get_job(&keep_id).unwrap().unwrap();
+    assert_eq!(store.get_file_segments(&keep_id, 0).unwrap().len(), 60);
+    kept.status = JobStatus::Completed;
+    kept.published = true;
+    store.update_job_progress(&kept).unwrap();
+    assert!(
+        store.get_file_segments(&keep_id, 0).unwrap().is_empty(),
+        "temp.reclaim_published_segments trigger must remain active after VACUUM"
+    );
+}

@@ -16,13 +16,25 @@ fn wal_sidecar_path(db_path: &Path) -> PathBuf {
 }
 
 /// Snapshot of SQLite database file and page-level storage utilization.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqliteStorageMetrics {
     pub main_bytes: u64,
     pub wal_bytes: u64,
     pub page_size: u64,
     pub page_count: u64,
     pub freelist_count: u64,
+}
+
+/// Summary of a manual SQLite WAL checkpoint or `VACUUM` maintenance run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteMaintenanceReport {
+    pub action: String,
+    pub before: SqliteStorageMetrics,
+    pub after: SqliteStorageMetrics,
+    pub duration_ms: u64,
+    pub wal_busy_frames: i64,
+    pub wal_log_frames: i64,
+    pub wal_checkpointed_frames: i64,
 }
 
 impl SqliteStorageMetrics {
@@ -166,6 +178,65 @@ impl StateStore {
         let conn = self.conn.lock();
         conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |_| Ok(()))
             .map_err(db_err)
+    }
+
+    /// Run manual SQLite storage maintenance: either a truncating WAL checkpoint (`vacuum = false`)
+    /// or a full `VACUUM` compaction followed by prepared-statement cache flush, temp trigger
+    /// reinstall, and `PRAGMA wal_checkpoint(TRUNCATE);` (`vacuum = true`).
+    pub fn run_sqlite_maintenance(&self, vacuum: bool) -> Result<SqliteMaintenanceReport> {
+        let before = self.sqlite_storage_metrics()?;
+        let started = std::time::Instant::now();
+
+        let (wal_busy_frames, wal_log_frames, wal_checkpointed_frames) = {
+            let conn = self.conn.lock();
+            let read_guards = if vacuum {
+                self.read_pool.as_ref().map(|p| p.lock_all())
+            } else {
+                None
+            };
+
+            if vacuum {
+                conn.execute_batch("VACUUM;").map_err(db_err)?;
+                conn.flush_prepared_statement_cache();
+                if let Some(ref guards) = read_guards {
+                    for g in guards {
+                        g.flush_prepared_statement_cache();
+                    }
+                }
+                conn.execute_batch(
+                    "DROP TRIGGER IF EXISTS temp.reclaim_published_segments;
+                     CREATE TEMP TRIGGER IF NOT EXISTS reclaim_published_segments
+                     AFTER UPDATE OF status, published ON main.jobs
+                     WHEN NEW.status='Completed' AND NEW.published=1
+                     BEGIN
+                         DELETE FROM job_segments WHERE nzo_id=NEW.nzo_id;
+                     END;",
+                )
+                .map_err(db_err)?;
+            }
+
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(db_err)?
+        };
+
+        let after = self.sqlite_storage_metrics()?;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok(SqliteMaintenanceReport {
+            action: if vacuum { "vacuum" } else { "checkpoint" }.to_string(),
+            before,
+            after,
+            duration_ms,
+            wal_busy_frames,
+            wal_log_frames,
+            wal_checkpointed_frames,
+        })
     }
 
     /// Query SQLite page and file storage utilization via a read-only connection so

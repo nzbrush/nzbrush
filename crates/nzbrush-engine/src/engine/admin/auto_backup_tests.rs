@@ -1026,3 +1026,316 @@ async fn slow_rss_sync_download_blocks_auto_and_manual_restore_with_conflict() {
     engine.restore_auto_backup_db(&db_name).unwrap();
     srv.abort();
 }
+
+#[tokio::test]
+async fn run_sqlite_maintenance_allows_checkpoint_while_busy_and_guards_vacuum() {
+    let tmp = TempDir::new().unwrap();
+    let (engine, _) = test_engine_with_secrets(&tmp);
+
+    // Seed and delete multiple jobs so both WAL and freelist pages exist.
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let sample_nzb = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.test" date="1700000000" subject="Maint_{i}.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="1024" number="1">maint-{i}-seg-1-padding-0123456789abcdef@example.invalid</segment>
+      <segment bytes="1024" number="2">maint-{i}-seg-2-padding-0123456789abcdef@example.invalid</segment>
+      <segment bytes="1024" number="3">maint-{i}-seg-3-padding-0123456789abcdef@example.invalid</segment>
+      <segment bytes="1024" number="4">maint-{i}-seg-4-padding-0123456789abcdef@example.invalid</segment>
+    </segments>
+  </file>
+</nzb>"#
+        );
+        let outcome = engine
+            .add_nzb_bytes(
+                &format!("maint_{i}.nzb"),
+                sample_nzb.as_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        ids.push(outcome.nzo_ids[0].clone());
+    }
+    engine.store.delete_jobs_batch(&ids).unwrap();
+
+    // Every one of the 4 active worker sets must block `vacuum` with a conflict error, while
+    // `checkpoint` continues to succeed without blocking active work.
+    type ActiveHook = fn(&NzbEngine);
+    let active_cases: [(&str, ActiveHook, ActiveHook); 4] = [
+        (
+            "active_download_ids",
+            |e| {
+                e.active_download_ids.lock().insert("dl_active".into());
+            },
+            |e| {
+                e.active_download_ids.lock().remove("dl_active");
+            },
+        ),
+        (
+            "active_postproc_ids",
+            |e| {
+                e.active_postproc_ids.lock().insert("pp_active".into());
+            },
+            |e| {
+                e.active_postproc_ids.lock().remove("pp_active");
+            },
+        ),
+        (
+            "local_unpack_ids",
+            |e| {
+                e.local_unpack_ids.lock().insert("unpack_active".into());
+            },
+            |e| {
+                e.local_unpack_ids.lock().remove("unpack_active");
+            },
+        ),
+        (
+            "active_url_fetch_ids",
+            |e| {
+                e.active_url_fetch_ids.lock().insert("fetch_active".into());
+            },
+            |e| {
+                e.active_url_fetch_ids.lock().remove("fetch_active");
+            },
+        ),
+    ];
+
+    for (label, set_active, clear_active) in active_cases {
+        set_active(&engine);
+        let cp = engine.run_sqlite_maintenance(false).unwrap();
+        assert_eq!(cp.action, "checkpoint");
+
+        let vac_err = engine.run_sqlite_maintenance(true).unwrap_err();
+        assert!(
+            matches!(vac_err, NzbError::Config(_))
+                && vac_err.to_string().contains(VACUUM_ACTIVE_JOBS_MSG),
+            "expected Config conflict while {label} is active, got: {vac_err:?}"
+        );
+        clear_active(&engine);
+    }
+
+    // Once idle, VACUUM succeeds and reclaims freelist pages + truncates WAL.
+    let vac = engine.run_sqlite_maintenance(true).unwrap();
+    assert_eq!(vac.action, "vacuum");
+    assert_eq!(vac.after.freelist_count, 0);
+    assert_eq!(vac.after.wal_bytes, 0);
+    assert_eq!(vac.wal_busy_frames, 0);
+}
+
+#[tokio::test]
+async fn restore_uploaded_backup_db_validates_guards_restores_and_cleans_temp_files() {
+    let tmp = TempDir::new().unwrap();
+    let (engine, _) = test_engine_with_secrets(&tmp);
+    let admin_dir = engine.config_snapshot().admin_dir;
+
+    let count_upload_temps = || -> usize {
+        std::fs::read_dir(&admin_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with(".nzbrush-upload-restore-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    // Filename sanitization unit checks.
+    assert_eq!(
+        sanitize_uploaded_backup_name("").unwrap(),
+        "uploaded_backup.db"
+    );
+    assert_eq!(
+        sanitize_uploaded_backup_name("../../etc/snap.db").unwrap(),
+        "snap.db"
+    );
+    assert_eq!(
+        sanitize_uploaded_backup_name(r"C:\Backups\My Snapshot (1).SQLITE3").unwrap(),
+        "My_Snapshot_1.sqlite3"
+    );
+    assert_eq!(
+        sanitize_uploaded_backup_name("日本語.db").unwrap(),
+        "uploaded_backup.db"
+    );
+    assert!(sanitize_uploaded_backup_name("config.toml").is_err());
+    assert!(sanitize_uploaded_backup_name("notes.txt").is_err());
+    assert!(sanitize_uploaded_backup_name("noext").is_err());
+
+    let nzb_v1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.test" date="1700000000" subject="UploadV1.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="64" number="1">upload-v1@example.invalid</segment></segments>
+  </file>
+</nzb>"#;
+    let nzb_v2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.test" date="1700000000" subject="UploadV2.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="64" number="1">upload-v2@example.invalid</segment></segments>
+  </file>
+</nzb>"#;
+
+    // 1. Seed v1 state and capture a valid snapshot byte buffer.
+    let job_v1_id = engine
+        .add_nzb_bytes("v1.nzb", nzb_v1.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    engine
+        .store
+        .set_auto_backup_last_run(1_775_000_000)
+        .unwrap();
+    let snap_path = tmp.path().join("exported_v1.db");
+    engine.backup_state_db(&snap_path).unwrap();
+    let valid_bytes = std::fs::read(&snap_path).unwrap();
+
+    // 2. Advance live state with job_v2, live indexer quota usage, and a newer auto_backup_last_run.
+    let job_v2_id = engine
+        .add_nzb_bytes("v2.nzb", nzb_v2.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    engine
+        .store
+        .set_auto_backup_last_run(1_775_500_000)
+        .unwrap();
+    engine
+        .store
+        .try_reserve_indexer_api_call("idx-live", Some(10), 24, "search", 1_775_500_000)
+        .unwrap();
+
+    // 3. Reject empty, bad-extension, non-SQLite, corrupt, and oversize uploads while leaving
+    //    live DB completely untouched and removing all temporary files.
+    let empty_err = engine
+        .restore_uploaded_backup_db("empty.db", &[])
+        .unwrap_err();
+    assert!(
+        matches!(empty_err, NzbError::Database(_))
+            && empty_err
+                .to_string()
+                .contains("Uploaded backup file is empty"),
+        "unexpected empty error: {empty_err:?}"
+    );
+
+    let bad_ext_err = engine
+        .restore_uploaded_backup_db("auto_config.toml", &valid_bytes)
+        .unwrap_err();
+    assert!(
+        matches!(bad_ext_err, NzbError::Config(_))
+            && bad_ext_err
+                .to_string()
+                .contains("Uploaded snapshot must be a .db or .sqlite SQLite file"),
+        "unexpected bad-ext error: {bad_ext_err:?}"
+    );
+
+    let non_sqlite_err = engine
+        .restore_uploaded_backup_db("junk.db", b"definitely not a sqlite database")
+        .unwrap_err();
+    assert!(matches!(non_sqlite_err, NzbError::Database(_)));
+    assert!(
+        !non_sqlite_err
+            .to_string()
+            .contains(&admin_dir.to_string_lossy().to_string()),
+        "error must not leak admin_dir path: {non_sqlite_err}"
+    );
+
+    let mut corrupt_bytes = valid_bytes.clone();
+    // Corrupt page 1 B-tree header & sqlite_master cell pointers (after the 100-byte DB header).
+    let end = 512.min(corrupt_bytes.len());
+    for b in &mut corrupt_bytes[100..end] {
+        *b ^= 0xFF;
+    }
+    let corrupt_err = engine
+        .restore_uploaded_backup_db("corrupt.sqlite", &corrupt_bytes)
+        .unwrap_err();
+    assert!(matches!(corrupt_err, NzbError::Database(_)));
+    assert!(
+        !corrupt_err
+            .to_string()
+            .contains(&admin_dir.to_string_lossy().to_string()),
+        "corrupt error must not leak admin_dir path: {corrupt_err}"
+    );
+
+    let oversize = vec![0u8; MAX_UPLOADED_BACKUP_RESTORE_BYTES + 1];
+    let oversize_err = engine
+        .restore_uploaded_backup_db("huge.db", &oversize)
+        .unwrap_err();
+    assert!(
+        matches!(oversize_err, NzbError::Storage(_))
+            && oversize_err
+                .to_string()
+                .contains("exceeds maximum restore size"),
+        "unexpected oversize error: {oversize_err:?}"
+    );
+    drop(oversize);
+
+    // Live DB must still contain job_v2 and have zero leftover temp files.
+    assert!(engine.store.get_job(&job_v2_id).unwrap().is_some());
+    assert_eq!(count_upload_temps(), 0);
+
+    // 4. Active download and active URL fetch must reject uploaded restore with conflict.
+    engine.active_download_ids.lock().insert("dl_busy".into());
+    let dl_err = engine
+        .restore_uploaded_backup_db("exported_v1.db", &valid_bytes)
+        .unwrap_err();
+    assert!(
+        matches!(dl_err, NzbError::Config(_))
+            && dl_err.to_string().contains(RESTORE_ACTIVE_JOBS_MSG),
+        "expected active download conflict, got: {dl_err:?}"
+    );
+    engine.active_download_ids.lock().remove("dl_busy");
+
+    engine
+        .active_url_fetch_ids
+        .lock()
+        .insert("fetch_busy".into());
+    let fetch_err = engine
+        .restore_uploaded_backup_db("exported_v1.db", &valid_bytes)
+        .unwrap_err();
+    assert!(
+        matches!(fetch_err, NzbError::Config(_))
+            && fetch_err.to_string().contains(RESTORE_ACTIVE_JOBS_MSG),
+        "expected active fetch conflict, got: {fetch_err:?}"
+    );
+    engine.active_url_fetch_ids.lock().remove("fetch_busy");
+    assert_eq!(count_upload_temps(), 0);
+
+    // 5. Valid uploaded restore succeeds, sanitizes display name, rolls back jobs to v1,
+    //    preserves live `indexer_api_calls` and newer `auto_backup_last_run`, and cleans temp file.
+    let report = engine
+        .restore_uploaded_backup_db("../../exports/my_snapshot.sqlite3", &valid_bytes)
+        .unwrap();
+    assert_eq!(report.filename, "my_snapshot.sqlite3");
+    assert_eq!(report.size_bytes, valid_bytes.len() as u64);
+    assert_eq!(report.modified_at, report.restored_at);
+    assert!(!report.restart_required);
+
+    assert!(engine.store.get_job(&job_v1_id).unwrap().is_some());
+    assert!(engine.store.get_job(&job_v2_id).unwrap().is_none());
+    assert_eq!(
+        engine.store.get_auto_backup_last_run().unwrap(),
+        Some(1_775_500_000)
+    );
+    assert_eq!(
+        engine
+            .store
+            .indexer_api_quota_status("idx-live", Some(10), 24, 1_775_500_100)
+            .unwrap()
+            .used,
+        1
+    );
+    assert_eq!(
+        count_upload_temps(),
+        0,
+        "uploaded restore temp file and sidecars must be cleaned up"
+    );
+}

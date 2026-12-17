@@ -1,5 +1,6 @@
 use super::*;
 use nzbrush_core::config::AutoBackupInterval;
+pub use nzbrush_core::state::SqliteMaintenanceReport;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -10,8 +11,11 @@ const AUTO_STATE_EXT: &str = ".db";
 const MAX_SAME_SECOND_SUFFIX: u32 = 999;
 const SCHEDULED_FAILURE_BACKOFF_SECS: &[i64] = &[300, 900, 1800, 3600];
 const MAX_AUTO_BACKUP_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_UPLOADED_BACKUP_RESTORE_BYTES: usize = 256 * 1024 * 1024;
 const RESTORE_ACTIVE_JOBS_MSG: &str =
     "Pause or wait for active downloads and post-processing to finish before restoring a backup";
+const VACUUM_ACTIVE_JOBS_MSG: &str =
+    "Pause or wait for active downloads and post-processing to finish before compacting the database";
 const RESTORED_FETCH_REDACTED_MSG: &str =
     "URL fetch source credentials were removed in backup; please re-submit the NZB source.";
 
@@ -606,6 +610,113 @@ fn sanitize_restore_error(err: NzbError) -> NzbError {
     }
 }
 
+/// Sanitize an uploaded snapshot filename for display/logging only (never used as a disk path).
+/// Extracts basename across `/` and `\`, validates `.db` / `.sqlite` / `.sqlite3` extension,
+/// and falls back to `"uploaded_backup.<ext>"` when no ASCII-safe stem remains.
+fn sanitize_uploaded_backup_name(original_filename: &str) -> Result<String> {
+    let base = original_filename
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    if base.is_empty() {
+        return Ok("uploaded_backup.db".to_string());
+    }
+
+    let Some((raw_stem, raw_ext)) = base.rsplit_once('.') else {
+        return Err(NzbError::Config(
+            "Uploaded snapshot must be a .db or .sqlite SQLite file".into(),
+        ));
+    };
+    let ext = raw_ext.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "db" | "sqlite" | "sqlite3") {
+        return Err(NzbError::Config(
+            "Uploaded snapshot must be a .db or .sqlite SQLite file".into(),
+        ));
+    }
+
+    let mut stem = String::with_capacity(raw_stem.len().min(120));
+    let mut prev_sep = false;
+    for ch in raw_stem.chars() {
+        if stem.len() >= 120 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            stem.push(ch);
+            prev_sep = false;
+        } else if ch == '.' {
+            if !stem.is_empty() && !stem.ends_with('.') {
+                stem.push('.');
+                prev_sep = false;
+            }
+        } else if !prev_sep && !stem.is_empty() {
+            stem.push('_');
+            prev_sep = true;
+        }
+    }
+    let stem = stem.trim_matches(['.', '_', '-']);
+    if stem.is_empty() {
+        Ok(format!("uploaded_backup.{ext}"))
+    } else {
+        Ok(format!("{stem}.{ext}"))
+    }
+}
+
+/// Private `0600` temporary file holding uploaded SQLite backup bytes inside `admin_dir`.
+/// Always removes the file and any SQLite `-wal`/`-shm` sidecars on drop.
+struct UploadedBackupTempFile {
+    path: PathBuf,
+}
+
+impl UploadedBackupTempFile {
+    fn create_with_bytes(dir: &Path, bytes: &[u8]) -> Result<Self> {
+        use std::io::Write;
+
+        std::fs::create_dir_all(dir)?;
+        let name = format!(
+            ".nzbrush-upload-restore-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let path = dir.join(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        let guard = Self { path };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&guard.path, std::fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for UploadedBackupTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm"] {
+            let mut os = self.path.as_os_str().to_os_string();
+            os.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(os));
+        }
+    }
+}
+
 fn file_info_for_created(
     kind: AutoBackupKind,
     filename: String,
@@ -1118,6 +1229,52 @@ impl NzbEngine {
         Ok(has_recoverable)
     }
 
+    fn has_active_maintenance_or_restore_work(&self) -> bool {
+        !self.active_download_ids.lock().is_empty()
+            || !self.active_postproc_ids.lock().is_empty()
+            || !self.local_unpack_ids.lock().is_empty()
+            || !self.active_url_fetch_ids.lock().is_empty()
+    }
+
+    /// Run manual SQLite storage maintenance (`checkpoint` or `vacuum`).
+    ///
+    /// Serialized under `auto_backup_lock`. When `vacuum` is `true`, acquires `restore_gate`
+    /// exclusively and rejects while any download, post-processing, local unpack, or URL fetch
+    /// worker is active.
+    pub fn run_sqlite_maintenance(
+        self: &Arc<Self>,
+        vacuum: bool,
+    ) -> Result<SqliteMaintenanceReport> {
+        let _backup_guard = self.auto_backup_lock.lock();
+        let _restore_write = if vacuum {
+            let guard = self.restore_gate.write();
+            if self.has_active_maintenance_or_restore_work() {
+                return Err(NzbError::Config(VACUUM_ACTIVE_JOBS_MSG.into()));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        let report = self.store.run_sqlite_maintenance(vacuum)?;
+        tracing::info!(
+            component = "sqlite_maintenance",
+            action = %report.action,
+            before_main_bytes = report.before.main_bytes,
+            before_wal_bytes = report.before.wal_bytes,
+            before_freelist_bytes = report.before.freelist_bytes(),
+            after_main_bytes = report.after.main_bytes,
+            after_wal_bytes = report.after.wal_bytes,
+            after_freelist_bytes = report.after.freelist_bytes(),
+            wal_busy_frames = report.wal_busy_frames,
+            wal_log_frames = report.wal_log_frames,
+            wal_checkpointed_frames = report.wal_checkpointed_frames,
+            duration_ms = report.duration_ms,
+            "Completed SQLite storage maintenance"
+        );
+        Ok(report)
+    }
+
     fn restore_live_state_db_impl(
         self: &Arc<Self>,
         backup_path: &Path,
@@ -1127,11 +1284,7 @@ impl NzbEngine {
         label: &str,
     ) -> Result<QueueRepairReport> {
         let _restore_write = self.restore_gate.write();
-        if !self.active_download_ids.lock().is_empty()
-            || !self.active_postproc_ids.lock().is_empty()
-            || !self.local_unpack_ids.lock().is_empty()
-            || !self.active_url_fetch_ids.lock().is_empty()
-        {
+        if self.has_active_maintenance_or_restore_work() {
             return Err(NzbError::Config(RESTORE_ACTIVE_JOBS_MSG.into()));
         }
 
@@ -1248,6 +1401,74 @@ impl NzbEngine {
             size_bytes: entry.size_bytes,
             modified_at: entry.modified_at,
             restored_at: Timestamp::now().as_second(),
+            reset_jobs: repair.reset_jobs,
+            finalized_published_jobs: repair.finalized_published_jobs,
+            restart_required: false,
+        })
+    }
+
+    /// Maximum accepted byte length for an uploaded SQLite state snapshot restore.
+    pub const MAX_UPLOADED_BACKUP_RESTORE_BYTES: usize = MAX_UPLOADED_BACKUP_RESTORE_BYTES;
+
+    /// Restore the live SQLite state database from an uploaded `.db`/`.sqlite` snapshot byte
+    /// buffer via a private `0600` temporary file inside `admin_dir` and the unified live-restore
+    /// pipeline.
+    pub fn restore_uploaded_backup_db(
+        self: &Arc<Self>,
+        original_filename: &str,
+        bytes: &[u8],
+    ) -> Result<AutoBackupRestoreReport> {
+        if bytes.is_empty() {
+            return Err(NzbError::Database("Uploaded backup file is empty".into()));
+        }
+        if bytes.len() > MAX_UPLOADED_BACKUP_RESTORE_BYTES {
+            return Err(NzbError::Storage(format!(
+                "Uploaded backup exceeds maximum restore size ({MAX_UPLOADED_BACKUP_RESTORE_BYTES} bytes)"
+            )));
+        }
+        let display_name = sanitize_uploaded_backup_name(original_filename)?;
+
+        let cfg = self.config_snapshot();
+        let mut run_state = self.auto_backup_lock.lock();
+        if self.has_active_maintenance_or_restore_work() {
+            return Err(NzbError::Config(RESTORE_ACTIVE_JOBS_MSG.into()));
+        }
+
+        let temp_file =
+            UploadedBackupTempFile::create_with_bytes(&cfg.admin_dir, bytes).map_err(|err| {
+                tracing::error!(
+                    component = "auto_backup",
+                    filename = %display_name,
+                    error = %err,
+                    "Failed to stage uploaded SQLite backup snapshot"
+                );
+                sanitize_restore_error(err)
+            })?;
+
+        let repair = self.restore_live_state_db_impl(
+            temp_file.path(),
+            &cfg,
+            &mut run_state,
+            true,
+            &display_name,
+        )?;
+        drop(temp_file);
+
+        let now = Timestamp::now().as_second();
+        tracing::info!(
+            component = "auto_backup",
+            filename = %display_name,
+            size_bytes = bytes.len() as u64,
+            reset_jobs = repair.reset_jobs,
+            finalized_published_jobs = repair.finalized_published_jobs,
+            "Restored SQLite state database from uploaded snapshot"
+        );
+
+        Ok(AutoBackupRestoreReport {
+            filename: display_name,
+            size_bytes: bytes.len() as u64,
+            modified_at: now,
+            restored_at: now,
             reset_jobs: repair.reset_jobs,
             finalized_published_jobs: repair.finalized_published_jobs,
             restart_required: false,

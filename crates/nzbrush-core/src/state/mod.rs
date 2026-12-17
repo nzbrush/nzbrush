@@ -11,7 +11,9 @@ mod segment_cleanup;
 mod segments;
 mod sql;
 
-pub use batch::{DownloadDbFlushBatch, FileDbFlushUpdate, SqliteStorageMetrics};
+pub use batch::{
+    DownloadDbFlushBatch, FileDbFlushUpdate, SqliteMaintenanceReport, SqliteStorageMetrics,
+};
 pub use history_page::{HistoryFilter, HistoryPage};
 pub use jobs::{QueueMoveReport, QueueMoveTarget};
 pub use perf::{DownloadTailTelemetry, JobPerfTelemetry, StageTimings};
