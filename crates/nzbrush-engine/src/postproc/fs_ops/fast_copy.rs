@@ -6,6 +6,198 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(in crate::postproc) const COPY_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[derive(Debug)]
+enum ReflinkOutcome {
+    Cloned,
+    Interrupted,
+    Unsupported,
+    Fatal(std::io::Error),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn try_reflink_with<F>(cancel: &AtomicBool, mut attempt: F) -> Result<bool>
+where
+    F: FnMut() -> ReflinkOutcome,
+{
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NzbError::Cancelled);
+        }
+        match attempt() {
+            ReflinkOutcome::Cloned => return Ok(true),
+            ReflinkOutcome::Interrupted => continue,
+            ReflinkOutcome::Unsupported => return Ok(false),
+            ReflinkOutcome::Fatal(err) => return Err(err.into()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const FICLONE: libc::Ioctl = 0x4004_9409u32 as libc::Ioctl;
+
+#[cfg(target_os = "linux")]
+fn classify_linux_reflink_error(err: std::io::Error) -> ReflinkOutcome {
+    match err.raw_os_error() {
+        Some(libc::EINTR) => ReflinkOutcome::Interrupted,
+        Some(code)
+            if code == libc::ENOTSUP
+                || matches!(
+                    code,
+                    libc::EXDEV
+                        | libc::EOPNOTSUPP
+                        | libc::EINVAL
+                        | libc::ENOSYS
+                        | libc::EPERM
+                        | libc::EBADF
+                        | libc::EISDIR
+                        | libc::ETXTBSY
+                        | libc::EROFS
+                        | libc::EACCES
+                ) =>
+        {
+            ReflinkOutcome::Unsupported
+        }
+        _ => ReflinkOutcome::Fatal(err),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_reflink(
+    reader: &mut std::fs::File,
+    writer: &mut std::fs::File,
+    src_len: u64,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    if src_len == 0 {
+        return Ok(false);
+    }
+
+    try_reflink_with(cancel, || {
+        let in_fd = reader.as_raw_fd();
+        let out_fd = writer.as_raw_fd();
+        // SAFETY: `in_fd` and `out_fd` are live open descriptors owned by `reader` and `writer`
+        // for the duration of the ioctl; `FICLONE` takes a single `c_int` source fd.
+        let ret = unsafe { libc::ioctl(out_fd, FICLONE, in_fd) };
+        if ret == 0 {
+            return ReflinkOutcome::Cloned;
+        }
+        classify_linux_reflink_error(std::io::Error::last_os_error())
+    })
+}
+
+#[cfg(target_os = "macos")]
+const CLONE_NOFOLLOW: u32 = 0x0001;
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn clonefile(
+        src: *const std::ffi::c_char,
+        dst: *const std::ffi::c_char,
+        flags: u32,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn classify_macos_clonefile_error(err: std::io::Error) -> ReflinkOutcome {
+    const DARWIN_EPERM: i32 = 1;
+    const DARWIN_EINTR: i32 = 4;
+    const DARWIN_EACCES: i32 = 13;
+    const DARWIN_EEXIST: i32 = 17;
+    const DARWIN_EXDEV: i32 = 18;
+    const DARWIN_EINVAL: i32 = 22;
+    const DARWIN_EROFS: i32 = 30;
+    const DARWIN_ENOTSUP: i32 = 45;
+    const DARWIN_ENOSYS: i32 = 78;
+    const DARWIN_EOPNOTSUPP: i32 = 102;
+
+    match err.raw_os_error() {
+        Some(DARWIN_EINTR) => ReflinkOutcome::Interrupted,
+        Some(
+            DARWIN_EXDEV | DARWIN_ENOTSUP | DARWIN_EOPNOTSUPP | DARWIN_EINVAL | DARWIN_EPERM
+            | DARWIN_EEXIST | DARWIN_ENOSYS | DARWIN_EACCES | DARWIN_EROFS,
+        ) => ReflinkOutcome::Unsupported,
+        _ => ReflinkOutcome::Fatal(err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_macos_clonefile(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NzbError::Cancelled);
+    }
+
+    // `clonefile` creates `dst` atomically and fails with `EEXIST` if `dst` already exists;
+    // fall back to `File::create` + copy when overwriting an existing destination.
+    match std::fs::symlink_metadata(dst) {
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Ok(false),
+    }
+
+    // Only clone regular non-symlink sources; passing a symlink with `CLONE_NOFOLLOW` would
+    // clone the symlink itself instead of copying the target's content.
+    let Ok(src_meta) = std::fs::symlink_metadata(src) else {
+        return Ok(false);
+    };
+    let ft = src_meta.file_type();
+    if ft.is_symlink() || !ft.is_file() {
+        return Ok(false);
+    }
+
+    let Ok(src_c) = CString::new(src.as_os_str().as_bytes()) else {
+        return Ok(false);
+    };
+    let Ok(dst_c) = CString::new(dst.as_os_str().as_bytes()) else {
+        return Ok(false);
+    };
+
+    try_reflink_with(cancel, || {
+        // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings alive for the call,
+        // and `CLONE_NOFOLLOW` prevents following a symlink on `src`.
+        let ret = unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
+        if ret == 0 {
+            return ReflinkOutcome::Cloned;
+        }
+        classify_macos_clonefile_error(std::io::Error::last_os_error())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn try_preopen_reflink(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<bool> {
+    try_macos_clonefile(src, dst, cancel)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_preopen_reflink(_src: &Path, _dst: &Path, _cancel: &AtomicBool) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn try_fd_reflink(
+    reader: &mut std::fs::File,
+    writer: &mut std::fs::File,
+    src_len: u64,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    try_linux_reflink(reader, writer, src_len, cancel)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_fd_reflink(
+    _reader: &mut std::fs::File,
+    _writer: &mut std::fs::File,
+    _src_len: u64,
+    _cancel: &AtomicBool,
+) -> Result<bool> {
+    Ok(false)
+}
+
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug)]
 pub(in crate::postproc) enum RangeCopyOutcome {
@@ -144,23 +336,41 @@ pub(in crate::postproc) fn copy_remaining_read_write(
     Ok(())
 }
 
-/// Copy `src` to `dst` in 4 MiB cancellable chunks, attempting in-kernel `copy_file_range` first
-/// on Linux and lazily allocating a 4 MiB userspace buffer only when fallback is needed.
-/// Removes partial `dst` on cancellation or I/O failure and preserves permissions and `mtime`.
-pub(in crate::postproc) fn copy_file_cancellable(
+fn copy_file_cancellable_with<PreReflink, FdReflink>(
     src: &Path,
     dst: &Path,
     cancel: &AtomicBool,
-) -> Result<()> {
+    preopen_reflink: PreReflink,
+    fd_reflink: FdReflink,
+) -> Result<()>
+where
+    PreReflink: FnOnce(&Path, &Path, &AtomicBool) -> Result<bool>,
+    FdReflink: FnOnce(&mut std::fs::File, &mut std::fs::File, u64, &AtomicBool) -> Result<bool>,
+{
     if cancel.load(Ordering::Relaxed) {
         return Err(NzbError::Cancelled);
     }
+
+    match preopen_reflink(src, dst, cancel) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(err) => {
+            if !matches!(err, NzbError::Cancelled) {
+                let _ = std::fs::remove_file(dst);
+            }
+            return Err(err);
+        }
+    }
+
     let mut reader = std::fs::File::open(src)?;
     let src_meta = reader.metadata().ok();
     let src_len = src_meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let mut writer = std::fs::File::create(dst)?;
 
     let copy_res = (|| -> Result<()> {
+        if fd_reflink(&mut reader, &mut writer, src_len, cancel)? {
+            return Ok(());
+        }
         let done_in_kernel = try_linux_copy_file_range(&mut reader, &mut writer, src_len, cancel)?;
         if !done_in_kernel {
             copy_remaining_read_write(&mut reader, &mut writer, cancel)?;
@@ -181,6 +391,18 @@ pub(in crate::postproc) fn copy_file_cancellable(
         let _ = writer.set_modified(mtime);
     }
     Ok(())
+}
+
+/// Copy `src` to `dst`, attempting zero-copy CoW reflink first (`clonefile` on macOS APFS,
+/// `FICLONE` ioctl on Linux Btrfs/XFS/OCFS2), then in-kernel `copy_file_range` on Linux, and
+/// lazily allocating a 4 MiB userspace buffer only when fallback is needed.
+/// Removes partial `dst` on cancellation or I/O failure and preserves permissions and `mtime`.
+pub(in crate::postproc) fn copy_file_cancellable(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    copy_file_cancellable_with(src, dst, cancel, try_preopen_reflink, try_fd_reflink)
 }
 
 /// Move an ephemeral extracted file out of `unpack_staging` into `publish_staging` via `rename`
@@ -337,5 +559,252 @@ pub(in crate::postproc) fn restore_work_dir_stash(
     }
     if stash_dir.exists() {
         let _ = std::fs::remove_dir_all(stash_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_apfs_clonefile_cow_metadata_overwrite_and_symlink_fallback() {
+        use std::io::Write;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("apfs_src.bin");
+        let dst = tmp.path().join("apfs_dst.bin");
+        let src_bytes: Vec<u8> = (0..131_072usize)
+            .map(|i| ((i.wrapping_mul(73) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        std::fs::write(&src, &src_bytes).unwrap();
+
+        let target_mtime = UNIX_EPOCH + Duration::from_secs(1_710_123_456);
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+            f.set_permissions(std::fs::Permissions::from_mode(0o750))
+                .unwrap();
+            f.set_modified(target_mtime).unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let cloned = try_macos_clonefile(&src, &dst, &cancel).unwrap();
+        assert!(cloned, "APFS tempdir should clonefile cleanly");
+        assert_eq!(std::fs::read(&dst).unwrap(), src_bytes);
+
+        let dst_meta = std::fs::metadata(&dst).unwrap();
+        assert_eq!(dst_meta.permissions().mode() & 0o777, 0o750);
+        assert_eq!(
+            dst_meta
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            target_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs()
+        );
+
+        // CoW independence: mutating `dst` must not alter `src`.
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&dst).unwrap();
+            f.write_all(&[0xAA; 4096]).unwrap();
+        }
+        assert_eq!(std::fs::read(&src).unwrap(), src_bytes);
+        assert_eq!(&std::fs::read(&dst).unwrap()[..4096], &[0xAA; 4096]);
+
+        // Existing `dst` must overwrite cleanly via fallback (since `clonefile` yields `EEXIST`).
+        let dst_existing = tmp.path().join("existing_dst.bin");
+        std::fs::write(&dst_existing, b"stale destination bytes").unwrap();
+        copy_file_cancellable(&src, &dst_existing, &cancel).unwrap();
+        assert_eq!(std::fs::read(&dst_existing).unwrap(), src_bytes);
+        assert_eq!(
+            std::fs::metadata(&dst_existing)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+
+        // Symlink source must fall back to copying target content rather than cloning the symlink.
+        let link_src = tmp.path().join("src_link.bin");
+        let dst_from_link = tmp.path().join("dst_from_link.bin");
+        symlink(&src, &link_src).unwrap();
+        copy_file_cancellable(&link_src, &dst_from_link, &cancel).unwrap();
+        let link_dst_meta = std::fs::symlink_metadata(&dst_from_link).unwrap();
+        assert!(!link_dst_meta.file_type().is_symlink());
+        assert!(link_dst_meta.file_type().is_file());
+        assert_eq!(std::fs::read(&dst_from_link).unwrap(), src_bytes);
+
+        // Empty regular file copies cleanly through `copy_file_cancellable`.
+        let empty_src = tmp.path().join("empty_src.bin");
+        let empty_dst = tmp.path().join("empty_dst.bin");
+        std::fs::write(&empty_src, b"").unwrap();
+        copy_file_cancellable(&empty_src, &empty_dst, &cancel).unwrap();
+        assert!(std::fs::read(&empty_dst).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reflink_unsupported_falls_back_to_copy_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("fallback_src.bin");
+        let dst = tmp.path().join("fallback_dst.bin");
+        let payload: Vec<u8> = (0..65_536usize).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+
+        let target_mtime = UNIX_EPOCH + Duration::from_secs(1_712_000_000);
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+            f.set_modified(target_mtime).unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut pre_attempts = 0usize;
+        let mut fd_attempts = 0usize;
+
+        copy_file_cancellable_with(
+            &src,
+            &dst,
+            &cancel,
+            |_s, _d, c| {
+                try_reflink_with(c, || {
+                    pre_attempts += 1;
+                    if pre_attempts == 1 {
+                        ReflinkOutcome::Interrupted
+                    } else {
+                        ReflinkOutcome::Unsupported
+                    }
+                })
+            },
+            |_r, _w, _len, c| {
+                try_reflink_with(c, || {
+                    fd_attempts += 1;
+                    if fd_attempts == 1 {
+                        ReflinkOutcome::Interrupted
+                    } else {
+                        ReflinkOutcome::Unsupported
+                    }
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(pre_attempts, 2);
+        assert_eq!(fd_attempts, 2);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert_eq!(
+            std::fs::metadata(&dst)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            target_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs()
+        );
+
+        // Verify `ReflinkOutcome::Cloned` short-circuits cleanly after an `EINTR` retry.
+        let mut clone_attempts = 0usize;
+        let cloned = try_reflink_with(&cancel, || {
+            clone_attempts += 1;
+            if clone_attempts == 1 {
+                ReflinkOutcome::Interrupted
+            } else {
+                ReflinkOutcome::Cloned
+            }
+        })
+        .unwrap();
+        assert!(cloned);
+        assert_eq!(clone_attempts, 2);
+    }
+
+    #[test]
+    fn reflink_fatal_enospc_propagates_and_cleans_up_dst() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("fatal_src.bin");
+        std::fs::write(&src, b"important payload").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1. Pre-open reflink fatal error removes partial `dst` and propagates error.
+        let dst_pre = tmp.path().join("fatal_pre_dst.bin");
+        let err = copy_file_cancellable_with(
+            &src,
+            &dst_pre,
+            &cancel,
+            |_s, d, c| {
+                std::fs::write(d, b"partial").unwrap();
+                try_reflink_with(c, || {
+                    ReflinkOutcome::Fatal(std::io::Error::from_raw_os_error(28))
+                })
+            },
+            |_r, _w, _len, _c| unreachable!("must not run fd reflink after pre-open fatal error"),
+        )
+        .unwrap_err();
+        assert!(!matches!(err, NzbError::Cancelled));
+        assert!(
+            !dst_pre.exists(),
+            "partial dst must be removed after pre-open reflink fatal error"
+        );
+
+        // 2. Fd-based reflink fatal error removes created `dst` and propagates error.
+        let dst_fd = tmp.path().join("fatal_fd_dst.bin");
+        let err = copy_file_cancellable_with(
+            &src,
+            &dst_fd,
+            &cancel,
+            |_s, _d, _c| Ok(false),
+            |_r, _w, _len, c| {
+                try_reflink_with(c, || {
+                    ReflinkOutcome::Fatal(std::io::Error::from_raw_os_error(28))
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(!matches!(err, NzbError::Cancelled));
+        assert!(
+            !dst_fd.exists(),
+            "created dst must be removed after fd reflink fatal error"
+        );
+    }
+
+    #[test]
+    fn reflink_cancellation_returns_cancelled_without_creating_dst() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("cancel_src.bin");
+        let dst = tmp.path().join("cancel_dst.bin");
+        std::fs::write(&src, b"cancel payload").unwrap();
+
+        let cancel_true = AtomicBool::new(true);
+        let mut pre_called = false;
+        let mut fd_called = false;
+        let err = copy_file_cancellable_with(
+            &src,
+            &dst,
+            &cancel_true,
+            |_s, _d, _c| {
+                pre_called = true;
+                Ok(true)
+            },
+            |_r, _w, _len, _c| {
+                fd_called = true;
+                Ok(true)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, NzbError::Cancelled));
+        assert!(!pre_called);
+        assert!(!fd_called);
+        assert!(!dst.exists());
+
+        // Mid-retry cancellation after `EINTR` also aborts cleanly.
+        let cancel_on_retry = AtomicBool::new(false);
+        let err = try_reflink_with(&cancel_on_retry, || {
+            cancel_on_retry.store(true, Ordering::Relaxed);
+            ReflinkOutcome::Interrupted
+        })
+        .unwrap_err();
+        assert!(matches!(err, NzbError::Cancelled));
     }
 }
