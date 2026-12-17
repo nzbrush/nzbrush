@@ -415,7 +415,7 @@
       <div class="grid-2">
         ${uiSelect({ id: "edit-job-cat", label: I18N.t("Category"), options: st.cats, selected: slot.cat })}
         ${uiSelect({ id: "edit-job-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: slot.priority, withCode: false, matchLabel: true }) })}
-        ${uiSelect({ id: "edit-job-pp", label: I18N.t("statusPostProcessing"), optionsHtml: APP.ppOptions({ selected: Number(slot.pp) }) })}
+        ${uiSelect({ id: "edit-job-pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: Number(slot.pp) }) })}
         ${uiSelect({ id: "edit-job-script", label: I18N.t("Script"), options: I18N.scriptOptions(st.scripts), selected: slot.script || "None" })}
       </div>
     `;

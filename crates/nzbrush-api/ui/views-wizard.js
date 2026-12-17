@@ -52,7 +52,7 @@
             <label class="field"><span>${esc(I18N.t("Archive password"))}</span><input id="add-pw" type="password" placeholder="${esc(I18N.t("Optional"))}" autocomplete="new-password" /></label>
             <label class="field"><span>${esc(I18N.t("Category"))}</span><select id="add-cat"></select></label>
             ${uiSelect({ id: "add-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, I18N.t("Default")] }) })}
-            ${uiSelect({ id: "add-pp", label: I18N.t("statusPostProcessing"), optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, I18N.t("Default (inherit)")] }) })}
+            ${uiSelect({ id: "add-pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, I18N.t("Default (inherit)")] }) })}
             <label class="field"><span>${esc(I18N.t("Script"))}</span><select id="add-script"></select></label>
           </div>
         </details>
