@@ -579,10 +579,10 @@ impl NzbEngine {
             return Ok(false);
         };
 
-        let mut checkpoint = quota::Checkpoint(Some(self));
+        let mut checkpoint = quota::Checkpoint::arm(&self.download_quota, &self.store);
         let outcome = self.download_selected_job(job).await;
         self.flush_quota_async().await;
-        checkpoint.0 = None;
+        checkpoint.disarm();
         outcome
     }
 

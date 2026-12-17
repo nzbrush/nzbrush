@@ -122,7 +122,7 @@ impl OrderedConsumer {
 pub struct StreamControl {
     pub stop_sending: Arc<AtomicBool>,
     pub abort_reads: Arc<AtomicBool>,
-    pub notify: Arc<Notify>,
+    notify: Arc<Notify>,
     starvation_tracker: Arc<StarvationWaitTracker>,
     retrying_tracker: Arc<RetryingWorkTracker>,
     idle_primary: Arc<hedge::IdlePrimary>,

@@ -103,15 +103,6 @@ impl NzbEngine {
         }
     }
 
-    pub(super) fn stop_all_active_streams(&self) {
-        let streams = self.active_streams.lock();
-        for entry in streams.iter() {
-            entry.control.request_stop_sending();
-        }
-        drop(streams);
-        self.drain_interrupt_notify.notify_waiters();
-    }
-
     fn abort_all_active_streams(&self) {
         let streams = self.active_streams.lock();
         for entry in streams.iter() {
@@ -1501,8 +1492,10 @@ impl NzbEngine {
             startup_host,
             startup_port,
             startup_url_base,
-            cli_host_override: Mutex::new(host_override),
-            cli_port_override: Mutex::new(port_override),
+            listener_overrides: Mutex::new(ListenerOverrides {
+                host: host_override,
+                port: port_override,
+            }),
             pending_postproc: Mutex::new(HashMap::new()),
             active_postproc_par2: Mutex::new(HashMap::new()),
             clean_resume_cache: Mutex::new(HashMap::new()),

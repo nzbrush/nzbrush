@@ -16,93 +16,91 @@ struct PlaceholderInitialDefaults {
     failure_url: Option<String>,
 }
 
-fn compute_placeholder_defaults(
-    cfg: &Config,
-    display_url: &str,
-    opts: &AddJobOptions,
-) -> (PlaceholderInitialDefaults, String, Option<String>) {
-    let secrets = collect_config_secrets(cfg);
-    let safe_url = scrub_secrets_in_text(&redact_url_secrets(display_url), &secrets);
-    let url_filename = url::Url::parse(&safe_url)
-        .ok()
-        .and_then(|u| u.path_segments()?.next_back().map(String::from))
-        .filter(|s| !s.is_empty());
+impl PlaceholderInitialDefaults {
+    fn compute(
+        cfg: &Config,
+        display_url: &str,
+        opts: &AddJobOptions,
+    ) -> (Self, String, Option<String>) {
+        let secrets = collect_config_secrets(cfg);
+        let safe_url = scrub_secrets_in_text(&redact_url_secrets(display_url), &secrets);
+        let url_filename = url::Url::parse(&safe_url)
+            .ok()
+            .and_then(|u| u.path_segments()?.next_back().map(String::from))
+            .filter(|s| !s.is_empty());
 
-    let url_cat_filename = opts
-        .original_filename
-        .as_deref()
-        .or(url_filename.as_deref())
-        .map(str::trim)
-        .filter(|f| split_leading_category_prefix(f).0.is_some());
+        let url_cat_filename = opts
+            .original_filename
+            .as_deref()
+            .or(url_filename.as_deref())
+            .map(str::trim)
+            .filter(|f| split_leading_category_prefix(f).0.is_some());
 
-    let resolved = resolve_category(
-        cfg,
-        &CategoryInputs {
-            explicit_api_cat: opts.category.as_deref(),
-            rss_rule_cat: opts.rss_rule_cat.as_deref(),
-            rss_feed_cat: opts.rss_feed_cat.as_deref(),
-            rss_entry_cat: opts.rss_entry_cat.as_deref(),
-            watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
-            filename: url_cat_filename,
-            indexer_header_cats: &opts.indexer_header_cats,
-            nzb: None,
-        },
-        opts.pp,
-        opts.priority,
-        opts.script.as_deref(),
-    );
+        let resolved = resolve_category(
+            cfg,
+            &CategoryInputs {
+                explicit_api_cat: opts.category.as_deref(),
+                rss_rule_cat: opts.rss_rule_cat.as_deref(),
+                rss_feed_cat: opts.rss_feed_cat.as_deref(),
+                rss_entry_cat: opts.rss_entry_cat.as_deref(),
+                watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
+                filename: url_cat_filename,
+                indexer_header_cats: &opts.indexer_header_cats,
+                nzb: None,
+            },
+            opts.pp,
+            opts.priority,
+            opts.script.as_deref(),
+        );
 
-    let placeholder_name = opts
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| scrub_secrets_in_text(s, &secrets))
-        .unwrap_or_else(|| format!("Trying to fetch NZB from {safe_url}"));
+        let placeholder_name = opts
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| scrub_secrets_in_text(s, &secrets))
+            .unwrap_or_else(|| format!("Trying to fetch NZB from {safe_url}"));
 
-    (
-        PlaceholderInitialDefaults {
-            name: placeholder_name,
-            category: resolved.category,
-            priority: resolved.priority,
-            pp_level: resolved.pp_level,
-            script: resolved.script,
-            password: opts.password.clone(),
-            failure_url: opts.failure_url.clone(),
-        },
-        resolved.matched_source,
-        url_filename,
-    )
-}
+        (
+            Self {
+                name: placeholder_name,
+                category: resolved.category,
+                priority: resolved.priority,
+                pp_level: resolved.pp_level,
+                script: resolved.script,
+                password: opts.password.clone(),
+                failure_url: opts.failure_url.clone(),
+            },
+            resolved.matched_source,
+            url_filename,
+        )
+    }
 
-fn apply_placeholder_user_edits(
-    opts: &mut AddJobOptions,
-    job: &JobRecord,
-    defaults: &PlaceholderInitialDefaults,
-) {
-    if job.name != defaults.name
-        && !job.name.is_empty()
-        && !job.name.starts_with("Trying to fetch NZB from ")
-    {
-        opts.name = Some(job.name.clone());
-    }
-    if job.category != defaults.category {
-        opts.category = Some(job.category.clone());
-    }
-    if job.priority != defaults.priority {
-        opts.priority = Some(job.priority);
-    }
-    if job.pp_level != defaults.pp_level {
-        opts.pp = Some(job.pp_level);
-    }
-    if job.script != defaults.script {
-        opts.script = Some(job.script.clone());
-    }
-    if job.password != defaults.password {
-        opts.password = job.password.clone();
-    }
-    if job.failure_url != defaults.failure_url && job.failure_url.is_some() {
-        opts.failure_url = job.failure_url.clone();
+    fn apply_user_edits(&self, opts: &mut AddJobOptions, job: &JobRecord) {
+        if job.name != self.name
+            && !job.name.is_empty()
+            && !job.name.starts_with("Trying to fetch NZB from ")
+        {
+            opts.name = Some(job.name.clone());
+        }
+        if job.category != self.category {
+            opts.category = Some(job.category.clone());
+        }
+        if job.priority != self.priority {
+            opts.priority = Some(job.priority);
+        }
+        if job.pp_level != self.pp_level {
+            opts.pp = Some(job.pp_level);
+        }
+        if job.script != self.script {
+            opts.script = Some(job.script.clone());
+        }
+        if job.password != self.password {
+            opts.password = job.password.clone();
+        }
+        if job.failure_url != self.failure_url && job.failure_url.is_some() {
+            opts.failure_url = job.failure_url.clone();
+        }
     }
 }
 
@@ -248,7 +246,7 @@ impl NzbEngine {
         let nzo_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
         let safe_url = scrub_secrets_in_text(&source.display_url(), &secrets);
         let (defaults, matched_source, url_filename) =
-            compute_placeholder_defaults(&cfg, &safe_url, &opts);
+            PlaceholderInitialDefaults::compute(&cfg, &safe_url, &opts);
 
         let mut persisted_opts = opts.clone();
         protect_fetch_opts_fields(
@@ -352,12 +350,12 @@ impl NzbEngine {
                     &self.secret_store,
                 );
                 let (mut initial_defaults, _, _) =
-                    compute_placeholder_defaults(&cfg, &safe_url, &opts);
+                    PlaceholderInitialDefaults::compute(&cfg, &safe_url, &opts);
                 initial_defaults.failure_url = job.failure_url.clone();
                 // Only promote placeholder row values into `opts` when the user actually modified
                 // them away from the initial placeholder defaults, keeping `opts_json`'s `None`s
                 // intact so `X-DNZB-Category` still inherits category `pp`, `priority`, and `script`.
-                apply_placeholder_user_edits(&mut opts, &job, &initial_defaults);
+                initial_defaults.apply_user_edits(&mut opts, &job);
                 let current_defaults = PlaceholderInitialDefaults {
                     name: job.name.clone(),
                     category: job.category.clone(),
@@ -527,11 +525,7 @@ impl NzbEngine {
             match fetch_res {
                 Ok(fetched) => {
                     // Preserve any live user edits made to the placeholder while `status == Fetching`.
-                    apply_placeholder_user_edits(
-                        &mut bg_opts,
-                        &current_placeholder,
-                        &initial_defaults,
-                    );
+                    initial_defaults.apply_user_edits(&mut bg_opts, &current_placeholder);
                     let fname = fetched
                         .filename
                         .clone()

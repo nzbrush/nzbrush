@@ -173,9 +173,7 @@ pub async fn serve(
         let api = ApiState::new(engine.clone());
         let (http_addr, server_handle, listener_guard) = if opts.http {
             let (addr, handle) = spawn_http_server_with_state(api.clone(), &bind_addr).await?;
-            if opts.port == Some(0) {
-                engine.set_runtime_listener_overrides(opts.host.clone(), Some(addr.port()));
-            }
+            engine.record_bound_listener(addr);
             let guard = RuntimeListenerGuard::publish(&opts.data_dir, addr);
             tracing::info!("NZBrush listening on http://{}", addr);
             (Some(addr), Some(handle), guard)

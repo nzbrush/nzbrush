@@ -11,17 +11,76 @@ struct WatchContainerIngestOutcome {
     last_rejection: Option<String>,
 }
 
-fn rerun_conflict() -> AddJobOutcome {
-    AddJobOutcome {
-        pre_queue_block: None,
-        accepted: false,
-        nzo_ids: vec![],
-        warnings: vec![],
-        rejected_reason: Some("NZB already queued or history entry no longer available".into()),
+struct DupAudit {
+    action: DupAction,
+    matched_existing: String,
+    reason: String,
+}
+
+impl DupAudit {
+    fn log_ignored(ph_nzo_id: &str, safe_name: &str, matched_existing: &str, reason: &str) {
+        tracing::warn!(
+            component = "ingest",
+            nzo_id = ph_nzo_id,
+            name = %safe_name,
+            dup_type = classify_dup_type(reason),
+            action = "ignore",
+            matched_existing = %matched_existing,
+            reason = %sanitize_log_filename(reason),
+            "Duplicate NZB ignored"
+        );
+    }
+
+    fn log_handled(self, nzo_id: &str, safe_job_name: &str) {
+        let dup_type = classify_dup_type(&self.reason);
+        let action_label = dup_action_label(self.action);
+        let safe_reason = sanitize_log_filename(&self.reason);
+        if self.action == DupAction::Fail {
+            tracing::warn!(
+                component = "ingest",
+                nzo_id = %nzo_id,
+                name = %safe_job_name,
+                dup_type,
+                action = action_label,
+                matched_existing = %self.matched_existing,
+                reason = %safe_reason,
+                "Duplicate NZB rejected as failed"
+            );
+        } else {
+            tracing::info!(
+                component = "ingest",
+                nzo_id = %nzo_id,
+                name = %safe_job_name,
+                dup_type,
+                action = action_label,
+                matched_existing = %self.matched_existing,
+                reason = %safe_reason,
+                "Duplicate NZB handled"
+            );
+        }
     }
 }
 
 impl NzbEngine {
+    fn rerun_conflict() -> AddJobOutcome {
+        AddJobOutcome {
+            pre_queue_block: None,
+            accepted: false,
+            nzo_ids: vec![],
+            warnings: vec![],
+            rejected_reason: Some("NZB already queued or history entry no longer available".into()),
+        }
+    }
+
+    /// Strip a trailing `.nzb` extension case-insensitively.
+    fn strip_nzb_ext(s: &str) -> &str {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".nzb") {
+            &s[..bytes.len() - 4]
+        } else {
+            s
+        }
+    }
     fn extract_and_log_container_entries<F>(
         filename: &str,
         raw_len: usize,
@@ -295,7 +354,7 @@ impl NzbEngine {
         // Avoid external script side effects and credential writes for a known
         // duplicate. The writer repeats the check under lock after ingestion.
         if !job.content_hash.is_empty() && self.store.has_active_content_hash(&job.content_hash)? {
-            return Ok(Some(rerun_conflict()));
+            return Ok(Some(Self::rerun_conflict()));
         }
         let Some(xml) = self.store.get_job_nzb_xml(id)? else {
             return Ok(None);
@@ -309,7 +368,7 @@ impl NzbEngine {
             .filter(|name| !name.contains("://"))
             .and_then(|name| name.rsplit(['/', '\\']).next())
             .map(strip_braced_password)
-            .filter(|name| !strip_nzb_ext(name).trim().is_empty())
+            .filter(|name| !Self::strip_nzb_ext(name).trim().is_empty())
             .unwrap_or_else(|| format!("{id}.nzb"));
         let opts = AddJobOptions {
             name: Some(job.name),
@@ -359,7 +418,7 @@ impl NzbEngine {
             .name
             .clone()
             .or_else(|| nzb.meta.title.clone())
-            .unwrap_or_else(|| strip_nzb_ext(entry_name).to_string());
+            .unwrap_or_else(|| Self::strip_nzb_ext(entry_name).to_string());
 
         // A saved display name may have been edited after ingest. Treat braces
         // literally and retain the saved category and password.
@@ -589,7 +648,7 @@ impl NzbEngine {
             || priority == Priority::Paused
             || placeholder.map(|ph| ph.paused).unwrap_or(false);
         let mut duplicate_of: Option<String> = None;
-        let mut dup_audit: Option<(DupAction, String, String)> = None;
+        let mut dup_audit: Option<DupAudit> = None;
         if fail_immediately.is_none() && rerun_from.is_none() {
             let mut dup_decision =
                 check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
@@ -668,16 +727,7 @@ impl NzbEngine {
                                 "Pre-queue script decision"
                             );
                         }
-                        tracing::warn!(
-                            component = "ingest",
-                            nzo_id = ph_nzo_id,
-                            name = %safe_name,
-                            dup_type = classify_dup_type(&reason),
-                            action = "ignore",
-                            matched_existing = %matched_nzo_id,
-                            reason = %sanitize_log_filename(&reason),
-                            "Duplicate NZB ignored"
-                        );
+                        DupAudit::log_ignored(ph_nzo_id, &safe_name, &matched_nzo_id, &reason);
                         return Ok(AddJobOutcome {
                             pre_queue_block: None,
                             accepted: false,
@@ -689,17 +739,29 @@ impl NzbEngine {
                     DupAction::Pause => {
                         paused = true;
                         priority = Priority::Duplicate;
-                        dup_audit = Some((action, matched_nzo_id.clone(), reason));
+                        dup_audit = Some(DupAudit {
+                            action,
+                            matched_existing: matched_nzo_id.clone(),
+                            reason,
+                        });
                         duplicate_of = Some(matched_nzo_id);
                     }
                     DupAction::Fail => {
                         fail_immediately = Some(format!("Duplicate rejected: {reason}"));
-                        dup_audit = Some((action, matched_nzo_id.clone(), reason));
+                        dup_audit = Some(DupAudit {
+                            action,
+                            matched_existing: matched_nzo_id.clone(),
+                            reason,
+                        });
                         duplicate_of = Some(matched_nzo_id);
                     }
                     DupAction::Tag => {
                         job_name = format!("DUPLICATE {job_name}");
-                        dup_audit = Some((action, matched_nzo_id.clone(), reason));
+                        dup_audit = Some(DupAudit {
+                            action,
+                            matched_existing: matched_nzo_id.clone(),
+                            reason,
+                        });
                         duplicate_of = Some(matched_nzo_id);
                     }
                 },
@@ -881,7 +943,7 @@ impl NzbEngine {
                 let _ = std::fs::remove_dir(&work_dir);
             }
             if !inserted? {
-                return Ok(rerun_conflict());
+                return Ok(Self::rerun_conflict());
             }
         } else {
             std::fs::create_dir_all(&work_dir)?;
@@ -951,33 +1013,8 @@ impl NzbEngine {
             }
         }
 
-        if let Some((action, matched_existing, reason)) = dup_audit {
-            let dup_type = classify_dup_type(&reason);
-            let action_label = dup_action_label(action);
-            let safe_reason = sanitize_log_filename(&reason);
-            if action == DupAction::Fail {
-                tracing::warn!(
-                    component = "ingest",
-                    nzo_id = %nzo_id,
-                    name = %safe_job_name,
-                    dup_type,
-                    action = action_label,
-                    matched_existing = %matched_existing,
-                    reason = %safe_reason,
-                    "Duplicate NZB rejected as failed"
-                );
-            } else {
-                tracing::info!(
-                    component = "ingest",
-                    nzo_id = %nzo_id,
-                    name = %safe_job_name,
-                    dup_type,
-                    action = action_label,
-                    matched_existing = %matched_existing,
-                    reason = %safe_reason,
-                    "Duplicate NZB handled"
-                );
-            }
+        if let Some(audit) = dup_audit {
+            audit.log_handled(&nzo_id, &safe_job_name);
         }
 
         if !report.warnings.is_empty() {
@@ -1187,16 +1224,6 @@ fn dup_action_label(action: DupAction) -> &'static str {
     }
 }
 
-/// Strip a trailing `.nzb` extension case-insensitively.
-fn strip_nzb_ext(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".nzb") {
-        &s[..bytes.len() - 4]
-    } else {
-        s
-    }
-}
-
 pub(super) use nzbrush_core::logging::redact_braced_passwords;
 
 /// Redact URL secrets and any `{{password}}` tokens inside raw filenames, entry names,
@@ -1376,16 +1403,16 @@ mod tests {
 
     #[test]
     fn strip_nzb_ext_utf8_and_edge_cases() {
-        assert_eq!(strip_nzb_ext("测试"), "测试");
-        assert_eq!(strip_nzb_ext("测试名"), "测试名");
-        assert_eq!(strip_nzb_ext("测试.nzb"), "测试");
-        assert_eq!(strip_nzb_ext("测试.NZB"), "测试");
-        assert_eq!(strip_nzb_ext("🎬剧集"), "🎬剧集");
-        assert_eq!(strip_nzb_ext("🎬剧集.nZb"), "🎬剧集");
-        assert_eq!(strip_nzb_ext("a"), "a");
-        assert_eq!(strip_nzb_ext(""), "");
-        assert_eq!(strip_nzb_ext(".nzb"), "");
-        assert_eq!(strip_nzb_ext(".NZB"), "");
+        assert_eq!(NzbEngine::strip_nzb_ext("测试"), "测试");
+        assert_eq!(NzbEngine::strip_nzb_ext("测试名"), "测试名");
+        assert_eq!(NzbEngine::strip_nzb_ext("测试.nzb"), "测试");
+        assert_eq!(NzbEngine::strip_nzb_ext("测试.NZB"), "测试");
+        assert_eq!(NzbEngine::strip_nzb_ext("🎬剧集"), "🎬剧集");
+        assert_eq!(NzbEngine::strip_nzb_ext("🎬剧集.nZb"), "🎬剧集");
+        assert_eq!(NzbEngine::strip_nzb_ext("a"), "a");
+        assert_eq!(NzbEngine::strip_nzb_ext(""), "");
+        assert_eq!(NzbEngine::strip_nzb_ext(".nzb"), "");
+        assert_eq!(NzbEngine::strip_nzb_ext(".NZB"), "");
     }
 
     #[tokio::test]

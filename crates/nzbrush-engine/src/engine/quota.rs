@@ -61,6 +61,12 @@ enum FlushState {
     Again,
 }
 
+struct QuotaTransition {
+    exhausted: bool,
+    used: u64,
+    was_held: bool,
+}
+
 impl Ledger {
     pub(super) fn load(store: &StateStore) -> Result<Self> {
         Ok(Self {
@@ -105,26 +111,14 @@ impl Ledger {
             tracing::error!(%error, "Cannot checkpoint global download quota");
         }
     }
-}
 
-// Cancellation can drop the future before its normal async persistence barrier.
-pub(super) struct Checkpoint<'a>(pub(super) Option<&'a NzbEngine>);
-impl Drop for Checkpoint<'_> {
-    fn drop(&mut self) {
-        if let Some(engine) = self.0 {
-            engine.schedule_quota_flush();
-        }
-    }
-}
-
-impl NzbEngine {
     // Coalesce ticks even if SQLite stays busy for several seconds.
-    fn schedule_quota_flush(&self) {
-        if !self.download_quota.dirty() {
+    pub(super) fn schedule_flush(self: &Arc<Self>, store: &Arc<StateStore>) {
+        if !self.dirty() {
             return;
         }
-        let ledger = Arc::clone(&self.download_quota);
-        let store = Arc::clone(&self.store);
+        let ledger = Arc::clone(self);
+        let store = Arc::clone(store);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             ledger.checkpoint(&store);
             return;
@@ -149,10 +143,10 @@ impl NzbEngine {
         });
     }
 
-    pub(super) async fn flush_quota_async(&self) {
-        if self.download_quota.dirty() {
-            let ledger = Arc::clone(&self.download_quota);
-            let store = Arc::clone(&self.store);
+    pub(super) async fn flush_async(self: &Arc<Self>, store: &Arc<StateStore>) {
+        if self.dirty() {
+            let ledger = Arc::clone(self);
+            let store = Arc::clone(store);
             if let Err(error) = tokio::task::spawn_blocking(move || ledger.checkpoint(&store)).await
             {
                 tracing::error!(%error, "Quota checkpoint worker failed");
@@ -160,32 +154,166 @@ impl NzbEngine {
         }
     }
 
-    pub(super) fn quota_usage(&self) -> u64 {
-        if self.download_quota.enabled.load(Ordering::Acquire) {
-            self.update_quota(Timestamp::now, 0, false, false);
+    fn used_if_disabled(&self) -> Option<u64> {
+        if self.enabled.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(self.usage.lock().used)
         }
-        self.download_quota.usage.lock().used
+    }
+
+    // Disabled quotas need only an atomic read. Within a second, the calendar
+    // cannot roll over and only a limit crossing needs the full transition.
+    fn try_fast_charge(&self, bytes: u64, now_sec: i64) -> bool {
+        if !self.enabled.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut q = self.usage.lock();
+        let used = q.used.saturating_add(bytes);
+        if used < q.limit && q.checked_second == now_sec {
+            q.used = used;
+            return true;
+        }
+        false
+    }
+
+    fn claim_notification(&self) -> bool {
+        if !self.enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        std::mem::take(&mut self.usage.lock().notify_pending)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile(
+        self: &Arc<Self>,
+        store: &Arc<StateStore>,
+        quota_paused: &AtomicBool,
+        global_paused: &AtomicBool,
+        cfg: &Config,
+        now: Timestamp,
+        bytes: u64,
+        reset: bool,
+        flush: bool,
+    ) -> QuotaTransition {
+        let limit = cfg.download_quota_limit();
+        let key = if limit == 0 {
+            0
+        } else {
+            window(cfg.quota_period, now)
+        };
+        let resume = cfg.quota_resume;
+        let mut q = self.usage.lock();
+        q.limit = limit;
+        q.checked_second = now.as_second();
+        self.enabled.store(limit > 0, Ordering::Release);
+        // Startup may be the first observation of a new period after an offline reset.
+        let previous_exhausted = q.exhausted;
+        let same_period = q.key.rem_euclid(4) == key.rem_euclid(4);
+        let rollover = q.key != key;
+        if rollover || reset {
+            q.key = key;
+            q.used = 0;
+        }
+        if limit > 0 {
+            q.used = q.used.saturating_add(bytes);
+        }
+        let exhausted = limit > 0 && q.used >= limit;
+        let used = q.used;
+        let was_held = quota_paused.load(Ordering::SeqCst);
+        q.exhausted = exhausted;
+        if !exhausted || !was_held {
+            q.notify_pending = exhausted && bytes > 0;
+        }
+        // A change in policy starts a fresh bucket, not an automatic calendar reset.
+        if previous_exhausted
+            && !exhausted
+            && !resume
+            && limit > 0
+            && (reset || (rollover && same_period))
+        {
+            global_paused.store(true, Ordering::SeqCst);
+        }
+        quota_paused.store(exhausted, Ordering::SeqCst);
+        let due =
+            (flush || reset || rollover || was_held != exhausted || q.saved_at != now.as_second())
+                && q.saved != q.snapshot();
+        if due {
+            q.saved_at = now.as_second();
+        }
+        drop(q);
+        if due {
+            if flush || reset {
+                self.checkpoint(store);
+            } else {
+                self.schedule_flush(store);
+            }
+        }
+        QuotaTransition {
+            exhausted,
+            used,
+            was_held,
+        }
+    }
+}
+
+// Cancellation can drop the future before its normal async persistence barrier.
+pub(super) struct Checkpoint {
+    ledger: Arc<Ledger>,
+    store: Arc<StateStore>,
+    armed: bool,
+}
+
+impl Checkpoint {
+    pub(super) fn arm(ledger: &Arc<Ledger>, store: &Arc<StateStore>) -> Self {
+        Self {
+            ledger: Arc::clone(ledger),
+            store: Arc::clone(store),
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ledger.schedule_flush(&self.store);
+        }
+    }
+}
+
+impl NzbEngine {
+    pub(super) async fn flush_quota_async(&self) {
+        self.download_quota.flush_async(&self.store).await;
+    }
+
+    pub(super) fn quota_usage(&self) -> u64 {
+        if let Some(used) = self.download_quota.used_if_disabled() {
+            return used;
+        }
+        let cfg = self.config.lock();
+        self.update_quota_locked_transition(&cfg, Timestamp::now(), 0, false, false)
+            .used
     }
 
     // Disabled quotas need only an atomic read. Within a second, the calendar
     // cannot roll over and only a limit crossing needs the full transition.
     pub(super) fn charge_quota(&self, bytes: u64) -> bool {
-        if !self.download_quota.enabled.load(Ordering::Acquire) {
-            return false;
-        }
+        if self
+            .download_quota
+            .try_fast_charge(bytes, Timestamp::now().as_second())
         {
-            let mut q = self.download_quota.usage.lock();
-            let used = q.used.saturating_add(bytes);
-            if used < q.limit && q.checked_second == Timestamp::now().as_second() {
-                q.used = used;
-                return false;
-            }
+            return false;
         }
         self.update_quota(Timestamp::now, bytes, false, false)
     }
 
     pub(super) fn claim_quota_notification(&self) -> bool {
-        std::mem::take(&mut self.download_quota.usage.lock().notify_pending)
+        self.download_quota.claim_notification()
     }
 
     // Serialize counter changes with SQLite checkpoints, including concurrent resets.
@@ -209,73 +337,44 @@ impl NzbEngine {
         reset: bool,
         flush: bool,
     ) -> bool {
-        let limit = cfg.download_quota_limit();
-        let key = if limit == 0 {
-            0
-        } else {
-            window(cfg.quota_period, now)
-        };
-        let resume = cfg.quota_resume;
-        let mut q = self.download_quota.usage.lock();
-        q.limit = limit;
-        q.checked_second = now.as_second();
-        self.download_quota
-            .enabled
-            .store(limit > 0, Ordering::Release);
-        // Startup may be the first observation of a new period after an offline reset.
-        let previous_exhausted = q.exhausted;
-        let same_period = q.key.rem_euclid(4) == key.rem_euclid(4);
-        let rollover = q.key != key;
-        if rollover || reset {
-            q.key = key;
-            q.used = 0;
-        }
-        if limit > 0 {
-            q.used = q.used.saturating_add(bytes);
-        }
-        let exhausted = limit > 0 && q.used >= limit;
-        let was_held = self.quota_paused.load(Ordering::SeqCst);
-        q.exhausted = exhausted;
-        if !exhausted || !was_held {
-            q.notify_pending = exhausted && bytes > 0;
-        }
-        // A change in policy starts a fresh bucket, not an automatic calendar reset.
-        if previous_exhausted
-            && !exhausted
-            && !resume
-            && limit > 0
-            && (reset || (rollover && same_period))
-        {
-            self.global_paused.store(true, Ordering::SeqCst);
-        }
-        self.quota_paused.store(exhausted, Ordering::SeqCst);
-        let due =
-            (flush || reset || rollover || was_held != exhausted || q.saved_at != now.as_second())
-                && q.saved != q.snapshot();
-        if due {
-            q.saved_at = now.as_second();
-        }
-        drop(q);
-        if due {
-            if flush || reset {
-                self.download_quota.checkpoint(&self.store);
-            } else {
-                self.schedule_quota_flush();
-            }
-        }
-        if !was_held && exhausted {
+        self.update_quota_locked_transition(cfg, now, bytes, reset, flush)
+            .exhausted
+    }
+
+    fn update_quota_locked_transition(
+        &self,
+        cfg: &Config,
+        now: Timestamp,
+        bytes: u64,
+        reset: bool,
+        flush: bool,
+    ) -> QuotaTransition {
+        let transition = self.download_quota.reconcile(
+            &self.store,
+            &self.quota_paused,
+            &self.global_paused,
+            cfg,
+            now,
+            bytes,
+            reset,
+            flush,
+        );
+        if !transition.was_held && transition.exhausted {
             self.stop_all_active_streams();
         }
-        if was_held && !exhausted {
+        if transition.was_held && !transition.exhausted {
             let mut reason = self.last_pause_reason.lock();
-            if !self.is_global_paused() && !self.provider_auth_paused.load(Ordering::SeqCst) {
+            if !self.global_paused.load(Ordering::SeqCst)
+                && !self.quota_paused.load(Ordering::SeqCst)
+                && !self.provider_auth_paused.load(Ordering::SeqCst)
+            {
                 *reason = None;
             }
         }
-        if was_held != exhausted {
+        if transition.was_held != transition.exhausted {
             self.notify_queue();
         }
-        exhausted
+        transition
     }
 }
 
@@ -405,7 +504,7 @@ mod tests {
         {
             let _blocked = e.download_quota.writer.lock();
             assert!(!e.charge_quota(40));
-            e.schedule_quota_flush();
+            e.download_quota.schedule_flush(&e.store);
             assert!(e.charge_quota(60));
             assert_eq!(e.diagnostics().quota_bytes_used, 100);
             assert!(matches!(

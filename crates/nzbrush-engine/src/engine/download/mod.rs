@@ -124,6 +124,7 @@ impl BudgetBlockReasons {
 
 enum TelemetryEvent {
     Inflight(usize, usize),
+    AcceptedBytes(u64),
     PrimaryArticleReceived(Instant),
     PrimaryRequestFinished(Instant),
     SelectWait(Duration),
@@ -389,6 +390,9 @@ impl DownloadPipelineTelemetry {
                     self.peak_inflight_bytes = bytes;
                 }
             }
+            TelemetryEvent::AcceptedBytes(bytes) => {
+                self.accepted_bytes = self.accepted_bytes.saturating_add(bytes);
+            }
             TelemetryEvent::PrimaryArticleReceived(at) => {
                 if self.last_primary_article_at.is_none_or(|prev| at > prev) {
                     self.last_primary_article_at = Some(at);
@@ -446,6 +450,58 @@ impl DownloadPipelineTelemetry {
             TelemetryEvent::DecodedBlocking => {
                 self.decoded_blocking_segs = self.decoded_blocking_segs.saturating_add(1);
             }
+        }
+    }
+
+    fn session_throughput(&self, dl_start: Instant) -> (u64, f64, f64) {
+        let elapsed_secs = self
+            .last_primary_request_at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(dl_start)
+            .as_secs_f64();
+        let avg_mb_s = if elapsed_secs > 0.0 && self.accepted_bytes > 0 {
+            (self.accepted_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs
+        } else {
+            0.0
+        };
+        (self.accepted_bytes, elapsed_secs, avg_mb_s)
+    }
+
+    fn primary_request_gap(&self, now: Instant, flight_started: Instant) -> Duration {
+        now.saturating_duration_since(
+            self.last_primary_request_at
+                .unwrap_or(flight_started)
+                .max(flight_started),
+        )
+    }
+
+    fn response_gap_ms(
+        &self,
+        now: Instant,
+        flight_started: Instant,
+        awaiting_network: bool,
+    ) -> Option<u64> {
+        if awaiting_network {
+            Some(self.primary_request_gap(now, flight_started).as_millis() as u64)
+        } else {
+            self.last_primary_request_at
+                .map(|at| now.saturating_duration_since(at).as_millis() as u64)
+        }
+    }
+
+    fn populate_tail_session(
+        &self,
+        dl_start: Instant,
+        dl_done: Instant,
+        tail: &mut nzbrush_core::state::DownloadTailTelemetry,
+    ) {
+        if self.tail.samples > 0 {
+            tail.session_ms = Some(us_to_ms_ceil_nonzero(duration_to_us(
+                self.last_primary_request_at
+                    .unwrap_or(dl_done)
+                    .saturating_duration_since(dl_start),
+            )));
+            tail.session_bytes = Some(self.accepted_bytes);
         }
     }
 
@@ -711,17 +767,7 @@ impl NzbEngine {
     ) {
         let elapsed = dl_start.elapsed();
         let elapsed_ms = elapsed.as_millis() as u64;
-        let elapsed_secs = telemetry
-            .last_primary_request_at
-            .unwrap_or_else(Instant::now)
-            .saturating_duration_since(dl_start)
-            .as_secs_f64();
-        let bytes_session = telemetry.accepted_bytes;
-        let avg_mb_s = if elapsed_secs > 0.0 && bytes_session > 0 {
-            (bytes_session as f64 / (1024.0 * 1024.0)) / elapsed_secs
-        } else {
-            0.0
-        };
+        let (bytes_session, elapsed_secs, avg_mb_s) = telemetry.session_throughput(dl_start);
 
         let final_files = self.store.get_job_files(&job.nzo_id).unwrap_or_default();
         let mut files_ok = 0usize;
