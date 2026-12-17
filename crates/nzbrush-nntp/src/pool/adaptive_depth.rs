@@ -561,6 +561,7 @@ struct RollingWindow {
     prev_window_bps: u64,
     prev_window_avg_sojourn_us: u64,
     prev_per_article_wall_us: u64,
+    plateau_active: bool,
     plateau_baseline_bps: u64,
     plateau_baseline_sojourn_us: u64,
     plateau_hold_windows: usize,
@@ -591,6 +592,7 @@ impl RollingWindow {
             prev_window_bps: 0,
             prev_window_avg_sojourn_us: 0,
             prev_per_article_wall_us: 0,
+            plateau_active: false,
             plateau_baseline_bps: 0,
             plateau_baseline_sojourn_us: 0,
             plateau_hold_windows: 0,
@@ -622,6 +624,7 @@ impl RollingWindow {
     }
 
     fn clear_plateau(&mut self) {
+        self.plateau_active = false;
         self.plateau_baseline_bps = 0;
         self.plateau_baseline_sojourn_us = 0;
         self.plateau_hold_windows = 0;
@@ -1123,7 +1126,7 @@ impl AdaptivePipelineController {
             let next = (cur / 2).max(base);
             self.current_depth.store(next, Ordering::Relaxed);
             win.clear_plateau();
-        } else if win.plateau_hold_windows > 0 {
+        } else if win.plateau_active {
             let recovered = win.plateau_baseline_bps > 0
                 && window_bps >= win.plateau_baseline_bps
                 && (win.plateau_baseline_sojourn_us == 0
@@ -1140,11 +1143,12 @@ impl AdaptivePipelineController {
                 {
                     let next = (cur + 1).min(max);
                     self.current_depth.store(next, Ordering::Relaxed);
-                    win.plateau_hold_windows = 1;
+                    win.plateau_hold_windows = 0;
                 }
                 update_prev_metrics = false;
             }
         } else if diminishing_returns {
+            win.plateau_active = true;
             win.plateau_baseline_bps = win.prev_window_bps;
             win.plateau_baseline_sojourn_us = win.prev_window_avg_sojourn_us;
             win.plateau_hold_windows = 1;

@@ -1302,15 +1302,41 @@ fn adaptive_pipeline_diminishing_returns_plateau_holds_depth() {
         "after 6 non-congested plateau windows, controller must issue a single +1 probe (4 -> 5)"
     );
 
-    // W8..W9 at cur=5 (eval_threshold=5): still below healthy baseline -> holds steady at 5.
-    for window_idx in 8usize..=9 {
+    // W8..W12 at cur=5 (5 held windows after first probe): stays held at 5 until W13.
+    for window_idx in 8usize..=12 {
         record_window(&sustained, 5, 8, 128 * 1024, 205);
         assert_eq!(
             sustained.target_depth(),
             5,
-            "after +1 plateau probe without recovery, controller must keep holding at 5 on W{window_idx}"
+            "after 1st +1 probe without recovery, must hold at 5 across W{window_idx} (exact 6-window cadence)"
         );
     }
+
+    // W13 (exact 6th window after W7 probe): 2nd +1 probe (5 -> 6).
+    record_window(&sustained, 5, 8, 128 * 1024, 205);
+    assert_eq!(
+        sustained.target_depth(),
+        6,
+        "2nd plateau probe must fire exactly 6 windows after W7 on W13 (5 -> 6)"
+    );
+
+    // W14..W18 at cur=6 (5 held windows after 2nd probe): stays held at 6 until W19.
+    for window_idx in 14usize..=18 {
+        record_window(&sustained, 6, 8, 128 * 1024, 205);
+        assert_eq!(
+            sustained.target_depth(),
+            6,
+            "after 2nd +1 probe without recovery, must hold at 6 across W{window_idx} (exact 6-window cadence)"
+        );
+    }
+
+    // W19 (exact 6th window after W13 probe): 3rd +1 probe (6 -> 7).
+    record_window(&sustained, 6, 8, 128 * 1024, 205);
+    assert_eq!(
+        sustained.target_depth(),
+        7,
+        "3rd plateau probe must fire exactly 6 windows after W13 on W19 (6 -> 7)"
+    );
 
     // 3. Recovery against the saved healthy baseline exits plateau and resumes normal scaling.
     let recovering = AdaptivePipelineController::new(2, true, 12);
