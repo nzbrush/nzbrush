@@ -2037,3 +2037,22 @@ test("identity reset discards the Add draft and stops a multi-file drop", async 
   assert.equal(panel.innerHTML, "");
   assert.equal(panel.dataset.init, undefined);
 });
+
+test("queue onboarding is only offered when truly empty", () => {
+  const { window, getEl } = createWebUiHarness();
+  const state = window.NZB_APP.state;
+  state.authStatus = "authenticated";
+  const render = () => {
+    window.NZB_VIEWS_MAIN.renderQueue();
+    return getEl("queue-body").innerHTML;
+  };
+  state.queue = null;
+  assert.doesNotMatch(render(), /queue-empty/);
+  state.queue = { slots: [], noofslots: 0 };
+  assert.match(render(), /data-q-act="add".*data-q-act="search"/s);
+  state.queueSearch = "movies";
+  assert.doesNotMatch(render(), /queue-empty/);
+  state.queueSearch = "";
+  state.queue.pp_running = 1;
+  assert.match(render(), /Post-processing 1/);
+});

@@ -222,12 +222,20 @@
       const nextQueueHtml = !slots.length
         ? (() => {
             const ppJobs = Number(q.pp_waiting || 0) + Number(q.pp_running || 0);
-            const msg =
-              totalCount > 0
+            const filtered = totalCount > 0 || !!st.queueSearch || (st.queueCat && st.queueCat !== "*");
+            if (!filtered && !ppJobs) {
+              return `<tr><td colspan="8" class="queue-empty">
+                <strong>${esc(I18N.t("Queue is empty."))}</strong>
+                <p class="muted">${esc(I18N.t("Drop NZB files here or add a download from Search."))}</p>
+                <div class="row">
+                  <button type="button" data-q-act="add">${esc(I18N.t("navAdd"))}</button>
+                  <button type="button" class="secondary" data-q-act="search">${esc(I18N.t("navSearch"))}</button>
+                </div>
+              </td></tr>`;
+            }
+            const msg = filtered
                 ? I18N.t("No queue jobs match the current search/category filter.")
-                : ppJobs > 0
-                ? I18N.t("Queue empty. Post-processing {n} jobs (see History).", { n: ppJobs })
-                : I18N.t("Queue is empty.");
+                : I18N.t("Queue empty. Post-processing {n} jobs (see History).", { n: ppJobs });
             return `<tr><td colspan="8" class="muted">${esc(msg)}</td></tr>`;
           })()
         : slots
@@ -742,6 +750,7 @@
       if (!btn) return;
       const act = btn.dataset.qAct;
       const id = btn.dataset.id;
+      if (act === "add" || act === "search") return APP.navigate(act);
       if (act === "menu") openQueueRowMenu(btn, id);
       else await runQueueAction(act, id, btn);
     });

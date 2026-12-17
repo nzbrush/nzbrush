@@ -171,6 +171,7 @@
   "Live daemon telemetry": "實時服務遙測",
   "Unlimited": "不限速",
   "Set the maximum line speed before using percentages.": "請先設定最大線路速度，再使用百分比。",
+  "Drop NZB files here or add a download from Search.": "將 NZB 檔案拖曳至此，或從搜尋結果新增下載任務。",
   "Speed limit": "速度限制",
   "Speed limit (5M, 50%)": "速度限制（5M，50%）",
   "Limited Scope (HTTP 403):": "限制範圍（HTTP 403）：",

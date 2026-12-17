@@ -171,6 +171,7 @@
   "Live daemon telemetry": "ライブデーモンテレメトリ",
   "Unlimited": "無制限",
   "Set the maximum line speed before using percentages.": "割合を使用するには、先に回線の最大速度を設定してください。",
+  "Drop NZB files here or add a download from Search.": "NZB ファイルをここにドロップするか、検索からダウンロードを追加します。",
   "Speed limit": "速度制限",
   "Speed limit (5M, 50%)": "速度制限（5M、50%）",
   "Limited Scope (HTTP 403):": "制限された範囲（HTTP 403）:",

@@ -171,6 +171,7 @@
   "Live daemon telemetry": "실시간 디에이먼트 테레메트리",
   "Unlimited": "무제한",
   "Set the maximum line speed before using percentages.": "백분율을 사용하려면 먼저 최대 회선 속도를 설정하세요.",
+  "Drop NZB files here or add a download from Search.": "여기에 NZB 파일을 놓거나 검색에서 다운로드를 추가하세요.",
   "Speed limit": "속도 제한",
   "Speed limit (5M, 50%)": "속도 제한 (5M, 50%)",
   "Limited Scope (HTTP 403):": "제한된 범위 (HTTP 403):",

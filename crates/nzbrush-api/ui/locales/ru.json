@@ -171,6 +171,7 @@
   "Live daemon telemetry": "Живой датчик телеметрии",
   "Unlimited": "Без ограничений",
   "Set the maximum line speed before using percentages.": "Для использования процентов сначала задайте максимальную скорость линии.",
+  "Drop NZB files here or add a download from Search.": "Перетащите сюда файлы NZB или добавьте загрузку через поиск.",
   "Speed limit": "Ограничение скорости",
   "Speed limit (5M, 50%)": "Ограничение скорости (5M, 50%)",
   "Limited Scope (HTTP 403):": "Ограниченный диапазон (HTTP 403):",

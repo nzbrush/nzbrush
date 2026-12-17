@@ -171,6 +171,7 @@
   "Live daemon telemetry": "Telemetria demone in tempo reale",
   "Unlimited": "Illimitato",
   "Set the maximum line speed before using percentages.": "Imposta la velocità massima della linea prima di usare le percentuali.",
+  "Drop NZB files here or add a download from Search.": "Trascina qui i file NZB o aggiungi un download dalla ricerca.",
   "Speed limit": "Limite velocità",
   "Speed limit (5M, 50%)": "Limite velocità (5M, 50%)",
   "Limited Scope (HTTP 403):": "Ambito limitato (HTTP 403):",

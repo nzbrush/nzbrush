@@ -171,6 +171,7 @@
   "Live daemon telemetry": "ข้อมูลสถานะเซอร์วิสแบบเรียลไทม์",
   "Unlimited": "ไม่จำกัด",
   "Set the maximum line speed before using percentages.": "ตั้งค่าความเร็วสูงสุดของสายก่อนใช้เปอร์เซ็นต์",
+  "Drop NZB files here or add a download from Search.": "วางไฟล์ NZB ที่นี่หรือเพิ่มรายการดาวน์โหลดจากการค้นหา",
   "Speed limit": "จำกัดความเร็ว",
   "Speed limit (5M, 50%)": "จำกัดความเร็ว (5M, 50%)",
   "Limited Scope (HTTP 403):": "ขอบเขตสิทธิ์จำกัด (HTTP 403):",

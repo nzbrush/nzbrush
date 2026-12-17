@@ -3619,3 +3619,16 @@ tr.q-drop-invalid td {
   .batch-more ~ .row > * { min-width: 0; width: 100%; }
   .panel:has(.banner:not([hidden]) .batch-more) { padding-bottom: 5rem; }
 }
+
+.queue-table:has(.queue-empty) thead { display: none; }
+#queue-body td.queue-empty {
+  display: table-cell;
+  padding: clamp(1.5rem, 5vw, 4rem) 1rem;
+  text-align: center;
+  white-space: normal;
+}
+.queue-empty strong { font-size: 1.15rem; }
+.queue-empty .row { justify-content: center; margin-top: 1rem; }
+@media (max-width: 640px) {
+  #queue-body td.queue-empty { display: block; }
+}
