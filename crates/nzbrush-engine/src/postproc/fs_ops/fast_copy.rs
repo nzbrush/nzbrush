@@ -569,9 +569,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_apfs_clonefile_cow_metadata_overwrite_and_symlink_fallback() {
+    fn macos_apfs_clonefile_cow_metadata_and_overwrite() {
         use std::io::Write;
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("apfs_src.bin");
@@ -667,22 +667,50 @@ mod tests {
             expected_mode
         );
 
-        // Symlink source must fall back to copying target content rather than cloning the symlink.
-        let link_src = tmp.path().join("src_link.bin");
-        let dst_from_link = tmp.path().join("dst_from_link.bin");
-        symlink(&src, &link_src).unwrap();
-        copy_file_cancellable(&link_src, &dst_from_link, &cancel).unwrap();
-        let link_dst_meta = std::fs::symlink_metadata(&dst_from_link).unwrap();
-        assert!(!link_dst_meta.file_type().is_symlink());
-        assert!(link_dst_meta.file_type().is_file());
-        assert_eq!(std::fs::read(&dst_from_link).unwrap(), src_bytes);
-
         // Empty regular file copies cleanly through `copy_file_cancellable`.
         let empty_src = tmp.path().join("empty_src.bin");
         let empty_dst = tmp.path().join("empty_dst.bin");
         std::fs::write(&empty_src, b"").unwrap();
         copy_file_cancellable(&empty_src, &empty_dst, &cancel).unwrap();
         assert!(std::fs::read(&empty_dst).unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_clonefile_symlink_fallback_copies_target_contents() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.bin");
+        let link_src = tmp.path().join("src_link.bin");
+        let dst_from_link = tmp.path().join("dst_from_link.bin");
+        let src_bytes: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &src_bytes).unwrap();
+
+        if let Err(err) = symlink(&src, &link_src) {
+            const DARWIN_EPERM: i32 = 1;
+            const DARWIN_ENOTSUP: i32 = 45;
+            const DARWIN_ENOSYS: i32 = 78;
+            const DARWIN_EOPNOTSUPP: i32 = 102;
+            let unsupported = matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) || matches!(
+                err.raw_os_error(),
+                Some(DARWIN_ENOTSUP | DARWIN_EOPNOTSUPP | DARWIN_ENOSYS | DARWIN_EPERM)
+            );
+            if unsupported {
+                return;
+            }
+            panic!("unexpected error creating symlink for fallback test: {err}");
+        }
+
+        let cancel = AtomicBool::new(false);
+        copy_file_cancellable(&link_src, &dst_from_link, &cancel).unwrap();
+        let link_dst_meta = std::fs::symlink_metadata(&dst_from_link).unwrap();
+        assert!(!link_dst_meta.file_type().is_symlink());
+        assert!(link_dst_meta.file_type().is_file());
+        assert_eq!(std::fs::read(&dst_from_link).unwrap(), src_bytes);
     }
 
     #[test]
