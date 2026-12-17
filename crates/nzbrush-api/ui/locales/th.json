@@ -1328,5 +1328,6 @@
   "The old key will stop working immediately. Update any apps that use it.": "คีย์เดิมจะใช้ไม่ได้ทันที โปรดเปลี่ยนคีย์ในแอปที่ใช้งานอยู่",
   "This will sign out all web sessions. You will need the admin API key to sign in.": "เซสชันเว็บทั้งหมดจะสิ้นสุดลง ต้องใช้คีย์ API ของผู้ดูแลระบบเพื่อเข้าสู่ระบบ",
   "This cannot be undone.": "การดำเนินการนี้ยกเลิกไม่ได้",
-  "This removes the saved proxy settings. New connections may go directly to the destination.": "การตั้งค่าพร็อกซีที่บันทึกไว้จะถูกลบ การเชื่อมต่อใหม่อาจเชื่อมต่อโดยตรง"
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "การตั้งค่าพร็อกซีที่บันทึกไว้จะถูกลบ การเชื่อมต่อใหม่อาจเชื่อมต่อโดยตรง",
+  "System proxy": "พร็อกซีระบบ"
 }

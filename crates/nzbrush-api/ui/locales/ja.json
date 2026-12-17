@@ -1328,5 +1328,6 @@
   "The old key will stop working immediately. Update any apps that use it.": "現在のキーはすぐに無効になります。使用中のアプリでキーを更新してください。",
   "This will sign out all web sessions. You will need the admin API key to sign in.": "すべての Web セッションを終了します。ログインには管理者 API キーが必要です。",
   "This cannot be undone.": "この操作は取り消せません。",
-  "This removes the saved proxy settings. New connections may go directly to the destination.": "保存したプロキシ設定を削除します。新しい接続は宛先に直接接続する場合があります。"
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "保存したプロキシ設定を削除します。新しい接続は宛先に直接接続する場合があります。",
+  "System proxy": "システムプロキシ"
 }

@@ -502,7 +502,7 @@ test("views-config.js renders responsive cards with data-labels across config se
         data: {
           proxy: {
             routes: {
-              nntp: { mode: "direct", bypassed: false, proxy_url: "", reason: "Direct" },
+              nntp: { mode: "error", bypassed: false, proxy_url: "", reason: "Invalid proxy" },
               nzb_fetch: { mode: "socks5", bypassed: false, proxy_url: "socks5://127.0.0.1:1080", reason: "SOCKS5" },
               rss: { mode: "http", bypassed: false, proxy_url: "http://127.0.0.1:8888", reason: "HTTP" },
               indexers: { mode: "direct", bypassed: true, proxy_url: "", reason: "Bypassed" },
@@ -630,10 +630,14 @@ test("views-config.js renders responsive cards with data-labels across config se
   const proxyOut = getEl("px-explain-out").innerHTML;
   assert.match(proxyOut, /<table class="responsive-cards">/, "config/proxy explain table must have responsive-cards");
   assertEveryTdHasDataLabel(proxyOut, "config/proxy explain");
+  assert.match(proxyOut, /class="pill danger"/);
+  assert.doesNotMatch(proxyOut, /class="pill warn"|\(direct\)/);
 
   // Test and save share a stable ID, independent of the visible name and host.
   ctx.setTimeout = () => {};
   win.crypto = require("node:crypto").webcrypto;
+  app.state.config.servers[0].required = true;
+  app.state.config.servers[0].enabled = false;
   let buttons;
   app.bindActionButtons = (_root, bindings) => { buttons = bindings; };
   app.state.route = { tab: "config", configSection: "server" };
@@ -659,7 +663,9 @@ test("views-config.js renders responsive cards with data-labels across config se
   };
   assertCancelRow("cfg-server-form", "btn-srv-cancel-edit");
   const serverHtml = getEl("config-content").innerHTML;
-  assert.doesNotMatch(serverHtml, /id="srv-name"/);
+  assert.doesNotMatch(serverHtml, /id="srv-name"|class="pill (danger|warn)"/);
+  assert.ok(serverHtml.includes(win.NZB_I18N.t("Required server")));
+  assert.ok(serverHtml.includes(win.NZB_I18N.t("Disabled")));
   assert.ok(serverHtml.includes(win.NZB_I18N.t("Host (domain or IP)")));
   await click("#btn-srv-test-form");
   assert.equal(requests[0].name, "srv1");

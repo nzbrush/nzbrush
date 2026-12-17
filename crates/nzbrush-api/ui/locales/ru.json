@@ -1328,5 +1328,6 @@
   "The old key will stop working immediately. Update any apps that use it.": "Старый ключ сразу перестанет работать. Замените его во всех приложениях.",
   "This will sign out all web sessions. You will need the admin API key to sign in.": "Все веб-сеансы завершатся. Для входа потребуется ключ API администратора.",
   "This cannot be undone.": "Это действие нельзя отменить.",
-  "This removes the saved proxy settings. New connections may go directly to the destination.": "Сохранённые настройки прокси будут удалены. Новые соединения могут устанавливаться напрямую."
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "Сохранённые настройки прокси будут удалены. Новые соединения могут устанавливаться напрямую.",
+  "System proxy": "Системный прокси"
 }

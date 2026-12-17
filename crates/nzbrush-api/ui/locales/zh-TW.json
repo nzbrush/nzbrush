@@ -1328,5 +1328,6 @@
   "The old key will stop working immediately. Update any apps that use it.": "舊金鑰將立即失效。請更新使用該金鑰的應用程式。",
   "This will sign out all web sessions. You will need the admin API key to sign in.": "所有網頁工作階段都會結束。之後需使用管理員 API 金鑰登入。",
   "This cannot be undone.": "此操作無法復原。",
-  "This removes the saved proxy settings. New connections may go directly to the destination.": "將清除此代理伺服器的設定。新連線可能會直接連到目的地。"
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "將清除此代理伺服器的設定。新連線可能會直接連到目的地。",
+  "System proxy": "系統代理伺服器"
 }

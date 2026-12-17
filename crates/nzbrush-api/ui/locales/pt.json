@@ -1328,5 +1328,6 @@
   "The old key will stop working immediately. Update any apps that use it.": "A chave antiga deixará de funcionar imediatamente. Atualize-a nas aplicações que a utilizam.",
   "This will sign out all web sessions. You will need the admin API key to sign in.": "Todas as sessões web serão encerradas. Precisará da chave API de administrador para iniciar sessão.",
   "This cannot be undone.": "Esta ação não pode ser anulada.",
-  "This removes the saved proxy settings. New connections may go directly to the destination.": "As definições deste proxy serão removidas. As novas ligações poderão ser diretas."
+  "This removes the saved proxy settings. New connections may go directly to the destination.": "As definições deste proxy serão removidas. As novas ligações poderão ser diretas.",
+  "System proxy": "Proxy do sistema"
 }

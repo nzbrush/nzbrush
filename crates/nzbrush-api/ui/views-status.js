@@ -570,7 +570,7 @@
     const diagHtml = `
       <tr><th>${esc(I18N.t("Version / PID"))}</th><td class="mono">v${esc(s.version)}${commit} · PID ${esc(s.pid)} · ${esc(I18N.t("Uptime"))} ${esc(s.uptime)}</td></tr>
       <tr><th>${esc(I18N.t("Timezone"))}</th><td class="mono">${esc(s.timezone || "Local")}</td></tr>
-      <tr><th>${esc(I18N.t("Active Config File"))}</th><td class="mono">${esc(s.configfn)} ${s.configfn_explicit ? `<span class="pill ok">${esc(I18N.t("CLI / explicit"))}</span>` : `<span class="pill">${esc(I18N.t("default admin_dir"))}</span>`}</td></tr>
+      <tr><th>${esc(I18N.t("Active Config File"))}</th><td class="mono">${esc(s.configfn)} ${s.configfn_explicit ? `<span class="pill">${esc(I18N.t("CLI / explicit"))}</span>` : `<span class="pill">${esc(I18N.t("default admin_dir"))}</span>`}</td></tr>
       <tr><th>${esc(I18N.t("Temp Folder Free"))}</th><td>${esc(s.diskspace1_norm || s.diskspace1 + " GB")} / ${esc(s.diskspacetotal1)} GB <div class="muted mono">${esc(s.downloaddir)}</div></td></tr>
       <tr><th>${esc(I18N.t("Complete Folder Free"))}</th><td>${esc(s.diskspace2_norm || s.diskspace2 + " GB")} / ${esc(s.diskspacetotal2)} GB <div class="muted mono">${esc(s.completedir)}</div></td></tr>
       <tr><th>${esc(I18N.t("Article Cache"))}</th><td>${esc(s.cache_size)} (${esc(I18N.t("About {n} articles", { n: s.cache_art }))})</td></tr>
@@ -619,7 +619,7 @@
       headers: [I18N.t("Server"), I18N.t("State"), I18N.t("Active / Max"), I18N.t("networkSpeed"), I18N.t("Error")],
       emptyText: I18N.t("No servers configured."),
       rows: servers.map(
-        (sv) => `<tr><td data-label="${esc(I18N.t("Server"))}" class="col-job"><span class="job-title">${esc(sv.displayname || sv.servername)}</span>${providerPipeline(sv)}</td><td data-label="${esc(I18N.t("State"))}"><span class="pill ${sv.serveractive ? "ok" : "warn"}">${esc(I18N.t(sv.serveractive ? "Enabled" : "Disabled"))}</span></td><td data-label="${esc(I18N.t("Active / Max"))}" class="mono">${sv.serveractiveconn} / ${sv.servertotalconn}</td><td data-label="${esc(I18N.t("networkSpeed"))}" class="mono">${esc(I18N.formatSpeed(sv.serverbps || 0))}</td><td data-label="${esc(I18N.t("Error"))}" class="field-error${sv.servererror ? "" : " cell-empty"}">${esc(sv.servererror || "")}</td></tr>`
+        (sv) => `<tr><td data-label="${esc(I18N.t("Server"))}" class="col-job"><span class="job-title">${esc(sv.displayname || sv.servername)}</span>${providerPipeline(sv)}</td><td data-label="${esc(I18N.t("State"))}"><span class="pill ${sv.serveractive ? "ok" : ""}">${esc(I18N.t(sv.serveractive ? "Enabled" : "Disabled"))}</span></td><td data-label="${esc(I18N.t("Active / Max"))}" class="mono">${sv.serveractiveconn} / ${sv.servertotalconn}</td><td data-label="${esc(I18N.t("networkSpeed"))}" class="mono">${esc(I18N.formatSpeed(sv.serverbps || 0))}</td><td data-label="${esc(I18N.t("Error"))}" class="field-error${sv.servererror ? "" : " cell-empty"}">${esc(sv.servererror || "")}</td></tr>`
       ),
     });
     const serversHost = document.getElementById("st-servers-host");

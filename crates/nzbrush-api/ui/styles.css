@@ -951,16 +951,12 @@ label.field {
   color: var(--muted);
 }
 
-/* Keep the IP acronym intact in themes that transform field labels. */
-label.field:has(> :is(#srv-host, #wiz-host)) {
-  --field-label-transform: none;
-}
-
 label.field > span {
   color: var(--field-label-color, var(--text));
   font-weight: var(--field-label-weight, 550);
   font-size: var(--field-label-size, 0.84rem);
-  text-transform: var(--field-label-transform, none);
+  /* Field labels contain protocols, units and case-sensitive format examples. */
+  text-transform: none;
   letter-spacing: var(--field-label-tracking, 0);
   overflow-wrap: break-word;
 }

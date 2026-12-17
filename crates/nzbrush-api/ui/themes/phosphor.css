@@ -140,7 +140,6 @@
   --input-focus: none;
   --field-label-weight: 400;
   --field-label-color: #8a5a00;
-  --field-label-transform: lowercase;
   --icon-stroke: 2;
   --log-bg: #faf8f1;
 }
@@ -339,6 +338,12 @@
 }
 
 /* [ bracketed ] buttons */
+/* Preserve protocol and file format names in technical controls. */
+[data-ui="phosphor"] :is(#panel-config, #panel-wizard, #panel-status, .modal-footer) button:not(.plain),
+[data-ui="phosphor"] :is(#panel-config, #panel-status) th {
+  text-transform: none;
+}
+
 [data-ui="phosphor"] button:not(.plain) {
   padding: 0 0.4ch;
   letter-spacing: 0;
