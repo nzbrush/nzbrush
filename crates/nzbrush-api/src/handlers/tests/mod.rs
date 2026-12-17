@@ -1,7 +1,11 @@
 mod auth_and_requests;
+mod auth_and_tokens;
 mod config_and_logging;
 mod migrate;
 mod queue_upload;
+mod search_cache_and_caps;
+mod secrets_and_backups;
+mod secrets_passwords_and_backups;
 mod sse;
 
 use crate::{spawn_http_server_with_state, ui::normalize_url_base, ApiState};
