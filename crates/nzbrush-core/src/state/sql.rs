@@ -585,6 +585,15 @@ fn sync_job_payload_secret_refs_on_conn(
 }
 
 pub(super) fn upsert_job_payload(conn: &Connection, nzo_id: &str, nzb_xml: &str) -> Result<()> {
+    store_encoded_payload(conn, nzo_id, nzb_xml, payload::encode(nzb_xml)?)
+}
+
+pub(super) fn store_encoded_payload(
+    conn: &Connection,
+    nzo_id: &str,
+    nzb_xml: &str,
+    encoded: rusqlite::types::Value,
+) -> Result<()> {
     if nzb_xml.is_empty() {
         conn.execute(
             "DELETE FROM job_payloads WHERE nzo_id = ?1",
@@ -599,7 +608,7 @@ pub(super) fn upsert_job_payload(conn: &Connection, nzo_id: &str, nzb_xml: &str)
     } else {
         conn.execute(
             "INSERT OR REPLACE INTO job_payloads (nzo_id, nzb_xml) VALUES (?1, ?2)",
-            params![nzo_id, nzb_xml],
+            params![nzo_id, encoded],
         )
         .map_err(db_err)?;
         sync_job_payload_secret_refs_on_conn(conn, nzo_id, nzb_xml)?;

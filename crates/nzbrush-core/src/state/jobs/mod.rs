@@ -79,6 +79,7 @@ impl StateStore {
             &mut Vec::new(),
             Some(created),
         )?;
+        let encoded = payload::encode(&nzb_xml)?;
         let enc = EncodedJob::new(job, protected_pw);
         let mut conn = self.conn.lock();
         if let Some(id) = source {
@@ -94,7 +95,7 @@ impl StateStore {
         }
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
-        upsert_job_payload(&tx, &job.nzo_id, &nzb_xml)?;
+        sql::store_encoded_payload(&tx, &job.nzo_id, &nzb_xml, encoded)?;
         let stats = insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
         if stats.dropped_duplicate_files > 0 {
             tx.execute(
@@ -180,12 +181,10 @@ impl StateStore {
             if self.secret_store.is_some() {
                 secret_lifecycle::collect_pending_fetch_refs_on_conn(&tx, &job.nzo_id, reclaim)?;
             }
-            let existing_xml = secret_lifecycle::query_job_opt_col(
-                &tx,
+            let existing_xml = tx.query_row(
                 "SELECT nzb_xml FROM job_payloads WHERE nzo_id = ?1",
-                &job.nzo_id,
-            )?
-            .flatten();
+                [&job.nzo_id], |r| r.get::<_,payload::Xml>(0).map(|xml| xml.0)
+            ).optional().map_err(db_err)?;
             let protected_pw = secret_lifecycle::protect_password_reusing(
                 self.secret_store.as_deref(),
                 existing_pw.as_deref(),
@@ -736,7 +735,7 @@ impl StateStore {
     /// Retrieve the persisted NZB XML for a job, if stored and non-empty.
     pub fn get_job_nzb_xml(&self, nzo_id: &str) -> Result<Option<String>> {
         let conn = self.read_conn();
-        let val: Option<Option<String>> = conn
+        let val: Option<Option<payload::Xml>> = conn
             .query_row(
                 "SELECT COALESCE(jp.nzb_xml, j.nzb_xml)
                  FROM jobs j
@@ -747,7 +746,7 @@ impl StateStore {
             )
             .optional()
             .map_err(db_err)?;
-        let raw = val.flatten().filter(|s| !s.is_empty());
+        let raw = val.flatten().map(|xml| xml.0).filter(|s| !s.is_empty());
         Ok(raw
             .map(|xml| self.resolve_nzb_xml_from_db(&xml))
             .filter(|s| !s.is_empty()))

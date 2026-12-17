@@ -61,6 +61,7 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webpki-roots = "0.26"
 zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "aes-crypto"] }
+zstd = { version = "0.14", default-features = false }
 
 nzbrush-core = { path = "crates/nzbrush-core" }
 nzbrush-nntp = { path = "crates/nzbrush-nntp" }

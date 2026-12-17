@@ -281,26 +281,24 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
 
     // Scrub `job_payloads.nzb_xml`: remove password-bearing `<meta>` tags while preserving valid XML.
     {
-        let rows: Vec<(String, String)> = {
-            let mut stmt = tx
-                .prepare("SELECT nzo_id, nzb_xml FROM job_payloads")
-                .map_err(db_err)?;
-            let iter = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(db_err)?;
-            let mut out = Vec::new();
-            for row in iter {
-                out.push(row.map_err(db_err)?);
-            }
-            out
-        };
+        let ids = super::sql::query_rows(&tx, "SELECT nzo_id FROM job_payloads", [], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut read = tx
+            .prepare("SELECT nzb_xml FROM job_payloads WHERE nzo_id=?1")
+            .map_err(db_err)?;
         let mut upd = tx
             .prepare("UPDATE job_payloads SET nzb_xml = ?1 WHERE nzo_id = ?2")
             .map_err(db_err)?;
-        for (nzo_id, nzb_xml) in rows {
+        for nzo_id in ids {
+            let nzb_xml = read
+                .query_row([&nzo_id], |r| r.get::<_, super::payload::Xml>(0))
+                .map_err(db_err)?
+                .0;
             let safe_xml = scrub_nzb_xml(&nzb_xml, extra_secrets);
             if safe_xml != nzb_xml {
-                upd.execute(params![safe_xml, nzo_id]).map_err(db_err)?;
+                upd.execute(params![super::payload::encode(&safe_xml)?, nzo_id])
+                    .map_err(db_err)?;
             }
         }
         tx.execute("DELETE FROM job_payload_secret_refs", [])

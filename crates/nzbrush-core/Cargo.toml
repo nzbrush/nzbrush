@@ -34,6 +34,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 zip.workspace = true
+zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

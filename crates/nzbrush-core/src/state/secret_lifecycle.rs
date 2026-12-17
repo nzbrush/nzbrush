@@ -42,7 +42,7 @@ pub(super) fn backfill_job_payload_secret_refs_if_needed(conn: &Connection) -> R
         let mut refs = HashSet::new();
         while let Some(r) = rows.next().map_err(db_err)? {
             let nzo_id: String = r.get(0).map_err(db_err)?;
-            let nzb_xml: String = r.get(1).map_err(db_err)?;
+            let nzb_xml = r.get::<_, super::payload::Xml>(1).map_err(db_err)?.0;
             refs.clear();
             extract_nzb_head_secret_refs(&nzb_xml, &mut refs);
             for secret_ref in &refs {
@@ -744,7 +744,7 @@ mod tests {
                 .query_row(
                     "SELECT nzb_xml FROM job_payloads WHERE nzo_id = 'nzo_meta_pw_1'",
                     [],
-                    |r| r.get(0),
+                    |r| r.get::<_, crate::state::payload::Xml>(0).map(|v| v.0),
                 )
                 .unwrap();
             assert!(!raw_xml.contains(pw_primary));

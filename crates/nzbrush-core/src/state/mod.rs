@@ -2,6 +2,7 @@ mod backup_scrub;
 mod batch;
 mod history_page;
 mod jobs;
+mod payload;
 mod perf;
 mod records;
 mod retry_merge;
@@ -867,39 +868,7 @@ impl StateStore {
             .map_err(db_err)?;
         if has_inline_xml {
             let tx = conn.unchecked_transaction().map_err(db_err)?;
-            if secret_store.is_some() {
-                let rows: Vec<(String, String)> = {
-                    let mut stmt = tx
-                        .prepare(
-                            "SELECT nzo_id, nzb_xml FROM jobs
-                             WHERE nzb_xml IS NOT NULL AND nzb_xml != ''",
-                        )
-                        .map_err(db_err)?;
-                    let iter = stmt
-                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                        .map_err(db_err)?;
-                    let mut out = Vec::new();
-                    for row in iter {
-                        out.push(row.map_err(db_err)?);
-                    }
-                    out
-                };
-                let mut ins = tx
-                    .prepare("INSERT OR IGNORE INTO job_payloads (nzo_id, nzb_xml) VALUES (?1, ?2)")
-                    .map_err(db_err)?;
-                for (nzo_id, xml) in rows {
-                    let protected = secret_lifecycle::protect_nzb_xml(secret_store, &xml)?;
-                    ins.execute(params![nzo_id, protected]).map_err(db_err)?;
-                }
-            } else {
-                tx.execute(
-                    "INSERT OR IGNORE INTO job_payloads (nzo_id, nzb_xml)
-                     SELECT nzo_id, nzb_xml FROM jobs
-                     WHERE nzb_xml IS NOT NULL AND nzb_xml != ''",
-                    [],
-                )
-                .map_err(db_err)?;
-            }
+            payload::move_inline(&tx, secret_store)?;
             tx.execute(
                 "UPDATE jobs SET nzb_xml = NULL WHERE nzb_xml IS NOT NULL",
                 [],
@@ -913,6 +882,7 @@ impl StateStore {
             tx.commit().map_err(db_err)?;
         }
         secret_lifecycle::backfill_job_payload_secret_refs_if_needed(conn)?;
+        payload::migrate(conn)?;
         Ok(())
     }
 

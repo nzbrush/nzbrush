@@ -967,7 +967,7 @@ pub(super) fn load_pre_retry_job_meta(
             |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<super::payload::Xml>>(1)?.map(|v| v.0),
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
                 ))
