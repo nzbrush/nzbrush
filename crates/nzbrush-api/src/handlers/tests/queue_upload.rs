@@ -1631,3 +1631,34 @@ async fn test_needs_password_flag_on_queue_and_history_slots() {
     assert_eq!(h_slot(&h_par2_fail)["needs_password"], false);
     assert_eq!(h_slot("hist-done-ok")["needs_password"], false);
 }
+
+#[tokio::test]
+async fn published_repaired_files_are_finished_after_segment_cleanup() {
+    let api = TestApiHarness::new(false).await;
+    api.engine.pause_global(None).await;
+    let id = api
+        .engine
+        .add_nzb_bytes(
+            "sample.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let mut job = api.engine.get_job(&id).unwrap().unwrap();
+    let query = format!("mode=get_files&value={id}");
+    job.status = nzbrush_core::state::JobStatus::Completed;
+    api.engine.update_job_record(&job).unwrap();
+    let before = api.get_json(&query).await;
+    assert_eq!(before["files"][0]["status"], "active");
+    assert_eq!(before["files"][0]["bytes_left"], 10240);
+    job.published = true;
+    api.engine.update_job_record(&job).unwrap();
+    assert!(api.engine.get_file_segments(&id, 0).unwrap().is_empty());
+    let after = api.get_json(&query).await;
+    assert_eq!(after["files"][0]["status"], "finished");
+    assert_eq!(after["files"][0]["bytes_left"], 0);
+    assert_eq!(after["files"][0]["mbleft"], "0.00");
+}

@@ -870,12 +870,18 @@ pub(super) fn handle_get_files(
         .map(|j| format_age_short(now_ts.saturating_sub(j.post_date.unwrap_or(j.created_at))))
         .unwrap_or_else(|| "0s".to_string());
 
+    let published = job
+        .as_ref()
+        .is_some_and(|j| j.status == JobStatus::Completed && j.published);
     let files = engine.get_job_files(nzo_id).unwrap_or_default();
     let list: Vec<Value> = files
         .into_iter()
         .filter(|f| !f.deleted)
         .map(|f| {
-            let bytes_left = if f.completed {
+            // A repaired file can still lack the download-stage completion flag.
+            // Optional PAR2 volumes may never have been fetched.
+            let finished = f.completed || (published && !f.is_par2_recovery);
+            let bytes_left = if finished {
                 0u64
             } else {
                 let verified_bytes: u64 = engine
@@ -891,7 +897,7 @@ pub(super) fn handle_get_files(
                 "id": f.file_index,
                 "nzf_id": format!("{}_{}", f.nzo_id, f.file_index),
                 "filename": f.filename,
-                "status": if f.completed { "finished" } else { "active" },
+                "status": if finished { "finished" } else { "active" },
                 "bytes": format!("{:.2}", f.declared_bytes as f64),
                 "bytes_left": bytes_left,
                 "mb": format!("{:.2}", f.declared_bytes as f64 / 1_048_576.0),
