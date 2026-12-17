@@ -8,8 +8,8 @@ use axum::extract::{ConnectInfo, Query, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use nzbrush_core::state::JobStatus;
-use nzbrush_engine::engine::NzbEngine;
+use nzbrush_core::state::{JobStatus, SqliteStorageMetrics};
+use nzbrush_engine::engine::{DownloadPressure, NzbEngine};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -26,6 +26,19 @@ const CANONICAL_ACTIVE_STATUSES: &[JobStatus] = &[
     JobStatus::Unpacking,
     JobStatus::RunningScript,
     JobStatus::Moving,
+];
+
+const CANONICAL_PRESSURE_SIGNALS: &[&str] = &[
+    "disk",
+    "memory",
+    "admission",
+    "request_limit",
+    "byte_limit",
+    "awaiting_response",
+    "tail",
+    "draining",
+    "handles",
+    "unknown",
 ];
 
 /// Escape a Prometheus label value per the text exposition specification (`\`, `"`, `\n`).
@@ -139,6 +152,8 @@ pub fn render_prometheus_metrics(engine: &NzbEngine) -> String {
         .map(|s| (s.server_name.clone(), s))
         .collect();
     let live_by_name = engine.server_runtime_metrics();
+    let download_pressure = engine.download_pressure();
+    let sqlite_storage = engine.sqlite_storage_metrics().unwrap_or_default();
 
     let (dl_free_bytes, _) = query_disk_space_bytes(&cfg.download_dir);
     let (comp_free_bytes, _) = if cfg.complete_dir == cfg.download_dir {
@@ -175,7 +190,7 @@ pub fn render_prometheus_metrics(engine: &NzbEngine) -> String {
         }
     }
 
-    let mut out = String::with_capacity(2048);
+    let mut out = String::with_capacity(4096);
 
     let _ = writeln!(
         out,
@@ -323,5 +338,203 @@ pub fn render_prometheus_metrics(engine: &NzbEngine) -> String {
         );
     }
 
+    write_provider_pipeline_metrics(&mut out, &provider_names, engine);
+    write_download_pressure_metrics(&mut out, &download_pressure);
+    write_sqlite_storage_metrics(&mut out, sqlite_storage);
+
     out
+}
+
+fn write_provider_pipeline_metrics(
+    out: &mut String,
+    provider_names: &[String],
+    engine: &NzbEngine,
+) {
+    let pipelines_by_name = engine.provider_pipeline_status();
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_server_pipeline_target_depth Adaptive NNTP pipeline target depth per configured server."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_server_pipeline_target_depth gauge");
+    for name in provider_names {
+        let escaped = escape_prometheus_label_value(name);
+        let depth = pipelines_by_name
+            .get(name)
+            .map(|p| p.target_depth)
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "nzbrush_server_pipeline_target_depth{{server=\"{escaped}\"}} {depth}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_server_first_byte_ewma_seconds Exponentially weighted moving average first-byte latency in seconds per configured server."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_server_first_byte_ewma_seconds gauge");
+    for name in provider_names {
+        let escaped = escape_prometheus_label_value(name);
+        let ewma_secs = pipelines_by_name
+            .get(name)
+            .map(|p| p.first_byte_ewma_us as f64 / 1_000_000.0)
+            .unwrap_or(0.0);
+        let _ = writeln!(
+            out,
+            "nzbrush_server_first_byte_ewma_seconds{{server=\"{escaped}\"}} {ewma_secs:.6}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_server_auth_locked Whether the server is currently locked out due to authentication failure (1 = locked, 0 = unlocked)."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_server_auth_locked gauge");
+    for name in provider_names {
+        let escaped = escape_prometheus_label_value(name);
+        let locked = pipelines_by_name
+            .get(name)
+            .map(|p| u8::from(p.auth_locked))
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "nzbrush_server_auth_locked{{server=\"{escaped}\"}} {locked}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_server_backoff_seconds Remaining provider backoff cooldown in seconds per configured server."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_server_backoff_seconds gauge");
+    for name in provider_names {
+        let escaped = escape_prometheus_label_value(name);
+        let backoff = pipelines_by_name
+            .get(name)
+            .map(|p| p.backoff_secs)
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "nzbrush_server_backoff_seconds{{server=\"{escaped}\"}} {backoff}"
+        );
+    }
+}
+
+fn write_download_pressure_metrics(out: &mut String, rows: &[DownloadPressure]) {
+    let mut signal_counts: HashMap<&'static str, usize> =
+        HashMap::with_capacity(CANONICAL_PRESSURE_SIGNALS.len());
+    for &sig in CANONICAL_PRESSURE_SIGNALS {
+        signal_counts.insert(sig, 0);
+    }
+    let mut inflight_requests = 0u64;
+    let mut remaining_articles = 0u64;
+
+    for row in rows {
+        let Ok(val) = serde_json::to_value(row) else {
+            continue;
+        };
+        let sig = val
+            .get("signal")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        if let Some(cnt) = signal_counts.get_mut(sig) {
+            *cnt += 1;
+        } else if let Some(cnt) = signal_counts.get_mut("unknown") {
+            *cnt += 1;
+        }
+        inflight_requests = inflight_requests.saturating_add(
+            val.get("inflight")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
+        remaining_articles = remaining_articles.saturating_add(
+            val.get("remaining")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_download_pressure_streams Number of active download streams currently reporting each backpressure signal."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_download_pressure_streams gauge");
+    for &sig in CANONICAL_PRESSURE_SIGNALS {
+        let cnt = signal_counts.get(sig).copied().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "nzbrush_download_pressure_streams{{signal=\"{sig}\"}} {cnt}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_download_pressure_inflight_requests Total in-flight article requests across active download streams."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE nzbrush_download_pressure_inflight_requests gauge"
+    );
+    let _ = writeln!(
+        out,
+        "nzbrush_download_pressure_inflight_requests {inflight_requests}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_download_pressure_remaining_articles Total remaining articles queued across active download streams."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE nzbrush_download_pressure_remaining_articles gauge"
+    );
+    let _ = writeln!(
+        out,
+        "nzbrush_download_pressure_remaining_articles {remaining_articles}"
+    );
+}
+
+fn write_sqlite_storage_metrics(out: &mut String, storage: SqliteStorageMetrics) {
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_sqlite_main_bytes Physical size in bytes of the SQLite state database file."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_sqlite_main_bytes gauge");
+    let _ = writeln!(out, "nzbrush_sqlite_main_bytes {}", storage.main_bytes);
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_sqlite_wal_bytes Physical size in bytes of the SQLite write-ahead log (-wal) file."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_sqlite_wal_bytes gauge");
+    let _ = writeln!(out, "nzbrush_sqlite_wal_bytes {}", storage.wal_bytes);
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_sqlite_live_bytes Active non-freelist SQLite database bytes currently in use."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_sqlite_live_bytes gauge");
+    let _ = writeln!(out, "nzbrush_sqlite_live_bytes {}", storage.live_bytes());
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_sqlite_freelist_bytes Reclaimable freelist bytes currently retained inside the SQLite database."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_sqlite_freelist_bytes gauge");
+    let _ = writeln!(
+        out,
+        "nzbrush_sqlite_freelist_bytes {}",
+        storage.freelist_bytes()
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_sqlite_freelist_ratio Fraction of allocated SQLite pages currently on the freelist (0.0 to 1.0)."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_sqlite_freelist_ratio gauge");
+    let _ = writeln!(
+        out,
+        "nzbrush_sqlite_freelist_ratio {:.6}",
+        storage.freelist_ratio()
+    );
 }

@@ -9,6 +9,46 @@ pub(super) fn is_in_memory_db_path(path: &Path) -> bool {
     s.is_empty() || s == ":memory:" || s.contains("mode=memory") || s.starts_with("file::memory:")
 }
 
+fn wal_sidecar_path(db_path: &Path) -> PathBuf {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    PathBuf::from(wal_os)
+}
+
+/// Snapshot of SQLite database file and page-level storage utilization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SqliteStorageMetrics {
+    pub main_bytes: u64,
+    pub wal_bytes: u64,
+    pub page_size: u64,
+    pub page_count: u64,
+    pub freelist_count: u64,
+}
+
+impl SqliteStorageMetrics {
+    pub fn allocated_bytes(&self) -> u64 {
+        self.page_count.saturating_mul(self.page_size)
+    }
+
+    pub fn freelist_bytes(&self) -> u64 {
+        self.freelist_count.saturating_mul(self.page_size)
+    }
+
+    pub fn live_bytes(&self) -> u64 {
+        self.page_count
+            .saturating_sub(self.freelist_count)
+            .saturating_mul(self.page_size)
+    }
+
+    pub fn freelist_ratio(&self) -> f64 {
+        if self.page_count == 0 {
+            0.0
+        } else {
+            (self.freelist_count.min(self.page_count) as f64) / (self.page_count as f64)
+        }
+    }
+}
+
 /// Two-connection read-only WAL pool so concurrent WebUI/API polls never wait behind
 /// download flush transactions on the writer connection.
 pub(super) struct ReadConnPool {
@@ -126,6 +166,48 @@ impl StateStore {
         let conn = self.conn.lock();
         conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |_| Ok(()))
             .map_err(db_err)
+    }
+
+    /// Query SQLite page and file storage utilization via a read-only connection so
+    /// `/metrics` scrapes never block behind active download flush transactions.
+    pub fn sqlite_storage_metrics(&self) -> Result<SqliteStorageMetrics> {
+        let (page_size, page_count, freelist_count) = {
+            let conn = self.read_conn();
+            let page_size: i64 = conn
+                .query_row("PRAGMA page_size", [], |r| r.get(0))
+                .map_err(db_err)?;
+            let page_count: i64 = conn
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .map_err(db_err)?;
+            let freelist_count: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .map_err(db_err)?;
+            (
+                u64::try_from(page_size).unwrap_or(0),
+                u64::try_from(page_count).unwrap_or(0),
+                u64::try_from(freelist_count).unwrap_or(0),
+            )
+        };
+
+        let (main_bytes, wal_bytes) = if is_in_memory_db_path(&self.db_path) {
+            (page_count.saturating_mul(page_size), 0)
+        } else {
+            let main_bytes = std::fs::metadata(&self.db_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let wal_bytes = std::fs::metadata(wal_sidecar_path(&self.db_path))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            (main_bytes, wal_bytes)
+        };
+
+        Ok(SqliteStorageMetrics {
+            main_bytes,
+            wal_bytes,
+            page_size,
+            page_count,
+            freelist_count,
+        })
     }
 
     /// Delete multiple jobs and their `job_payloads` rows atomically in a single transaction.
@@ -334,5 +416,137 @@ impl StateStore {
         }
 
         tx.commit().map_err(db_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nzb::{NzbDocument, NzbFile, NzbSegment};
+    use rusqlite::{Transaction, TransactionBehavior};
+    use tempfile::tempdir;
+
+    #[test]
+    fn sqlite_storage_metrics_helper_math_and_zero_pages() {
+        let empty = SqliteStorageMetrics::default();
+        assert_eq!(empty.allocated_bytes(), 0);
+        assert_eq!(empty.freelist_bytes(), 0);
+        assert_eq!(empty.live_bytes(), 0);
+        assert_eq!(empty.freelist_ratio(), 0.0);
+
+        let m = SqliteStorageMetrics {
+            main_bytes: 40_960,
+            wal_bytes: 8_192,
+            page_size: 4_096,
+            page_count: 10,
+            freelist_count: 2,
+        };
+        assert_eq!(m.allocated_bytes(), 40_960);
+        assert_eq!(m.freelist_bytes(), 8_192);
+        assert_eq!(m.live_bytes(), 32_768);
+        assert!((m.freelist_ratio() - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sqlite_storage_metrics_handles_arbitrary_extensions_wal_and_in_memory() {
+        // 1. In-memory DB uses page_count * page_size and wal_bytes == 0.
+        let mem = StateStore::open_in_memory().unwrap();
+        let mem_metrics = mem.sqlite_storage_metrics().unwrap();
+        assert!(mem_metrics.page_size > 0);
+        assert!(mem_metrics.page_count > 0);
+        assert_eq!(mem_metrics.main_bytes, mem_metrics.allocated_bytes());
+        assert_eq!(mem_metrics.wal_bytes, 0);
+        assert!(mem_metrics.live_bytes() > 0);
+        assert!((0.0..=1.0).contains(&mem_metrics.freelist_ratio()));
+
+        // 2. On-disk DB with `.sqlite` extension detects `<path>-wal` accurately and does not
+        //    stall while the writer connection holds an uncommitted IMMEDIATE transaction.
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("nzbrush_state.sqlite");
+        let store = StateStore::open(&db_path).unwrap();
+
+        let doc = NzbDocument {
+            files: vec![NzbFile {
+                poster: "poster@example.invalid".into(),
+                date: 1_700_000_000,
+                subject: "test.bin".into(),
+                filename: "test.bin".into(),
+                groups: vec!["alt.binaries.test".into()],
+                segments: (1..=40)
+                    .map(|n| NzbSegment {
+                        bytes: 1024,
+                        number: n,
+                        message_id: format!("seg-{n}-padding-0123456789@example.invalid"),
+                    })
+                    .collect(),
+            }],
+            meta: Default::default(),
+            content_hash: "hash_metrics_wal".into(),
+        };
+        let job = JobRecord {
+            nzo_id: "nzo_metrics_1".into(),
+            name: "metrics_job".into(),
+            source: JobSource {
+                kind: "upload".into(),
+                origin: "metrics.nzb".into(),
+                original_filename: Some("metrics.nzb".into()),
+            },
+            category: "*".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Download,
+            script: String::new(),
+            password: None,
+            status: JobStatus::Queued,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: "hash_metrics_wal".into(),
+            failure_url: None,
+            work_dir: dir.path().join("work"),
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 40_960,
+            bytes_downloaded: 0,
+            post_date: Some(1_700_000_000),
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        store.insert_job(&job, &doc).unwrap();
+
+        // Hold an active IMMEDIATE transaction on the writer connection while scraping metrics.
+        let writer_conn = store.conn.lock();
+        let tx = Transaction::new_unchecked(&writer_conn, TransactionBehavior::Immediate).unwrap();
+        tx.execute(
+            "INSERT OR REPLACE INTO state_meta (key, value) VALUES ('wal_probe', 42)",
+            [],
+        )
+        .unwrap();
+
+        let disk_metrics = store.sqlite_storage_metrics().unwrap();
+        assert!(disk_metrics.main_bytes > 0);
+        assert!(
+            disk_metrics.wal_bytes > 0,
+            "expected non-zero wal_bytes for `.sqlite-wal` sidecar, got {disk_metrics:?}"
+        );
+        assert!(disk_metrics.live_bytes() > 0);
+        assert!((0.0..=1.0).contains(&disk_metrics.freelist_ratio()));
+        assert_eq!(
+            wal_sidecar_path(&db_path),
+            dir.path().join("nzbrush_state.sqlite-wal")
+        );
+        assert_eq!(
+            wal_sidecar_path(Path::new("state.db")),
+            PathBuf::from("state.db-wal")
+        );
+        drop(tx);
+        drop(writer_conn);
     }
 }

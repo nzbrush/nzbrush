@@ -1,10 +1,15 @@
 use super::tests::{test_history_record, TestApiHarness};
 use crate::metrics::escape_prometheus_label_value;
 use crate::{ApiState, WebSession};
-use nzbrush_core::config::{Config, InetExposure, ServerConfig};
+use nzbrush_core::config::{Config, InetExposure, PostProcessLevel, ServerConfig};
 use nzbrush_core::state::StageTimings;
-use nzbrush_engine::engine::NzbEngine;
+use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 #[test]
 fn prometheus_label_escaping_handles_backslash_quote_and_newline() {
@@ -179,12 +184,53 @@ async fn metrics_endpoint_enforces_strict_auth_and_exposure() {
         "# TYPE nzbrush_provider_articles_total counter",
         r#"nzbrush_provider_articles_total{provider="prov\"a\\b\nc",result="ok"} 0"#,
         r#"nzbrush_provider_articles_total{provider="prov\"a\\b\nc",result="failed"} 0"#,
+        "# HELP nzbrush_server_pipeline_target_depth ",
+        "# TYPE nzbrush_server_pipeline_target_depth gauge",
+        r#"nzbrush_server_pipeline_target_depth{server="prov\"a\\b\nc"} "#,
+        "# HELP nzbrush_server_first_byte_ewma_seconds ",
+        "# TYPE nzbrush_server_first_byte_ewma_seconds gauge",
+        r#"nzbrush_server_first_byte_ewma_seconds{server="prov\"a\\b\nc"} 0.000000"#,
+        "# HELP nzbrush_server_auth_locked ",
+        "# TYPE nzbrush_server_auth_locked gauge",
+        r#"nzbrush_server_auth_locked{server="prov\"a\\b\nc"} 0"#,
+        "# HELP nzbrush_server_backoff_seconds ",
+        "# TYPE nzbrush_server_backoff_seconds gauge",
+        r#"nzbrush_server_backoff_seconds{server="prov\"a\\b\nc"} 0"#,
+        "# HELP nzbrush_download_pressure_streams ",
+        "# TYPE nzbrush_download_pressure_streams gauge",
+        r#"nzbrush_download_pressure_streams{signal="disk"} 0"#,
+        r#"nzbrush_download_pressure_streams{signal="memory"} 0"#,
+        r#"nzbrush_download_pressure_streams{signal="admission"} 0"#,
+        r#"nzbrush_download_pressure_streams{signal="request_limit"} 0"#,
+        r#"nzbrush_download_pressure_streams{signal="byte_limit"} 0"#,
+        r#"nzbrush_download_pressure_streams{signal="awaiting_response"} 0"#,
+        r#"nzbrush_download_pressure_streams{signal="tail"} 0"#,
+        r#"nzbrush_download_pressure_streams{signal="draining"} 0"#,
+        r#"nzbrush_download_pressure_streams{signal="handles"} 0"#,
+        r#"nzbrush_download_pressure_streams{signal="unknown"} 0"#,
+        "# HELP nzbrush_download_pressure_inflight_requests ",
+        "# TYPE nzbrush_download_pressure_inflight_requests gauge",
+        "nzbrush_download_pressure_inflight_requests 0",
+        "# HELP nzbrush_download_pressure_remaining_articles ",
+        "# TYPE nzbrush_download_pressure_remaining_articles gauge",
+        "nzbrush_download_pressure_remaining_articles 0",
+        "# HELP nzbrush_sqlite_main_bytes ",
+        "# TYPE nzbrush_sqlite_main_bytes gauge",
+        "# HELP nzbrush_sqlite_wal_bytes ",
+        "# TYPE nzbrush_sqlite_wal_bytes gauge",
+        "# HELP nzbrush_sqlite_live_bytes ",
+        "# TYPE nzbrush_sqlite_live_bytes gauge",
+        "# HELP nzbrush_sqlite_freelist_bytes ",
+        "# TYPE nzbrush_sqlite_freelist_bytes gauge",
+        "# HELP nzbrush_sqlite_freelist_ratio ",
+        "# TYPE nzbrush_sqlite_freelist_ratio gauge",
     ] {
         assert!(
             body.contains(expected),
             "expected Prometheus metric line `{expected}` in:\n{body}"
         );
     }
+    let tmp_path_str = tmp.path().to_string_lossy().to_string();
     for secret in [
         "secret-admin-key-999",
         "secret-nzb-key-888",
@@ -192,6 +238,8 @@ async fn metrics_endpoint_enforces_strict_auth_and_exposure() {
         "secret-news-host.example.invalid",
         "secret-nntp-user",
         "secret-nntp-password",
+        tmp_path_str.as_str(),
+        "state.db",
     ] {
         assert!(
             !body.contains(secret),
@@ -326,4 +374,274 @@ async fn history_api_exposes_stage_timings_when_present() {
         .find(|s| s["nzo_id"] == "hist_st_legacy")
         .expect("legacy slot");
     assert!(untimed.get("stage_timings").is_none());
+}
+
+fn find_metric_value<'a>(body: &'a str, prefix: &str) -> &'a str {
+    body.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap_or_else(|| panic!("missing metric prefix `{prefix}` in:\n{body}"))
+        .trim()
+}
+
+fn ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_reports_pipeline_sqlite_storage_and_live_download_pressure_without_leakage() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nntp_addr = listener.local_addr().unwrap();
+    let body_seen = Arc::new(Notify::new());
+    let release_body = Arc::new(Notify::new());
+    let body_seen_srv = Arc::clone(&body_seen);
+    let release_body_srv = Arc::clone(&release_body);
+
+    let payload = b"AAAAAAAAAAAAAAAA";
+    let crc = ieee_crc32(payload);
+    let yenc_body = format!(
+        "=ybegin line=128 size={} name=secret_payload.bin\r\n{}\r\n=yend size={} crc32={crc:08x}\r\n.\r\n",
+        payload.len(),
+        "k".repeat(payload.len()),
+        payload.len()
+    );
+
+    let nntp_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (read_half, mut write_half) = stream.into_split();
+            let _ = write_half.write_all(b"200 mock nntp ready\r\n").await;
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let cmd = line.trim();
+                if cmd.eq_ignore_ascii_case("QUIT") {
+                    let _ = write_half.write_all(b"205 bye\r\n").await;
+                    break;
+                } else if cmd.to_ascii_uppercase().starts_with("GROUP ") {
+                    let _ = write_half
+                        .write_all(b"211 1 1 1 alt.binaries.test\r\n")
+                        .await;
+                } else if cmd.to_ascii_uppercase().starts_with("BODY ") {
+                    body_seen_srv.notify_one();
+                    release_body_srv.notified().await;
+                    let resp =
+                        format!("222 0 <pressure-seg-1@example.invalid> body\r\n{yenc_body}");
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = write_half.write_all(b"500 unknown\r\n").await;
+                }
+            }
+        }
+    });
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.api_key = "metrics-live-admin-key".into();
+    cfg.articles_per_request = 3;
+    cfg.max_inflight_articles = 1;
+    cfg.servers = vec![ServerConfig {
+        name: "mock-primary".into(),
+        display_name: "mock-primary".into(),
+        host: nntp_addr.ip().to_string(),
+        port: nntp_addr.port(),
+        connections: 1,
+        priority: 0,
+        enabled: true,
+        ssl: false,
+        timeout_secs: 30,
+        articles_per_request: Some(3),
+        ..Default::default()
+    }];
+    let engine = NzbEngine::new(cfg).unwrap();
+    let state = ApiState::new(Arc::clone(&engine));
+    let (api_addr, api_handle) = crate::spawn_http_server_with_state(state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let metrics_url = format!("http://{api_addr}/metrics");
+
+    let scrape = || async {
+        let resp = client
+            .get(&metrics_url)
+            .header("X-Api-Key", "metrics-live-admin-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap()
+    };
+
+    // 1. Idle baseline: SQLite metrics populated, pipeline matches server config, pressure is 0.
+    let idle_body = scrape().await;
+    let main_bytes: u64 = find_metric_value(&idle_body, "nzbrush_sqlite_main_bytes ")
+        .parse()
+        .unwrap();
+    let live_bytes: u64 = find_metric_value(&idle_body, "nzbrush_sqlite_live_bytes ")
+        .parse()
+        .unwrap();
+    let freelist_ratio: f64 = find_metric_value(&idle_body, "nzbrush_sqlite_freelist_ratio ")
+        .parse()
+        .unwrap();
+    assert!(main_bytes > 0, "expected non-zero sqlite main_bytes");
+    assert!(live_bytes > 0, "expected non-zero sqlite live_bytes");
+    assert!((0.0..=1.0).contains(&freelist_ratio));
+    assert_eq!(
+        find_metric_value(
+            &idle_body,
+            r#"nzbrush_server_pipeline_target_depth{server="mock-primary"} "#
+        ),
+        "3"
+    );
+    assert_eq!(
+        find_metric_value(&idle_body, "nzbrush_download_pressure_inflight_requests "),
+        "0"
+    );
+    assert_eq!(
+        find_metric_value(&idle_body, "nzbrush_download_pressure_remaining_articles "),
+        "0"
+    );
+
+    // 2. Submit a sensitive-named NZB and pause the NNTP response so live download pressure fires.
+    let nzb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="poster@example.invalid" date="1700000000" subject="TopSecretRelease_DoNotLeak - &quot;secret_payload.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="16" number="1">pressure-seg-1@example.invalid</segment>
+    </segments>
+  </file>
+</nzb>"#;
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "TopSecretRelease_DoNotLeak.nzb",
+            nzb.as_bytes(),
+            AddJobOptions {
+                name: Some("TopSecretRelease_DoNotLeak".into()),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let dl_engine = Arc::clone(&engine);
+    let dl_task = tokio::spawn(async move { dl_engine.download_next_job().await });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        body_seen.notified().await;
+        // Wait for the stream pressure probe (500ms period) to record an active sample.
+        loop {
+            if !engine.download_pressure().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("live download pressure sample should appear while BODY is gated");
+
+    let active_body = scrape().await;
+    let total_pressure_streams: usize = [
+        "disk",
+        "memory",
+        "admission",
+        "request_limit",
+        "byte_limit",
+        "awaiting_response",
+        "tail",
+        "draining",
+        "handles",
+        "unknown",
+    ]
+    .iter()
+    .map(|sig| {
+        find_metric_value(
+            &active_body,
+            &format!(r#"nzbrush_download_pressure_streams{{signal="{sig}"}} "#),
+        )
+        .parse::<usize>()
+        .unwrap()
+    })
+    .sum();
+    assert_eq!(
+        total_pressure_streams, 1,
+        "expected exactly 1 active pressure stream across canonical signals:\n{active_body}"
+    );
+    assert_eq!(
+        find_metric_value(&active_body, "nzbrush_download_pressure_inflight_requests "),
+        "1"
+    );
+    assert_eq!(
+        find_metric_value(
+            &active_body,
+            "nzbrush_download_pressure_remaining_articles "
+        ),
+        "1"
+    );
+
+    // Ensure no job ID, job name, filename, secret key, or filesystem path leaks into /metrics.
+    let tmp_path_str = tmp.path().to_string_lossy().to_string();
+    for forbidden in [
+        nzo_id.as_str(),
+        "TopSecretRelease_DoNotLeak",
+        "secret_payload.bin",
+        "metrics-live-admin-key",
+        tmp_path_str.as_str(),
+    ] {
+        assert!(
+            !active_body.contains(forbidden),
+            "Prometheus /metrics must never leak `{forbidden}`"
+        );
+    }
+
+    // 3. Release NNTP BODY response, let download finish, and verify pressure returns to 0
+    //    while first-byte EWMA latency becomes positive.
+    release_body.notify_one();
+    assert!(tokio::time::timeout(Duration::from_secs(10), dl_task)
+        .await
+        .expect("download finishes after release")
+        .unwrap()
+        .unwrap());
+
+    let done_body = scrape().await;
+    assert_eq!(
+        find_metric_value(&done_body, "nzbrush_download_pressure_inflight_requests "),
+        "0"
+    );
+    assert_eq!(
+        find_metric_value(&done_body, "nzbrush_download_pressure_remaining_articles "),
+        "0"
+    );
+    let ewma_secs: f64 = find_metric_value(
+        &done_body,
+        r#"nzbrush_server_first_byte_ewma_seconds{server="mock-primary"} "#,
+    )
+    .parse()
+    .unwrap();
+    assert!(
+        ewma_secs > 0.0,
+        "expected positive first-byte EWMA seconds after gated NNTP fetch, got {ewma_secs}"
+    );
+
+    api_handle.abort();
+    nntp_task.abort();
 }

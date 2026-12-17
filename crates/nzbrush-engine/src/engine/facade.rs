@@ -146,6 +146,10 @@ impl NzbEngine {
         self.store.db_path()
     }
 
+    pub fn sqlite_storage_metrics(&self) -> Result<nzbrush_core::state::SqliteStorageMetrics> {
+        self.store.sqlite_storage_metrics()
+    }
+
     // ── NNTP provider pool facade ──────────────────────────────────────────────
 
     pub fn server_stats(&self) -> Vec<ServerStatsRecord> {
