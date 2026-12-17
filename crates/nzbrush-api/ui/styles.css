@@ -809,16 +809,10 @@ strong {
   flex: 1 1 0;
 }
 
-.speedlimit-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  min-width: 0;
-}
-
-.control-strip input#speedlimit-val {
-  width: 180px;
-  min-height: var(--btn-sm-h);
+.limit-input {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(6rem, auto);
+  gap: 0.5rem;
 }
 
 /* --------------------------------------------------- cards & structure -- */
@@ -2461,16 +2455,6 @@ pre.log-box {
 
   .control-spacer {
     display: none;
-  }
-
-  .speedlimit-group {
-    flex: 1 1 100%;
-  }
-
-  .control-strip input#speedlimit-val {
-    flex: 1 1 auto;
-    width: auto;
-    min-width: 0;
   }
 
   .col-hide-sm {

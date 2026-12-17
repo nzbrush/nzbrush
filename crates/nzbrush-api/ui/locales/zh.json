@@ -169,6 +169,8 @@
   "NZBrush — Usenet NZB Downloader": "NZBrush — Usenet NZB 下载器",
   "Primary navigation": "主导航",
   "Live daemon telemetry": "实时服务遥测",
+  "Unlimited": "不限速",
+  "Set the maximum line speed before using percentages.": "请先设置最大线路速度，再使用百分比。",
   "Speed limit": "速度限制",
   "Speed limit (5M, 50%)": "速度限制（5M，50%）",
   "Limited Scope (HTTP 403):": "限制范围（HTTP 403）：",

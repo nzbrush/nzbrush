@@ -169,6 +169,8 @@
   "NZBrush — Usenet NZB Downloader": "NZBrush — Usenet-NZB-Downloader",
   "Primary navigation": "Hauptnavigation",
   "Live daemon telemetry": "Live-Daemon-Telemetrie",
+  "Unlimited": "Unbegrenzt",
+  "Set the maximum line speed before using percentages.": "Für Prozentwerte zuerst die maximale Leitungsgeschwindigkeit einstellen.",
   "Speed limit": "Geschwindigkeitslimit",
   "Speed limit (5M, 50%)": "Geschwindigkeitslimit (5M, 50 %)",
   "Limited Scope (HTTP 403):": "Eingeschränkter Bereich (HTTP 403):",

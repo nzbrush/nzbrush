@@ -133,9 +133,9 @@
       }
       const bps = downloading ? (q.rate ? q.rate.bps ?? 0 : Number(q.bytespersec || 0)) : 0;
       const etaBps = q.rate ? q.rate.etaBps : bps;
-      const limited = q.speedlimit && q.speedlimit !== "0" && q.speedlimit !== "";
-      // Speed matters while data moves; a set limit is worth seeing even when idle.
-      const limitTxt = limited ? ` · ${I18N.t("limitShort", { limit: q.speedlimit })}` : "";
+      const limit = Number(q.speedlimit_abs || 0);
+      const limited = limit > 0;
+      const limitTxt = limited ? ` · ${I18N.t("limitShort", { limit: I18N.formatSpeed(limit) })}` : "";
       const speedText = downloading && q.rate && q.rate.bps == null ? "—" : I18N.formatSpeed(bps);
       setMetric(speedEl, `${speedText}${limitTxt}`, downloading || bps > 0 || limited);
 
@@ -791,32 +791,69 @@
     document.getElementById("btn-pp-resume").addEventListener("click", () => postAndRefresh("resume_pp"));
     document.getElementById("btn-more-actions").addEventListener("click", (ev) => openMoreActionsMenu(ev.currentTarget));
 
-    // Speed limit: the Set button only appears once there is something to set; Enter works too.
-    const limitInput = document.getElementById("speedlimit-val");
-    const limitBtn = document.getElementById("btn-set-speedlimit");
-    const applyLimit = async () => {
-      const v = limitInput.value.trim();
-      if (!v) return;
-      const r = await APP.apiRequest("queue", { name: "speedlimit", value: v }, { method: "POST" });
-      if (!r.ok) {
-        APP.showToast(r.error, "danger", true);
-      } else {
-        APP.showToast(v === "0" ? I18N.t("Speed limit removed") : I18N.t("Speed limit set to {limit}", { limit: v }), "ok");
-        limitInput.value = "";
-        limitBtn.hidden = true;
-      }
-      await APP.refreshActiveView(true);
-    };
-    limitInput.addEventListener("input", () => {
-      limitBtn.hidden = !limitInput.value.trim();
+    document.getElementById("btn-speedlimit").addEventListener("click", (ev) => openSpeedLimit(ev.currentTarget));
+  }
+
+  function openSpeedLimit(triggerEl) {
+    const identity = APP.getIdentitySeq();
+    const max = Number(APP.state.queue?.bandwidth_max || 0);
+    const wrap = document.createElement("div");
+    wrap.className = "stack";
+    const needsMax = I18N.t("Set the maximum line speed before using percentages.");
+    wrap.innerHTML = `
+      <div class="row">
+        <button type="button" class="secondary" data-limit="0">${esc(I18N.t("Unlimited"))}</button>
+        ${[25, 50, 75].map(n => `<button type="button" class="secondary" data-limit="${n}%" ${max ? "" : "disabled"}>${n}%</button>`).join("")}
+      </div>
+      <div class="muted">${esc(max ? `100% = ${I18N.formatSpeed(max)}` : needsMax)}</div>
+      <label for="speedlimit-val">${esc(I18N.t("Custom"))}</label>
+      <div class="limit-input">
+        <input type="text" id="speedlimit-val" placeholder="5M / 50%" enterkeyhint="done" />
+        <select aria-label="${esc(I18N.t("Speed limit"))}">
+          <option value="">${esc(I18N.t("Automatic"))}</option>
+          <option value="K">KiB/s</option><option value="M">MiB/s</option><option value="G">GiB/s</option>
+          <option value="%" ${max ? "" : "disabled"}>%</option>
+        </select>
+      </div>`;
+    const input = wrap.querySelector("input");
+    const unit = wrap.querySelector("select");
+    const dialog = APP.openModal({
+      triggerEl, title: I18N.t("Speed limit"), bodyEl: wrap,
+      actions: [
+        { label: I18N.t("cancel") },
+        {
+          label: I18N.t("setLimit"), className: "ok", id: "btn-set-speedlimit",
+          onClick: async () => {
+            const raw = input.value.trim();
+            if (!raw) { input.focus(); return true; }
+            const value = raw === "0" ? "0" : raw + unit.value;
+            const percent = value.endsWith("%") || (/^\d+$/.test(value) && Number(value) <= 100);
+            const n = Number(value.replace(/%$/, ""));
+            if (percent && (!/^\d+\s*%?$/.test(value) || !Number.isInteger(n) || n < 0 || n > 100 || (n && !max))) {
+              APP.showToast(n && !max ? needsMax : "0–100%", "warn");
+              return true;
+            }
+            const r = await APP.apiRequest("queue", { name: "speedlimit", value }, { method: "POST" });
+            if (r.stale || APP.getIdentitySeq() !== identity) return true;
+            if (!r.ok) { APP.showToast(r.error, "danger", true); return true; }
+            const bps = Number(r.data.speedlimit_abs);
+            APP.showToast(bps ? I18N.t("Speed limit set to {limit}", { limit: I18N.formatSpeed(bps) }) : I18N.t("Speed limit removed"), "ok");
+            await APP.refreshActiveView(true);
+            return !dialog.isConnected;
+          },
+        },
+      ],
     });
-    limitInput.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        applyLimit();
-      }
+    const apply = dialog.querySelector("#btn-set-speedlimit");
+    wrap.querySelectorAll("[data-limit]").forEach(btn => btn.addEventListener("click", () => {
+      if (apply.disabled) return;
+      input.value = btn.dataset.limit;
+      unit.value = "";
+      apply.click();
+    }));
+    input.addEventListener("keydown", ev => {
+      if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); apply.click(); }
     });
-    limitBtn.addEventListener("click", applyLimit);
   }
 
   /* Drop NZB files anywhere to queue them. Only *.nzb is taken; anything else in the

@@ -169,6 +169,8 @@
   "NZBrush — Usenet NZB Downloader": "NZBrush — Usenet NZBダウンローダー",
   "Primary navigation": "メインナビゲーション",
   "Live daemon telemetry": "ライブデーモンテレメトリ",
+  "Unlimited": "無制限",
+  "Set the maximum line speed before using percentages.": "割合を使用するには、先に回線の最大速度を設定してください。",
   "Speed limit": "速度制限",
   "Speed limit (5M, 50%)": "速度制限（5M、50%）",
   "Limited Scope (HTTP 403):": "制限された範囲（HTTP 403）:",
