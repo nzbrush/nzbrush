@@ -122,11 +122,24 @@ where
     P: Params,
     F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
 {
-    let mut stmt = conn.prepare_cached(sql).map_err(db_err)?;
-    let rows = stmt.query_map(params, map).map_err(db_err)?;
+    query_rows_raw(conn, sql, params, map).map_err(db_err)
+}
+
+pub(super) fn query_rows_raw<T, P, F>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    map: F,
+) -> rusqlite::Result<Vec<T>>
+where
+    P: Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(params, map)?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(db_err)?);
+        out.push(r?);
     }
     Ok(out)
 }

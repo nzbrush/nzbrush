@@ -884,15 +884,7 @@ impl StateStore {
             tx.commit().map_err(db_err)?;
         }
         secret_lifecycle::backfill_job_payload_secret_refs_if_needed(conn)?;
-        segment_cleanup::migrate(conn)?;
-        segments::compact_segment_table(conn)?;
-        if payload::migrate(conn)? {
-            // At most once per upgrade, before readers or a TEMP trigger exist.
-            if let Err(err) = segment_cleanup::shrink_after_upgrade(conn) {
-                tracing::warn!(%err, "SQLite compaction skipped; free pages remain reusable");
-            }
-        }
-        segment_cleanup::install(conn)?;
+        segment_cleanup::upgrade(conn)?;
         Ok(())
     }
 

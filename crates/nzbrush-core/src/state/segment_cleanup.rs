@@ -1,21 +1,59 @@
 //! A completed publication no longer needs a per-article resume journal.
 //! History, files and the NZB used for export/rerun are intentionally retained.
-use super::{db_err, sql::query_rows, Connection, Result};
+use super::{db_err, sql::query_rows_raw, Connection, Result};
 
 const DONE: &str = "published_segments_reclaimed_v1";
 const BATCH: usize = 8192;
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    // Restore reuses the writer and may rebuild job_segments after this step.
+const SHRUNK: &str = "storage_upgrade_vacuum_v1";
+
+pub(super) fn upgrade(conn: &Connection) -> Result<()> {
+    // A restore reuses the live writer. Always reattach its trigger, even if
+    // rebuilding the table or migrating a payload fails.
     conn.execute_batch("DROP TRIGGER IF EXISTS temp.reclaim_published_segments")
         .map_err(db_err)?;
-    let migrated: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM state_meta WHERE key=?1 AND value=1)",
-            [DONE],
-            |r| r.get(0),
-        )
-        .map_err(db_err)?;
+    let result = upgrade_inner(conn);
+    let installed = install(conn);
+    match result {
+        Err(e)
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+                && conn.is_autocommit() =>
+        {
+            tracing::warn!("Storage migration deferred until more disk space is available");
+        }
+        other => other.map_err(db_err)?,
+    }
+    installed
+}
+
+fn upgrade_inner(conn: &Connection) -> rusqlite::Result<()> {
+    migrate(conn)?;
+    super::segments::compact_segment_table(conn)?;
+    super::payload::migrate(conn)?;
+    let done: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM state_meta WHERE key=?1 AND value=1)",
+        [SHRUNK],
+        |r| r.get(0),
+    )?;
+    if !done {
+        if let Err(err) = shrink_after_upgrade(conn) {
+            tracing::warn!(%err, "SQLite compaction deferred; free pages remain reusable");
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO state_meta(key,value) VALUES(?1,1)",
+            [SHRUNK],
+        )?;
+    }
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let migrated: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM state_meta WHERE key=?1 AND value=1)",
+        [DONE],
+        |r| r.get(0),
+    )?;
     if migrated {
         return Ok(());
     }
@@ -25,7 +63,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     // A crash before the final marker only causes the remaining rows to be revisited.
     let mut cursor = 0_i64;
     loop {
-        let jobs = query_rows(
+        let jobs = query_rows_raw(
             conn,
             "SELECT rowid, nzo_id FROM jobs WHERE rowid>?1 AND published=1
              AND status='Completed' ORDER BY rowid LIMIT 128",
@@ -35,30 +73,23 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
         if jobs.is_empty() {
             break;
         }
-        let mut delete = conn
-            .prepare_cached(
-                "DELETE FROM job_segments WHERE (nzo_id, file_index, seg_number) IN (
+        let mut delete = conn.prepare_cached(
+            "DELETE FROM job_segments WHERE (nzo_id, file_index, seg_number) IN (
                  SELECT nzo_id, file_index, seg_number FROM job_segments
                  WHERE nzo_id=?1 AND EXISTS (
                      SELECT 1 FROM jobs WHERE nzo_id=?1 AND published=1 AND status='Completed'
                  ) LIMIT ?2
              )",
-            )
-            .map_err(db_err)?;
+        )?;
         for (rowid, id) in jobs {
-            while delete
-                .execute(rusqlite::params![id, BATCH])
-                .map_err(db_err)?
-                == BATCH
-            {}
+            while delete.execute(rusqlite::params![id, BATCH])? == BATCH {}
             cursor = rowid;
         }
     }
     conn.execute(
         "INSERT OR REPLACE INTO state_meta(key,value) VALUES(?1,1)",
         [DONE],
-    )
-    .map_err(db_err)?;
+    )?;
     Ok(())
 }
 
@@ -100,6 +131,86 @@ mod tests {
     use crate::state::{HistoryRecord, JobRecord, JobStatus, StateStore};
 
     #[test]
+    fn full_disk_defers_each_stage_and_keeps_the_live_trigger() {
+        for (key, event) in [
+            (DONE, "DELETE ON job_segments"),
+            ("job_payload_zstd_v1", "UPDATE ON job_payloads"),
+        ] {
+            let store = StateStore::open("").unwrap();
+            let doc = nzb_doc("hash", vec![nzb_file("a.bin", "a", 10, 1024, 123)]);
+            for id in ["done", "active"] {
+                store
+                    .insert_job(&JobRecord::test_new(id, id), &doc)
+                    .unwrap();
+            }
+            let conn = store.conn.lock();
+            conn.execute_batch(
+                "DROP TRIGGER temp.reclaim_published_segments;
+                UPDATE jobs SET status='Completed',published=1 WHERE nzo_id='done';
+                CREATE TABLE pressure(data BLOB);",
+            )
+            .unwrap();
+            conn.execute("UPDATE job_payloads SET nzb_xml=?1", [doc.to_xml()])
+                .unwrap();
+            conn.execute(
+                "DELETE FROM state_meta WHERE key IN (?1,?2,?3)",
+                [DONE, "job_payload_zstd_v1", SHRUNK],
+            )
+            .unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER pressure_test BEFORE {event}
+                BEGIN INSERT INTO pressure VALUES(zeroblob(1048576)); END;
+                PRAGMA max_page_count=1;"
+            ))
+            .unwrap();
+            upgrade(&conn).unwrap();
+            let marked = |k: &str| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM state_meta WHERE key=?1)",
+                    [k],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+            };
+            assert!(!marked(key) && !marked(SHRUNK));
+            assert!(conn.is_autocommit());
+            conn.execute_batch(
+                "PRAGMA max_page_count=10000; DROP TRIGGER pressure_test;
+                UPDATE jobs SET status='Completed',published=1 WHERE nzo_id='active';",
+            )
+            .unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM job_segments WHERE nzo_id='active'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+            upgrade(&conn).unwrap();
+            assert!(marked(key) && marked(SHRUNK));
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM job_segments", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn migration_error_does_not_leave_writer_without_trigger() {
+        let store = StateStore::open("").unwrap();
+        let conn = store.conn.lock();
+        conn.execute_batch("DELETE FROM state_meta WHERE key='job_payload_zstd_v1';
+            CREATE TEMP TRIGGER fail_meta BEFORE INSERT ON state_meta BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert!(upgrade(&conn).is_err());
+        conn.execute_batch("DROP TRIGGER temp.reclaim_published_segments")
+            .unwrap();
+    }
+
+    #[test]
     fn upgrade_shrinks_large_legacy_payload_once_and_keeps_live_segments() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("legacy.db");
@@ -112,7 +223,7 @@ mod tests {
             let conn = store.conn.lock();
             conn.execute("UPDATE job_payloads SET nzb_xml=?1", [&xml])
                 .unwrap();
-            conn.execute("DELETE FROM state_meta WHERE key='job_payload_zstd_v1'", [])
+            conn.execute("DELETE FROM state_meta WHERE key IN ('job_payload_zstd_v1','storage_upgrade_vacuum_v1')", [])
                 .unwrap();
         }
         drop(store);
@@ -126,7 +237,7 @@ mod tests {
         done.published = true;
         store.update_job_progress(&done).unwrap();
         assert!(store.get_file_segments("active", 0).unwrap().is_empty());
-        assert!(!super::super::payload::migrate(&store.conn.lock()).unwrap());
+        assert_eq!(store.get_state_meta_i64(SHRUNK).unwrap(), Some(1));
     }
 
     #[test]

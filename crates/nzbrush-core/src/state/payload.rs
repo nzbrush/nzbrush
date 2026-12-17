@@ -79,19 +79,18 @@ pub(super) fn move_inline(conn: &Connection, secrets: Option<&super::SecretStore
 
 /// One pass over IDs, one XML in memory at a time. A crash between transactions
 /// leaves a readable mixed database. The next run skips already encoded rows.
-pub(super) fn migrate(conn: &Connection) -> Result<bool> {
+pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let done: Option<i64> = conn
         .query_row(
             "SELECT value FROM state_meta WHERE key=?1",
             [MIGRATED],
             |r| r.get(0),
         )
-        .optional()
-        .map_err(db_err)?;
+        .optional()?;
     if done == Some(1) {
-        return Ok(false);
+        return Ok(());
     }
-    let ids = super::sql::query_rows(
+    let ids = super::sql::query_rows_raw(
         conn,
         "SELECT nzo_id FROM job_payloads WHERE typeof(nzb_xml)='text'",
         [],
@@ -99,36 +98,34 @@ pub(super) fn migrate(conn: &Connection) -> Result<bool> {
     )?;
     let mut ids = ids.into_iter().peekable();
     while ids.peek().is_some() {
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let tx = conn.unchecked_transaction()?;
         let mut total = 0;
         for id in ids.by_ref() {
-            let xml: String = tx
-                .query_row(
-                    "SELECT nzb_xml FROM job_payloads WHERE nzo_id=?1",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
+            let xml: String = tx.query_row(
+                "SELECT nzb_xml FROM job_payloads WHERE nzo_id=?1",
+                [&id],
+                |r| r.get(0),
+            )?;
             total += xml.len();
-            if let Value::Blob(bytes) = encode(&xml)? {
+            if let Value::Blob(bytes) =
+                encode(&xml).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
+            {
                 tx.execute(
                     "UPDATE job_payloads SET nzb_xml=?1 WHERE nzo_id=?2",
                     params![bytes, id],
-                )
-                .map_err(db_err)?;
+                )?;
             }
             if total >= 8 * 1024 * 1024 {
                 break;
             }
         }
-        tx.commit().map_err(db_err)?;
+        tx.commit()?;
     }
     conn.execute(
         "INSERT OR REPLACE INTO state_meta(key,value) VALUES(?1,1)",
         [MIGRATED],
-    )
-    .map_err(db_err)?;
-    Ok(true)
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

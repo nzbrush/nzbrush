@@ -29,35 +29,23 @@ fn is_compact(conn: &Connection) -> rusqlite::Result<bool> {
 /// Run after retiring completed segments, so SQLite can reuse the freed pages.
 /// Both layouts have identical SQL semantics. A full disk can defer this
 /// optimization until the next open without losing the resume state.
-pub(super) fn compact_segment_table(conn: &Connection) -> Result<()> {
-    if is_compact(conn).map_err(db_err)? {
+pub(super) fn compact_segment_table(conn: &Connection) -> rusqlite::Result<()> {
+    if is_compact(conn)? {
         return Ok(());
     }
-    let rebuild = || -> rusqlite::Result<()> {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute_batch("ALTER TABLE job_segments RENAME TO job_segments_with_rowid")?;
-        tx.execute_batch(CREATE_TABLE)?;
-        tx.execute_batch(
-            "INSERT INTO job_segments
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE job_segments RENAME TO job_segments_with_rowid")?;
+    tx.execute_batch(CREATE_TABLE)?;
+    tx.execute_batch(
+        "INSERT INTO job_segments
              SELECT nzo_id, file_index, seg_number, message_id, declared_bytes,
                     state, offset, decoded_len, crc32, attempts
              FROM job_segments_with_rowid s
              WHERE EXISTS (SELECT 1 FROM jobs j WHERE j.nzo_id = s.nzo_id)
              ORDER BY nzo_id, file_index, seg_number;
              DROP TABLE job_segments_with_rowid;",
-        )?;
-        tx.commit()
-    };
-    match rebuild() {
-        Err(e)
-            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
-                && conn.is_autocommit() =>
-        {
-            tracing::warn!("Deferring job_segments compaction until more space is available");
-            Ok(())
-        }
-        result => result.map_err(db_err),
-    }
+    )?;
+    tx.commit()
 }
 
 /// Per-file segment state counts aggregated in SQLite from `job_segments`.
@@ -253,7 +241,12 @@ mod tests {
     fn segment_compaction_rolls_back_on_disk_full_and_retries() {
         let conn = legacy_segments();
         conn.execute_batch("PRAGMA max_page_count=1").unwrap();
-        compact_segment_table(&conn).unwrap();
+        assert_eq!(
+            compact_segment_table(&conn)
+                .unwrap_err()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
         assert!(conn.is_autocommit());
         assert!(!is_compact(&conn).unwrap());
         conn.execute_batch("PRAGMA max_page_count=1000").unwrap();
