@@ -104,17 +104,26 @@ impl PlaceholderInitialDefaults {
     }
 }
 
-/// RAII registration of an in-flight async URL fetch task so live DB restores cannot
-/// run concurrently with or double-dispatch active `Fetching` requests.
-struct ActiveUrlFetchGuard {
+/// RAII registration of an in-flight URL fetch or RSS ingest operation so live DB restores
+/// cannot run concurrently with active network fetches or subsequent DB writes.
+pub(super) struct ActiveUrlFetchGuard {
     active_ids: Arc<Mutex<HashSet<String>>>,
     nzo_id: String,
 }
 
 impl ActiveUrlFetchGuard {
-    fn enter(active_ids: Arc<Mutex<HashSet<String>>>, nzo_id: String) -> Self {
+    pub(super) fn enter(active_ids: Arc<Mutex<HashSet<String>>>, nzo_id: String) -> Self {
         active_ids.lock().insert(nzo_id.clone());
         Self { active_ids, nzo_id }
+    }
+
+    pub(super) fn enter_guarded(
+        restore_gate: &RwLock<()>,
+        active_ids: &Arc<Mutex<HashSet<String>>>,
+        key: String,
+    ) -> Self {
+        let _restore_read = restore_gate.read();
+        Self::enter(Arc::clone(active_ids), key)
     }
 }
 
@@ -127,6 +136,11 @@ impl Drop for ActiveUrlFetchGuard {
 impl NzbEngine {
     /// Fetch and add an NZB from a URL (handling gzip, retries, and `X-DNZB-*` headers).
     pub async fn add_nzb_url(&self, url: &str, mut opts: AddJobOptions) -> Result<AddJobOutcome> {
+        let _fetch_guard = ActiveUrlFetchGuard::enter_guarded(
+            &self.restore_gate,
+            &self.active_url_fetch_ids,
+            format!("url-fetch-{}", uuid::Uuid::new_v4().simple()),
+        );
         let proxy = self.config.lock().proxy.clone();
         let fetched = fetch_nzb_url_scheduled(
             url,

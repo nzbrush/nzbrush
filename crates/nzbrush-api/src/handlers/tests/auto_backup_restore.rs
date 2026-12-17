@@ -1173,3 +1173,138 @@ async fn manual_restore_api_returns_409_during_active_url_fetch_and_rescrubs_leg
     }
     srv.abort();
 }
+
+#[tokio::test]
+async fn slow_rss_poll_returns_409_for_both_manual_and_auto_restore_api() {
+    use nzbrush_core::config::{RssFeedConfig, RssFilterAction, RssFilterRule};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let api = TestApiHarness::with_custom_state(|st| {
+        st.engine.update_config(|cfg| {
+            cfg.auto_backup.enabled = true;
+            cfg.auto_backup.include_config = false;
+            cfg.auto_backup.include_state_db = true;
+        });
+    })
+    .await;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(parking_lot::Mutex::new(Some(started_tx)));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let rss_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>ApiSlowRss</title>
+  <item><title>SlowApiItem</title><guid>api-slow-rss-1</guid><link>http://127.0.0.1:{port}/item.nzb</link></item>
+</channel></rss>"#
+        );
+        let nzb_xml = sample_nzb();
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let rss_c = rss_xml.clone();
+            let nzb_c = nzb_xml.clone();
+            let started_c = Arc::clone(&started_tx);
+            let release_c = Arc::clone(&release_rx);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /feed.xml") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        rss_c.len(),
+                        rss_c
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    if let Some(tx) = started_c.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_c.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        nzb_c.len(),
+                        nzb_c
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    api.engine.update_config(|cfg| {
+        cfg.rss_feeds.push(RssFeedConfig {
+            name: "ApiSlowFeed".into(),
+            uri: format!("http://127.0.0.1:{port}/feed.xml"),
+            uris: Vec::new(),
+            enabled: true,
+            category: None,
+            pp: None,
+            script: None,
+            priority: None,
+            filters: vec![RssFilterRule {
+                action: RssFilterAction::Accept,
+                pattern: "SlowApiItem".into(),
+                category: None,
+                pp: None,
+                script: None,
+                priority: None,
+                enabled: true,
+            }],
+            is_cart: false,
+            allow_duplicates: false,
+        });
+    });
+
+    let run = api.post_form_json("mode=run_auto_backup", &[]).await;
+    assert_eq!(run["status"], true);
+    let db_name = run["report"]["state_db_backup"]["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bk = api.post_form_json("mode=backup", &[]).await;
+    assert_eq!(bk["status"], true);
+
+    let eng = Arc::clone(&api.engine);
+    let rss_task =
+        tokio::spawn(async move { eng.poll_single_rss_feed("ApiSlowFeed", true).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Both manual `mode=restore` and `mode=restore_auto_backup` must return 409 Conflict.
+    let manual_resp = api.post_form_resp("mode=restore", &[]).await;
+    assert_eq!(manual_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        manual_resp.json::<serde_json::Value>().await.unwrap()["code"],
+        "restore_conflict"
+    );
+
+    let auto_resp = api
+        .post_form_resp("mode=restore_auto_backup", &[("value", db_name.as_str())])
+        .await;
+    assert_eq!(auto_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        auto_resp.json::<serde_json::Value>().await.unwrap()["code"],
+        "restore_conflict"
+    );
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), rss_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let ok_manual = api.post_form_json("mode=restore", &[]).await;
+    assert_eq!(ok_manual["status"], true);
+    let ok_auto = api
+        .post_form_json("mode=restore_auto_backup", &[("value", db_name.as_str())])
+        .await;
+    assert_eq!(ok_auto["status"], true);
+    srv.abort();
+}

@@ -883,3 +883,146 @@ async fn active_url_fetch_blocks_auto_and_manual_restore_and_manual_restore_reco
     }
     srv.abort();
 }
+
+#[tokio::test]
+async fn slow_rss_sync_download_blocks_auto_and_manual_restore_with_conflict() {
+    use nzbrush_core::config::{RssFeedConfig, RssFilterAction, RssFilterRule};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDir::new().unwrap();
+    let (engine, _) = test_engine_with_secrets(&tmp);
+    let (nzb_started_tx, nzb_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let nzb_started_tx = Arc::new(Mutex::new(Some(nzb_started_tx)));
+    let (nzb_release_tx, nzb_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let nzb_release_rx = Arc::new(tokio::sync::Mutex::new(Some(nzb_release_rx)));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let started_srv = Arc::clone(&nzb_started_tx);
+    let release_srv = Arc::clone(&nzb_release_rx);
+    let srv = tokio::spawn(async move {
+        let rss_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Test</title>
+  <item>
+    <title>SlowRssRelease</title>
+    <guid>rss-slow-guid-1</guid>
+    <link>http://127.0.0.1:{port}/rss_item.nzb</link>
+  </item>
+</channel></rss>"#
+        );
+        let nzb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.test" date="1700000000" subject="SlowRss.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="64" number="1">slow-rss-seg@example.invalid</segment></segments>
+  </file>
+</nzb>"#;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let rss_c = rss_xml.clone();
+            let started_c = Arc::clone(&started_srv);
+            let release_c = Arc::clone(&release_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /feed.xml") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        rss_c.len(),
+                        rss_c
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    if let Some(tx) = started_c.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_c.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        nzb_xml.len(),
+                        nzb_xml
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    engine.update_config(|cfg| {
+        cfg.rss_feeds.push(RssFeedConfig {
+            name: "SlowFeed".into(),
+            uri: format!("http://127.0.0.1:{port}/feed.xml"),
+            uris: Vec::new(),
+            enabled: true,
+            category: None,
+            pp: None,
+            script: None,
+            priority: None,
+            filters: vec![RssFilterRule {
+                action: RssFilterAction::Accept,
+                pattern: "SlowRssRelease".into(),
+                category: None,
+                pp: None,
+                script: None,
+                priority: None,
+                enabled: true,
+            }],
+            is_cart: false,
+            allow_duplicates: false,
+        });
+    });
+
+    let report = engine
+        .run_auto_backup_now_at(Timestamp::from_second(1_775_800_000).unwrap())
+        .unwrap();
+    let db_name = report.state_db_backup.unwrap().filename;
+    let manual_path = tmp.path().join("manual_rss_backup.db");
+    engine.backup_state_db(&manual_path).unwrap();
+
+    // Start an RSS poll whose matching item hits the slow NZB download (`add_nzb_url`).
+    let eng_rss = Arc::clone(&engine);
+    let rss_task = tokio::spawn(async move {
+        eng_rss
+            .poll_single_rss_feed("SlowFeed", true)
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), nzb_started_rx)
+        .await
+        .expect("RSS NZB download should start")
+        .unwrap();
+
+    // While RSS sync NZB fetch is in-flight, both auto and manual restore must fail with conflict.
+    let auto_err = engine.restore_auto_backup_db(&db_name).unwrap_err();
+    assert!(
+        auto_err
+            .to_string()
+            .contains("Pause or wait for active downloads"),
+        "expected conflict during slow RSS download (auto restore), got: {auto_err}"
+    );
+    let manual_err = engine.restore_state_db(&manual_path).unwrap_err();
+    assert!(
+        manual_err
+            .to_string()
+            .contains("Pause or wait for active downloads"),
+        "expected conflict during slow RSS download (manual restore), got: {manual_err}"
+    );
+
+    // Release slow NZB response and wait for RSS poll + DB write to finish.
+    let _ = nzb_release_tx.send(());
+    let poll_report = tokio::time::timeout(Duration::from_secs(5), rss_task)
+        .await
+        .expect("RSS poll should finish")
+        .unwrap();
+    assert_eq!(poll_report.items_enqueued.len(), 1);
+    assert!(engine.active_url_fetch_ids.lock().is_empty());
+
+    // Now both manual and auto restore succeed cleanly and roll back the post-snapshot RSS item.
+    engine.restore_state_db(&manual_path).unwrap();
+    assert!(engine.store.list_rss_items("SlowFeed").unwrap().is_empty());
+    engine.restore_auto_backup_db(&db_name).unwrap();
+    srv.abort();
+}

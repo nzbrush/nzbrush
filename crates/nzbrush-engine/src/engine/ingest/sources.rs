@@ -869,6 +869,14 @@ impl NzbEngine {
         force_download_initial: bool,
     ) -> Result<RssPollReport> {
         let mut report = RssPollReport::default();
+        if feeds.is_empty() {
+            return Ok(report);
+        }
+        let _rss_guard = super::url_fetch::ActiveUrlFetchGuard::enter_guarded(
+            &self.restore_gate,
+            &self.active_url_fetch_ids,
+            format!("rss-poll-{}", uuid::Uuid::new_v4().simple()),
+        );
         let now = Timestamp::now().as_second();
         let base_secrets = collect_config_secrets(cfg);
 
@@ -1207,6 +1215,11 @@ impl NzbEngine {
         let Some(feed) = cfg.rss_feeds.iter().find(|f| f.name == feed_name).cloned() else {
             return Ok(Vec::new());
         };
+        let _rss_guard = super::url_fetch::ActiveUrlFetchGuard::enter_guarded(
+            &self.restore_gate,
+            &self.active_url_fetch_ids,
+            format!("rss-recheck-{}", uuid::Uuid::new_v4().simple()),
+        );
         let matched = reevaluate_stored_feed_items(&self.store, &feed)?;
         let mut added = Vec::new();
         for (mut item, eval) in matched {
