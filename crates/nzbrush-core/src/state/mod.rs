@@ -629,21 +629,6 @@ impl StateStore {
                 FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
             );
 
-            CREATE TABLE IF NOT EXISTS job_segments (
-                nzo_id TEXT NOT NULL,
-                file_index INTEGER NOT NULL,
-                seg_number INTEGER NOT NULL,
-                message_id TEXT NOT NULL,
-                declared_bytes INTEGER NOT NULL,
-                state TEXT NOT NULL,
-                offset INTEGER,
-                decoded_len INTEGER,
-                crc32 INTEGER,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (nzo_id, file_index, seg_number),
-                FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
-            );
-
             CREATE TABLE IF NOT EXISTS history (
                 nzo_id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -833,6 +818,8 @@ impl StateStore {
             "#,
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        conn.execute_batch(segments::CREATE_TABLE).map_err(db_err)?;
 
         // Idempotent schema upgrades for pre-existing databases.
         ensure_columns(

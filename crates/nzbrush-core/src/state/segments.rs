@@ -1,5 +1,63 @@
 use super::*;
 
+// One clustered tree serves both exact progress updates and ordered scans of a
+// job/file. Keeping the same key also preserves retry rekeys and UPSERT targets.
+pub(super) const CREATE_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS job_segments (
+        nzo_id TEXT NOT NULL,
+        file_index INTEGER NOT NULL,
+        seg_number INTEGER NOT NULL,
+        message_id TEXT NOT NULL,
+        declared_bytes INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        offset INTEGER,
+        decoded_len INTEGER,
+        crc32 INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (nzo_id, file_index, seg_number),
+        FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;";
+
+fn is_compact(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT wr FROM pragma_table_list WHERE schema='main' AND name='job_segments'",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Run after retiring completed segments, so SQLite can reuse the freed pages.
+/// Both layouts have identical SQL semantics. A full disk can defer this
+/// optimization until the next open without losing the resume state.
+pub(super) fn compact_segment_table(conn: &Connection) -> Result<()> {
+    if is_compact(conn).map_err(db_err)? {
+        return Ok(());
+    }
+    let rebuild = || -> rusqlite::Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("ALTER TABLE job_segments RENAME TO job_segments_with_rowid")?;
+        tx.execute_batch(CREATE_TABLE)?;
+        tx.execute_batch(
+            "INSERT INTO job_segments
+             SELECT nzo_id, file_index, seg_number, message_id, declared_bytes,
+                    state, offset, decoded_len, crc32, attempts
+             FROM job_segments_with_rowid ORDER BY nzo_id, file_index, seg_number;
+             DROP TABLE job_segments_with_rowid;",
+        )?;
+        tx.commit()
+    };
+    match rebuild() {
+        Err(e)
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+                && conn.is_autocommit() =>
+        {
+            tracing::warn!("Deferring job_segments compaction until more space is available");
+            Ok(())
+        }
+        result => result.map_err(db_err),
+    }
+}
+
 /// Per-file segment state counts aggregated in SQLite from `job_segments`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileSegmentSummary {
@@ -112,6 +170,72 @@ mod tests {
     use super::test_helpers::{nzb_doc, nzb_file};
     use super::*;
     use tempfile::tempdir;
+
+    fn legacy_segments() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE jobs(nzo_id TEXT PRIMARY KEY);
+             INSERT INTO jobs VALUES ('original');",
+        )
+        .unwrap();
+        conn.execute_batch(&CREATE_TABLE.replace(" WITHOUT ROWID", ""))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO job_segments VALUES
+             ('original',0,1,'a',100,'verified',0,97,4294967295,1),
+             ('original',1,1,'b',200,'missing',NULL,NULL,NULL,3),
+             ('original',0,2,'c',300,'pending',NULL,NULL,NULL,0),
+             ('original',1,2,'d',400,'failed',NULL,NULL,NULL,4);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn segment_compaction_preserves_retry_state_and_constraints() {
+        let conn = legacy_segments();
+        assert!(!is_compact(&conn).unwrap());
+        conn.execute_batch("CREATE TEMP TABLE expected AS SELECT * FROM job_segments")
+            .unwrap();
+        compact_segment_table(&conn).unwrap();
+        assert!(is_compact(&conn).unwrap());
+        let changes = conn.total_changes();
+        compact_segment_table(&conn).unwrap();
+        assert_eq!(conn.total_changes(), changes);
+        let identical: bool = conn
+            .query_row(
+                "SELECT NOT EXISTS(SELECT * FROM expected EXCEPT SELECT * FROM job_segments)
+                 AND NOT EXISTS(SELECT * FROM job_segments EXCEPT SELECT * FROM expected)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(identical);
+        conn.execute_batch(
+            "BEGIN;
+             PRAGMA defer_foreign_keys=ON;
+             UPDATE jobs SET nzo_id='retry';
+             UPDATE job_segments SET nzo_id='retry';
+             COMMIT;",
+        )
+        .unwrap();
+        assert_eq!(conn.execute("DELETE FROM jobs", []).unwrap(), 1);
+        assert_eq!(conn.execute("DELETE FROM job_segments", []).unwrap(), 0);
+    }
+
+    #[test]
+    fn segment_compaction_rolls_back_on_disk_full_and_retries() {
+        let conn = legacy_segments();
+        conn.execute_batch("PRAGMA max_page_count=1").unwrap();
+        compact_segment_table(&conn).unwrap();
+        assert!(conn.is_autocommit());
+        assert!(!is_compact(&conn).unwrap());
+        conn.execute_batch("PRAGMA max_page_count=1000").unwrap();
+        compact_segment_table(&conn).unwrap();
+        assert!(is_compact(&conn).unwrap());
+        assert_eq!(conn.execute("DELETE FROM job_segments", []).unwrap(), 4);
+    }
 
     fn make_test_job(nzo_id: &str, work_dir: PathBuf) -> JobRecord {
         JobRecord {
