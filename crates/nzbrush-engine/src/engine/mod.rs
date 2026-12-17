@@ -107,7 +107,7 @@ use nzbrush_nntp::pool::{
 };
 use nzbrush_nntp::protocol::NntpError;
 use nzbrush_nntp::proxy::is_no_proxy;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -624,6 +624,10 @@ pub struct NzbEngine {
     /// and tracks scheduled failure backoff so backups and retention rotations never overlap
     /// or hammer disk on persistent failures.
     auto_backup_lock: Mutex<admin::AutoBackupRunState>,
+    /// Serializes live SQLite state restoration (`write`) against download/postproc worker
+    /// job admission (`read`) so workers cannot claim a pre-restore job concurrently with
+    /// a database restore. Never held across `.await`.
+    restore_gate: RwLock<()>,
     /// Per-job cached distinct non-deleted file `post_date` values keyed by
     /// `(retry_count, bytes_total)` so propagation-delay scheduling avoids N+1 `job_files` queries.
     propagation_post_date_cache: Mutex<PropagationPostDateCache>,
@@ -788,26 +792,56 @@ impl NzbEngine {
         self.store.backup_to_with_secrets(dest_path, &secrets)
     }
 
-    /// Restore the state database from a backup and invalidate in-memory resume/PAR2/unpack
-    /// caches so runtime state cannot diverge from the restored database.
-    pub fn restore_state_db(&self, backup_path: &Path) -> Result<()> {
+    /// Clear stale per-job in-memory runtime caches and sets after restoring the SQLite state
+    /// database and re-hydrate per-job pause state from the restored rows, while preserving
+    /// global pause (`global_paused`) and post-processing pause (`pp_paused`) flags.
+    pub(super) fn rebuild_runtime_state_after_restore(&self) {
+        self.pending_postproc.lock().clear();
+        self.active_postproc_par2.lock().clear();
+        self.clean_resume_cache.lock().clear();
+        self.clean_par2_cache.lock().clear();
+        self.paused_direct_unpack_cache.lock().clear();
+        self.direct_unpack_progress.lock().clear();
+        self.postproc_cancel.lock().clear();
+        self.cancelled_jobs.lock().clear();
+        self.cancelled_del_files_jobs.lock().clear();
+        self.pp_provider_paused_jobs.lock().clear();
+        self.deferred_jobs.lock().clear();
+        self.deferred_job_rounds.lock().clear();
+        self.indexer_passwords.lock().clear();
+        self.retry_gate.lock().clear();
+        self.propagation_post_date_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        self.propagation_post_date_cache.lock().clear();
+        self.propagation_post_date_warned.lock().clear();
+        {
+            let mut paused = self.paused_jobs.lock();
+            paused.clear();
+            for job in self.store.list_active_jobs().unwrap_or_default() {
+                if job.paused || job.status == JobStatus::Paused {
+                    paused.insert(job.nzo_id);
+                }
+            }
+        }
+        self.watch_scanner
+            .reset_and_hydrate(self.store.list_watch_file_states().unwrap_or_default());
+    }
+
+    pub(super) fn restore_state_db_locked(&self, backup_path: &Path) -> Result<()> {
         {
             let cfg = self.config.lock();
             self.download_quota.restore(&self.store, backup_path)?;
             self.update_quota_locked(&cfg, Timestamp::now(), 0, false, true);
         }
-        self.clean_resume_cache.lock().clear();
-        self.clean_par2_cache.lock().clear();
-        self.paused_direct_unpack_cache.lock().clear();
-        self.deferred_jobs.lock().clear();
-        self.deferred_job_rounds.lock().clear();
-        self.propagation_post_date_epoch
-            .fetch_add(1, Ordering::AcqRel);
-        self.propagation_post_date_cache.lock().clear();
-        self.propagation_post_date_warned.lock().clear();
-        self.watch_scanner
-            .reset_and_hydrate(self.store.list_watch_file_states().unwrap_or_default());
+        self.rebuild_runtime_state_after_restore();
         Ok(())
+    }
+
+    /// Restore the state database from a backup and rebuild in-memory per-job runtime state
+    /// so runtime caches and sets cannot diverge from the restored database.
+    pub fn restore_state_db(&self, backup_path: &Path) -> Result<()> {
+        let _restore_write = self.restore_gate.write();
+        self.restore_state_db_locked(backup_path)
     }
 
     pub fn config_snapshot(&self) -> Config {

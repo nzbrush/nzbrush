@@ -179,6 +179,7 @@ impl NzbEngine {
         fast_lane_only: bool,
     ) -> Result<Option<(JobRecord, u64, PostProcCancel)>> {
         const MAX_CLAIM_RETRIES: usize = 64;
+        let _restore_read = self.restore_gate.read();
         let _claim_guard = self.postproc_claim_lock.lock();
         for _ in 0..MAX_CLAIM_RETRIES {
             let cfg = self.config_snapshot();

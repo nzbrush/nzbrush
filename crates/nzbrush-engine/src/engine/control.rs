@@ -1540,6 +1540,7 @@ impl NzbEngine {
             retry_gate: Mutex::new(HashSet::new()),
             watch_scan_lock: tokio::sync::Mutex::new(()),
             auto_backup_lock: Mutex::new(admin::AutoBackupRunState::default()),
+            restore_gate: RwLock::new(()),
             propagation_post_date_cache: Mutex::new(HashMap::new()),
             propagation_post_date_epoch: AtomicU64::new(0),
             propagation_post_date_warned: Mutex::new(HashSet::new()),

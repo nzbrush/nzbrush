@@ -12,6 +12,8 @@ const SCHEDULED_FAILURE_BACKOFF_SECS: &[i64] = &[300, 900, 1800, 3600];
 const MAX_AUTO_BACKUP_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const RESTORE_ACTIVE_JOBS_MSG: &str =
     "Pause or wait for active downloads and post-processing to finish before restoring a backup";
+const RESTORED_FETCH_REDACTED_MSG: &str =
+    "URL fetch source credentials were removed in backup; please re-submit the NZB source.";
 
 /// In-memory scheduled auto-backup failure backoff state serialized under `auto_backup_lock`.
 #[derive(Debug, Default)]
@@ -209,16 +211,24 @@ fn ensure_backup_dir(dir: &Path) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(NzbError::SecurityBoundary(format!(
-                    "Auto-backup directory cannot be a symlink: {}",
-                    dir.display()
-                )));
+                tracing::warn!(
+                    component = "auto_backup",
+                    path = %dir.display(),
+                    "Auto-backup directory cannot be a symlink"
+                );
+                return Err(NzbError::SecurityBoundary(
+                    "Auto-backup directory cannot be a symlink".into(),
+                ));
             }
             if !meta.file_type().is_dir() {
-                return Err(NzbError::Storage(format!(
-                    "Auto-backup path exists and is not a directory: {}",
-                    dir.display()
-                )));
+                tracing::warn!(
+                    component = "auto_backup",
+                    path = %dir.display(),
+                    "Auto-backup path exists and is not a directory"
+                );
+                return Err(NzbError::Storage(
+                    "Auto-backup path exists and is not a directory".into(),
+                ));
             }
             #[cfg(unix)]
             {
@@ -227,21 +237,32 @@ fn ensure_backup_dir(dir: &Path) -> Result<()> {
                 if (mode & 0o077) != 0 {
                     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
                         |e| {
-                            NzbError::SecurityBoundary(format!(
-                                "Auto-backup directory {} has permissive mode {:04o} and could not be tightened to 0700: {e}",
-                                dir.display(),
-                                mode
-                            ))
+                            tracing::warn!(
+                                component = "auto_backup",
+                                path = %dir.display(),
+                                mode = format!("{mode:04o}"),
+                                error = %e,
+                                "Auto-backup directory has permissive permissions and could not be tightened to 0700"
+                            );
+                            NzbError::SecurityBoundary(
+                                "Auto-backup directory has permissive permissions and could not be tightened to 0700"
+                                    .into(),
+                            )
                         },
                     )?;
                     let verified_mode =
                         std::fs::symlink_metadata(dir)?.permissions().mode() & 0o777;
                     if (verified_mode & 0o077) != 0 {
-                        return Err(NzbError::SecurityBoundary(format!(
-                            "Auto-backup directory {} retains permissive mode {:04o} after chmod 0700",
-                            dir.display(),
-                            verified_mode
-                        )));
+                        tracing::warn!(
+                            component = "auto_backup",
+                            path = %dir.display(),
+                            mode = format!("{verified_mode:04o}"),
+                            "Auto-backup directory retains permissive permissions after chmod 0700"
+                        );
+                        return Err(NzbError::SecurityBoundary(
+                            "Auto-backup directory retains permissive permissions after chmod 0700"
+                                .into(),
+                        ));
                     }
                 }
             }
@@ -380,14 +401,14 @@ fn resolve_auto_backup_file(backup_dir: &Path, filename: &str) -> Result<Matched
         || filename.contains('\0')
         || filename.contains("..")
     {
-        return Err(NzbError::SecurityBoundary(format!(
-            "Invalid automatic backup filename '{filename}'"
-        )));
+        return Err(NzbError::SecurityBoundary(
+            "Invalid automatic backup filename".into(),
+        ));
     }
     let Some((kind, key)) = parse_auto_backup_filename(filename) else {
-        return Err(NzbError::Config(format!(
-            "Unrecognized automatic backup filename '{filename}'"
-        )));
+        return Err(NzbError::Config(
+            "Unrecognized automatic backup filename".into(),
+        ));
     };
 
     let dir_meta = match std::fs::symlink_metadata(backup_dir) {
@@ -395,19 +416,38 @@ fn resolve_auto_backup_file(backup_dir: &Path, filename: &str) -> Result<Matched
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(not_found_backup_err(filename));
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            tracing::warn!(
+                component = "auto_backup",
+                path = %backup_dir.display(),
+                error = %e,
+                "Failed to inspect automatic backup directory"
+            );
+            return Err(NzbError::Io(std::io::Error::new(
+                e.kind(),
+                "Failed to inspect automatic backup directory",
+            )));
+        }
     };
     if dir_meta.file_type().is_symlink() {
-        return Err(NzbError::SecurityBoundary(format!(
-            "Auto-backup directory cannot be a symlink: {}",
-            backup_dir.display()
-        )));
+        tracing::warn!(
+            component = "auto_backup",
+            path = %backup_dir.display(),
+            "Auto-backup directory cannot be a symlink"
+        );
+        return Err(NzbError::SecurityBoundary(
+            "Auto-backup directory cannot be a symlink".into(),
+        ));
     }
     if !dir_meta.file_type().is_dir() {
-        return Err(NzbError::Storage(format!(
-            "Auto-backup path exists and is not a directory: {}",
-            backup_dir.display()
-        )));
+        tracing::warn!(
+            component = "auto_backup",
+            path = %backup_dir.display(),
+            "Auto-backup path exists and is not a directory"
+        );
+        return Err(NzbError::Storage(
+            "Auto-backup path exists and is not a directory".into(),
+        ));
     }
 
     let candidate = backup_dir.join(filename);
@@ -416,25 +456,77 @@ fn resolve_auto_backup_file(backup_dir: &Path, filename: &str) -> Result<Matched
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(not_found_backup_err(filename));
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            tracing::warn!(
+                component = "auto_backup",
+                path = %candidate.display(),
+                error = %e,
+                "Failed to inspect automatic backup file"
+            );
+            return Err(NzbError::Io(std::io::Error::new(
+                e.kind(),
+                "Failed to inspect automatic backup file",
+            )));
+        }
     };
     if meta.file_type().is_symlink() {
-        return Err(NzbError::SecurityBoundary(format!(
-            "Refusing to access symlinked automatic backup '{filename}'"
-        )));
+        tracing::warn!(
+            component = "auto_backup",
+            path = %candidate.display(),
+            filename = %filename,
+            "Refusing to access symlinked automatic backup"
+        );
+        return Err(NzbError::SecurityBoundary(
+            "Refusing to access symlinked automatic backup".into(),
+        ));
     }
     if !meta.file_type().is_file() {
-        return Err(NzbError::SecurityBoundary(format!(
-            "Automatic backup '{filename}' is not a regular file"
-        )));
+        tracing::warn!(
+            component = "auto_backup",
+            path = %candidate.display(),
+            filename = %filename,
+            "Automatic backup is not a regular file"
+        );
+        return Err(NzbError::SecurityBoundary(
+            "Automatic backup is not a regular file".into(),
+        ));
     }
 
-    let canon_dir = std::fs::canonicalize(backup_dir)?;
-    let canon_file = std::fs::canonicalize(&candidate)?;
+    let canon_dir = std::fs::canonicalize(backup_dir).map_err(|e| {
+        tracing::warn!(
+            component = "auto_backup",
+            path = %backup_dir.display(),
+            error = %e,
+            "Failed to canonicalize automatic backup directory"
+        );
+        NzbError::Io(std::io::Error::new(
+            e.kind(),
+            "Failed to resolve automatic backup directory",
+        ))
+    })?;
+    let canon_file = std::fs::canonicalize(&candidate).map_err(|e| {
+        tracing::warn!(
+            component = "auto_backup",
+            path = %candidate.display(),
+            error = %e,
+            "Failed to canonicalize automatic backup file"
+        );
+        NzbError::Io(std::io::Error::new(
+            e.kind(),
+            "Failed to resolve automatic backup file",
+        ))
+    })?;
     if canon_file.parent() != Some(canon_dir.as_path()) {
-        return Err(NzbError::SecurityBoundary(format!(
-            "Automatic backup '{filename}' resolved outside backup directory"
-        )));
+        tracing::warn!(
+            component = "auto_backup",
+            path = %canon_file.display(),
+            backup_dir = %canon_dir.display(),
+            filename = %filename,
+            "Automatic backup resolved outside backup directory"
+        );
+        return Err(NzbError::SecurityBoundary(
+            "Automatic backup resolved outside backup directory".into(),
+        ));
     }
 
     if !list_auto_backup_files(backup_dir)
@@ -459,6 +551,59 @@ fn resolve_auto_backup_file(backup_dir: &Path, filename: &str) -> Result<Matched
         size_bytes: meta.len(),
         modified_at,
     })
+}
+
+fn has_redaction_marker(raw: &str) -> bool {
+    raw.contains(SECRET_MASK)
+        || raw.contains("[REDACTED]")
+        || raw.contains("REDACTED")
+        || raw.contains("%5BREDACTED%5D")
+        || raw.contains("%2A%2A%2A")
+}
+
+fn is_restored_fetch_recoverable(
+    pending: Option<&nzbrush_core::state::PendingFetch>,
+    cfg: &Config,
+    secret_store: &SecretStore,
+) -> bool {
+    let Some(pf) = pending else {
+        return false;
+    };
+    let raw = pf.raw_url.trim();
+    if raw.is_empty() || has_redaction_marker(raw) || is_secret_ref(raw) {
+        return false;
+    }
+    let source = crate::fetch_source::PersistedFetchSource::from_db_string(raw);
+    let Ok(resolved) = source.resolve_for_outbound(cfg, secret_store) else {
+        return false;
+    };
+    if has_redaction_marker(&resolved) || is_secret_ref(&resolved) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(&resolved) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+}
+
+fn sanitize_restore_error(err: NzbError) -> NzbError {
+    match err {
+        NzbError::Database(_) => {
+            NzbError::Database("Backup file is not a valid NZBrush SQLite state snapshot".into())
+        }
+        NzbError::Integrity(_) => {
+            NzbError::Integrity("Backup snapshot failed integrity validation".into())
+        }
+        NzbError::Io(io_err) => NzbError::Io(std::io::Error::new(
+            io_err.kind(),
+            "Failed to access automatic backup file",
+        )),
+        NzbError::SecurityBoundary(_) => {
+            NzbError::SecurityBoundary("Automatic backup failed security validation".into())
+        }
+        NzbError::Config(_) => NzbError::Config("Automatic backup could not be restored".into()),
+        _ => NzbError::Storage("Failed to restore automatic backup snapshot".into()),
+    }
 }
 
 fn file_info_for_created(
@@ -832,17 +977,54 @@ impl NzbEngine {
             )));
         }
 
-        let file = std::fs::File::open(&entry.path)?;
-        if !file.metadata()?.is_file() {
-            return Err(NzbError::SecurityBoundary(format!(
-                "Automatic backup '{}' is not a regular file",
-                entry.filename
-            )));
+        let file = std::fs::File::open(&entry.path).map_err(|e| {
+            tracing::warn!(
+                component = "auto_backup",
+                path = %entry.path.display(),
+                filename = %entry.filename,
+                error = %e,
+                "Failed to open automatic backup file"
+            );
+            NzbError::Io(std::io::Error::new(
+                e.kind(),
+                "Failed to read automatic backup file",
+            ))
+        })?;
+        let file_meta = file.metadata().map_err(|e| {
+            tracing::warn!(
+                component = "auto_backup",
+                path = %entry.path.display(),
+                filename = %entry.filename,
+                error = %e,
+                "Failed to stat automatic backup file"
+            );
+            NzbError::Io(std::io::Error::new(
+                e.kind(),
+                "Failed to read automatic backup file",
+            ))
+        })?;
+        if !file_meta.is_file() {
+            return Err(NzbError::SecurityBoundary(
+                "Automatic backup is not a regular file".into(),
+            ));
         }
 
         let mut bytes = Vec::with_capacity(entry.size_bytes.min(1024 * 1024) as usize);
         file.take(MAX_AUTO_BACKUP_DOWNLOAD_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)?;
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                tracing::warn!(
+                    component = "auto_backup",
+                    path = %entry.path.display(),
+                    filename = %entry.filename,
+                    error = %e,
+                    "Failed to read automatic backup file bytes"
+                );
+                NzbError::Io(std::io::Error::new(
+                    e.kind(),
+                    "Failed to read automatic backup file",
+                ))
+            })?;
         if bytes.len() as u64 > MAX_AUTO_BACKUP_DOWNLOAD_BYTES {
             return Err(NzbError::Storage(format!(
                 "Automatic backup '{}' exceeds maximum download size ({} bytes)",
@@ -857,12 +1039,61 @@ impl NzbEngine {
         Ok((entry.filename, content_type, bytes))
     }
 
+    fn reconcile_restored_fetching_jobs(&self, cfg: &Config) -> Result<bool> {
+        let fetching_jobs = self.store.list_fetching_jobs_with_urls()?;
+        let mut has_recoverable = false;
+        for (job, pending) in fetching_jobs {
+            if is_restored_fetch_recoverable(pending.as_ref(), cfg, &self.secret_store) {
+                has_recoverable = true;
+                continue;
+            }
+            let Some(mut placeholder) = self.store.take_fetching_placeholder_job(&job.nzo_id)?
+            else {
+                continue;
+            };
+            self.paused_jobs.lock().remove(&placeholder.nzo_id);
+            let display_source = pending
+                .as_ref()
+                .map(|pf| {
+                    crate::fetch_source::PersistedFetchSource::from_db_string(&pf.raw_url)
+                        .display_url()
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| placeholder.source.origin.clone());
+            placeholder.status = JobStatus::Failed;
+            placeholder.fail_message = RESTORED_FETCH_REDACTED_MSG.to_string();
+            placeholder.completed_at = Some(Timestamp::now().as_second());
+            if !display_source.is_empty() {
+                placeholder.stage_log.push(StageLogEntry {
+                    name: "Source".into(),
+                    actions: vec![display_source.clone()],
+                });
+            }
+            placeholder.stage_log.push(StageLogEntry {
+                name: "Fetch".into(),
+                actions: vec![RESTORED_FETCH_REDACTED_MSG.to_string()],
+            });
+            let _ = self.record_history_entry(&placeholder, 0, 0);
+            tracing::warn!(
+                component = "auto_backup",
+                nzo_id = %placeholder.nzo_id,
+                name = %placeholder.name,
+                source = %display_source,
+                "Failed restored Fetching placeholder whose URL credentials were removed in backup"
+            );
+        }
+        Ok(has_recoverable)
+    }
+
     /// Restore the live SQLite state database from a retained automatic `.db` backup, reload
-    /// quota/caches, reconcile queue state, and emit UI refresh notifications.
-    pub fn restore_auto_backup_db(&self, filename: &str) -> Result<AutoBackupRestoreReport> {
+    /// quota/caches, reconcile queue and `Fetching` state, and emit UI refresh notifications.
+    pub fn restore_auto_backup_db(
+        self: &Arc<Self>,
+        filename: &str,
+    ) -> Result<AutoBackupRestoreReport> {
         let cfg = self.config_snapshot();
         let backup_dir = auto_backup_dir(&cfg);
-        let _guard = self.auto_backup_lock.lock();
+        let mut run_state = self.auto_backup_lock.lock();
         let entry = resolve_auto_backup_file(&backup_dir, filename)?;
 
         if entry.kind != AutoBackupKind::StateDb {
@@ -872,6 +1103,7 @@ impl NzbEngine {
             ));
         }
 
+        let _restore_write = self.restore_gate.write();
         if !self.active_download_ids.lock().is_empty()
             || !self.active_postproc_ids.lock().is_empty()
             || !self.local_unpack_ids.lock().is_empty()
@@ -879,8 +1111,58 @@ impl NzbEngine {
             return Err(NzbError::Config(RESTORE_ACTIVE_JOBS_MSG.into()));
         }
 
-        self.restore_state_db(&entry.path)?;
-        let repair = self.queue_repair()?;
+        if let Err(err) = self.restore_state_db_locked(&entry.path) {
+            tracing::error!(
+                component = "auto_backup",
+                filename = %entry.filename,
+                path = %entry.path.display(),
+                error = %err,
+                "Failed to restore SQLite state database from automatic backup"
+            );
+            return Err(sanitize_restore_error(err));
+        }
+
+        let repair = self.queue_repair().map_err(|err| {
+            tracing::error!(
+                component = "auto_backup",
+                filename = %entry.filename,
+                error = %err,
+                "Post-restore queue repair failed"
+            );
+            NzbError::Storage(
+                "State database restored, but post-restore queue reconciliation failed".into(),
+            )
+        })?;
+        if !repair.finalized_published_ids.is_empty() {
+            let mut paused = self.paused_jobs.lock();
+            for nzo_id in &repair.finalized_published_ids {
+                paused.remove(nzo_id);
+            }
+        }
+
+        let has_recoverable_fetches =
+            self.reconcile_restored_fetching_jobs(&cfg).map_err(|err| {
+                tracing::error!(
+                    component = "auto_backup",
+                    filename = %entry.filename,
+                    error = %err,
+                    "Post-restore Fetching job reconciliation failed"
+                );
+                NzbError::Storage(
+                    "State database restored, but pending URL fetch reconciliation failed".into(),
+                )
+            })?;
+
+        if has_recoverable_fetches && tokio::runtime::Handle::try_current().is_ok() {
+            self.recover_pending_fetches();
+        }
+
+        run_state.consecutive_failures = 0;
+        run_state.next_retry_at = None;
+        run_state.last_config = Some(cfg.auto_backup.clone());
+
+        let _ = self.store.bump_history_update();
+        self.notify_queue();
 
         tracing::info!(
             component = "auto_backup",
@@ -1574,5 +1856,100 @@ mod tests {
         assert!(!warnings_after
             .iter()
             .any(|w| w.text.contains("Post-snapshot warning to discard")));
+    }
+
+    #[test]
+    fn restore_gate_serializes_worker_admission_resets_retry_and_hides_paths() {
+        use std::sync::mpsc;
+
+        let tmp = TempDir::new().unwrap();
+        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
+        let report = engine
+            .run_auto_backup_now_at(Timestamp::from_second(1_775_600_000).unwrap())
+            .unwrap();
+        let db_name = report.state_db_backup.unwrap().filename;
+        let bdir = PathBuf::from(&report.backup_dir);
+
+        // 1. Holding restore_gate.write() blocks both download and postproc worker admission.
+        let write_guard = engine.restore_gate.write();
+        let (dl_tx, dl_rx) = mpsc::channel();
+        let (pp_tx, pp_rx) = mpsc::channel();
+        let eng_dl = Arc::clone(&engine);
+        let dl_handle = std::thread::spawn(move || {
+            let res = eng_dl.claim_next_downloadable_job().is_ok();
+            let _ = dl_tx.send(res);
+        });
+        let eng_pp = Arc::clone(&engine);
+        let pp_handle = std::thread::spawn(move || {
+            let res = eng_pp.claim_next_postproc_job(false).is_ok();
+            let _ = pp_tx.send(res);
+        });
+        assert!(dl_rx.recv_timeout(Duration::from_millis(60)).is_err());
+        assert!(pp_rx.recv_timeout(Duration::from_millis(60)).is_err());
+        drop(write_guard);
+        assert!(dl_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(pp_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        dl_handle.join().unwrap();
+        pp_handle.join().unwrap();
+
+        // 2. Holding restore_gate.read() (worker mid-selection) blocks restore until claim finishes,
+        //    and if the worker registers an active download before dropping read(), restore returns conflict.
+        let read_guard = engine.restore_gate.read();
+        let (res_tx, res_rx) = mpsc::channel();
+        let eng_restore = Arc::clone(&engine);
+        let db_name_bg = db_name.clone();
+        let restore_handle = std::thread::spawn(move || {
+            let _ = res_tx.send(eng_restore.restore_auto_backup_db(&db_name_bg));
+        });
+        assert!(res_rx.recv_timeout(Duration::from_millis(60)).is_err());
+        engine
+            .active_download_ids
+            .lock()
+            .insert("nzo_claimed_mid_window".into());
+        drop(read_guard);
+        let conflict = res_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(conflict, NzbError::Config(ref m) if m == RESTORE_ACTIVE_JOBS_MSG));
+        restore_handle.join().unwrap();
+        engine
+            .active_download_ids
+            .lock()
+            .remove("nzo_claimed_mid_window");
+
+        // 3. Successful restore resets next_retry_at / consecutive_failures (P3-01 engine side).
+        {
+            let mut run_state = engine.auto_backup_lock.lock();
+            run_state.consecutive_failures = 3;
+            run_state.next_retry_at = Some(1_999_999_999);
+        }
+        engine.restore_auto_backup_db(&db_name).unwrap();
+        assert_eq!(engine.auto_backup_lock.lock().consecutive_failures, 0);
+        assert_eq!(engine.auto_backup_lock.lock().next_retry_at, None);
+
+        // 4. Error messages from backup directory security checks never leak absolute server paths.
+        #[cfg(unix)]
+        {
+            let tmp2 = TempDir::new().unwrap();
+            let (engine2, _) = test_engine_with_secrets(&tmp2);
+            let bdir2 = auto_backup_dir(&engine2.config_snapshot());
+            let target = tmp2.path().join("sym_target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &bdir2).unwrap();
+            let err = engine2
+                .read_auto_backup_file("auto_state_20260401_120000.db")
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                !msg.contains(&bdir2.display().to_string()),
+                "leaked path: {msg}"
+            );
+            assert!(
+                !msg.contains(&tmp2.path().display().to_string()),
+                "leaked temp root: {msg}"
+            );
+        }
+        let _ = bdir;
     }
 }

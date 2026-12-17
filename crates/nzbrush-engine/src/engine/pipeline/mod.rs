@@ -567,6 +567,26 @@ impl NzbEngine {
         }
     }
 
+    pub(super) fn claim_next_downloadable_job(
+        &self,
+    ) -> Result<Option<(JobRecord, ActiveJobGuard<'_>)>> {
+        let _restore_read = self.restore_gate.read();
+        let Some(job) = self.select_next_downloadable_job()? else {
+            return Ok(None);
+        };
+        {
+            let mut active = self.active_download_ids.lock();
+            if !active.insert(job.nzo_id.clone()) {
+                return Ok(None);
+            }
+        }
+        let guard = ActiveJobGuard {
+            set: &self.active_download_ids,
+            nzo_id: job.nzo_id.clone(),
+        };
+        Ok(Some((job, guard)))
+    }
+
     /// Execute the download phase for the next downloadable job and hand it off to
     /// the concurrent post-processing queue (`JobStatus::Verifying`).
     /// Returns `Ok(true)` if a job was downloaded/handled, `Ok(false)` if none was runnable.
@@ -574,30 +594,23 @@ impl NzbEngine {
         if self.update_quota(Timestamp::now, 0, false, false) {
             return Ok(false);
         }
-        let Some(job) = self.select_next_downloadable_job()? else {
+        let Some((job, guard)) = self.claim_next_downloadable_job()? else {
             self.check_idle_and_end_of_queue().await?;
             return Ok(false);
         };
 
         let mut checkpoint = quota::Checkpoint::arm(&self.download_quota, &self.store);
-        let outcome = self.download_selected_job(job).await;
+        let outcome = self.download_selected_job(job, guard).await;
         self.flush_quota_async().await;
         checkpoint.disarm();
         outcome
     }
 
-    async fn download_selected_job(&self, mut job: JobRecord) -> Result<bool> {
-        // Atomically claim job for download
-        {
-            let mut active = self.active_download_ids.lock();
-            if !active.insert(job.nzo_id.clone()) {
-                return Ok(false);
-            }
-        }
-        let _guard = ActiveJobGuard {
-            set: &self.active_download_ids,
-            nzo_id: job.nzo_id.clone(),
-        };
+    async fn download_selected_job(
+        &self,
+        mut job: JobRecord,
+        _guard: ActiveJobGuard<'_>,
+    ) -> Result<bool> {
         let _worker_guard =
             ActiveWorkerGuard::enter(&self.active_download_workers, &self.flush_done_notify);
 
