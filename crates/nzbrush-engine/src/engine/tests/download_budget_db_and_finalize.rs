@@ -1988,3 +1988,182 @@ async fn hedged_tail_winner_during_pause_or_shutdown_stops_loser_promptly() {
         assert_eq!(engine.diagnostics().active_connections, 0);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssd_small_files_are_fetched_ahead_of_admission_within_handle_budget() {
+    // 100 one-segment files; the first 8 are gated so every admitted slot stays busy. With the
+    // handle budget at 8 only 8 files can be admitted, yet articles of later files must already
+    // be requested (network look-ahead) and the whole job must still complete byte-exact.
+    let datas: Vec<Vec<u8>> = (0..100)
+        .map(|i| deterministic_payload(3000 + i as u64, 4096))
+        .collect();
+    let names: Vec<String> = (0..100).map(|i| format!("f{i:03}.bin")).collect();
+    let refs: Vec<(&str, &[u8], usize)> = names
+        .iter()
+        .zip(&datas)
+        .map(|(n, d)| (n.as_str(), d.as_slice(), 4096))
+        .collect();
+    let (xml, bodies, mids) = build_yenc_nzb("lookahead", &refs);
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids(mids[..8].iter().map(|m| m[0].clone()).collect::<Vec<_>>())
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 16)
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Ssd;
+            cfg.max_open_file_handles = 8;
+        })
+        .build();
+    let handle_permits = engine.open_handles_sem.available_permits();
+
+    let nzo_id = engine
+        .add_nzb("lookahead.nzb", &xml, AddJobOptions::default())
+        .await;
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_bg.run_until_idle().await });
+
+    // Files 8.. are not admitted (the 8 gated files hold every handle permit), but their
+    // articles are requested ahead of time.
+    tokio::time::timeout(Duration::from_secs(10), srv.wait_for_hit(&mids[40][0]))
+        .await
+        .expect("articles of unadmitted small files must be fetched ahead");
+    assert!(
+        engine.open_handles_sem.available_permits() <= handle_permits,
+        "look-ahead must never take handle permits"
+    );
+    let ahead = (8..100)
+        .filter(|&i| srv.request_count_for(&mids[i][0]) > 0)
+        .count();
+    assert!(
+        ahead > 8,
+        "expected look-ahead beyond the handle budget, got {ahead}"
+    );
+
+    srv.release_all();
+    tokio::time::timeout(Duration::from_secs(30), dl_task)
+        .await
+        .expect("download must finish")
+        .unwrap()
+        .unwrap();
+    let hist = engine.assert_history_completed(&nzo_id);
+    for (name, data) in names.iter().zip(&datas) {
+        let got = std::fs::read(Path::new(&hist.storage).join(name)).unwrap();
+        assert_eq!(
+            &sha256_hex(&got),
+            &sha256_hex(data),
+            "SHA mismatch on {name}"
+        );
+    }
+    for m in &mids {
+        assert_eq!(
+            srv.request_count_for(&m[0]),
+            1,
+            "each article is fetched exactly once"
+        );
+    }
+    assert_eq!(engine.open_handles_sem.available_permits(), handle_permits);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookahead_with_understated_nzb_sizes_cannot_starve_failover_of_admitted_files() {
+    // The NZB declares 1 byte per segment while every real article is ~900 KiB, so declared
+    // sizes say nothing about resident memory. 160 files exceed the 32 MiB decode budget several
+    // times over. The handle budget (8) is saturated by gated files, and file 0 needs a
+    // failover retry (corrupt on the primary) while the look-ahead is full. The retry must still
+    // get decode memory, otherwise the admitted file never finishes and nothing is admitted.
+    let seg = 900 * 1024;
+    let datas: Vec<Vec<u8>> = (0..160)
+        .map(|i| deterministic_payload(5000 + i as u64, seg))
+        .collect();
+    let names: Vec<String> = (0..160).map(|i| format!("g{i:03}.bin")).collect();
+    let refs: Vec<(&str, &[u8], usize)> = names
+        .iter()
+        .zip(&datas)
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg))
+        .collect();
+    let (xml, clean_bodies, mids) = build_yenc_nzb("lookahead_lie", &refs);
+    let re = regex::Regex::new(r#"(<segment[^>]*?)bytes="\d+""#).unwrap();
+    let xml = re.replace_all(&xml, r#"${1}bytes="1""#).into_owned();
+    assert!(xml.contains(r#"bytes="1""#));
+
+    let mut primary_bodies = clean_bodies.clone();
+    let target = mids[0][0].clone();
+    let orig = primary_bodies.get_mut(&target).unwrap();
+    if let Some(pos) = orig.windows(7).position(|w| w == b"pcrc32=") {
+        orig[pos + 7] = if orig[pos + 7] == b'0' { b'1' } else { b'0' };
+    }
+    let primary = MockNntpTestServer::builder(primary_bodies)
+        .gate_mids(mids[1..8].iter().map(|m| m[0].clone()).collect::<Vec<_>>())
+        .spawn()
+        .await;
+    let backup = MockNntpTestServer::builder(clean_bodies)
+        .gate_mids(vec![target.clone()])
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .add_server(primary.sim_server("primary", 0, 16))
+        .add_server(backup.sim_server("backup", 1, 4))
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Ssd;
+            cfg.max_open_file_handles = 8;
+            cfg.max_inflight_articles = 128;
+            cfg.articles_per_request = 1;
+            cfg.article_cache_limit_bytes = 32 * 1024 * 1024;
+        })
+        .build();
+    let nzo_id = engine
+        .add_nzb("lookahead_lie.nzb", &xml, AddJobOptions::default())
+        .await;
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_bg.run_until_idle().await });
+
+    tokio::time::timeout(Duration::from_secs(10), backup.wait_for_hit(&target))
+        .await
+        .expect("corrupt article must fail over to the backup provider");
+    // Let the look-ahead fill up while the retry is still outstanding.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let ahead = (8..160)
+        .filter(|&i| primary.request_count_for(&mids[i][0]) > 0)
+        .count();
+    assert!(ahead > 0, "look-ahead should have run");
+
+    backup.release_all();
+    primary.release_all();
+    tokio::time::timeout(Duration::from_secs(60), dl_task)
+        .await
+        .expect("download must not hang with a full look-ahead")
+        .unwrap()
+        .unwrap();
+    // Bandwidth: discarded look-ahead results must not be refetched wholesale. Beyond the one
+    // legitimate failover fetch, only requests already in flight when pressure started may be
+    // wasted (bounded by the look-ahead segment cap), and no article is fetched more than twice.
+    let fetches: Vec<usize> = mids
+        .iter()
+        .map(|m| primary.request_count_for(&m[0]) + backup.request_count_for(&m[0]))
+        .collect();
+    let total: usize = fetches.iter().sum();
+    assert!(fetches.iter().all(|&c| (1..=2).contains(&c)), "{fetches:?}");
+    let lookahead_cap = 128 * 3 / 4;
+    assert!(
+        total <= mids.len() + 1 + lookahead_cap,
+        "excess article fetches: {} over {} unique",
+        total,
+        mids.len()
+    );
+    let hist = engine.assert_history_completed(&nzo_id);
+    for (name, data) in names.iter().zip(&datas) {
+        let got = std::fs::read(Path::new(&hist.storage).join(name)).unwrap();
+        assert_eq!(
+            &sha256_hex(&got),
+            &sha256_hex(data),
+            "SHA mismatch on {name}"
+        );
+    }
+}

@@ -993,6 +993,54 @@ impl NzbEngine {
         }
     }
 
+    /// Registers one pending segment in the dispatch slab and appends its fetch item to
+    /// `ready_to_send`. Shared by normal file admission and the small-file look-ahead so both
+    /// build identical work items.
+    pub(super) fn queue_segment_work(
+        dispatch_meta: &mut super::SegmentDispatchSlab,
+        ready_to_send: &mut VecDeque<(DynamicWorkItem, usize)>,
+        file: &JobFileRecord,
+        group_arc: Option<&Arc<str>>,
+        seg: JobSegmentRecord,
+    ) {
+        let group = file.groups.first();
+        let expected_bytes =
+            seg.declared_bytes
+                .min(nzbrush_nntp::protocol::MAX_BODY_BYTES as u64) as usize;
+        let budget_bytes = expected_bytes.clamp(64 * 1024, 4 * 1024 * 1024);
+        let bid = format!(
+            "<{}>",
+            seg.message_id.trim_matches(|c| c == '<' || c == '>')
+        );
+        let work_id = dispatch_meta.insert(SegmentDispatchMeta {
+            post_date: file.article_date(),
+            file_index: file.file_index,
+            seg_number: seg.seg_number,
+            message_id: seg.message_id,
+            declared_bytes: seg.declared_bytes,
+            attempts: seg.attempts,
+            group: group_arc.cloned(),
+            budget_bytes,
+            excluded_servers: Vec::new(),
+            last_corrupt_err: None,
+            is_retry: false,
+            awaiting_decode: false,
+            first_dispatched_at: None,
+        });
+        ready_to_send.push_back((
+            DynamicWorkItem {
+                item: FetchWorkItem {
+                    id: work_id,
+                    message_id: bid,
+                    expected_bytes,
+                },
+                group: group.cloned(),
+                excluded_servers: Vec::new(),
+            },
+            budget_bytes,
+        ));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn admit_next_pending_file(
         &self,
@@ -1026,6 +1074,7 @@ impl NzbEngine {
         db_writer: &mut DownloadDbWriter,
         dispatch_meta: &mut super::SegmentDispatchSlab,
         ready_to_send: &mut VecDeque<(DynamicWorkItem, usize)>,
+        prefetched: Option<(&[u32], usize)>,
     ) -> Result<Option<DownloadPhaseOutcome>> {
         let fpath = job.work_dir.join(&file.filename);
         let make_assembler = || {
@@ -1504,42 +1553,16 @@ impl NzbEngine {
         let group = file.groups.first();
         let group_arc: Option<Arc<str>> = group.map(|g| Arc::from(g.as_str()));
         let remaining_segments = pending.len();
+        // Segments already queued or in flight through the small-file look-ahead keep their
+        // existing work ids; only the rest are queued here.
+        let (prefetched_segs, prefetched_unsent): (&[u32], usize) = prefetched.unwrap_or((&[], 0));
+        let mut newly_queued = 0usize;
         for seg in pending {
-            let expected_bytes =
-                seg.declared_bytes
-                    .min(nzbrush_nntp::protocol::MAX_BODY_BYTES as u64) as usize;
-            let budget_bytes = expected_bytes.clamp(64 * 1024, 4 * 1024 * 1024);
-            let bid = format!(
-                "<{}>",
-                seg.message_id.trim_matches(|c| c == '<' || c == '>')
-            );
-            let work_id = dispatch_meta.insert(SegmentDispatchMeta {
-                post_date: file.article_date(),
-                file_index: file.file_index,
-                seg_number: seg.seg_number,
-                message_id: seg.message_id,
-                declared_bytes: seg.declared_bytes,
-                attempts: seg.attempts,
-                group: group_arc.clone(),
-                budget_bytes,
-                excluded_servers: Vec::new(),
-                last_corrupt_err: None,
-                is_retry: false,
-                awaiting_decode: false,
-                first_dispatched_at: None,
-            });
-            ready_to_send.push_back((
-                DynamicWorkItem {
-                    item: FetchWorkItem {
-                        id: work_id,
-                        message_id: bid,
-                        expected_bytes,
-                    },
-                    group: group.cloned(),
-                    excluded_servers: Vec::new(),
-                },
-                budget_bytes,
-            ));
+            if prefetched_segs.contains(&seg.seg_number) {
+                continue;
+            }
+            Self::queue_segment_work(dispatch_meta, ready_to_send, &file, group_arc.as_ref(), seg);
+            newly_queued += 1;
         }
 
         let file_index = file.file_index;
@@ -1556,7 +1579,7 @@ impl NzbEngine {
                 assembler,
                 _handle_permit: handle_permit,
                 remaining_segments,
-                undispatched_segments: remaining_segments,
+                undispatched_segments: newly_queued + prefetched_unsent,
                 pending_retry_segments: 0,
                 deferred_segments: 0,
                 verified_segment_count,

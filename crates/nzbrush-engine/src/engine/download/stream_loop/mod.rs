@@ -7,6 +7,7 @@ use super::super::checkpoint::{
 use super::super::ingest::sanitize_log_filename;
 use super::super::*;
 use super::admission;
+use super::lookahead::{self, FileLookahead, LookaheadLimits};
 use super::{
     BudgetBlockReasons, CorruptWarnTracker, DiskEventStep, DiskPollStep, DiskQueueBudget,
     DiskWriteCoordinator, DownloadDbWriter, DownloadPrepOutcome, DownloadTeardownState,
@@ -309,6 +310,12 @@ impl NzbEngine {
         let mut ready_to_send: VecDeque<(DynamicWorkItem, usize)> = VecDeque::new();
         let mut in_flight_budget_bytes: usize = 0;
         let mut in_flight_segments: usize = 0;
+        // Small-file network look-ahead: results of not-yet-admitted files are stashed and
+        // replayed through the normal result path once the file is admitted.
+        let lookahead_limits =
+            LookaheadLimits::new(wire_max_inflight, pipeline_limits.inflight_byte_budget);
+        let mut lookahead = FileLookahead::default();
+        let mut replay: VecDeque<(Instant, FetchWorkResult)> = VecDeque::new();
         // Use the same predicate on both sides of the dispatch pump so the
         // post-dispatch immediate admission check cannot spin.
         let waiting_order = |du: &super::DirectUnpackSession, empty: bool, inflight: usize| {
@@ -484,6 +491,15 @@ impl NzbEngine {
                     &mut dispatch_meta,
                     &mut active_files,
                 );
+                for res in lookahead.drain_stashed() {
+                    lookahead::discard_result(
+                        res,
+                        &mut dispatch_meta,
+                        &mut in_flight_segments,
+                        &mut in_flight_budget_bytes,
+                        &mut telemetry,
+                    );
+                }
                 if self.is_shutdown_requested() {
                     pause_drain_started_at = None;
                 } else if !control.is_abort_reads() {
@@ -607,6 +623,8 @@ impl NzbEngine {
                     }
                     let pre_active_len = active_files.len();
                     let (order_idx, file) = pending_files.pop_front().unwrap();
+                    let admitted_file_index = file.file_index;
+                    let prefetched = lookahead.take(admitted_file_index);
                     if let Some(fail_out) = self
                         .admit_next_pending_file(
                             job,
@@ -639,12 +657,18 @@ impl NzbEngine {
                             &mut db_writer,
                             &mut dispatch_meta,
                             &mut ready_to_send,
+                            prefetched
+                                .as_ref()
+                                .map(|p| (p.seg_numbers.as_slice(), p.unsent)),
                         )
                         .await?
                     {
                         control.request_abort();
                         early_outcome = Some(fail_out);
                         break;
+                    }
+                    if let Some(prefetched) = prefetched {
+                        replay.extend(prefetched.stashed);
                     }
                     if pre_active_len >= admission_policy.max_active_files
                         && active_files.len() > pre_active_len
@@ -673,6 +697,31 @@ impl NzbEngine {
 
                 if early_outcome.is_some() {
                     break;
+                }
+
+                // 2b. Fetch the next small files ahead of their admission (SSD only: on HDD
+                //     the admission cap also paces which files are touched at all).
+                if lookahead_limits.enabled()
+                    && lookahead.may_extend(
+                        lookahead_limits,
+                        decode_budget.used_bytes(),
+                        decode_budget.budget().capacity_bytes(),
+                    )
+                    && work_tx.is_some()
+                    && admission_policy.max_draining_files == 0
+                    && par2_pending_files == 0
+                    && !awaiting_fail_fast_for_admit
+                    && !pending_files.is_empty()
+                {
+                    self.extend_lookahead(
+                        job,
+                        &pending_files,
+                        &mut lookahead,
+                        lookahead_limits,
+                        pipeline_limits.ready_queue_cap,
+                        &mut dispatch_meta,
+                        &mut ready_to_send,
+                    )?;
                 }
 
                 // 3. Pump ready segments into the single job-level stream within the decoupled
@@ -740,6 +789,8 @@ impl NzbEngine {
                                 if let Some(af) = active_files.get_mut(&dispatched_fidx) {
                                     af.undispatched_segments =
                                         af.undispatched_segments.saturating_sub(1);
+                                } else {
+                                    lookahead.note_dispatched(dispatched_fidx);
                                 }
                                 if let Some((stalled_at, prev_reasons)) =
                                     budget_blocked_since.take()
@@ -888,6 +939,7 @@ impl NzbEngine {
             }
             if rx_closed
                 && decode_tasks.is_empty()
+                && replay.is_empty()
                 && !has_disk_work
                 && pending_finalizations.is_empty()
             {
@@ -1003,61 +1055,68 @@ impl NzbEngine {
                     },
                 );
             }
-            let event = tokio::select! {
-                biased;
-                disk_step = disk_coord.next_event_step(&mut active_files, &mut telemetry), if has_disk_work => {
-                    match disk_step {
-                        Some(step) => StepEvent::DiskWrite(step),
-                        None => StepEvent::Tick,
+            // Stashed look-ahead results of a just-admitted file go first, bypassing the wait.
+            let replayed = replay.pop_front();
+            let replay_received_at = replayed.as_ref().map(|(at, _)| *at);
+            let event = if let Some((_, res)) = replayed {
+                StepEvent::Received(Some(res))
+            } else {
+                tokio::select! {
+                    biased;
+                    disk_step = disk_coord.next_event_step(&mut active_files, &mut telemetry), if has_disk_work => {
+                        match disk_step {
+                            Some(step) => StepEvent::DiskWrite(step),
+                            None => StepEvent::Tick,
+                        }
                     }
-                }
-                decoded = decode_tasks.next(), if has_decodes => {
-                    match decoded {
-                        Some(res) => StepEvent::Decoded(res),
-                        None => StepEvent::Tick,
+                    decoded = decode_tasks.next(), if has_decodes => {
+                        match decoded {
+                            Some(res) => StepEvent::Decoded(res),
+                            None => StepEvent::Tick,
+                        }
                     }
-                }
-                recv = rx.recv(), if can_recv => StepEvent::Received(recv),
-                res = async {
-                    match work_tx.as_ref() {
-                        Some(tx) => tx.reserve().await.is_ok(),
-                        None => false,
+                    recv = rx.recv(), if can_recv => StepEvent::Received(recv),
+                    res = async {
+                        match work_tx.as_ref() {
+                            Some(tx) => tx.reserve().await.is_ok(),
+                            None => false,
+                        }
+                    }, if can_feed_wait => {
+                        if !res {
+                            work_tx.take();
+                        }
+                        StepEvent::CanFeed
                     }
-                }, if can_feed_wait => {
-                    if !res {
-                        work_tx.take();
+                    _ = decode_budget.wait_below(pipeline_limits.inflight_byte_budget), if wait_decode_budget => {
+                        StepEvent::CanFeed
                     }
-                    StepEvent::CanFeed
-                }
-                _ = decode_budget.wait_below(pipeline_limits.inflight_byte_budget), if wait_decode_budget => {
-                    StepEvent::CanFeed
-                }
-                _ = decode_budget.wait_memory_pressure(), if has_assembler_cache => {
-                    StepEvent::Tick
-                }
-                _ = self.shutdown_notify.notified(), if !control.is_stop_sending() || pause_drain_started_at.is_some() => {
-                    control.request_stop_sending();
-                    pause_drain_started_at = None;
-                    StepEvent::Tick
-                }
-                _ = self.drain_interrupt_notify.notified(), if !control.is_abort_reads() && pause_drain_started_at.is_none() => {
-                    StepEvent::Tick
-                }
-                _ = async {
-                    if let Some(started) = pause_drain_started_at {
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(
-                            started + pause_drain_grace,
-                        ))
-                        .await;
+                    _ = decode_budget.wait_memory_pressure(), if has_assembler_cache => {
+                        StepEvent::Tick
                     }
-                }, if pause_drain_started_at.is_some()
-                    && !self.is_shutdown_requested()
-                    && !control.is_abort_reads()
-                    && !rx_closed =>
-                {
-                    StepEvent::Tick
+                    _ = self.shutdown_notify.notified(), if !control.is_stop_sending() || pause_drain_started_at.is_some() => {
+                        control.request_stop_sending();
+                        pause_drain_started_at = None;
+                        StepEvent::Tick
+                    }
+                    _ = self.drain_interrupt_notify.notified(), if !control.is_abort_reads() && pause_drain_started_at.is_none() => {
+                        StepEvent::Tick
+                    }
+                    _ = async {
+                        if let Some(started) = pause_drain_started_at {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                                started + pause_drain_grace,
+                            ))
+                            .await;
+                        }
+                    }, if pause_drain_started_at.is_some()
+                        && !self.is_shutdown_requested()
+                        && !control.is_abort_reads()
+                        && !rx_closed =>
+                    {
+                        StepEvent::Tick
+                    }
+                    _ = poll_tick.tick() => StepEvent::Tick,
                 }
-                _ = poll_tick.tick() => StepEvent::Tick,
             };
             telemetry.record(TelemetryEvent::SelectWait(select_started.elapsed()));
 
@@ -1193,18 +1252,63 @@ impl NzbEngine {
                     rx_closed = true;
                 }
                 StepEvent::Received(Some(work_res)) => {
-                    let Some(work_res) = hedges.accept(
-                        work_res,
-                        &dispatch_meta,
-                        &streaming_par2,
-                        &active_files,
-                        &mut telemetry,
-                    ) else {
-                        continue;
+                    let work_res = if replay_received_at.is_some() {
+                        // Already accepted when it was stashed.
+                        work_res
+                    } else {
+                        let Some(work_res) = hedges.accept(
+                            work_res,
+                            &dispatch_meta,
+                            &streaming_par2,
+                            &active_files,
+                            &mut telemetry,
+                        ) else {
+                            continue;
+                        };
+                        let look_ahead_file = dispatch_meta.get(work_res.id).file_index;
+                        if lookahead.contains(look_ahead_file) {
+                            // The file is not admitted yet: keep the result until it is (or
+                            // drop it when the download is stopping).
+                            last_progress_at = Instant::now();
+                            last_stall_warn_at = None;
+                            if control.is_stop_sending() {
+                                lookahead::discard_result(
+                                    work_res,
+                                    &mut dispatch_meta,
+                                    &mut in_flight_segments,
+                                    &mut in_flight_budget_bytes,
+                                    &mut telemetry,
+                                );
+                            } else {
+                                let seg_number = dispatch_meta.get(work_res.id).seg_number;
+                                if let Some(rejected) = lookahead.try_stash(
+                                    lookahead_limits,
+                                    decode_budget.used_bytes(),
+                                    decode_budget.budget().capacity_bytes(),
+                                    look_ahead_file,
+                                    seg_number,
+                                    Instant::now(),
+                                    work_res,
+                                ) {
+                                    // Too much resident data: drop it and let admission
+                                    // request this segment again through the normal path.
+                                    lookahead::discard_result(
+                                        rejected,
+                                        &mut dispatch_meta,
+                                        &mut in_flight_segments,
+                                        &mut in_flight_budget_bytes,
+                                        &mut telemetry,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        work_res
                     };
-                    let received_at = Instant::now();
+                    let now = Instant::now();
+                    let received_at = replay_received_at.unwrap_or(now);
                     hedges.reset_grace();
-                    last_progress_at = received_at;
+                    last_progress_at = now;
                     last_stall_warn_at = None;
                     telemetry.record(TelemetryEvent::PrimaryRequestFinished(received_at));
                     let (declared_bytes, file_index) = if work_res.tried_providers.is_empty() {
