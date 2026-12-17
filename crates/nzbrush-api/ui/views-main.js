@@ -762,6 +762,23 @@
         onSelect: () => link.click(),
       })));
     });
+    document.querySelectorAll(".batch-more").forEach((button) => {
+      const bar = button.parentElement;
+      const expand = (open) => button.setAttribute("aria-expanded", String(open));
+      button.addEventListener("click", () => expand(button.getAttribute("aria-expanded") !== "true"));
+      bar.addEventListener("click", (event) => {
+        if (event.target.closest(".row button[id^=btn-]")) expand(false);
+      });
+      bar.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+          expand(false);
+          button.focus();
+        }
+      });
+      new MutationObserver(() => {
+        if (bar.hidden) expand(false);
+      }).observe(bar, { attributes: true, attributeFilter: ["hidden"] });
+    });
     const btn403Add = document.getElementById("btn-403-go-add");
     if (btn403Add) btn403Add.addEventListener("click", () => APP.navigate("add"));
     const btn403Sw = document.getElementById("btn-403-switch");

@@ -559,3 +559,18 @@ test("views-config.js renders responsive cards with data-labels across config se
   assert.match(proxyOut, /<table class="responsive-cards">/, "config/proxy explain table must have responsive-cards");
   assertEveryTdHasDataLabel(proxyOut, "config/proxy explain");
 });
+
+test("mobile navigation and selection controls keep a single accessible control per action", () => {
+  const html = readUi("index.html");
+  const css = readUi("styles.css");
+  for (const id of ["queue-select-all-page", "history-select-all-page", "search-select-all"]) {
+    assert.equal(html.split('id="' + id + '"').length, 2);
+    assert.ok(html.includes('class="page-select-label" for="' + id + '"'));
+  }
+  for (const view of ["queue", "history"]) {
+    assert.ok(html.includes('aria-controls="' + view + '-batch-actions"'));
+    assert.ok(html.includes('id="' + view + '-batch-actions"'));
+  }
+  assert.match(css, /:has\(\.page-select-label\) thead\s*\{[^}]*clip: auto/);
+  assert.match(css, /primary-nav\s*\{[^}]*position: fixed/);
+});

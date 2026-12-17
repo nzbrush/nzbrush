@@ -174,7 +174,9 @@
 
               <div id="queue-selection-bar" class="banner info" hidden>
                 <strong id="queue-sel-count">0</strong>
-                <div class="row">
+                <button type="button" class="secondary sm batch-more" aria-expanded="false" aria-controls="queue-batch-actions" data-i18n="more">More</button>
+                <button type="button" class="secondary sm" id="btn-q-clear-sel" data-i18n="Clear">Clear</button>
+                <div class="row" id="queue-batch-actions">
                   <button type="button" class="secondary sm" id="btn-q-batch-pause" data-i18n="Pause Selected">Pause Selected</button>
                   <button type="button" class="ok sm" id="btn-q-batch-resume" data-i18n="Resume Selected">Resume Selected</button>
                   <button type="button" class="secondary sm" id="btn-q-batch-top" data-i18n="moveTop">Move to top</button>
@@ -186,7 +188,6 @@
                   <select id="q-batch-prio" class="sm" aria-label="Batch priority" data-i18n-aria-label="Batch priority"></select>
                   <button type="button" class="secondary sm" id="btn-q-batch-prio" data-i18n="Set Priority">Set Priority</button>
                   <button type="button" class="secondary danger sm" id="btn-q-batch-delete" data-i18n="Delete Selected">Delete Selected</button>
-                  <button type="button" class="secondary sm" id="btn-q-clear-sel" data-i18n="Clear">Clear</button>
                 </div>
               </div>
 
@@ -194,7 +195,7 @@
                 <table class="responsive-cards queue-table">
                   <thead>
                     <tr>
-                      <th><input type="checkbox" id="queue-select-all-page" aria-label="Select all jobs on this page" data-i18n-aria-label="Select all jobs on this page" /></th>
+                      <th><input type="checkbox" id="queue-select-all-page" aria-label="Select all jobs on this page" data-i18n-aria-label="Select all jobs on this page" /><label class="page-select-label" for="queue-select-all-page" data-i18n="Select all jobs on this page">Select all jobs on this page</label></th>
                       <th data-i18n="Job">Job</th>
                       <th class="col-stage" data-i18n="Stage">Stage</th>
                       <th class="col-cat" data-i18n="Category">Category</th>
@@ -257,11 +258,12 @@
 
               <div id="history-selection-bar" class="banner info" hidden>
                 <strong id="history-sel-count">0</strong>
-                <div class="row">
+                <button type="button" class="secondary sm batch-more" aria-expanded="false" aria-controls="history-batch-actions" data-i18n="more">More</button>
+                <button type="button" class="secondary sm" id="btn-h-clear-sel" data-i18n="Clear">Clear</button>
+                <div class="row" id="history-batch-actions">
                   <button type="button" class="ok sm" id="btn-h-batch-retry" data-i18n="Retry Selected">Retry Selected</button>
                   <button type="button" class="secondary sm" id="btn-h-batch-archive" data-i18n="Archive Selected">Archive Selected</button>
                   <button type="button" class="secondary danger sm" id="btn-h-batch-delete" data-i18n="Delete Selected">Delete Selected</button>
-                  <button type="button" class="secondary sm" id="btn-h-clear-sel" data-i18n="Clear">Clear</button>
                 </div>
               </div>
 
@@ -271,7 +273,7 @@
                 <table class="responsive-cards">
                   <thead>
                     <tr>
-                      <th><input type="checkbox" id="history-select-all-page" aria-label="Select all history entries on this page" data-i18n-aria-label="Select all history entries on this page" /></th>
+                      <th><input type="checkbox" id="history-select-all-page" aria-label="Select all history entries on this page" data-i18n-aria-label="Select all history entries on this page" /><label class="page-select-label" for="history-select-all-page" data-i18n="Select all history entries on this page">Select all history entries on this page</label></th>
                       <th data-i18n="Job">Job</th>
                       <th data-i18n="metricStatus">Status</th>
                       <th data-i18n="Category">Category</th>
@@ -367,7 +369,7 @@
               </div>
               <div class="table-wrap">
                 <table class="responsive-cards">
-                  <thead><tr><th class="col-check"><input type="checkbox" id="search-select-all" aria-label="Select all search results" data-i18n-aria-label="Select all search results" /></th><th data-i18n="Title">Title</th><th data-i18n="Indexer">Indexer</th><th data-i18n="Size">Size</th><th data-i18n="Category">Category</th><th class="col-hide-sm" data-i18n="Published">Published</th><th data-i18n="Action">Action</th></tr></thead>
+                  <thead><tr><th class="col-check"><input type="checkbox" id="search-select-all" aria-label="Select all search results" data-i18n-aria-label="Select all search results" /><label class="page-select-label" for="search-select-all" data-i18n="Select all search results">Select all search results</label></th><th data-i18n="Title">Title</th><th data-i18n="Indexer">Indexer</th><th data-i18n="Size">Size</th><th data-i18n="Category">Category</th><th class="col-hide-sm" data-i18n="Published">Published</th><th data-i18n="Action">Action</th></tr></thead>
                   <tbody id="search-body"></tbody>
                 </table>
               </div>
