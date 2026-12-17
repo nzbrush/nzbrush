@@ -1294,5 +1294,8 @@
   "Upload & Restore .db": "อัปโหลดและกู้คืน .db",
   "Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.": "กรุณาเลือกไฟล์สำรอง SQLite (.db, .sqlite, .sqlite3) ก่อน",
   "Restore live queue and history from uploaded backup “{name}” ({size})?": "กู้คืนคิวที่ใช้งานและประวัติจากไฟล์สำรองที่อัปโหลด “{name}” ({size}) หรือไม่?",
-  "Uploading and restoring...": "กำลังอัปโหลดและกู้คืน..."
+  "Uploading and restoring...": "กำลังอัปโหลดและกู้คืน...",
+  "WAL checkpoint could not finish because active reads are still open ({checkpointed}/{log} frames checkpointed, WAL: {wal}). Try again shortly.": "ไม่สามารถทำ WAL เช็กพอยต์ให้เสร็จสมบูรณ์ได้เนื่องจากยังมีการอ่านที่เปิดค้างอยู่ ({checkpointed}/{log} เฟรมที่บันทึกแล้ว, WAL: {wal}) กรุณาลองใหม่อีกครั้งในอีกสักครู่",
+  "Configuration is locked": "การตั้งค่าถูกล็อกไว้",
+  "External configuration modification is disabled": "ปิดใช้งานการแก้ไขการตั้งค่าจากภายนอก"
 }

@@ -1294,5 +1294,8 @@
   "Upload & Restore .db": ".db 업로드 및 복원",
   "Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.": "먼저 SQLite 백업 파일(.db, .sqlite, .sqlite3)을 선택하세요.",
   "Restore live queue and history from uploaded backup “{name}” ({size})?": "업로드한 백업 “{name}”({size})에서 현재 대기열과 기록을 복원하시겠습니까?",
-  "Uploading and restoring...": "업로드 및 복원 중..."
+  "Uploading and restoring...": "업로드 및 복원 중...",
+  "WAL checkpoint could not finish because active reads are still open ({checkpointed}/{log} frames checkpointed, WAL: {wal}). Try again shortly.": "활성 읽기가 아직 열려 있어 WAL 체크포인트를 완료할 수 없습니다({checkpointed}/{log} 프레임 완료, WAL: {wal}). 잠시 후 다시 시도하세요.",
+  "Configuration is locked": "구성이 잠겨 있습니다",
+  "External configuration modification is disabled": "외부 구성 수정이 비활성화되어 있습니다"
 }

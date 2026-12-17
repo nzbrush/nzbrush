@@ -19,6 +19,36 @@
   let lastLogsText = null;
   let sqliteMaintInFlight = false;
 
+  function getSqliteWritePerm() {
+    const auth = APP.state.authInfo || APP.state.auth || {};
+    const configLocked = Boolean(auth.config_lock || APP.state.config?.misc?.config_lock);
+    const canWriteConfig = auth.can_write_config !== false && !configLocked;
+    const reason = canWriteConfig
+      ? ""
+      : configLocked
+        ? I18N.t("Configuration is locked")
+        : I18N.t("External configuration modification is disabled");
+    return { configLocked, canWriteConfig, reason };
+  }
+
+  function syncSqliteButtons() {
+    const { canWriteConfig, reason } = getSqliteWritePerm();
+    const disabled = sqliteMaintInFlight || !canWriteConfig;
+    const cpBtn = document.getElementById("st-sqlite-checkpoint");
+    const vacBtn = document.getElementById("st-sqlite-vacuum");
+    for (const btn of [cpBtn, vacBtn]) {
+      if (!btn) continue;
+      btn.disabled = disabled;
+      if (reason) btn.title = reason;
+      else btn.removeAttribute("title");
+    }
+    const noteEl = document.getElementById("st-sqlite-perm-note");
+    if (noteEl) {
+      noteEl.hidden = !reason;
+      noteEl.textContent = reason;
+    }
+  }
+
   function buildPressureHtml(streams, queue) {
     if (!Array.isArray(streams) || !streams.length) return "";
     const names = new Map((queue?.slots || []).map((s) => [s.nzo_id, s.filename]));
@@ -278,6 +308,7 @@
             <button type="button" class="secondary" id="st-sqlite-checkpoint">${esc(I18N.t("WAL Checkpoint"))}</button>
             <button type="button" class="secondary caution" id="st-sqlite-vacuum">${esc(I18N.t("Compact (VACUUM)"))}</button>
           </div>
+          <div id="st-sqlite-perm-note" class="muted" hidden></div>
           <div id="st-sqlite-out" aria-live="polite"></div>
         </div>
 
@@ -317,37 +348,39 @@
 
       const maintOut = document.getElementById("st-maint-out");
       const sqliteOut = document.getElementById("st-sqlite-out");
-      const setSqliteButtonsDisabled = (disabled) => {
-        const cpBtn = document.getElementById("st-sqlite-checkpoint");
-        const vacBtn = document.getElementById("st-sqlite-vacuum");
-        if (cpBtn) cpBtn.disabled = disabled;
-        if (vacBtn) vacBtn.disabled = disabled;
-      };
       const runSqliteMaintenance = async (action) => {
-        if (sqliteMaintInFlight) return;
+        if (sqliteMaintInFlight || !getSqliteWritePerm().canWriteConfig) return;
         const startIdentity = APP.getIdentitySeq();
         sqliteMaintInFlight = true;
-        setSqliteButtonsDisabled(true);
+        syncSqliteButtons();
         try {
           const r = await APP.apiRequest("sqlite_maintenance", { action }, { method: "POST" });
           if (r.stale || r.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) return;
           if (r.ok) {
             const rep = r.data?.report || {};
             const after = r.data?.sqlite_storage || rep.after || {};
+            const checkpointBusy = action === "checkpoint" && Boolean(rep.checkpoint_busy);
             const msg = action === "vacuum"
               ? I18N.t("Database compaction completed in {ms} ms (Main: {main}, WAL: {wal}).", {
                   ms: rep.duration_ms ?? 0,
                   main: I18N.formatBytes(after.main_bytes || 0),
                   wal: I18N.formatBytes(after.wal_bytes || 0),
                 })
-              : I18N.t("WAL checkpoint completed in {ms} ms (Main: {main}, WAL: {wal}).", {
-                  ms: rep.duration_ms ?? 0,
-                  main: I18N.formatBytes(after.main_bytes || 0),
-                  wal: I18N.formatBytes(after.wal_bytes || 0),
-                });
-            APP.showToast(msg, "ok");
+              : checkpointBusy
+                ? I18N.t("WAL checkpoint could not finish because active reads are still open ({checkpointed}/{log} frames checkpointed, WAL: {wal}). Try again shortly.", {
+                    checkpointed: rep.wal_checkpointed_frames ?? 0,
+                    log: rep.wal_log_frames ?? 0,
+                    wal: I18N.formatBytes(after.wal_bytes || 0),
+                  })
+                : I18N.t("WAL checkpoint completed in {ms} ms (Main: {main}, WAL: {wal}).", {
+                    ms: rep.duration_ms ?? 0,
+                    main: I18N.formatBytes(after.main_bytes || 0),
+                    wal: I18N.formatBytes(after.wal_bytes || 0),
+                  });
+            const level = checkpointBusy ? "warn" : "ok";
+            APP.showToast(msg, level, checkpointBusy);
             if (sqliteOut && sqliteOut.isConnected) {
-              sqliteOut.innerHTML = `<div class="banner ok"><span>${esc(msg)}</span></div>`;
+              sqliteOut.innerHTML = `<div class="banner ${level}"><span>${esc(msg)}</span></div>`;
             }
             if (APP.state.status && r.data?.sqlite_storage) {
               APP.state.status.sqlite_storage = r.data.sqlite_storage;
@@ -362,7 +395,7 @@
           }
         } finally {
           sqliteMaintInFlight = false;
-          setSqliteButtonsDisabled(false);
+          syncSqliteButtons();
         }
       };
       const runBenchmark = async (btn, target) => {
@@ -450,10 +483,17 @@
         },
         { selector: "#st-bench-dl", onClick: (btn) => runBenchmark(btn, "download") },
         { selector: "#st-bench-comp", onClick: (btn) => runBenchmark(btn, "complete") },
-        { selector: "#st-sqlite-checkpoint", onClick: () => runSqliteMaintenance("checkpoint") },
+        {
+          selector: "#st-sqlite-checkpoint",
+          onClick: () => {
+            if (!getSqliteWritePerm().canWriteConfig) return;
+            runSqliteMaintenance("checkpoint");
+          },
+        },
         {
           selector: "#st-sqlite-vacuum",
-          onClick: (btn) =>
+          onClick: (btn) => {
+            if (!getSqliteWritePerm().canWriteConfig) return;
             APP.openModal({
               title: I18N.t("Compact SQLite State Database"),
               bodyEl: I18N.t("Compact (VACUUM) rewrites the SQLite state database to reclaim free space. Active downloads and post-processing must be paused or idle first. Continue?"),
@@ -466,7 +506,8 @@
                   onClick: () => runSqliteMaintenance("vacuum"),
                 },
               ],
-            }),
+            });
+          },
         },
         { selector: "#st-refresh-orphans", onClick: () => APP.refreshActiveView(true) },
         { selector: "#st-clear-warnings", mode: "warnings", params: { name: "clear" } },
@@ -559,6 +600,7 @@
         sqliteTbody.innerHTML = sqliteHtml;
       }
     }
+    syncSqliteButtons();
 
     const benchDlHtml = formatBench(s.download_benchmark);
     const benchDlEl = document.getElementById("st-bench-dl-val");

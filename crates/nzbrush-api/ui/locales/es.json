@@ -1294,5 +1294,8 @@
   "Upload & Restore .db": "Subir y restaurar .db",
   "Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.": "Primero selecciona un archivo de copia de seguridad SQLite (.db, .sqlite, .sqlite3).",
   "Restore live queue and history from uploaded backup “{name}” ({size})?": "¿Restaurar la cola y el historial activos desde la copia subida «{name}» ({size})?",
-  "Uploading and restoring...": "Subiendo y restaurando..."
+  "Uploading and restoring...": "Subiendo y restaurando...",
+  "WAL checkpoint could not finish because active reads are still open ({checkpointed}/{log} frames checkpointed, WAL: {wal}). Try again shortly.": "No se pudo completar el punto de control WAL porque aún hay lecturas activas abiertas ({checkpointed}/{log} marcos confirmados, WAL: {wal}). Inténtelo de nuevo en breve.",
+  "Configuration is locked": "La configuración está bloqueada",
+  "External configuration modification is disabled": "La modificación externa de la configuración está desactivada"
 }

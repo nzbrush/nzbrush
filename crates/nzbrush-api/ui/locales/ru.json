@@ -1294,5 +1294,8 @@
   "Upload & Restore .db": "Загрузить и восстановить .db",
   "Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.": "Сначала выберите файл резервной копии SQLite (.db, .sqlite, .sqlite3).",
   "Restore live queue and history from uploaded backup “{name}” ({size})?": "Восстановить активную очередь и историю из загруженной резервной копии «{name}» ({size})?",
-  "Uploading and restoring...": "Загрузка и восстановление..."
+  "Uploading and restoring...": "Загрузка и восстановление...",
+  "WAL checkpoint could not finish because active reads are still open ({checkpointed}/{log} frames checkpointed, WAL: {wal}). Try again shortly.": "Не удалось завершить контрольную точку WAL, так как всё ещё открыты активные чтения ({checkpointed}/{log} кадров сохранено, WAL: {wal}). Повторите попытку позже.",
+  "Configuration is locked": "Конфигурация заблокирована",
+  "External configuration modification is disabled": "Внешнее изменение конфигурации отключено"
 }

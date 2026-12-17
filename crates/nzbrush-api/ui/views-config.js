@@ -202,6 +202,19 @@
     const portOverridden = cliOverridden.has("port");
     const sessions = APP.state.sessions || [];
     const reconnectUrl = `${window.location.protocol}//${m.host || "127.0.0.1"}:${m.port || 8080}${m.url_base ? "/" + String(m.url_base).replace(/^\/+|\/+$/g, "") : ""}/`;
+    const getBackupWritePerm = () => {
+      const auth = APP.state.authInfo || APP.state.auth || {};
+      const configLocked = Boolean(m.config_lock || auth.config_lock);
+      const canWriteConfig = auth.can_write_config !== false && !configLocked;
+      const reason = canWriteConfig
+        ? ""
+        : configLocked
+          ? I18N.t("Configuration is locked")
+          : I18N.t("External configuration modification is disabled");
+      return { configLocked, canWriteConfig, reason };
+    };
+    const initialBackupPerm = getBackupWritePerm();
+    const backupPermAttrs = `${initialBackupPerm.canWriteConfig ? "" : " disabled"}${initialBackupPerm.reason ? ` title="${esc(initialBackupPerm.reason)}"` : ""}`;
 
     host.innerHTML = `
       ${lockBanner}
@@ -318,9 +331,10 @@
               ${uiCheck({ id: "ab-inc-db", param: "auto_backup_include_state_db", checked: m.auto_backup_include_state_db !== false, label: I18N.t("Include State Database (SQLite)") })}
             </div>
             <div class="row">
-              <button type="submit">${esc(I18N.t("Save Auto-Backup Settings"))}</button>
-              <button type="button" class="secondary" id="btn-run-autobackup">${esc(I18N.t("Run Auto-Backup Now"))}</button>
+              <button type="submit"${backupPermAttrs}>${esc(I18N.t("Save Auto-Backup Settings"))}</button>
+              <button type="button" class="secondary" id="btn-run-autobackup"${backupPermAttrs}>${esc(I18N.t("Run Auto-Backup Now"))}</button>
             </div>
+            <div id="ab-perm-note" class="muted"${initialBackupPerm.reason ? "" : " hidden"}>${esc(initialBackupPerm.reason)}</div>
           </form>
           <div id="autobackup-status" class="stack" aria-live="polite">
             <div class="muted">${esc(I18N.t("Loading..."))}</div>
@@ -330,9 +344,10 @@
           <h3>${esc(I18N.t("Upload & Restore State DB (.db)"))}</h3>
           <p class="muted">${esc(I18N.t("Upload a previously downloaded SQLite state database snapshot (.db, .sqlite, .sqlite3) to restore queue, history, server statistics, warnings, and RSS seen items without changing live TOML configuration or credentials."))}</p>
           <div class="row" style="flex-wrap:wrap;align-items:center;">
-            <input type="file" id="bk-upload-file" accept=".db,.sqlite,.sqlite3"${m.config_lock ? " disabled" : ""} />
-            <button type="button" class="warn" id="btn-upload-restore-db"${m.config_lock ? " disabled" : ""}>${esc(I18N.t("Upload & Restore .db"))}</button>
+            <input type="file" id="bk-upload-file" accept=".db,.sqlite,.sqlite3"${backupPermAttrs} />
+            <button type="button" class="warn" id="btn-upload-restore-db"${backupPermAttrs}>${esc(I18N.t("Upload & Restore .db"))}</button>
           </div>
+          <div id="bk-upload-perm-note" class="muted"${initialBackupPerm.reason ? "" : " hidden"}>${esc(initialBackupPerm.reason)}</div>
         </div>
         <div id="bk-result" aria-live="polite"></div>
       </div>
@@ -483,12 +498,12 @@
       const lastRun = ab.last_run_at ? I18N.formatTimestamp(ab.last_run_at) : I18N.t("Never");
       const nextRun = ab.next_due_at ? I18N.formatTimestamp(ab.next_due_at) : I18N.t("Disabled");
       const files = Array.isArray(ab.files) ? ab.files : [];
-      const locked = !!m.config_lock;
+      const { canWriteConfig, reason } = getBackupWritePerm();
       const rows = files.map((f) => {
         const isStateDb = f.kind === "state_db" || String(f.filename || "").endsWith(".db");
         const kindLabel = isStateDb ? I18N.t("State DB") : I18N.t("Config TOML");
         const restoreBtn = isStateDb
-          ? ` <button type="button" class="warn sm" data-ab-restore="${esc(f.filename)}"${locked ? " disabled" : ""}>${esc(I18N.t("Restore"))}</button>`
+          ? ` <button type="button" class="warn sm" data-ab-restore="${esc(f.filename)}"${canWriteConfig ? "" : " disabled"}${reason ? ` title="${esc(reason)}"` : ""}>${esc(I18N.t("Restore"))}</button>`
           : "";
         return `<tr><td class="col-job mono" data-label="${esc(I18N.t("Filename"))}">${esc(f.filename)}</td><td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(kindLabel)}</span></td><td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.size_bytes || 0))}</td><td data-label="${esc(I18N.t("Modified"))}">${esc(I18N.formatTimestamp(f.modified_at))}</td><td class="col-actions" data-label="${esc(I18N.t("Actions"))}"><button type="button" class="secondary sm" data-ab-download="${esc(f.filename)}">${esc(I18N.t("Download"))}</button>${restoreBtn}</td></tr>`;
       });
@@ -554,7 +569,7 @@
         return;
       }
       const rsBtn = ev.target.closest("[data-ab-restore]");
-      if (rsBtn && !rsBtn.disabled) {
+      if (rsBtn && !rsBtn.disabled && getBackupWritePerm().canWriteConfig) {
         confirmRestoreAutoBackup(rsBtn.dataset.abRestore, rsBtn);
       }
     });
@@ -575,6 +590,7 @@
     });
 
     document.getElementById("btn-run-autobackup")?.addEventListener("click", async () => {
+      if (!getBackupWritePerm().canWriteConfig) return;
       const startIdentity = APP.getIdentitySeq();
       const r = await APP.apiRequest("run_auto_backup", {}, { method: "POST" });
       if (r.stale || r.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity || !bkOut.isConnected) return;
@@ -592,8 +608,32 @@
     let uploadRestoreInFlight = false;
     const uploadFileInput = document.getElementById("bk-upload-file");
     const uploadRestoreBtn = document.getElementById("btn-upload-restore-db");
+    const runAutoBackupBtn = document.getElementById("btn-run-autobackup");
+    const uploadPermNote = document.getElementById("bk-upload-perm-note");
+    const abPermNote = document.getElementById("ab-perm-note");
+    const syncUploadRestoreState = () => {
+      const { canWriteConfig, reason } = getBackupWritePerm();
+      const disabled = uploadRestoreInFlight || !canWriteConfig;
+      for (const el of [uploadRestoreBtn, uploadFileInput]) {
+        if (!el || !el.isConnected) continue;
+        el.disabled = disabled;
+        if (reason) el.title = reason;
+        else el.removeAttribute("title");
+      }
+      if (runAutoBackupBtn && runAutoBackupBtn.isConnected) {
+        runAutoBackupBtn.disabled = !canWriteConfig;
+        if (reason) runAutoBackupBtn.title = reason;
+        else runAutoBackupBtn.removeAttribute("title");
+      }
+      for (const noteEl of [uploadPermNote, abPermNote]) {
+        if (!noteEl || !noteEl.isConnected) continue;
+        noteEl.hidden = !reason;
+        noteEl.textContent = reason;
+      }
+    };
+    syncUploadRestoreState();
     uploadRestoreBtn?.addEventListener("click", () => {
-      if (m.config_lock || uploadRestoreInFlight) return;
+      if (!getBackupWritePerm().canWriteConfig || uploadRestoreInFlight) return;
       const file = uploadFileInput?.files?.[0];
       if (!file) {
         const msg = I18N.t("Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.");
@@ -620,12 +660,11 @@
             label: I18N.t("Restore"),
             className: "warn",
             onClick: async () => {
-              if (uploadRestoreInFlight || APP.getIdentitySeq() !== startIdentity) return;
+              if (!getBackupWritePerm().canWriteConfig || uploadRestoreInFlight || APP.getIdentitySeq() !== startIdentity) return;
               uploadRestoreInFlight = true;
               const origLabel = uploadRestoreBtn.textContent;
-              uploadRestoreBtn.disabled = true;
               uploadRestoreBtn.textContent = I18N.t("Uploading and restoring...");
-              if (uploadFileInput) uploadFileInput.disabled = true;
+              syncUploadRestoreState();
               try {
                 const fd = new FormData();
                 fd.append("backup_file", file, file.name);
@@ -652,12 +691,9 @@
               } finally {
                 uploadRestoreInFlight = false;
                 if (uploadRestoreBtn && uploadRestoreBtn.isConnected) {
-                  uploadRestoreBtn.disabled = !!m.config_lock;
                   uploadRestoreBtn.textContent = origLabel;
                 }
-                if (uploadFileInput && uploadFileInput.isConnected) {
-                  uploadFileInput.disabled = !!m.config_lock;
-                }
+                syncUploadRestoreState();
               }
             },
           },
@@ -2571,9 +2607,11 @@
       else el.removeAttribute("aria-current");
     });
 
-    const configLocked = !!((st.authInfo && st.authInfo.config_lock) || cfg.misc?.config_lock);
+    const auth = st.authInfo || st.auth || {};
+    const configLocked = Boolean(auth.config_lock || cfg.misc?.config_lock);
+    const canWriteConfig = auth.can_write_config !== false && !configLocked;
     const lockBanner =
-      st.authInfo && st.authInfo.config_lock
+      auth.config_lock
         ? `<div class="banner warn"><span><strong>${esc(I18N.t("Configuration Locked:"))}</strong> <code>config_lock</code> ${esc(I18N.t("is enabled. Write operations will return HTTP 403 until unlocked in config."))}</span></div>`
         : "";
     const pendingRestart = !!cfg.misc?.pending_restart;
@@ -2614,7 +2652,7 @@
         : sec === "general"
         ? String((st.sessions || []).length)
         : "";
-    const curHash = `${I18N.getLang()}|${sec}|${lockBanner ? 1 : 0}|${pendingRestart ? 1 : 0}|${pendingRestartFields.join(",")}|${configLocked ? 1 : 0}|${JSON.stringify(cfg)}|${secExtra}`;
+    const curHash = `${I18N.getLang()}|${sec}|${lockBanner ? 1 : 0}|${pendingRestart ? 1 : 0}|${pendingRestartFields.join(",")}|${configLocked ? 1 : 0}|${canWriteConfig ? 1 : 0}|${JSON.stringify(cfg)}|${secExtra}`;
     if (lastRenderedSection === sec && lastConfigHash === curHash) return;
     lastRenderedSection = sec;
     lastConfigHash = curHash;

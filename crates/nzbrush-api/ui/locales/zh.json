@@ -1294,5 +1294,8 @@
   "Upload & Restore .db": "上传并恢复 .db",
   "Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.": "请先选择一个 SQLite 备份文件（.db、.sqlite、.sqlite3）。",
   "Restore live queue and history from uploaded backup “{name}” ({size})?": "要从已上传的备份“{name}”（{size}）恢复当前队列和历史记录吗？",
-  "Uploading and restoring...": "正在上传并恢复..."
+  "Uploading and restoring...": "正在上传并恢复...",
+  "WAL checkpoint could not finish because active reads are still open ({checkpointed}/{log} frames checkpointed, WAL: {wal}). Try again shortly.": "由于仍有活跃读取未关闭，无法完成 WAL 检查点（已完成 {checkpointed}/{log} 帧，WAL：{wal}）。请稍后重试。",
+  "Configuration is locked": "配置已锁定",
+  "External configuration modification is disabled": "已禁用外部配置修改"
 }

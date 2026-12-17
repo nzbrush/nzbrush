@@ -1294,5 +1294,8 @@
   "Upload & Restore .db": ".db をアップロードして復元",
   "Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.": "最初に SQLite バックアップファイル（.db、.sqlite、.sqlite3）を選択してください。",
   "Restore live queue and history from uploaded backup “{name}” ({size})?": "アップロードしたバックアップ「{name}」（{size}）から現在のキューと履歴を復元しますか？",
-  "Uploading and restoring...": "アップロードして復元中..."
+  "Uploading and restoring...": "アップロードして復元中...",
+  "WAL checkpoint could not finish because active reads are still open ({checkpointed}/{log} frames checkpointed, WAL: {wal}). Try again shortly.": "アクティブな読み取りが開いたままのため、WAL チェックポイントを完了できませんでした（{checkpointed}/{log} フレーム完了、WAL: {wal}）。しばらくしてからもう一度お試しください。",
+  "Configuration is locked": "設定はロックされています",
+  "External configuration modification is disabled": "外部からの設定変更は無効です"
 }

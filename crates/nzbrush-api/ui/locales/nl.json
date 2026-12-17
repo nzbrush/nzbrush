@@ -1294,5 +1294,8 @@
   "Upload & Restore .db": ".db uploaden en herstellen",
   "Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.": "Kies eerst een SQLite-back-upbestand (.db, .sqlite, .sqlite3).",
   "Restore live queue and history from uploaded backup “{name}” ({size})?": "Actieve wachtrij en geschiedenis herstellen vanuit geüploade back-up ‘{name}’ ({size})?",
-  "Uploading and restoring...": "Bezig met uploaden en herstellen..."
+  "Uploading and restoring...": "Bezig met uploaden en herstellen...",
+  "WAL checkpoint could not finish because active reads are still open ({checkpointed}/{log} frames checkpointed, WAL: {wal}). Try again shortly.": "WAL-controlepunt kon niet worden voltooid omdat er nog actieve leesbewerkingen openstaan ({checkpointed}/{log} frames vastgelegd, WAL: {wal}). Probeer het binnenkort opnieuw.",
+  "Configuration is locked": "Configuratie is vergrendeld",
+  "External configuration modification is disabled": "Externe configuratiewijziging is uitgeschakeld"
 }

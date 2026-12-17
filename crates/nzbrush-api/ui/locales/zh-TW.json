@@ -1294,5 +1294,8 @@
   "Upload & Restore .db": "上傳並還原 .db",
   "Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.": "請先選擇一個 SQLite 備份檔案（.db、.sqlite、.sqlite3）。",
   "Restore live queue and history from uploaded backup “{name}” ({size})?": "要從已上傳的備份「{name}」（{size}）還原目前的佇列和歷史紀錄嗎？",
-  "Uploading and restoring...": "正在上傳並還原..."
+  "Uploading and restoring...": "正在上傳並還原...",
+  "WAL checkpoint could not finish because active reads are still open ({checkpointed}/{log} frames checkpointed, WAL: {wal}). Try again shortly.": "由於仍有使用中的讀取交易開啟，無法完成 WAL 檢查點（已完成 {checkpointed}/{log} 個框架，WAL：{wal}）。請稍後再試。",
+  "Configuration is locked": "設定已鎖定",
+  "External configuration modification is disabled": "已停用外部設定修改"
 }
