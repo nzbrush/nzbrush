@@ -1074,11 +1074,27 @@ impl StateStore {
         Ok(())
     }
 
-    /// Validate and migrate `backup_path` in an isolated staging database before atomically
-    /// replacing the live database, preserving live rolling indexer quota history and
-    /// `auto_backup_last_run`.
+    /// Read a retained SQLite backup for download, transparently re-scrubbing pre-upgrade
+    /// snapshots that lack the current `backup_scrub_version` marker in an isolated staging copy.
+    pub fn read_scrubbed_backup_bytes(
+        &self,
+        backup_path: &Path,
+        extra_secrets: &[String],
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        super::backup_scrub::read_scrubbed_backup_bytes(
+            &self.db_path,
+            backup_path,
+            extra_secrets,
+            max_bytes,
+        )
+    }
+
+    /// Validate and migrate `backup_path` in an isolated staging database, merge live rolling
+    /// indexer quota history and `auto_backup_last_run` into the staged snapshot, and verify
+    /// staging integrity before atomically replacing the live database.
     pub fn restore_from(&self, backup_path: &Path) -> Result<()> {
-        let staged =
+        let mut staged =
             super::backup_scrub::prepare_staged_restore(&self.db_path, backup_path, |staging| {
                 Self::init_schema_on_conn(staging, self.secret_store.as_deref())?;
                 Self::reconcile_par2_recovery_flags_on_conn(staging, None)?;
@@ -1087,6 +1103,8 @@ impl StateStore {
         let mut conn = self.conn.lock();
         let read_guards = self.read_pool.as_ref().map(|p| p.lock_all());
         let preserved = super::backup_scrub::capture_live_state_for_restore(&conn)?;
+        super::backup_scrub::reapply_live_state_after_restore(&mut staged.conn, preserved)?;
+        super::backup_scrub::verify_sqlite_quick_check(&staged.conn, "Staged backup")?;
         run_sqlite_backup(&staged.conn, &mut conn)?;
         conn.flush_prepared_statement_cache();
         if let Some(ref guards) = read_guards {
@@ -1097,7 +1115,6 @@ impl StateStore {
         conn.execute_batch("DROP TRIGGER IF EXISTS temp.reclaim_published_segments")
             .map_err(db_err)?;
         super::segment_cleanup::install(&conn)?;
-        super::backup_scrub::reapply_live_state_after_restore(&mut conn, preserved)?;
         Ok(())
     }
 

@@ -8,7 +8,61 @@ use crate::logging::{redact_braced_passwords, redact_log_message};
 use crate::secret_store::is_secret_ref;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// `state_meta` key stamped inside scrubbed backup SQLite files to record the scrub schema version.
+pub(super) const BACKUP_SCRUB_VERSION_META_KEY: &str = "backup_scrub_version";
+/// Current scrub version covering braced archive passwords in `history.nzb_name`, `jobs.name`,
+/// `source_json`, `job_files`, `clean_restart_files`, and decompressed/inline `nzb_xml`.
+pub(super) const CURRENT_BACKUP_SCRUB_VERSION: i64 = 2;
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    Ok(exists != 0)
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(NzbError::SecurityBoundary(
+            "Automatic backup is not a regular file".into(),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(NzbError::Storage(format!(
+            "Automatic backup exceeds maximum download size ({max_bytes} bytes)"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(NzbError::Storage(format!(
+            "Automatic backup exceeds maximum download size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn staging_dir_for(db_path: &Path) -> PathBuf {
+    if !super::batch::is_in_memory_db_path(db_path) {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::temp_dir()
+    }
+}
 
 fn scrub_text(text: &str, extra_secrets: &[String]) -> String {
     let braced = redact_braced_passwords(text);
@@ -167,11 +221,15 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
 
     let tx = dst.transaction().map_err(db_err)?;
 
-    scrub_fetch_table(&tx, "pending_fetches", extra_secrets)?;
-    scrub_fetch_table(&tx, "retry_sources", extra_secrets)?;
+    if table_exists(&tx, "pending_fetches")? {
+        scrub_fetch_table(&tx, "pending_fetches", extra_secrets)?;
+    }
+    if table_exists(&tx, "retry_sources")? {
+        scrub_fetch_table(&tx, "retry_sources", extra_secrets)?;
+    }
 
     // Scrub `rss_items`: redact url & guid, scrub title, clear url_secret_ref.
-    {
+    if table_exists(&tx, "rss_items")? {
         let rows: Vec<(i64, String, String, String)> = {
             let mut stmt = tx
                 .prepare("SELECT rowid, guid, title, url FROM rss_items")
@@ -224,7 +282,7 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
 
     // Scrub `jobs`: clear failure_url/password/indexer_password, strip inline nzb_xml passwords,
     // and redact text/JSON columns.
-    {
+    if table_exists(&tx, "jobs")? {
         struct JobScrubRow {
             nzo_id: String,
             name: String,
@@ -291,7 +349,7 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
     }
 
     // Scrub `job_payloads.nzb_xml`: remove password-bearing `<meta>` tags while preserving valid XML.
-    {
+    if table_exists(&tx, "job_payloads")? {
         let ids = super::sql::query_rows(&tx, "SELECT nzo_id FROM job_payloads", [], |r| {
             r.get::<_, String>(0)
         })?;
@@ -312,12 +370,14 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
                     .map_err(db_err)?;
             }
         }
+    }
+    if table_exists(&tx, "job_payload_secret_refs")? {
         tx.execute("DELETE FROM job_payload_secret_refs", [])
             .map_err(db_err)?;
     }
 
     // Scrub `job_files`: redact braced passwords and extra secrets from `filename` and `subject`.
-    {
+    if table_exists(&tx, "job_files")? {
         let rows: Vec<(String, i64, String, String)> = {
             let mut stmt = tx
                 .prepare("SELECT nzo_id, file_index, filename, subject FROM job_files")
@@ -349,7 +409,7 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
     }
 
     // Scrub `clean_restart_files.filename` if it contains braced passwords or extra secrets.
-    {
+    if table_exists(&tx, "clean_restart_files")? {
         let rows: Vec<(String, i64, String)> = {
             let mut stmt = tx
                 .prepare("SELECT nzo_id, file_index, filename FROM clean_restart_files")
@@ -380,7 +440,7 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
     }
 
     // Scrub `history`: clear failure_url/password and redact text/filename/stage_log columns.
-    {
+    if table_exists(&tx, "history")? {
         let rows: Vec<(String, String, String, String, String)> = {
             let mut stmt = tx
                 .prepare("SELECT nzo_id, name, nzb_name, fail_message, stage_log_json FROM history")
@@ -421,7 +481,7 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
     }
 
     // Scrub `app_warnings.text`
-    {
+    if table_exists(&tx, "app_warnings")? {
         let rows: Vec<(i64, String)> = {
             let mut stmt = tx
                 .prepare("SELECT id, text FROM app_warnings")
@@ -445,7 +505,7 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
     }
 
     // Scrub `script_logs.output`
-    {
+    if table_exists(&tx, "script_logs")? {
         let rows: Vec<(i64, String)> = {
             let mut stmt = tx
                 .prepare("SELECT id, output FROM script_logs")
@@ -469,7 +529,7 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
     }
 
     // Scrub `server_stats.last_error`
-    {
+    if table_exists(&tx, "server_stats")? {
         let rows: Vec<(String, String)> = {
             let mut stmt = tx
                 .prepare(
@@ -494,14 +554,89 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
         }
     }
 
-    tx.execute("DELETE FROM indexer_api_calls", [])
-        .map_err(db_err)?;
+    if table_exists(&tx, "indexer_api_calls")? {
+        tx.execute("DELETE FROM indexer_api_calls", [])
+            .map_err(db_err)?;
+    }
+
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)",
+        [],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO state_meta (key, value) VALUES (?1, ?2)",
+        params![BACKUP_SCRUB_VERSION_META_KEY, CURRENT_BACKUP_SCRUB_VERSION],
+    )
+    .map_err(db_err)?;
 
     tx.commit().map_err(db_err)?;
 
     dst.execute_batch("PRAGMA secure_delete = ON; VACUUM;")
         .map_err(db_err)?;
     Ok(())
+}
+
+/// Read an automatic state DB backup for download.
+///
+/// Snapshots already stamped with `backup_scrub_version >= CURRENT_BACKUP_SCRUB_VERSION` are
+/// served directly from disk; older pre-upgrade snapshots without the marker are transparently
+/// copied into an isolated temporary SQLite file, re-scrubbed + `VACUUM`ed, and read from the
+/// scrubbed copy so legacy retained backups never leak braced archive passwords or secrets.
+pub(super) fn read_scrubbed_backup_bytes(
+    db_path: &Path,
+    backup_path: &Path,
+    extra_secrets: &[String],
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(backup_path)?;
+    if !meta.is_file() {
+        return Err(NzbError::SecurityBoundary(
+            "Automatic backup is not a regular file".into(),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(NzbError::Database("Backup file is empty".into()));
+    }
+    if meta.len() > max_bytes {
+        return Err(NzbError::Storage(format!(
+            "Automatic backup exceeds maximum download size ({max_bytes} bytes)"
+        )));
+    }
+
+    let src = Connection::open_with_flags(
+        backup_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(db_err)?;
+    verify_sqlite_quick_check(&src, "Backup")?;
+
+    let scrub_version = if table_exists(&src, "state_meta")? {
+        src.query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            params![BACKUP_SCRUB_VERSION_META_KEY],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(db_err)?
+    } else {
+        None
+    };
+
+    if scrub_version.is_some_and(|v| v >= CURRENT_BACKUP_SCRUB_VERSION) {
+        drop(src);
+        return read_regular_file_bounded(backup_path, max_bytes);
+    }
+
+    let guard = StagingDbGuard::create_in(&staging_dir_for(db_path))?;
+    let mut staging = Connection::open(&guard.path).map_err(db_err)?;
+    run_sqlite_backup(&src, &mut staging)?;
+    drop(src);
+
+    scrub_backup_database(&mut staging, extra_secrets)?;
+    drop(staging);
+
+    read_regular_file_bounded(&guard.path, max_bytes)
 }
 
 /// Core tables and columns present in every NZBrush schema version (older backups may omit
@@ -562,7 +697,7 @@ pub(super) struct PreservedLiveState {
     auto_backup_last_run: Option<i64>,
 }
 
-fn verify_sqlite_quick_check(conn: &Connection, context: &str) -> Result<()> {
+pub(super) fn verify_sqlite_quick_check(conn: &Connection, context: &str) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA quick_check").map_err(db_err)?;
     let iter = stmt
         .query_map([], |r| r.get::<_, String>(0))
@@ -691,15 +826,7 @@ where
     verify_sqlite_quick_check(&src, "Backup")?;
     validate_backup_schema(&src)?;
 
-    let staging_dir = if !super::batch::is_in_memory_db_path(db_path) {
-        db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir)
-    } else {
-        std::env::temp_dir()
-    };
+    let staging_dir = staging_dir_for(db_path);
     let guard = StagingDbGuard::create_in(&staging_dir)?;
     let mut staging = Connection::open(&guard.path).map_err(db_err)?;
     run_sqlite_backup(&src, &mut staging)?;
@@ -840,6 +967,12 @@ pub(super) fn reapply_live_state_after_restore(
             .map_err(db_err)?;
         }
     }
+
+    tx.execute(
+        "DELETE FROM state_meta WHERE key = ?1",
+        params![BACKUP_SCRUB_VERSION_META_KEY],
+    )
+    .map_err(db_err)?;
 
     tx.commit().map_err(db_err)?;
     Ok(())

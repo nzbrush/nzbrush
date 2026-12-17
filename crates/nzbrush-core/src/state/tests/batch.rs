@@ -1294,4 +1294,103 @@ fn restore_from_preserves_live_indexer_api_calls_and_auto_backup_last_run() {
         fresh_store.get_auto_backup_last_run().unwrap(),
         Some(1_775_000_000)
     );
+    // 7. Restored live DB does not retain backup-only `backup_scrub_version` metadata.
+    let live_scrub_ver: Option<i64> = fresh_store
+        .conn
+        .lock()
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = 'backup_scrub_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(live_scrub_ver, None);
+}
+
+#[test]
+fn legacy_unversioned_backup_db_is_rescrubbed_on_download_without_mutating_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let live_path = dir.path().join("live.db");
+    let store = StateStore::open(&live_path).unwrap();
+
+    // Build a simulated pre-upgrade backup (no `backup_scrub_version` marker) that still holds
+    // braced archive passwords in `jobs.name`, `history.nzb_name`, and Zstd `job_payloads.nzb_xml`.
+    let legacy_path = dir.path().join("auto_state_20250101_000000.db");
+    {
+        let legacy_store = StateStore::open(&legacy_path).unwrap();
+        let nzb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head><meta type="title">LegacyTitle{{LegacyXmlPass22}}</meta></head>
+  <file poster="p@example.test" date="1700000000" subject="Legacy{{LegacyXmlPass22}}.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="64" number="1">legacy-seg@example.invalid</segment></segments>
+  </file>
+</nzb>"#;
+        let doc = crate::nzb::parse_nzb(nzb_xml.as_bytes(), false)
+            .unwrap()
+            .document;
+        let job = JobRecord {
+            name: "LegacyRelease{{LegacyJobPass11}}".into(),
+            ..JobRecord::test_new("legacy_pw_job", dir.path().join("legacy_work"))
+        };
+        legacy_store.insert_job(&job, &doc).unwrap();
+        let mut hist = HistoryRecord::test_new(
+            "legacy_hist_1",
+            "LegacyHist{{LegacyHistPass33}}",
+            "Completed",
+        );
+        hist.nzb_name = "LegacyHist{{LegacyHistPass33}}.nzb".into();
+        legacy_store.upsert_history(&hist).unwrap();
+    }
+    let raw_before = std::fs::read(&legacy_path).unwrap();
+
+    // Reading via `read_scrubbed_backup_bytes` transparently re-scrubs the legacy snapshot.
+    let downloaded = store
+        .read_scrubbed_backup_bytes(&legacy_path, &[], 64 * 1024 * 1024)
+        .unwrap();
+    // On-disk legacy file is never mutated in place.
+    assert_eq!(std::fs::read(&legacy_path).unwrap(), raw_before);
+
+    let inspect_path = dir.path().join("downloaded_legacy.db");
+    std::fs::write(&inspect_path, &downloaded).unwrap();
+    let inspected = StateStore::open(&inspect_path).unwrap();
+    let job = inspected.get_job("legacy_pw_job").unwrap().unwrap();
+    let xml = inspected
+        .get_job_nzb_xml("legacy_pw_job")
+        .unwrap()
+        .unwrap_or_default();
+    let hist = inspected
+        .list_history(false, false, None, None)
+        .unwrap()
+        .into_iter()
+        .find(|h| h.nzo_id == "legacy_hist_1")
+        .unwrap();
+
+    for secret in ["LegacyJobPass11", "LegacyXmlPass22", "LegacyHistPass33"] {
+        assert!(
+            !downloaded
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "downloaded legacy backup raw bytes leaked {secret}"
+        );
+        assert!(!job.name.contains(secret), "job.name leaked {secret}");
+        assert!(
+            !xml.contains(secret),
+            "decompressed nzb_xml leaked {secret}"
+        );
+        assert!(!hist.name.contains(secret), "hist.name leaked {secret}");
+        assert!(
+            !hist.nzb_name.contains(secret),
+            "hist.nzb_name leaked {secret}"
+        );
+    }
+
+    // Current-version backup is stamped with `backup_scrub_version = 2` and served verbatim.
+    let v2_path = dir.path().join("auto_state_20260401_000000.db");
+    store.backup_to_with_secrets(&v2_path, &[]).unwrap();
+    let v2_disk = std::fs::read(&v2_path).unwrap();
+    let v2_dl = store
+        .read_scrubbed_backup_bytes(&v2_path, &[], 64 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(v2_dl, v2_disk);
 }
