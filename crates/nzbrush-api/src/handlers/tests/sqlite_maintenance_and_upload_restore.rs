@@ -824,3 +824,25 @@ async fn restore_uploaded_backup_keeps_tokio_heartbeat_responsive_and_cleans_sta
         );
     }
 }
+
+#[tokio::test]
+async fn restore_uploaded_backup_rejects_late_mode_field_after_file_part() {
+    let api = TestApiHarness::new(false).await;
+    let form = multipart::Form::new()
+        .part(
+            "backup_file",
+            multipart::Part::bytes(b"not-a-db".to_vec()).file_name("late_mode.db"),
+        )
+        .text("mode", "restore_uploaded_backup");
+    let resp = api
+        .client
+        .post(format!("{}?apikey={}", api.base, api.api_key))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], false);
+    assert_eq!(body["code"], "invalid_upload_order");
+}

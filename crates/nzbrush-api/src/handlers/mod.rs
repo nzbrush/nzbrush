@@ -848,38 +848,14 @@ pub async fn api_post_handler(
                 }
             }
             if is_backup_upload_mode(&params) {
-                let staged = match AsyncStagedUploadFile::from_streamed_upload(
-                    streamed,
-                    upload_tmp_dir.clone(),
-                    NzbEngine::MAX_UPLOADED_BACKUP_RESTORE_BYTES,
-                )
-                .await
-                {
-                    Ok(file) => file,
-                    Err(msg) if msg.contains("exceeds maximum size") => {
-                        return backup_upload_error_response(
-                            &params,
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "backup_too_large",
-                            "Uploaded backup exceeds maximum restore size",
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            component = "api",
-                            error = %e,
-                            "Failed staging uploaded SQLite backup"
-                        );
-                        return backup_upload_error_response(
-                            &params,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "backup_io_error",
-                            "Failed staging uploaded SQLite backup file",
-                        );
-                    }
-                };
+                drop(streamed);
                 drop(_stream_permit);
-                (None, Some((fname, staged)))
+                return backup_upload_error_response(
+                    &params,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_upload_order",
+                    "mode=restore_uploaded_backup must be specified in the query string or before the uploaded file field",
+                );
             } else {
                 let bytes = match streamed.into_bytes(&fname) {
                     Ok(bytes) => {

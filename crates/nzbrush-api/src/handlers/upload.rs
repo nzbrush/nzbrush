@@ -209,49 +209,6 @@ impl AsyncStagedUploadFile {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
-
-    /// Materialize a previously buffered `StreamedUpload` into a private `0600` staged file
-    /// on a blocking thread (fallback when `mode=restore_uploaded_backup` arrives in a form
-    /// text field after the file part).
-    pub(super) async fn from_streamed_upload(
-        streamed: StreamedUpload,
-        tmp_dir: PathBuf,
-        max_bytes: usize,
-    ) -> Result<Self, String> {
-        tokio::task::spawn_blocking(move || -> Result<Self, String> {
-            use std::io::{Seek, SeekFrom, Write};
-            let (staged, mut dst) = create_private_staged_file(&tmp_dir)
-                .map_err(|e| format!("Failed creating upload temp file: {e}"))?;
-            match streamed {
-                StreamedUpload::Mem(buf) => {
-                    if buf.len() > max_bytes {
-                        return Err(format!(
-                            "File upload exceeds maximum size of {max_bytes} bytes"
-                        ));
-                    }
-                    dst.write_all(&buf)
-                        .and_then(|_| dst.flush())
-                        .map_err(|e| format!("Failed writing upload temp file: {e}"))?;
-                }
-                StreamedUpload::File { mut file, len, .. } => {
-                    if len > max_bytes {
-                        return Err(format!(
-                            "File upload exceeds maximum size of {max_bytes} bytes"
-                        ));
-                    }
-                    file.seek(SeekFrom::Start(0))
-                        .map_err(|e| format!("Failed rewinding upload temp file: {e}"))?;
-                    std::io::copy(&mut file, &mut dst)
-                        .and_then(|_| dst.flush())
-                        .map_err(|e| format!("Failed writing upload temp file: {e}"))?;
-                }
-            }
-            drop(dst);
-            Ok(staged)
-        })
-        .await
-        .map_err(|e| format!("Failed staging upload temp file: {e}"))?
-    }
 }
 
 impl Drop for AsyncStagedUploadFile {
