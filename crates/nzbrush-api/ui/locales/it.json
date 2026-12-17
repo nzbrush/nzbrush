@@ -586,8 +586,6 @@
   "Add News Server Provider": "Aggiungi provider server news",
   "Cancel Edit": "Annulla modifica",
   "Configure a new NNTP server. Use Test Connection to verify host, TLS, and credentials without saving.": "Configura un nuovo server NNTP. Usa Testa connessione per verificare host, TLS e credenziali senza salvare.",
-  "Server ID (name)": "ID server (nome)",
-  "Display Name": "Nome visualizzato",
   "Priority (0 = highest)": "Priorità (0 = massima)",
   "Saved": "Salvato",
   "Optional username": "Nome utente opzionale",
@@ -1324,5 +1322,6 @@
   "How files were saved": "Metodo di salvataggio",
   "Write WAL to database": "Applica il WAL al database",
   "Reclaim space (VACUUM)": "Recupera spazio (VACUUM)",
-  "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "Il 95% dei tempi misurati non supera il P95. I dati delle richieste aggiuntive includono le copie completate per prime."
+  "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "Il 95% dei tempi misurati non supera il P95. I dati delle richieste aggiuntive includono le copie completate per prime.",
+  "Host (domain or IP)": "Host (dominio o IP)"
 }

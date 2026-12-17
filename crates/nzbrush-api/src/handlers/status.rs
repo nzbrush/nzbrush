@@ -64,6 +64,7 @@ fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
                 live_by_name.get(&s.name).copied().unwrap_or((0, 0, 0));
             let mut row = json!({
                 "servername": s.name,
+                "displayname": s.display_name,
                 "serveractive": s.enabled,
                 "serveractiveconn": active_conn,
                 "serveridleconn": idle_conn,

@@ -586,8 +586,6 @@
   "Add News Server Provider": "Nieuwsserver-provider toevoegen",
   "Cancel Edit": "Bewerken annuleren",
   "Configure a new NNTP server. Use Test Connection to verify host, TLS, and credentials without saving.": "Configureer een nieuwe NNTP-server. Gebruik Verbinding testen om host, TLS en inloggegevens te controleren zonder op te slaan.",
-  "Server ID (name)": "Server-ID (naam)",
-  "Display Name": "Weergavenaam",
   "Priority (0 = highest)": "Prioriteit (0 = hoogste)",
   "Saved": "Opgeslagen",
   "Optional username": "Optionele gebruikersnaam",
@@ -1324,5 +1322,6 @@
   "How files were saved": "Opslagmethode",
   "Write WAL to database": "WAL naar database schrijven",
   "Reclaim space (VACUUM)": "Ruimte vrijmaken (VACUUM)",
-  "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "95% van de gemeten tijden lag op of onder P95. De gegevens van extra verzoeken omvatten ook kopieën die als eerste klaar waren."
+  "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "95% van de gemeten tijden lag op of onder P95. De gegevens van extra verzoeken omvatten ook kopieën die als eerste klaar waren.",
+  "Host (domain or IP)": "Host (domein of IP-adres)"
 }

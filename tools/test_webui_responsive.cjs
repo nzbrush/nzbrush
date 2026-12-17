@@ -571,6 +571,10 @@ test("views-config.js renders responsive cards with data-labels across config se
         await select.trigger("change");
         assert.match(fields.innerHTML, /type="number"/);
         assert.doesNotMatch(fields.innerHTML, /data-param="arg2"/);
+        select.value = "enable_server";
+        await select.trigger("change");
+        assert.match(fields.innerHTML, /<option value="srv1">Primary · news.example.test:563<\/option>/);
+        assert.doesNotMatch(fields.innerHTML, /<input/);
         select.value = "read_rss";
         await select.trigger("change");
         assert.equal(fields.innerHTML, "");
@@ -612,6 +616,36 @@ test("views-config.js renders responsive cards with data-labels across config se
   const proxyOut = getEl("px-explain-out").innerHTML;
   assert.match(proxyOut, /<table class="responsive-cards">/, "config/proxy explain table must have responsive-cards");
   assertEveryTdHasDataLabel(proxyOut, "config/proxy explain");
+
+  // Test and save share a stable ID, independent of the visible name and host.
+  ctx.setTimeout = () => {};
+  win.crypto = require("node:crypto").webcrypto;
+  let buttons;
+  app.bindActionButtons = (_root, bindings) => { buttons = bindings; };
+  app.state.route = { tab: "config", configSection: "server" };
+  win.NZB_VIEWS_CONFIG.renderConfig();
+  const click = selector => buttons.find(b => b.selector === selector).onClick({ dataset: { srvEdit: "srv1" } });
+  const requests = [];
+  app.apiRequest = async (_mode, params) => {
+    requests.push(params);
+    return { data: { result: { ok: true } } };
+  };
+  app.collectFormParams = () => ({ display_name: "Renamed", host: "news.example.test" });
+  click("[data-srv-edit]");
+  const serverHtml = getEl("config-content").innerHTML;
+  assert.doesNotMatch(serverHtml, /id="srv-name"/);
+  assert.ok(serverHtml.includes(win.NZB_I18N.t("Host (domain or IP)")));
+  await click("#btn-srv-test-form");
+  assert.equal(requests[0].name, "srv1");
+  click("#btn-srv-new");
+  await click("#btn-srv-test-form");
+  await click("#btn-srv-test-form");
+  assert.ok(requests[1].name && requests[1].name !== "srv1");
+  assert.equal(requests[1].name, requests[2].name);
+  click("#btn-srv-cancel-edit");
+  click("#btn-srv-new");
+  await click("#btn-srv-test-form");
+  assert.notEqual(requests[1].name, requests[3].name);
 });
 
 test("mobile navigation and selection controls keep a single accessible control per action", () => {

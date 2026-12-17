@@ -1001,6 +1001,13 @@
     return out;
   }
 
+  // set_server upserts by name. Give each new form its own stable key,
+  // even for multiple accounts on the same host or in concurrent tabs.
+  function newServerId() {
+    const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+    return "srv-" + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  }
+
   function collectFormParams(root) {
     return Object.fromEntries(collectFormEntries(root));
   }
@@ -2515,6 +2522,7 @@
     uiCheck,
     collectFormEntries,
     collectFormParams,
+    newServerId,
     postAction,
     bindActionButtons,
     bindPostForm,

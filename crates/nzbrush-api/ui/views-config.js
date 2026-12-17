@@ -143,14 +143,14 @@
     });
   }
 
-  function delBinding(selector, dataKey, entityLabel, mode, { paramKey = "name", onDeleted = null } = {}) {
+  function delBinding(selector, dataKey, entityLabel, mode, { paramKey = "name", onDeleted = null, labelFor = null } = {}) {
     return {
       selector,
       onClick: (btn) => {
         const val = btn.dataset[dataKey];
         confirmConfigDelete({
           entityLabel,
-          displayName: val,
+          displayName: labelFor ? labelFor(val) : val,
           mode,
           params: { [paramKey]: val },
           triggerEl: btn,
@@ -827,6 +827,7 @@
     const days = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "day" });
     const seconds = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "second" });
     const editing = editingServerName ? servers.find((s) => s.name === editingServerName) || null : null;
+    const serverLabel = id => servers.find(s => s.name === id)?.displayname || id;
     const showServerForm = creatingSection === "server" || Boolean(editing);
 
     host.innerHTML = `
@@ -862,7 +863,7 @@
             const sn = esc(sv.name);
             return `
               <tr>
-                <td data-label="${esc(I18N.t("Provider"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div><div class="muted mono">${sn}${sv.expire_date ? ` · ${esc(I18N.t("Expiry date"))} ${esc(sv.expire_date)}` : ""}</div></td>
+                <td data-label="${esc(I18N.t("Provider"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div>${sv.expire_date ? `<div class="muted mono">${esc(I18N.t("Expiry date"))} ${esc(sv.expire_date)}</div>` : ""}</td>
                 <td data-label="${esc(I18N.t("Host:Port"))}" class="mono">${esc(sv.host)}:${esc(sv.port)}</td>
                 <td data-label="${esc(I18N.t("Live Conns"))}">
                   <div>${policyTags}</div>
@@ -889,7 +890,7 @@
         showServerForm
           ? `<div class="card">
         <div class="row-between">
-          <h2>${editing ? esc(I18N.t("Edit provider: {name}", { name: editing.name })) : esc(I18N.t("Add Provider"))}</h2>
+          <h2>${editing ? esc(I18N.t("Edit provider: {name}", { name: serverLabel(editing.name) })) : esc(I18N.t("Add Provider"))}</h2>
           <button type="button" class="secondary sm" id="btn-srv-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
         </div>
         <p class="muted">${
@@ -899,9 +900,8 @@
         }</p>
         <form id="cfg-server-form" class="stack">
           <div class="grid-3">
-            ${uiField({ id: "srv-name", param: "name", trim: true, label: I18N.t("Server ID (name)"), value: editing ? editing.name : "", readonly: !!editing, required: true })}
-            ${uiField({ id: "srv-display", param: "display_name", trim: true, label: I18N.t("Display Name"), value: editing ? editing.displayname || editing.name : "" })}
-            ${uiField({ id: "srv-host", param: "host", trim: true, label: I18N.t("Host"), value: editing ? editing.host : "", required: true })}
+            ${uiField({ id: "srv-display", param: "display_name", trim: true, label: I18N.t("Name"), value: editing ? editing.displayname || editing.name : "" })}
+            ${uiField({ id: "srv-host", param: "host", trim: true, label: I18N.t("Host (domain or IP)"), value: editing ? editing.host : "", required: true })}
             ${uiField({ id: "srv-port", param: "port", type: "number", min: 1, max: 65535, label: I18N.t("Port"), value: editing ? editing.port : 563, required: true })}
             ${uiField({ id: "srv-conns", param: "connections", type: "number", min: 1, max: 200, label: I18N.t("Connections"), value: editing ? editing.connections : 8, required: true })}
             ${uiField({ id: "srv-prio", param: "priority", type: "number", min: 0, max: 99, label: I18N.t("Priority (0 = highest)"), value: editing ? editing.priority : 0 })}
@@ -937,8 +937,12 @@
     `;
 
     const srvForm = document.getElementById("cfg-server-form");
+    let serverId = editing?.name;
     const buildServerParams = () => {
       const p = APP.collectFormParams(srvForm);
+      serverId ??= APP.newServerId();
+      p.name = serverId;
+      p.display_name ||= p.host;
       const uVal = document.getElementById("srv-user").value;
       const pVal = document.getElementById("srv-pass").value;
       if (document.getElementById("srv-clear-user")?.checked) p.clear_username = "1";
@@ -955,7 +959,7 @@
           editingServerName = null;
           creatingSection = "server";
           invalidateAndRender();
-          focusSoon("srv-name");
+          focusSoon("srv-display");
         },
       },
       {
@@ -979,7 +983,7 @@
         selector: "[data-srv-toggle]",
         mode: "set_server",
         params: (btn) => ({ name: btn.dataset.srvToggle, enabled: btn.dataset.enabled === "1" ? "0" : "1" }),
-        okMsg: (_r, btn) => `${btn.dataset.srvToggle} · ${I18N.t(btn.dataset.enabled === "1" ? "Disabled" : "Enabled")}`,
+        okMsg: (_r, btn) => `${serverLabel(btn.dataset.srvToggle)} · ${I18N.t(btn.dataset.enabled === "1" ? "Disabled" : "Enabled")}`,
       },
       {
         selector: "[data-srv-test]",
@@ -987,7 +991,7 @@
           btn.disabled = true;
           const r = await APP.apiRequest("test_server", { name: btn.dataset.srvTest }, { method: "POST" });
           const tr = (r.data && r.data.result) || { ok: false, category: "error", message: r.error };
-          APP.showToast(`${I18N.t("Test")} ${btn.dataset.srvTest} [${tr.category}]: ${tr.message}`, tr.ok ? "ok" : "danger", !tr.ok);
+          APP.showToast(`${I18N.t("Test")} ${serverLabel(btn.dataset.srvTest)} [${tr.category}]: ${tr.message}`, tr.ok ? "ok" : "danger", !tr.ok);
           btn.disabled = false;
         },
       },
@@ -995,9 +999,10 @@
         selector: "[data-srv-reset]",
         mode: "reset_server_stats",
         params: (btn) => ({ server: btn.dataset.srvReset, scope: "all" }),
-        okMsg: (_r, btn) => I18N.t("Statistics cleared for {name}.", { name: btn.dataset.srvReset }),
+        okMsg: (_r, btn) => I18N.t("Statistics cleared for {name}.", { name: serverLabel(btn.dataset.srvReset) }),
       },
       delBinding("[data-srv-del]", "srvDel", I18N.t("NNTP provider"), "del_server", {
+        labelFor: serverLabel,
         onDeleted: (name) => { if (editingServerName === name) editingServerName = null; },
       }),
       {
@@ -1024,7 +1029,7 @@
           editingServerName = null;
           lastConfigHash = null;
         },
-        okMsg: (_r, p) => I18N.t("Saved provider “{name}”.", { name: p.name }),
+        okMsg: (_r, p) => I18N.t("Saved provider “{name}”.", { name: p.display_name }),
       });
     }
   }
@@ -1577,7 +1582,7 @@
   function renderScheduling(host, cfg, lockBanner) {
     const list = cfg.scheduling || [];
     const actions = scheduleActions();
-    const serverNames = new Set((cfg.servers || []).map((s) => s.name));
+    const serverNames = new Map((cfg.servers || []).map(s => [s.name, s.displayname || s.name]));
     const tz = (APP.state.status && APP.state.status.timezone) || Intl.DateTimeFormat().resolvedOptions().timeZone || "Local";
     const weekday = new Intl.DateTimeFormat(I18N.locale(), { weekday: "short", timeZone: "UTC" });
     const dayNames = Array.from({ length: 7 }, (_, i) => weekday.format(Date.UTC(2024, 0, i + 1)));
@@ -1604,7 +1609,7 @@
                 <td data-label="${esc(I18N.t("Days of the week"))}">${esc(daysTxt)}</td>
                 <td data-label="${esc(I18N.t("Action"))}">
                   <code>${esc(optionLabel(actions, act.action) || JSON.stringify(act))}</code>
-                  ${act.bps != null ? ` (${esc(I18N.formatSpeed(act.bps))})` : ""}${act.server ? ` [${esc(act.server)}]` : ""}${act.category ? ` [${esc(act.category)}]` : ""}
+                  ${act.bps != null ? ` (${esc(I18N.formatSpeed(act.bps))})` : ""}${act.server ? ` [${esc(serverNames.get(act.server) || act.server)}]` : ""}${act.category ? ` [${esc(act.category)}]` : ""}
                   ${missingSrv ? `<div class="field-error">${esc(I18N.t("Provider “{name}” does not exist.", { name: targetSrv }))}</div>` : ""}
                 </td>
                 <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${s.enabled ? "ok" : "warn"}">${s.enabled ? I18N.t("Enabled (Saved)") : I18N.t("Disabled")}</span></td>
@@ -1664,7 +1669,12 @@
         if (kind === "speed_limit") {
           args.innerHTML = uiField({ ...field, label: I18N.t("Set Speed Limit (bytes/s)"), type: "number", min: 0, placeholder: "10485760" });
         } else if (kind === "enable_server" || kind === "disable_server") {
-          args.innerHTML = uiField({ ...field, label: I18N.t("Server ID (name)") });
+          if (!serverNames.size) {
+            args.innerHTML = `<span class="field-error">${esc(I18N.t("No servers configured."))}</span>`;
+          } else {
+            const options = (cfg.servers || []).map(s => [s.name, (s.displayname || s.name) + " · " + s.host + ":" + s.port]);
+            args.innerHTML = uiSelect({ ...field, label: I18N.t("Server"), options });
+          }
         } else if (["pause_category", "resume_category", "set_priority"].includes(kind)) {
           args.innerHTML = uiField({ ...field, label: I18N.t("Category Name") }) +
             (kind === "set_priority" ? uiSelect({ id: "sch-arg2", param: "arg2", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0 }) }) : "");
@@ -1675,10 +1685,13 @@
       action.addEventListener("change", renderScheduleArgs);
       renderScheduleArgs();
       bindPostForm("cfg-sch-form", "set_schedule", {
-        params: (form) =>
-          Object.assign(APP.collectFormParams(form), {
-            days: Array.from(host.querySelectorAll(".sch-day:checked")).map((c) => c.value).join(","),
-          }),
+        params: (form) => {
+          if (["enable_server", "disable_server"].includes(action.value) && !serverNames.size) {
+            APP.showToast(I18N.t("No servers configured."), "warn");
+            return null;
+          }
+          return { ...APP.collectFormParams(form), days: Array.from(host.querySelectorAll(".sch-day:checked")).map(c => c.value).join(",") };
+        },
         onSuccess: () => { creatingSection = null; },
         okMsg: I18N.t("Schedule saved (will run at scheduled daemon time)."),
       });

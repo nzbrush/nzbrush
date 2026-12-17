@@ -586,8 +586,6 @@
   "Add News Server Provider": "뉴스 서버 제공자 추가",
   "Cancel Edit": "수정 취소",
   "Configure a new NNTP server. Use Test Connection to verify host, TLS, and credentials without saving.": "새 NNTP 서버 구성. 연결 테스트를 통해 호스트, TLS, 인증 정보를 확인하고 저장하지 않고 검증할 수 있습니다.",
-  "Server ID (name)": "서버 ID(이름)",
-  "Display Name": "표시 이름",
   "Priority (0 = highest)": "우선순위 (0 = 가장 높음)",
   "Saved": "저장됨",
   "Optional username": "선택적 사용자 이름",
@@ -1324,5 +1322,6 @@
   "How files were saved": "파일 저장 방식",
   "Write WAL to database": "WAL을 데이터베이스에 반영",
   "Reclaim space (VACUUM)": "공간 확보(VACUUM)",
-  "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "측정 시간의 95%가 P95 이하입니다. 추가 요청 수신량에는 먼저 완료된 요청도 포함됩니다."
+  "P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first.": "측정 시간의 95%가 P95 이하입니다. 추가 요청 수신량에는 먼저 완료된 요청도 포함됩니다.",
+  "Host (domain or IP)": "호스트(도메인 또는 IP)"
 }

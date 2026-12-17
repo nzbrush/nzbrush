@@ -951,6 +951,11 @@ label.field {
   color: var(--muted);
 }
 
+/* Keep the IP acronym intact in themes that transform field labels. */
+label.field:has(> :is(#srv-host, #wiz-host)) {
+  --field-label-transform: none;
+}
+
 label.field > span {
   color: var(--field-label-color, var(--text));
   font-weight: var(--field-label-weight, 550);

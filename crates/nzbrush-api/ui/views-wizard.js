@@ -746,8 +746,8 @@
                  <form id="wiz-srv-form" class="stack">
                    <p>${esc(I18N.t("Enter your Usenet provider details and test the connection before saving."))}</p>
                    <div class="grid-2">
-                     <label class="field"><span>${esc(I18N.t("Name"))}</span><input id="wiz-name" type="text" value="primary" required /></label>
-                     <label class="field"><span>${esc(I18N.t("Host"))}</span><input id="wiz-host" type="text" placeholder="news.example.com" required /></label>
+                     <label class="field"><span>${esc(I18N.t("Name"))}</span><input id="wiz-name" type="text" /></label>
+                     <label class="field"><span>${esc(I18N.t("Host (domain or IP)"))}</span><input id="wiz-host" type="text" placeholder="news.example.com" required /></label>
                      <label class="field"><span>${esc(I18N.t("Port"))}</span><input id="wiz-port" type="number" value="563" min="1" max="65535" required /></label>
                      <label class="field"><span>${esc(I18N.t("Connections"))}</span><input id="wiz-conns" type="number" value="8" min="1" max="100" required /></label>
                      <label class="field"><span>${esc(I18N.t("Username"))}</span><input id="wiz-user" type="text" /></label>
@@ -810,8 +810,10 @@
       bindWizardMigrateEvents();
     } else if (wizardStep === 2) {
       document.getElementById("wiz-back-2").addEventListener("click", () => { wizardStep = 1; renderWizard(); });
+      let serverId;
       const readWizParams = () => ({
-        name: document.getElementById("wiz-name").value.trim(),
+        name: serverId ??= APP.newServerId(),
+        display_name: document.getElementById("wiz-name").value.trim() || document.getElementById("wiz-host").value.trim(),
         host: document.getElementById("wiz-host").value.trim(),
         port: document.getElementById("wiz-port").value,
         connections: document.getElementById("wiz-conns").value,
