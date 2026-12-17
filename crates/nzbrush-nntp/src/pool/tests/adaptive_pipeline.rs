@@ -153,15 +153,23 @@ async fn adaptive_pipeline_dynamic_stream_ramps_up_from_two_under_rtt_and_backlo
         let ids: Vec<String> = (0..count)
             .map(|i| format!("<adapt_{decode_yenc}_{i}@test>"))
             .collect();
+        // `MockServerState::with_delay` serializes responses per command rather than overlapping
+        // network RTT, so grow article payload slightly across the stream so window byte throughput
+        // rises during ramp instead of tripping the diminishing-returns plateau guard on timer jitter.
         for (i, mid) in ids.iter().enumerate() {
             let (plain, body) = if decode_yenc {
-                let raw: Vec<u8> = (0..512).map(|b| ((i + b) & 0xff) as u8).collect();
+                let raw: Vec<u8> = (0..(512 + i * 64))
+                    .map(|b| ((i + b) & 0xff) as u8)
+                    .collect();
                 let yenc =
                     nzbrush_core::yenc::encode_yenc(&raw, &format!("adapt_{i}.bin"), 128, None);
                 (raw, yenc)
             } else {
-                let raw =
-                    format!("raw-adapt-line1-{i:04}\r\nraw-adapt-line2-{i:04}\r\n").into_bytes();
+                let raw = format!(
+                    "raw-adapt-line1-{i:04}-{}\r\nraw-adapt-line2-{i:04}\r\n",
+                    "x".repeat(i * 64)
+                )
+                .into_bytes();
                 (raw.clone(), raw)
             };
             expected_raw.insert(i, plain);
@@ -230,10 +238,12 @@ async fn adaptive_pipeline_dynamic_stream_ramps_up_from_two_under_rtt_and_backlo
 #[tokio::test]
 async fn adaptive_pipeline_backs_off_immediately_on_transient_error_without_losing_articles() {
     let count = 72usize;
+    // Grow payload slightly across the serial-delay mock stream so window throughput increases
+    // during ramp instead of tripping the persistent diminishing-returns plateau guard on jitter.
     let (ids, bodies) = make_numbered_bodies(
         count,
         |i| format!("<bo_{i}@test>"),
-        |i| format!("backoff-payload-{i:04}\r\n"),
+        |i| format!("backoff-payload-{i:04}-{}\r\n", "x".repeat(i * 64)),
     );
 
     let st = MockServerState::raw(bodies.clone())
@@ -317,7 +327,7 @@ async fn adaptive_pipeline_clamps_under_downstream_backpressure_and_stays_pinned
         let (ids, bodies) = make_numbered_bodies(
             count,
             |i| format!("<bp_{i}@test>"),
-            |i| format!("bp-body-{i:04}\r\n"),
+            |i| format!("bp-body-{i:04}-{}\r\n", "x".repeat(i * 64)),
         );
 
         let arrived = Arc::new(Notify::new());
@@ -858,7 +868,7 @@ async fn pool_pipeline_telemetry_tracks_depth_rtt_sojourn_starved_wait_and_backp
     let (ids, bodies) = make_numbered_bodies(
         count,
         |i| format!("<telem_{i}@test>"),
-        |i| format!("telemetry-payload-{i:04}\r\n"),
+        |i| format!("telemetry-payload-{i:04}-{}\r\n", "x".repeat(i * 64)),
     );
 
     let st = MockServerState::raw(bodies)
@@ -1243,60 +1253,101 @@ fn high_bdp_fast_start_ramps_faster_than_low_rtt_within_bounds() {
 
 #[test]
 fn adaptive_pipeline_diminishing_returns_plateau_holds_depth() {
-    let ctrl = AdaptivePipelineController::new(2, true, 12);
-
-    // Window 1 at base=2: 4 fast articles (~10 ms total wall time, 100 ms sojourn) -> ramps 2 -> 4.
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(2));
-        ctrl.record_command_sample(crate::pool::CommandMetricsSample {
-            batch_len: 1,
-            wire_bytes: 768 * 1024,
-            sojourn: Duration::from_millis(100),
-            service_time: Some(Duration::from_millis(2)),
-            first_byte_rtt: Some(Duration::from_millis(30)),
-            active_workers: 1,
-            queue_has_backlog: true,
-        });
+    fn record_window(
+        ctrl: &AdaptivePipelineController,
+        articles: usize,
+        sleep_ms: u64,
+        wire_bytes: u64,
+        sojourn_ms: u64,
+    ) {
+        for _ in 0..articles {
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+            ctrl.record_command_sample(crate::pool::CommandMetricsSample {
+                batch_len: 1,
+                wire_bytes,
+                sojourn: Duration::from_millis(sojourn_ms),
+                service_time: Some(Duration::from_millis(sleep_ms)),
+                first_byte_rtt: Some(Duration::from_millis(30)),
+                active_workers: 1,
+                queue_has_backlog: true,
+            });
+        }
     }
-    assert_eq!(ctrl.target_depth(), 4);
 
-    // Window 2 at cur=4 (> base): throughput drops significantly (< 97% of window 1) AND average
-    // sojourn jumps sharply (> 135% of window 1: 220 ms vs 100 ms). Plateau guard must hold at 4.
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(12));
-        ctrl.record_command_sample(crate::pool::CommandMetricsSample {
-            batch_len: 1,
-            wire_bytes: 768 * 1024,
-            sojourn: Duration::from_millis(220),
-            service_time: Some(Duration::from_millis(12)),
-            first_byte_rtt: Some(Duration::from_millis(30)),
-            active_workers: 1,
-            queue_has_backlog: true,
-        });
+    // 1. Sustained degradation (W2..W5) stays held at 4 instead of ramping on W3+, and
+    // 2. Sustained flat below baseline triggers a single +1 probe after 6 plateau windows
+    //    (W2..W7 -> 4 -> 5) and holds again at 5 if throughput/sojourn remain below baseline.
+    let sustained = AdaptivePipelineController::new(2, true, 12);
+    // W1 healthy at base=2: ramps 2 -> 4 and establishes healthy baseline (sojourn 100 ms).
+    record_window(&sustained, 4, 4, 512 * 1024, 100);
+    assert_eq!(sustained.target_depth(), 4);
+
+    // W2..W6 (5 consecutive degraded windows): throughput well below W1 baseline and sojourn
+    // elevated (> 135% initially, then flat at 210 ms which is still > 120% of 100 ms baseline).
+    for (window_idx, sojourn_ms) in [(2usize, 220u64), (3, 210), (4, 215), (5, 210), (6, 205)] {
+        record_window(&sustained, 4, 8, 128 * 1024, sojourn_ms);
+        assert_eq!(
+            sustained.target_depth(),
+            4,
+            "plateau guard must hold depth at 4 across sustained degradation window W{window_idx}"
+        );
     }
+
+    // W7 (6th consecutive non-congested plateau window == PLATEAU_PROBE_INTERVAL_WINDOWS):
+    // issues ONE small +1 probe (4 -> 5) while keeping the healthy baseline intact.
+    record_window(&sustained, 4, 8, 128 * 1024, 205);
     assert_eq!(
-        ctrl.target_depth(),
-        4,
-        "plateau guard must hold depth at 4 when throughput drops and sojourn spikes > 135%"
+        sustained.target_depth(),
+        5,
+        "after 6 non-congested plateau windows, controller must issue a single +1 probe (4 -> 5)"
     );
 
-    // Window 3: when throughput recovers and sojourn stabilizes, depth resumes scaling upward.
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(2));
-        ctrl.record_command_sample(crate::pool::CommandMetricsSample {
-            batch_len: 1,
-            wire_bytes: 768 * 1024,
-            sojourn: Duration::from_millis(210),
-            service_time: Some(Duration::from_millis(2)),
-            first_byte_rtt: Some(Duration::from_millis(30)),
-            active_workers: 1,
-            queue_has_backlog: true,
-        });
+    // W8..W9 at cur=5 (eval_threshold=5): still below healthy baseline -> holds steady at 5.
+    for window_idx in 8usize..=9 {
+        record_window(&sustained, 5, 8, 128 * 1024, 205);
+        assert_eq!(
+            sustained.target_depth(),
+            5,
+            "after +1 plateau probe without recovery, controller must keep holding at 5 on W{window_idx}"
+        );
     }
+
+    // 3. Recovery against the saved healthy baseline exits plateau and resumes normal scaling.
+    let recovering = AdaptivePipelineController::new(2, true, 12);
+    // W1 healthy at base=2: ramps 2 -> 4 (baseline sojourn = 100 ms).
+    record_window(&recovering, 4, 4, 512 * 1024, 100);
+    assert_eq!(recovering.target_depth(), 4);
+
+    // W2..W3 degraded: enters and stays in plateau at 4.
+    record_window(&recovering, 4, 8, 128 * 1024, 220);
+    assert_eq!(recovering.target_depth(), 4);
+    record_window(&recovering, 4, 8, 128 * 1024, 210);
+    assert_eq!(recovering.target_depth(), 4);
+
+    // W4 partial recovery: throughput >= baseline, but sojourn 180 ms (> 120% of 100 ms baseline)
+    // must NOT exit plateau yet.
+    record_window(&recovering, 4, 2, 2 * 1024 * 1024, 180);
     assert_eq!(
-        ctrl.target_depth(),
+        recovering.target_depth(),
+        4,
+        "elevated sojourn (> 120% of healthy baseline) must keep controller in plateau"
+    );
+
+    // W5 full recovery: throughput >= baseline AND sojourn 115 ms (<= 120% of 100 ms baseline)
+    // exits plateau and ramps normally (4 -> 6 with 30 ms first-byte RTT).
+    record_window(&recovering, 4, 2, 2 * 1024 * 1024, 115);
+    assert_eq!(
+        recovering.target_depth(),
         6,
-        "controller must resume ramping once throughput recovers and sojourn stops spiking"
+        "full throughput + sojourn recovery must exit plateau and resume normal +2 scaling"
+    );
+
+    // W6 healthy at cur=6 (eval_threshold=6): continues normal scaling (6 -> 8).
+    record_window(&recovering, 6, 2, 2 * 1024 * 1024, 115);
+    assert_eq!(
+        recovering.target_depth(),
+        8,
+        "normal scaling must continue on subsequent healthy windows after leaving plateau"
     );
 }
 

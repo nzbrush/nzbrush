@@ -31,6 +31,9 @@ const DEFAULT_COOLDOWN_HEALTHY_ARTICLES: usize = 32;
 /// start above which partial window accumulators reset so inter-job idle pauses never dilute
 /// measured window throughput.
 const IDLE_WINDOW_RESET_GAP: Duration = Duration::from_millis(500);
+/// Consecutive non-congested plateau windows held before issuing a single `+1` probe so a
+/// saturated link holds steady without permanently locking depth if upstream capacity improves.
+const PLATEAU_PROBE_INTERVAL_WINDOWS: usize = 6;
 
 /// Per-command timing and byte sample recorded into [`AdaptivePipelineController`].
 #[derive(Debug, Clone, Copy)]
@@ -558,6 +561,9 @@ struct RollingWindow {
     prev_window_bps: u64,
     prev_window_avg_sojourn_us: u64,
     prev_per_article_wall_us: u64,
+    plateau_baseline_bps: u64,
+    plateau_baseline_sojourn_us: u64,
+    plateau_hold_windows: usize,
     cooldown_until: Option<Instant>,
     cooldown_healthy_articles: usize,
     cooldown_errors: usize,
@@ -585,6 +591,9 @@ impl RollingWindow {
             prev_window_bps: 0,
             prev_window_avg_sojourn_us: 0,
             prev_per_article_wall_us: 0,
+            plateau_baseline_bps: 0,
+            plateau_baseline_sojourn_us: 0,
+            plateau_hold_windows: 0,
             cooldown_until: None,
             cooldown_healthy_articles: 0,
             cooldown_errors: 0,
@@ -610,6 +619,12 @@ impl RollingWindow {
         self.bps_window_carried = carry_from.is_some();
         self.bps_window_articles = 0;
         self.bps_window_wire_bytes = 0;
+    }
+
+    fn clear_plateau(&mut self) {
+        self.plateau_baseline_bps = 0;
+        self.plateau_baseline_sojourn_us = 0;
+        self.plateau_hold_windows = 0;
     }
 }
 
@@ -693,6 +708,7 @@ impl AdaptivePipelineController {
         win.prev_window_bps = 0;
         win.prev_window_avg_sojourn_us = 0;
         win.prev_per_article_wall_us = 0;
+        win.clear_plateau();
         win.reset_scaling_window(None);
         win.reset_bps_window(None);
     }
@@ -948,6 +964,7 @@ impl AdaptivePipelineController {
             win.prev_window_bps = 0;
             win.prev_window_avg_sojourn_us = 0;
             win.prev_per_article_wall_us = 0;
+            win.clear_plateau();
             win.reset_scaling_window(None);
         }
         win.last_completion_at = Some(now);
@@ -990,6 +1007,7 @@ impl AdaptivePipelineController {
             win.cooldown_until = None;
             win.cooldown_healthy_articles = 0;
             win.cooldown_errors = 0;
+            win.clear_plateau();
             win.reset_scaling_window(None);
         }
 
@@ -997,6 +1015,7 @@ impl AdaptivePipelineController {
             win.prev_window_bps = 0;
             win.prev_window_avg_sojourn_us = 0;
             win.prev_per_article_wall_us = 0;
+            win.clear_plateau();
             win.reset_scaling_window(None);
             return;
         }
@@ -1097,11 +1116,45 @@ impl AdaptivePipelineController {
             && window_avg_sojourn_us.saturating_mul(100)
                 > win.prev_window_avg_sojourn_us.saturating_mul(135);
 
+        let mut allow_normal_ramp = false;
+        let mut update_prev_metrics = true;
+
         if congested && cur > base {
             let next = (cur / 2).max(base);
             self.current_depth.store(next, Ordering::Relaxed);
-        } else if !sojourn_high
-            && !diminishing_returns
+            win.clear_plateau();
+        } else if win.plateau_hold_windows > 0 {
+            let recovered = win.plateau_baseline_bps > 0
+                && window_bps >= win.plateau_baseline_bps
+                && (win.plateau_baseline_sojourn_us == 0
+                    || window_avg_sojourn_us.saturating_mul(100)
+                        <= win.plateau_baseline_sojourn_us.saturating_mul(120));
+            if recovered {
+                win.clear_plateau();
+                allow_normal_ramp = true;
+            } else {
+                win.plateau_hold_windows = win.plateau_hold_windows.saturating_add(1);
+                if win.plateau_hold_windows >= PLATEAU_PROBE_INTERVAL_WINDOWS
+                    && !sojourn_high
+                    && cur < max
+                {
+                    let next = (cur + 1).min(max);
+                    self.current_depth.store(next, Ordering::Relaxed);
+                    win.plateau_hold_windows = 1;
+                }
+                update_prev_metrics = false;
+            }
+        } else if diminishing_returns {
+            win.plateau_baseline_bps = win.prev_window_bps;
+            win.plateau_baseline_sojourn_us = win.prev_window_avg_sojourn_us;
+            win.plateau_hold_windows = 1;
+            update_prev_metrics = false;
+        } else {
+            allow_normal_ramp = true;
+        }
+
+        if allow_normal_ramp
+            && !sojourn_high
             && cur < max
             && (rtt_non_trivial || sub_ms_fast || (throughput_sustained && service_time_bounded))
         {
@@ -1124,9 +1177,11 @@ impl AdaptivePipelineController {
             self.current_depth.store(next, Ordering::Relaxed);
         }
 
-        win.prev_window_bps = window_bps;
-        win.prev_window_avg_sojourn_us = window_avg_sojourn_us;
-        win.prev_per_article_wall_us = per_article_wall_us;
+        if update_prev_metrics {
+            win.prev_window_bps = window_bps;
+            win.prev_window_avg_sojourn_us = window_avg_sojourn_us;
+            win.prev_per_article_wall_us = per_article_wall_us;
+        }
         win.reset_scaling_window(Some(now));
     }
 
@@ -1169,6 +1224,7 @@ impl AdaptivePipelineController {
         win.prev_window_bps = 0;
         win.prev_window_avg_sojourn_us = 0;
         win.prev_per_article_wall_us = 0;
+        win.clear_plateau();
         win.reset_scaling_window(None);
     }
 }
