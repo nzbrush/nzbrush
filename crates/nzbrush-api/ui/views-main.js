@@ -755,6 +755,13 @@
 
   /* ==================== SHELL CONTROLS & GLOBAL NZB DROP ==================== */
   function bindShellControls() {
+    document.getElementById("mobile-nav-more").addEventListener("click", ({ currentTarget }) => {
+      const links = document.querySelectorAll(".primary-nav :is([data-tab=config], [data-tab=status], [data-tab=wizard]):not([hidden])");
+      APP.openMenu(currentTarget, Array.from(links, (link) => ({
+        label: link.querySelector(".nav-label").textContent + (link.querySelector(".badge:not([hidden])") ? " · " + link.querySelector(".badge").textContent : ""),
+        onSelect: () => link.click(),
+      })));
+    });
     const btn403Add = document.getElementById("btn-403-go-add");
     if (btn403Add) btn403Add.addEventListener("click", () => APP.navigate("add"));
     const btn403Sw = document.getElementById("btn-403-switch");

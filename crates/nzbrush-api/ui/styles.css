@@ -3528,3 +3528,53 @@ tr.q-drop-invalid td {
     font-size: max(16px, 1rem);
   }
 }
+
+/* Use the same links and route state in the phone dock and desktop navigation. */
+#mobile-nav-more { display: none; }
+@media (max-width: 900px) {
+  :root { --dock-height: calc(64px + env(safe-area-inset-bottom)); }
+  html { scroll-padding-block: 60px calc(var(--dock-height) + 12px); }
+  #app-shell { padding-bottom: var(--dock-height); }
+  :root[data-layout] .app-nav {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--nav-bg);
+  }
+  :root[data-layout] .primary-nav {
+    position: fixed;
+    inset: auto 0 0;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    height: var(--dock-height);
+    margin: 0;
+    padding: 4px max(4px, env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left));
+    gap: 2px;
+    border-top: var(--border-w) solid var(--nav-border);
+    background: var(--nav-bg);
+  }
+  #app-shell .primary-nav .nav-tab {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    min-width: 0;
+    height: 100%;
+    gap: 3px;
+    padding: 0 2px;
+    font-size: 0.75rem;
+    line-height: 1.1;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    color: var(--nav-text);
+  }
+  #app-shell .primary-nav :is([data-tab=config], [data-tab=status], [data-tab=wizard], .badge),
+  #app-shell .primary-nav .nav-tab::before { display: none; }
+  #app-shell .primary-nav .nav-tab.active,
+  #app-shell .primary-nav:has(:is([data-tab=config], [data-tab=status], [data-tab=wizard]).active) #mobile-nav-more {
+    background: var(--nav-active-bg);
+    color: var(--nav-active-text);
+  }
+  #app-shell .primary-nav:has(#nav-warn-count:not([hidden])) #mobile-nav-more svg { color: var(--warn); }
+  #toast-container { bottom: calc(var(--dock-height) + 8px); }
+}
