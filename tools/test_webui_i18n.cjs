@@ -309,6 +309,9 @@ function createWebUiHarness(options = {}) {
     document,
     getEl,
     MockFormData,
+    fireWindow(type, ev) {
+      for (const fn of winListeners.get(type) || []) fn(ev);
+    },
     fireDomReady() {
       // Skip core.js's initial checkAuthAndBoot DOMContentLoaded (index 0); bind views-main handlers.
       for (const fn of domReady.slice(1)) fn();
@@ -2008,4 +2011,29 @@ test("split main view modules stay under 1800 lines and expose full NZB_VIEWS_MA
   ]) {
     assert.equal(typeof views[method], "function", `NZB_VIEWS_MAIN.${method} must be a function`);
   }
+});
+
+test("identity reset discards the Add draft and stops a multi-file drop", async () => {
+  const { window, getEl, fireDomReady, fireWindow } = createWebUiHarness();
+  const app = window.NZB_APP;
+  fireDomReady();
+  app.state.authStatus = "authenticated";
+  const panel = getEl("panel-add");
+  panel.dataset.init = "en";
+  panel.innerHTML = "private draft";
+  panel.replaceChildren = () => { panel.innerHTML = ""; };
+  let calls = 0;
+  app.apiRequest = async () => {
+    calls++;
+    app.state.identitySeq++;
+    window.NZB_VIEWS_MAIN.resetSensitiveViewState();
+    return { ok: true, data: { nzo_ids: ["first"] } };
+  };
+  fireWindow("drop", { preventDefault() {}, dataTransfer: {
+    types: ["Files"], files: [{ name: "one.nzb" }, { name: "two.nzb" }],
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(panel.innerHTML, "");
+  assert.equal(panel.dataset.init, undefined);
 });

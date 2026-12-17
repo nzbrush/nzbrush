@@ -10,7 +10,7 @@
   function renderAdd() {
     const panel = document.getElementById("panel-add");
     if (!panel || panel.hidden) return;
-    if (panel.dataset.init === I18N.renderKey()) {
+    if (panel.querySelector("form[aria-busy=true]") || panel.dataset.init === I18N.renderKey()) {
       // Refresh dynamic category & script dropdowns without clobbering user input!
       syncAddDropdowns();
       return;
@@ -49,7 +49,7 @@
           <summary><span>${esc(I18N.t("Job options"))}</span> <span class="muted" id="add-options-summary"></span></summary>
           <div class="grid-3">
             <label class="field"><span>${esc(I18N.t("Job name"))}</span><input id="add-name" type="text" placeholder="${esc(I18N.t("From the file name"))}" /></label>
-            <label class="field"><span>${esc(I18N.t("Archive password"))}</span><input id="add-pw" type="text" placeholder="${esc(I18N.t("Optional"))}" autocomplete="off" /></label>
+            <label class="field"><span>${esc(I18N.t("Archive password"))}</span><input id="add-pw" type="password" placeholder="${esc(I18N.t("Optional"))}" autocomplete="new-password" /></label>
             <label class="field"><span>${esc(I18N.t("Category"))}</span><select id="add-cat"></select></label>
             ${uiSelect({ id: "add-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, I18N.t("Default")] }) })}
             ${uiSelect({ id: "add-pp", label: I18N.t("statusPostProcessing"), optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, I18N.t("Default (inherit)")] }) })}
@@ -92,7 +92,7 @@
       const n = queuedLocalFiles.length;
       dzSummary.textContent = n
         ? queuedLocalFiles.map((f) => f.name).join(", ")
-        : ".nzb, .nzb.gz, .nzb.bz2, .zip or .rar";
+        : I18N.t(".nzb, .nzb.gz, .nzb.bz2, .zip or .rar");
       dropzone.classList.toggle("has-files", n > 0);
       fileActions.hidden = n === 0;
       uploadBtn.textContent = n === 1 ? I18N.t("Add 1 file") : I18N.t("Add {n} files", { n });
@@ -117,7 +117,9 @@
     panel.querySelector("#add-options").addEventListener("change", updateOptionsSummary);
     updateOptionsSummary();
 
-    fileInput.addEventListener("change", () => updatePickedFiles(fileInput.files));
+    fileInput.addEventListener("change", () => {
+      if (!fileInput.disabled) updatePickedFiles(fileInput.files);
+    });
     dropzone.addEventListener("click", () => fileInput.click());
     dropzone.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" || ev.key === " ") {
@@ -127,13 +129,13 @@
     });
     dropzone.addEventListener("dragover", (ev) => {
       ev.preventDefault();
-      dropzone.classList.add("drag-over");
+      if (!fileInput.disabled) dropzone.classList.add("drag-over");
     });
     dropzone.addEventListener("dragleave", () => dropzone.classList.remove("drag-over"));
     dropzone.addEventListener("drop", (ev) => {
       ev.preventDefault();
       dropzone.classList.remove("drag-over");
-      if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+      if (!fileInput.disabled && ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
         updatePickedFiles(ev.dataTransfer.files);
       }
     });
@@ -162,16 +164,40 @@
       return p;
     }
 
-    document.getElementById("add-file-form").addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const btn = document.getElementById("btn-upload-submit");
-      if (btn.disabled) return;
+    // Keep ownership of the draft until the request settles, including during locale loads.
+    function bindSubmit(id, submit) {
+      const form = document.getElementById(id);
+      const current = () => APP.getIdentitySeq() === identity && form.isConnected;
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        if (!current() || form.hasAttribute("aria-busy")) return;
+        const setBusy = (busy) => {
+          if (busy) form.setAttribute("aria-busy", "true");
+          else form.removeAttribute("aria-busy");
+          for (const el of form.elements) el.disabled = busy;
+          if (form.contains(dropzone)) {
+            dropzone.setAttribute("aria-disabled", String(busy));
+            dropzone.tabIndex = busy ? -1 : 0;
+          }
+        };
+        setBusy(true);
+        try {
+          await submit(current);
+        } finally {
+          if (current()) {
+            setBusy(false);
+            if (panel.dataset.init !== I18N.renderKey()) renderAdd();
+          }
+        }
+      });
+    }
+    const identity = APP.getIdentitySeq();
+    bindSubmit("add-file-form", async (current) => {
       const files = queuedLocalFiles.length ? queuedLocalFiles : Array.from(fileInput.files || []);
       if (!files.length) {
         APP.showToast(I18N.t("Please select at least one NZB or archive file."), "warn");
         return;
       }
-      btn.disabled = true;
       const resultsHost = document.getElementById("add-file-results");
       resultsHost.innerHTML = `<div class="muted">${esc(I18N.t("Uploading {n} files…", { n: files.length }))}</div>`;
       const shared = collectSharedAddParams();
@@ -186,6 +212,7 @@
           fd.append(k, v);
         }
         const res = await APP.apiRequest("addfile", {}, { method: "POST", body: fd });
+        if (!current() || res.stale || res.httpStatus === 401) return;
         const ids = (res.data && res.data.nzo_ids) || [];
         if (res.ok && ids.length) {
           cards.push(`<div class="banner ok"><span><strong>${esc(f.name)}</strong>: ${esc(I18N.stageLabel("Queued"))} (${esc(ids.join(", "))})</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" data-jump-queue="${esc(ids[0])}">${esc(I18N.t("View in Queue"))}</button>` : ""}</div>`);
@@ -200,25 +227,20 @@
       });
       fileInput.value = "";
       updatePickedFiles(failedFiles);
-      btn.disabled = false;
       if (APP.state.authStatus === "authenticated") await APP.refreshActiveView(true);
     });
 
-    document.getElementById("add-url-form").addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const btn = document.getElementById("btn-url-submit");
-      if (btn.disabled) return;
+    bindSubmit("add-url-form", async (current) => {
       const urlInput = document.getElementById("add-url-input");
       const rawUrl = urlInput.value.trim();
       if (!rawUrl) return;
-      btn.disabled = true;
       const out = document.getElementById("add-url-result");
       out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Submitting URL to daemon..."))}</span></div>`;
       const params = Object.assign({ name: rawUrl }, collectSharedAddParams());
       const res = await APP.apiRequest("addurl", params, { method: "POST" });
+      if (!current() || res.stale || res.httpStatus === 401) return;
       if (!res.ok) {
         out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(I18N.t("URL rejected"))}: ${esc(res.error)}</span></div>`;
-        btn.disabled = false;
         return;
       }
       const ids = (res.data && res.data.nzo_ids) || [];
@@ -231,7 +253,9 @@
       if (firstId && APP.state.authStatus === "authenticated") {
         for (let i = 0; i < 6; i++) {
           await new Promise((r) => setTimeout(r, 450));
+          if (!current()) return;
           const qCheck = await APP.apiRequest("queue", { nzo_ids: firstId });
+          if (!current() || qCheck.stale || qCheck.httpStatus === 401) return;
           if (qCheck.ok && qCheck.data && qCheck.data.queue && qCheck.data.queue.slots.length) {
             const slot = qCheck.data.queue.slots[0];
             if (slot.status !== "Grabbing") {
@@ -242,6 +266,7 @@
             }
           } else {
             const hCheck = await APP.apiRequest("history", { limit: 10 });
+            if (!current() || hCheck.stale || hCheck.httpStatus === 401) return;
             const histMatch =
               hCheck.ok && hCheck.data && hCheck.data.history &&
               (hCheck.data.history.slots || []).find((h) => h.nzo_id === firstId);
@@ -254,20 +279,16 @@
         }
         await APP.refreshActiveView(true);
       }
-      btn.disabled = false;
     });
 
-    document.getElementById("add-local-form").addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const btn = document.getElementById("btn-local-submit");
-      if (btn.disabled) return;
+    bindSubmit("add-local-form", async (current) => {
       const input = document.getElementById("add-local-input");
       const p = input.value.trim();
       if (!p) return;
-      btn.disabled = true;
       const out = document.getElementById("add-local-result");
       const params = Object.assign({ name: p }, collectSharedAddParams());
       const res = await APP.apiRequest("addlocalfile", params, { method: "POST" });
+      if (!current() || res.stale || res.httpStatus === 401) return;
       if (!res.ok) {
         out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(I18N.t("Failed"))}: ${esc(res.error)}</span></div>`;
       } else {
@@ -276,7 +297,6 @@
         input.value = "";
         if (APP.state.authStatus === "authenticated") await APP.refreshActiveView(true);
       }
-      btn.disabled = false;
     });
   }
 
@@ -830,6 +850,12 @@
   }
 
   SHARED.registerReset(() => {
+    const panel = document.getElementById("panel-add");
+    if (panel) {
+      pickedFiles.delete(panel.querySelector("#add-files-input"));
+      panel.replaceChildren();
+      delete panel.dataset.init;
+    }
     resetWizardMigrationState();
     wizardStep = 1;
     wizardTestResult = null;

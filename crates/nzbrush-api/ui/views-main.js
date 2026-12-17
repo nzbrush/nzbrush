@@ -862,12 +862,14 @@
   }
 
   async function uploadDroppedNzbs(files) {
+    const identity = APP.getIdentitySeq();
     let ok = 0;
     let lastError = "";
     for (const f of files) {
       const fd = new FormData();
       fd.append("nzbfile", f, f.name);
       const res = await APP.apiRequest("addfile", {}, { method: "POST", body: fd });
+      if (res.stale || res.httpStatus === 401 || APP.getIdentitySeq() !== identity) return;
       if (res.ok && ((res.data && res.data.nzo_ids) || []).length) ok += 1;
       else lastError = `${f.name}: ${res.error || I18N.t("Invalid NZB")}`;
     }
