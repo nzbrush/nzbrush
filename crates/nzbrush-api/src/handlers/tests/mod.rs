@@ -1,5 +1,6 @@
 mod auth_and_requests;
 mod auth_and_tokens;
+mod auto_backup_restore;
 mod config_and_logging;
 mod migrate;
 mod queue_upload;

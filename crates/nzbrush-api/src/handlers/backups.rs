@@ -56,7 +56,7 @@ fn map_auto_backup_error(err: NzbError, for_restore: bool) -> (StatusCode, Value
             "invalid_backup_name",
             "Invalid or unsupported automatic backup filename",
         ),
-        NzbError::Database(_) | NzbError::Integrity(_) if for_restore => (
+        NzbError::Database(_) | NzbError::Integrity(_) => (
             StatusCode::BAD_REQUEST,
             "invalid_backup_snapshot",
             "Backup file is not a valid NZBrush state database snapshot",

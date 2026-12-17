@@ -79,7 +79,7 @@ pub(crate) async fn dispatch_web_api(
         "get_ui_prefs" => handle_get_ui_prefs(engine),
         "set_ui_prefs" => handle_set_ui_prefs(engine, params),
         "backup" => handle_backup_state_db(engine, cfg, params),
-        "restore" => handle_restore_state_db(engine, cfg, params),
+        "restore" => handle_restore_state_db(engine, cfg, params).await,
         "backup_config" => handle_backup_config(engine, params),
         "restore_config" => handle_restore_config(state, params),
         "migrate_preview" => migrate::handle_migrate_preview(engine, params, uploaded),
@@ -1071,8 +1071,8 @@ fn handle_backup_state_db(
     }
 }
 
-fn handle_restore_state_db(
-    engine: &NzbEngine,
+async fn handle_restore_state_db(
+    engine: &std::sync::Arc<NzbEngine>,
     cfg: &Config,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -1088,19 +1088,39 @@ fn handle_restore_state_db(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    match engine.restore_state_db(&src) {
-        Ok(()) => (
+    let eng = engine.clone();
+    let src_for_restore = src.clone();
+    match tokio::task::spawn_blocking(move || eng.restore_state_db(&src_for_restore)).await {
+        Ok(Ok(repair)) => (
             StatusCode::OK,
             json!({
                 "status": true,
                 "scope": "state_database",
                 "path": src.to_string_lossy(),
+                "reset_jobs": repair.reset_jobs,
+                "finalized_published_jobs": repair.finalized_published_jobs,
                 "restart_required": false,
             }),
         ),
-        Err(e) => (
+        Ok(Err(nzbrush_core::error::NzbError::Config(msg)))
+            if msg.starts_with("Pause or wait for active downloads") =>
+        {
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "status": false,
+                    "code": "restore_conflict",
+                    "error": msg,
+                }),
+            )
+        }
+        Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": e.to_string() }),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "status": false, "error": format!("Restore task failed: {e}") }),
         ),
     }
 }
