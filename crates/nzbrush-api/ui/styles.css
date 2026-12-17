@@ -2440,6 +2440,7 @@ pre.log-box {
     gap: 0.05rem;
     padding: 0.28rem 0.36rem;
   }
+  .telemetry-strip .metric-label { max-width: 100%; overflow-wrap: anywhere; hyphens: auto; }
   .topbar:has(#toggle-metrics[aria-expanded=false]) .metric:is(.metric-eta, .metric-remaining, .metric-disk, .metric-quota):not(.metric-alert) {
     display: none;
   }
@@ -3510,7 +3511,13 @@ tr.q-drop-invalid td {
 /* Use the same links and route state in the phone dock and desktop navigation. */
 #mobile-nav-more { display: none; border: 0; background: transparent; font: inherit; cursor: pointer; }
 @media (max-width: 900px) {
-  :root { --dock-height: calc(64px + env(safe-area-inset-bottom)); }
+  :root { --dock-height: calc(max(64px, 4rem) + env(safe-area-inset-bottom)); }
+  /* Allow three short lines when a localized compound word wraps on a narrow phone. */
+  @media (max-width: 420px) {
+    :root[lang|="de"], :root[lang|="fr"], :root[lang|="nl"], :root[lang|="ru"] {
+      --dock-height: calc(max(78px, 4.875rem) + env(safe-area-inset-bottom));
+    }
+  }
   html { scroll-padding-block: 60px calc(var(--dock-height) + 12px); }
   #app-shell { padding-bottom: var(--dock-height); }
   :root[data-layout] .app-nav {
@@ -3546,6 +3553,8 @@ tr.q-drop-invalid td {
     overflow-wrap: anywhere;
     color: var(--nav-text);
   }
+  #app-shell .primary-nav .nav-label { padding: 0; hyphens: auto; }
+  #app-shell .primary-nav .icon { width: 18px; height: 18px; }
   #app-shell .primary-nav :is([data-tab=config], [data-tab=status], [data-tab=wizard], .badge),
   #app-shell .primary-nav .nav-tab::before { display: none; }
   #app-shell .primary-nav .nav-tab.active,
