@@ -1574,6 +1574,115 @@ mod tests {
     }
 
     #[test]
+    fn edited_fetch_password_supersedes_ingest_candidate_before_encoding() {
+        let dir = tempdir().unwrap();
+        let ss = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(dir.path().join("state.db"), ss.clone()).unwrap();
+        let mut original = JobRecord::test_new("fetch", dir.path().join("fetch"));
+        original.status = JobStatus::Fetching;
+        store
+            .insert_placeholder_job_with_fetch(&original, "https://example.invalid/file", "{}")
+            .unwrap();
+        let mut edited = original.clone();
+        edited.password = Some(" user edit ".into());
+        store.update_job(&edited).unwrap();
+        let mut ready = original.clone();
+        ready.status = JobStatus::Queued;
+        ready.password = Some("metadata".into());
+        let doc = nzb_doc_with_pw(
+            "hash",
+            "metadata",
+            vec![nzb_file("a.rar", "a", 2, 1024, 123)],
+        );
+        assert!(store
+            .replace_fetched_placeholder(&mut ready, &doc, Some(&original))
+            .unwrap());
+        assert_eq!(ready.password, edited.password);
+        assert_eq!(
+            store.get_job("fetch").unwrap().unwrap().password,
+            edited.password
+        );
+        assert!(!store
+            .replace_fetched_placeholder(&mut ready, &doc, Some(&original))
+            .unwrap());
+        assert_eq!(count_occurrences_in_credentials(&ss, " user edit "), 1);
+    }
+
+    #[test]
+    fn password_edit_during_placeholder_encoding_keeps_fetch_and_latest_password() {
+        for edit in [Some("  new password  "), None] {
+            let dir = tempdir().unwrap();
+            let ss = Arc::new(SecretStore::open(dir.path()).unwrap());
+            let store = StateStore::open_with_secret_store(dir.path().join("state.db"), ss.clone())
+                .unwrap();
+            let mut job = JobRecord::test_new("fetch", dir.path().join("fetch"));
+            job.status = JobStatus::Fetching;
+            job.password = Some("old password".into());
+            store
+                .insert_placeholder_job_with_fetch(&job, "https://example.invalid/file", "{}")
+                .unwrap();
+            job.status = JobStatus::Queued;
+            job.password = Some("obsolete candidate".into());
+            let doc = nzb_doc_with_pw(
+                "hash",
+                "metadata candidate",
+                vec![nzb_file("a.rar", "a", 128, 1024, 123)],
+            );
+            std::thread::scope(|scope| {
+                let writer = store.conn.lock();
+                let replace = scope.spawn(|| store.replace_placeholder_job_with_nzb(&job, &doc));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while count_occurrences_in_credentials(&ss, "metadata candidate") == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "preparation blocked on writer"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let old: String = writer
+                    .query_row("SELECT password FROM jobs WHERE nzo_id='fetch'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                let new = edit.map(|v| ss.put_secret(v).unwrap());
+                writer
+                    .execute("UPDATE jobs SET password=?1 WHERE nzo_id='fetch'", [new])
+                    .unwrap();
+                ss.remove_secret(&old).unwrap();
+                drop(writer);
+                assert!(replace.join().unwrap().unwrap());
+            });
+            let saved = store.get_job("fetch").unwrap().unwrap();
+            assert_eq!(saved.status, JobStatus::Queued);
+            assert_eq!(saved.password.as_deref(), edit);
+            assert_eq!(store.get_file_segments("fetch", 0).unwrap().len(), 128);
+            assert_eq!(
+                store
+                    .conn
+                    .lock()
+                    .query_row("SELECT count(*) FROM pending_fetches", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                count_occurrences_in_credentials(&ss, "obsolete candidate"),
+                0
+            );
+            assert_eq!(
+                count_occurrences_in_credentials(&ss, "metadata candidate"),
+                1
+            );
+            assert!(store
+                .get_job_nzb_xml("fetch")
+                .unwrap()
+                .unwrap()
+                .contains("metadata candidate"));
+        }
+    }
+
+    #[test]
     fn cancellation_during_placeholder_preparation_reclaims_new_credentials() {
         let dir = tempdir().unwrap();
         let ss = Arc::new(SecretStore::open(dir.path()).unwrap());

@@ -769,7 +769,7 @@ impl NzbEngine {
         }
 
         // Resolve initial password (manual > filename > nzb meta > indexer header)
-        let (effective_pw, password_source) = if let Some(pw) = opts.password.clone() {
+        let (effective_pw, mut password_source) = if let Some(pw) = opts.password.clone() {
             (Some(pw), "manual")
         } else if let Some(pw) = filename_pw {
             (Some(pw), "filename")
@@ -898,9 +898,6 @@ impl NzbEngine {
                     if latest_ph.script != ph.script {
                         job.script = latest_ph.script;
                     }
-                    if latest_ph.password != ph.password {
-                        job.password = latest_ph.password;
-                    }
                     if latest_ph.paused
                         || job.priority == Priority::Paused
                         || self.paused_jobs.lock().contains(&nzo_id)
@@ -913,7 +910,17 @@ impl NzbEngine {
                 }
             }
             let safe_job_name = sanitize_log_filename(&job.name);
-            let replaced = self.store.replace_placeholder_job_with_nzb(&job, &nzb)?;
+            let candidate = job.password.clone();
+            let replaced = self
+                .store
+                .replace_fetched_placeholder(&mut job, &nzb, Some(ph))?;
+            if job.password != candidate {
+                password_source = if job.password.is_some() {
+                    "manual"
+                } else {
+                    "none"
+                };
+            }
             if !replaced {
                 tracing::warn!(
                     component = "ingest",

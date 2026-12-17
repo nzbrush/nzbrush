@@ -161,11 +161,23 @@ impl StateStore {
         job: &JobRecord,
         nzb: &NzbDocument,
     ) -> Result<bool> {
+        self.replace_fetched_placeholder(&mut job.clone(), nzb, None)
+    }
+
+    /// Preserve edits since URL ingestion began, including edits during encoding.
+    /// Return the committed password in `job` for immediate history recording.
+    pub fn replace_fetched_placeholder(
+        &self,
+        job: &mut JobRecord,
+        nzb: &NzbDocument,
+        original: Option<&JobRecord>,
+    ) -> Result<bool> {
+        let id = job.nzo_id.clone();
         let snapshot = |conn: &Connection| {
             conn.query_row(
                 "SELECT j.password, p.nzb_xml FROM jobs j LEFT JOIN job_payloads p USING(nzo_id)
                  WHERE j.nzo_id=?1 AND j.status='Fetching'",
-                [&job.nzo_id],
+                [&id],
                 |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?,
@@ -179,6 +191,12 @@ impl StateStore {
         let Some(previous) = snapshot(&self.read_conn())? else {
             return Ok(false);
         };
+        if let Some(original) = original {
+            let latest = self.resolve_password_from_db(previous.0.clone());
+            if latest != original.password {
+                job.password = latest;
+            }
+        }
         let mut created = Vec::new();
         let result = self.with_secret_reclaim(|reclaim| {
             let protected_pw = secret_lifecycle::protect_password_reusing(
@@ -189,19 +207,32 @@ impl StateStore {
                     created.push(pw.clone());
                 }
             }
-            let hints: Vec<_> = protected_pw.as_deref().into_iter().collect();
-            let nzb_xml = secret_lifecycle::protect_nzb_xml_tracking(
-                self.secret_store.as_deref(), previous.1.as_deref(), &hints,
-                &nzb.to_xml(), reclaim, Some(&mut created),
-            )?;
-            let encoded = payload::encode(&nzb_xml)?;
-            let enc = EncodedJob::new(job, protected_pw);
-            // Cancellation or replacement may have won while encoding outside the writer.
+            let prepare = |pw: Option<&str>, old: Option<&str>, reclaim: &mut Vec<String>, created: &mut Vec<String>| -> Result<_> {
+                let hints: Vec<_> = pw.into_iter().collect();
+                let protected = secret_lifecycle::protect_nzb_xml_tracking(
+                    self.secret_store.as_deref(), old, &hints, &nzb.to_xml(), reclaim, Some(created),
+                )?;
+                let encoded = payload::encode(&protected)?;
+                Ok((protected, encoded))
+            };
+            let mut payload = prepare(protected_pw.as_deref(), previous.1.as_deref(), reclaim, &mut created)?;
             let mut conn = self.conn.lock();
             let tx = conn.transaction().map_err(db_err)?;
-            if snapshot(&tx)?.as_ref() != Some(&previous) {
-                return Ok(false);
+            let Some(current) = snapshot(&tx)? else { return Ok(false) };
+            let mut password = protected_pw;
+            if current != previous {
+                // Only the conflict path re-encodes under the writer. A password edit
+                // may already have revoked a reference reused by the first XML.
+                drop(payload);
+                if current.0 != previous.0 {
+                    job.password = self.resolve_password_from_db(current.0.clone());
+                    password = current.0;
+                }
+                reclaim.extend(created.iter().cloned());
+                payload = prepare(password.as_deref(), current.1.as_deref(), reclaim, &mut created)?;
             }
+            let (nzb_xml, encoded) = payload;
+            let enc = EncodedJob::new(job, password);
             if self.secret_store.is_some() {
                 secret_lifecycle::collect_pending_fetch_refs_on_conn(&tx, &job.nzo_id, reclaim)?;
             }
