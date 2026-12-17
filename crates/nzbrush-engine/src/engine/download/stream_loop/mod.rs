@@ -1055,8 +1055,13 @@ impl NzbEngine {
                     },
                 );
             }
-            // Stashed look-ahead results of a just-admitted file go first, bypassing the wait.
-            let replayed = replay.pop_front();
+            // Stashed look-ahead results of a just-admitted file go first, bypassing the wait, but
+            // under the same decode limit as `rx`: at the limit, the select below reaps decodes.
+            let replayed = if decode_tasks.len() < decode_limit {
+                replay.pop_front()
+            } else {
+                None
+            };
             let replay_received_at = replayed.as_ref().map(|(at, _)| *at);
             let event = if let Some((_, res)) = replayed {
                 StepEvent::Received(Some(res))
@@ -1391,6 +1396,10 @@ impl NzbEngine {
                                         memory_permit,
                                     )
                                 }));
+                                debug_assert!(
+                                    decode_tasks.len() <= decode_limit,
+                                    "blocking decodes must stay within decode_limit"
+                                );
                             } else if let Some(decoded) = pre_decoded {
                                 if !raw_body.is_empty() {
                                     nzbrush_core::storage::release_article_buf(raw_body);

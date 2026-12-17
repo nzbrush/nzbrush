@@ -2167,3 +2167,69 @@ async fn lookahead_with_understated_nzb_sizes_cannot_starve_failover_of_admitted
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookahead_replay_stays_within_the_blocking_decode_limit() {
+    // One article per request turns off inline yEnc decode, so every result, replayed look-ahead
+    // results included, is decoded on a blocking task. Files of 8 segments are stashed whole and
+    // replayed in bursts when admitted. The stream loop asserts (debug builds) that a burst never
+    // pushes more blocking decodes than decode_limit.
+    let seg = 4096;
+    let datas: Vec<Vec<u8>> = (0..40)
+        .map(|i| deterministic_payload(7000 + i as u64, seg * 8))
+        .collect();
+    let names: Vec<String> = (0..40).map(|i| format!("r{i:03}.bin")).collect();
+    let refs: Vec<(&str, &[u8], usize)> = names
+        .iter()
+        .zip(&datas)
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg))
+        .collect();
+    let (xml, bodies, mids) = build_yenc_nzb("lookahead_decode", &refs);
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids(mids[..8].iter().map(|m| m[0].clone()).collect::<Vec<_>>())
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 32)
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Ssd;
+            cfg.max_open_file_handles = 8;
+            cfg.articles_per_request = 1;
+        })
+        .build();
+
+    let nzo_id = engine
+        .add_nzb("lookahead_decode.nzb", &xml, AddJobOptions::default())
+        .await;
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_bg.run_until_idle().await });
+
+    tokio::time::timeout(Duration::from_secs(10), srv.wait_for_hit(&mids[10][7]))
+        .await
+        .expect("articles of unadmitted files must be fetched ahead");
+    srv.release_all();
+    tokio::time::timeout(Duration::from_secs(30), dl_task)
+        .await
+        .expect("download must finish")
+        .unwrap()
+        .unwrap();
+    let hist = engine.assert_history_completed(&nzo_id);
+    for (name, data) in names.iter().zip(&datas) {
+        let got = std::fs::read(Path::new(&hist.storage).join(name)).unwrap();
+        assert_eq!(
+            &sha256_hex(&got),
+            &sha256_hex(data),
+            "SHA mismatch on {name}"
+        );
+    }
+    for m in mids.iter().flatten() {
+        assert_eq!(
+            srv.request_count_for(m),
+            1,
+            "each article is fetched exactly once"
+        );
+    }
+}
