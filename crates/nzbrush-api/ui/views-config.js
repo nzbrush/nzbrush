@@ -370,7 +370,7 @@
         m.language = value;
         followLanguage();
       },
-      okMsg: "General settings saved (hot-applied).",
+      okMsg: "General settings saved.",
       restartMsg: "General settings saved. Network changes (host/port/url_base) require a daemon restart to take effect.",
     });
 
@@ -809,7 +809,7 @@
             ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, label: I18N.t("Watch Scan Interval (seconds)"), value: m.watch_dir_scan_secs || 5 })}
             ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: listLabel(I18N.t("Allowed root directories")), value: (m.allowed_root_dirs || []).join(", ") })}
           </div>
-          <div class="row"><button type="submit">${esc(I18N.t("Save Folder Settings"))}</button></div>
+          <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
         </form>
       </div>
     `;
@@ -853,7 +853,7 @@
                 : `${Number(st.availability ?? 100).toFixed(1)}% (${triedSum - failedSum}/${triedSum}, ${I18N.t("Failed")} ${failedSum})`;
             const policyTags = [
               sv.enabled ? `<span class="pill ok">${esc(I18N.t("Enabled"))}</span>` : `<span class="pill warn">${esc(I18N.t("Disabled"))}</span>`,
-              sv.required ? `<span class="pill danger">${esc(I18N.t("Required"))}</span>` : "",
+              sv.required ? `<span class="pill danger">${esc(I18N.t("Required server"))}</span>` : "",
               sv.optional ? `<span class="pill">${esc(I18N.t("Optional"))}</span>` : "",
               sv.ssl ? `<span class="pill info">TLS(${sv.ssl_verify})</span>` : `<span class="pill">${esc(I18N.t("Plain"))}</span>`,
             ]
@@ -894,7 +894,7 @@
         </div>
         <p class="muted">${
           editing
-            ? I18N.t("Non-destructive edit: unchanged fields and existing credentials are preserved automatically. Use the explicit Clear checkboxes if you intend to remove saved username or password.")
+            ? I18N.t("Leave credentials blank to keep them. Select Clear to remove them.")
             : I18N.t("Configure a new NNTP server. Use Test Connection to verify host, TLS, and credentials without saving.")
         }</p>
         <form id="cfg-server-form" class="stack">
@@ -920,8 +920,8 @@
           </div>
           <div class="row">
             ${uiCheck({ id: "srv-enabled", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
-            ${uiCheck({ id: "srv-required", param: "required", checked: !!(editing && editing.required), label: I18N.t("Required (pause queue on failure)") })}
-            ${uiCheck({ id: "srv-optional", param: "optional", checked: !!(editing && editing.optional), label: I18N.t("Optional (backoff on failure)") })}
+            ${uiCheck({ id: "srv-required", param: "required", checked: !!(editing && editing.required), label: I18N.t("Pause the queue if this server fails") })}
+            ${uiCheck({ id: "srv-optional", param: "optional", checked: !!(editing && editing.optional), label: I18N.t("Temporarily skip this server on failure") })}
             ${uiCheck({ id: "srv-sendgroup", param: "send_group", checked: !!(editing && editing.send_group), label: I18N.t("Send GROUP") })}
             ${editing ? `${uiCheck({ id: "srv-clear-user", label: I18N.t("Clear saved username") })}${uiCheck({ id: "srv-clear-pass", label: I18N.t("Clear saved password") })}` : ""}
           </div>
@@ -1166,13 +1166,13 @@
       ["sw-directunpack", "direct_unpack", I18N.t("Direct Unpack (extract RAR volumes while downloading)")],
       ["sw-precheck", "pre_check", I18N.t("Pre-Check articles before downloading")],
       ["sw-failhopeless", "fail_hopeless_jobs", I18N.t("Abort hopeless jobs when missing blocks exceed recovery")],
-      ["sw-allowinc", "allow_incomplete_nzb", I18N.t("Allow incomplete / truncated NZB XML recovery")],
+      ["sw-allowinc", "allow_incomplete_nzb", I18N.t("Try to read incomplete NZB files")],
       ["sw-toponly", "top_only", I18N.t("Wait for the first job if its category is paused or propagation is pending")],
-      ["sw-disconn", "disconnect_on_empty_queue", I18N.t("Disconnect idle NNTP sockets on empty queue")],
+      ["sw-disconn", "disconnect_on_empty_queue", I18N.t("Close idle NNTP connections when the queue is empty")],
     ];
     const ppChecks = [
-      ["sw-flat", "flat_unpack", I18N.t("Flat Unpack (flatten archive subdirectories)")],
-      ["sw-rec", "enable_recursive", I18N.t("Recursive Unpack (extract nested archives & inner PAR2)")],
+      ["sw-flat", "flat_unpack", I18N.t("Ignore subfolders when unpacking")],
+      ["sw-rec", "enable_recursive", I18N.t("Process nested archives and PAR2 files")],
       ["sw-keepbroken", "keep_broken_archives", I18N.t("Keep Broken Archives (retain intact/partial files with .broken marker)")],
       ["sw-sfv", "sfv_check", I18N.t("SFV Verification")],
       ["sw-onlyver", "only_process_verified", I18N.t("Only unpack verified jobs during post-processing")],
@@ -1193,7 +1193,7 @@
             ${queueChecks.map(([id, param, label]) => uiCheck({ id, param, checked: !!m[param], label })).join("")}
             <div class="grid-2">
               ${uiField({ id: "sw-retries", param: "max_art_tries", type: "number", min: 1, label: `${I18N.t("Max Article Retries")} · ${settingTiming("next_use")}`, value: m.max_art_tries ?? 3 })}
-              ${uiField({ id: "sw-propdelay", param: "propagation_delay", type: "number", min: 0, label: I18N.t("Propagation Delay (mins)"), value: m.propagation_delay ?? 0 })}
+              ${uiField({ id: "sw-propdelay", param: "propagation_delay", type: "number", min: 0, label: I18N.t("Wait after posting (minutes)"), value: m.propagation_delay ?? 0 })}
             </div>
           </div>
 
@@ -1591,7 +1591,7 @@
         </div>
         <p class="muted">${esc(I18N.t("Schedules run in the server time zone ({zone}) at the specified minute.", { zone: tz }))}</p>
         ${uiTable({
-          headers: [I18N.t("Time"), I18N.t("Days"), I18N.t("Action"), I18N.t("metricStatus"), I18N.t("Actions")],
+          headers: [I18N.t("Time"), I18N.t("Days of the week"), I18N.t("Action"), I18N.t("metricStatus"), I18N.t("Actions")],
           emptyText: I18N.t("No schedules configured."),
           rows: list.map((s) => {
             const act = s.action || {};
@@ -1601,7 +1601,7 @@
             return `
               <tr>
                 <td data-label="${esc(I18N.t("Time"))}" class="mono">${String(s.hour).padStart(2, "0")}:${String(s.minute).padStart(2, "0")}</td>
-                <td data-label="${esc(I18N.t("Days"))}">${esc(daysTxt)}</td>
+                <td data-label="${esc(I18N.t("Days of the week"))}">${esc(daysTxt)}</td>
                 <td data-label="${esc(I18N.t("Action"))}">
                   <code>${esc(optionLabel(actions, act.action) || JSON.stringify(act))}</code>
                   ${act.bps != null ? ` (${esc(I18N.formatSpeed(act.bps))})` : ""}${act.server ? ` [${esc(act.server)}]` : ""}${act.category ? ` [${esc(act.category)}]` : ""}
@@ -1626,8 +1626,7 @@
             ${uiField({ id: "sch-h", param: "hour", type: "number", min: 0, max: 23, label: I18N.t("Hour (0-23)"), value: 2, required: true })}
             ${uiField({ id: "sch-m", param: "minute", type: "number", min: 0, max: 59, label: I18N.t("Minute (0-59)"), value: 0, required: true })}
             ${uiSelect({ id: "sch-act", param: "action", label: I18N.t("Action"), options: actions })}
-            ${uiField({ id: "sch-arg", param: "arg", trim: true, label: I18N.t("Argument (bytes/s, server or category)"), placeholder: I18N.t("Optional depending on action") })}
-            ${uiField({ id: "sch-arg2", param: "arg2", trim: true, label: I18N.t("Second Argument (priority -2..2)"), placeholder: I18N.t("Only for set_priority") })}
+            <div id="sch-args" style="display:contents"></div>
           </div>
           <div class="row">${dayNames.map((dn, idx) => uiCheck({ className: "sch-day", value: idx + 1, label: dn })).join("")}</div>
           ${uiCheck({ id: "sch-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
@@ -1657,6 +1656,24 @@
       delBinding("[data-sch-del]", "schDel", I18N.t("schedule"), "del_schedule", { paramKey: "id" }),
     ]);
     if (document.getElementById("cfg-sch-form")) {
+      const action = document.getElementById("sch-act");
+      const args = document.getElementById("sch-args");
+      const renderScheduleArgs = () => {
+        const kind = action.value;
+        const field = { id: "sch-arg", param: "arg", trim: true, required: true };
+        if (kind === "speed_limit") {
+          args.innerHTML = uiField({ ...field, label: I18N.t("Set Speed Limit (bytes/s)"), type: "number", min: 0, placeholder: "10485760" });
+        } else if (kind === "enable_server" || kind === "disable_server") {
+          args.innerHTML = uiField({ ...field, label: I18N.t("Server ID (name)") });
+        } else if (["pause_category", "resume_category", "set_priority"].includes(kind)) {
+          args.innerHTML = uiField({ ...field, label: I18N.t("Category Name") }) +
+            (kind === "set_priority" ? uiSelect({ id: "sch-arg2", param: "arg2", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0 }) }) : "");
+        } else {
+          args.innerHTML = "";
+        }
+      };
+      action.addEventListener("change", renderScheduleArgs);
+      renderScheduleArgs();
       bindPostForm("cfg-sch-form", "set_schedule", {
         params: (form) =>
           Object.assign(APP.collectFormParams(form), {
@@ -1682,7 +1699,7 @@
         <div class="row-between">
           <h2>${esc(I18N.t("RSS Feeds"))} (${feeds.length})</h2>
           <div class="row">
-            <span class="pill">${hasReadRssSchedule ? I18N.t("Controlled by ReadRss Schedule") : I18N.t("Check every {n} minutes", { n: m.rss_rate || 30 })}</span>
+            <span class="pill">${hasReadRssSchedule ? I18N.t("Check RSS on schedule") : I18N.t("Check every {n} minutes", { n: m.rss_rate || 30 })}</span>
             <button type="button" class="secondary sm" id="btn-rss-new">${esc(I18N.t("Add RSS Feed"))}</button>
           </div>
         </div>
@@ -1705,7 +1722,7 @@
                   <button type="button" class="secondary sm" data-rss-edit="${fn}">${esc(I18N.t("Edit / Rules"))}</button>
                   <button type="button" class="secondary sm" data-rss-preview="${fn}">${esc(I18N.t("Preview"))}</button>
                   <button type="button" class="secondary sm" data-rss-read="${fn}">${esc(I18N.t("Read Now"))}</button>
-                  <button type="button" class="ok sm" data-rss-force="${fn}">${esc(I18N.t("Force Download"))}</button>
+                  <button type="button" class="ok sm" data-rss-force="${fn}">${esc(I18N.t("Download matching items"))}</button>
                   <button type="button" class="secondary sm" data-rss-clear="${fn}">${esc(I18N.t("Clear RSS item history"))}</button>
                   <button type="button" class="secondary danger sm" data-rss-del="${fn}">${esc(I18N.t("delete"))}</button>
                 </div>
@@ -1864,16 +1881,24 @@
 
   function renderRssPreviewHtml(data) {
     if (!data) return "";
+    const decisions = new Map([
+      ["downloaded", I18N.t("Already downloaded")],
+      ["seen", I18N.t("Previously seen")],
+      ["matched", I18N.t("Matches filters")],
+      ["rejected", I18N.t("Filtered out")],
+      ["initial_skip_matched", I18N.t("Matches, skipped on first check")],
+      ["initial_skip_rejected", I18N.t("Filtered out on first check")],
+    ]);
     return `<div class="card">
       <div class="row-between">
-        <h2>${esc(I18N.t("RSS Rule Preview"))}: ${esc(data.feed_name)} (${data.items.length} entries)</h2>
-        <span class="pill">${data.is_first_poll ? I18N.t("First poll (initial seed skips auto-download)") : I18N.t("Subsequent poll")}</span>
+        <h2>${esc(I18N.t("RSS Rule Preview"))}: ${esc(data.feed_name)} (${data.items.length})</h2>
+        <span class="pill">${data.is_first_poll ? I18N.t("First check") : I18N.t("Subsequent check")}</span>
       </div>
       ${(data.url_errors || []).length ? `<div class="banner warn"><span>${esc(I18N.t("URL error(s)"))}: ${data.url_errors.map(([u, e]) => `${esc(u)}: ${esc(e)}`).join(" | ")}</span></div>` : ""}
       ${uiTable({
         headers: [I18N.t("Title"), I18N.t("Decision"), I18N.t("Rule #"), I18N.t("Size"), I18N.t("Effective Cat")],
         rows: data.items.map(
-          (it) => `<tr><td data-label="${esc(I18N.t("Title"))}" class="col-job job-title">${esc(it.title)}</td><td data-label="${esc(I18N.t("Decision"))}"><span class="pill ${it.decision === "matched" ? "ok" : it.decision === "rejected" ? "danger" : "warn"}">${esc(it.decision)}</span></td><td data-label="${esc(I18N.t("Rule #"))}">${it.matched_rule_index != null ? "#" + (it.matched_rule_index + 1) : "—"}</td><td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(it.size_bytes))}</td><td data-label="${esc(I18N.t("Effective Cat"))}">${esc(it.effective_category || I18N.t("Auto (*)"))}</td></tr>`
+          (it) => `<tr><td data-label="${esc(I18N.t("Title"))}" class="col-job job-title">${esc(it.title)}</td><td data-label="${esc(I18N.t("Decision"))}"><span class="pill ${it.decision === "matched" ? "ok" : it.decision === "rejected" ? "danger" : "warn"}">${esc(decisions.get(it.decision) ?? it.decision)}</span></td><td data-label="${esc(I18N.t("Rule #"))}">${it.matched_rule_index != null ? "#" + (it.matched_rule_index + 1) : "—"}</td><td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(it.size_bytes))}</td><td data-label="${esc(I18N.t("Effective Cat"))}">${esc(it.effective_category || I18N.t("Auto (*)"))}</td></tr>`
         ),
       })}
     </div>`;
@@ -2366,16 +2391,16 @@
           <h2>${esc(I18N.t("Special Advanced Settings"))} (${items.length})</h2>
           <input id="special-filter" type="search" placeholder="${esc(I18N.t("Filter special keys..."))}" style="min-width:220px;" />
         </div>
-        <p class="muted">${esc(I18N.t("Every key below is backed by real daemon configuration metadata (type, default value, effective timing, and round-trip persistence). No synthetic/placeholder keys are shown."))}</p>
+        <p class="muted">${esc(I18N.t("Compare each setting with its default and check when changes take effect."))}</p>
         ${uiTable({
           bodyId: "special-body",
-          headers: [I18N.t("Key"), I18N.t("Type / Timing"), I18N.t("Current Value"), I18N.t("Default"), I18N.t("Actions")],
+          headers: [I18N.t("Setting"), I18N.t("Type / Timing"), I18N.t("Current Value"), I18N.t("Default"), I18N.t("Actions")],
           rows: items.map(
             (it) => `
             <tr data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))}">
-              <td data-label="${esc(I18N.t("Key"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> ${it.is_default ? "" : `<span class="pill warn">${esc(I18N.t("Modified"))}</span>`}</div><div class="muted">${esc(I18N.message(it.description))}</div></td>
-              <td data-label="${esc(I18N.t("Timing"))}"><span class="pill">${esc(types.get(it.type) ?? it.type)}</span> <span class="pill ${it.effect.startsWith("restart") ? "warn" : "ok"}">${esc(settingTiming(it.effect))}</span></td>
-              <td data-label="${esc(I18N.t("Current"))}">
+              <td data-label="${esc(I18N.t("Setting"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> ${it.is_default ? "" : `<span class="pill warn">${esc(I18N.t("Non-default"))}</span>`}</div><div class="muted">${esc(I18N.message(it.description))}</div></td>
+              <td data-label="${esc(I18N.t("Type / Timing"))}"><span class="pill">${esc(types.get(it.type) ?? it.type)}</span> <span class="pill ${it.effect.startsWith("restart") ? "warn" : "ok"}">${esc(settingTiming(it.effect))}</span></td>
+              <td data-label="${esc(I18N.t("Current Value"))}">
                 ${
                   it.type === "boolean"
                     ? `<select data-spec-input="${esc(it.key)}">${uiOptions(boolOptions, it.current ? 1 : 0)}</select>`
@@ -2451,7 +2476,7 @@
             ],
           })}
           <div class="row">
-            <button type="submit">${esc(I18N.t("Save Proxy Settings"))}</button>
+            <button type="submit">${esc(I18N.t("save"))}</button>
             <button type="button" class="secondary" id="btn-px-clear-socks">${esc(I18N.t("Clear SOCKS5"))}</button>
             <button type="button" class="secondary" id="btn-px-clear-http">${esc(I18N.t("Clear HTTP/HTTPS"))}</button>
           </div>
@@ -2459,7 +2484,7 @@
       </div>
 
       <div class="card">
-        <h2>${esc(I18N.t("Effective Route Inspector & Live Probe"))}</h2>
+        <h2>${esc(I18N.t("Proxy diagnostics"))}</h2>
         <form id="cfg-proxy-explain-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "px-test-url", param: "target_url", trim: true, type: "url", label: I18N.t("Target HTTP(S) URL (NZB / RSS / Indexer)"), value: "https://indexer.example.test/api", required: true })}
@@ -2467,8 +2492,8 @@
             ${uiField({ id: "px-test-port", param: "nntp_port", type: "number", label: I18N.t("Target NNTP Port"), value: 563 })}
           </div>
           <div class="row">
-            <button type="submit" class="secondary">${esc(I18N.t("Explain Effective Routes"))}</button>
-            <button type="button" class="ok" id="btn-px-live-probe">${esc(I18N.t("Probe Target HTTP URL"))}</button>
+            <button type="submit" class="secondary">${esc(I18N.t("Show connection methods"))}</button>
+            <button type="button" class="ok" id="btn-px-live-probe">${esc(I18N.t("Test HTTP connection"))}</button>
           </div>
         </form>
         <div id="px-explain-out" style="margin-top:0.75rem;" aria-live="polite"></div>
@@ -2545,8 +2570,8 @@
         label: I18N.t("Auto-Refresh Interval"),
         options: [[0, I18N.t("Off (Manual only)")], [2, I18N.t("Every 2 seconds")], [5, I18N.t("Every 5 seconds")], [10, I18N.t("Every 10 seconds")], [30, I18N.t("Every 30 seconds")]],
       },
-      { id: "pref-qpage", key: "queuePageSize", num: true, label: I18N.t("Queue Page Size"), options: PAGE_SIZE_OPTIONS },
-      { id: "pref-hpage", key: "historyPageSize", num: true, label: I18N.t("History Page Size"), options: PAGE_SIZE_OPTIONS },
+      { id: "pref-qpage", key: "queuePageSize", num: true, label: I18N.t("Queue jobs per page"), options: PAGE_SIZE_OPTIONS },
+      { id: "pref-hpage", key: "historyPageSize", num: true, label: I18N.t("History entries per page"), options: PAGE_SIZE_OPTIONS },
       { id: "pref-date", key: "dateFormat", label: I18N.t("Date Format"), options: [["locale", I18N.t("Local Date & Time")], ["iso", "ISO 8601 (UTC)"], ["relative", I18N.t("Relative (e.g. 5m ago)")]] },
       { id: "pref-speed", key: "speedUnit", label: I18N.t("Transfer Rate Unit"), options: [["bytes", I18N.t("Bytes/sec (KiB/s, MiB/s)")], ["bits", I18N.t("Bits/sec (Kbit/s, Mbit/s)")]] },
       { id: "pref-size", key: "sizeUnit", label: I18N.t("Size Unit"), options: [["binary", I18N.t("Binary (KiB / MiB / GiB)")], ["decimal", I18N.t("Decimal (KB / MB / GB)")]] },

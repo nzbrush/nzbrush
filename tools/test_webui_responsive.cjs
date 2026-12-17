@@ -558,7 +558,23 @@ test("views-config.js renders responsive cards with data-labels across config se
         assert.ok(html.includes(translated("Post-processing started")), lang);
       }
       if (section === "categories") assert.ok(html.includes(translated("postProcessing")), lang);
-      if (section === "scheduling") assert.ok(html.includes(translated("Pause Download")), lang);
+      if (section === "scheduling") {
+        assert.ok(html.includes(translated("Days of the week")), lang);
+        assert.ok(html.includes(translated("Pause Download")), lang);
+        const select = getEl("sch-act");
+        const fields = getEl("sch-args");
+        select.value = "set_priority";
+        await select.trigger("change");
+        assert.ok(fields.innerHTML.includes(translated("Category Name")), lang);
+        assert.match(fields.innerHTML, /data-param="arg2"/);
+        select.value = "speed_limit";
+        await select.trigger("change");
+        assert.match(fields.innerHTML, /type="number"/);
+        assert.doesNotMatch(fields.innerHTML, /data-param="arg2"/);
+        select.value = "read_rss";
+        await select.trigger("change");
+        assert.equal(fields.innerHTML, "");
+      }
       if (section === "sorting") assert.ok(html.includes(translated("TV")), lang);
       const tables = [...html.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/g)].map((m) => m[0]);
       assert.ok(tables.length > 0, `config/${section}: expected at least one rendered table`);
