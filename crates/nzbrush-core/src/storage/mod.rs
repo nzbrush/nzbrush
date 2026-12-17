@@ -1,4 +1,5 @@
 mod decode_budget;
+pub mod disk_space;
 mod disk_writer;
 mod fadvise;
 mod io_profile;

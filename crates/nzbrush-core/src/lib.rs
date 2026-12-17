@@ -1,7 +1,6 @@
 pub mod archive;
 pub mod checksum;
 pub mod config;
-pub mod disk_space;
 pub mod error;
 pub mod logging;
 pub mod migrate;
@@ -29,3 +28,4 @@ pub use config::secret_store::{is_secret_ref, SecretStore, SECRET_REF_PREFIX};
 pub use config::{normalize_loaded_indexers, DEFAULT_RSS_RATE_MINS, MIN_RECOMMENDED_RSS_RATE_MINS};
 pub use policy::{category, dedup, sorting};
 pub use state::{IndexerApiQuotaReservation, IndexerApiQuotaStatus};
+pub use storage::disk_space;
