@@ -8,7 +8,7 @@ use nzbrush_core::config::{
 use nzbrush_engine::engine::{AddJobOptions, AddJobOutcome, ManagedIndexerFetch, NzbEngine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -195,6 +195,159 @@ impl StreamedUpload {
                 Ok(out)
             }
         }
+    }
+}
+
+/// Private `0600` temporary file for streaming uploaded SQLite backup snapshots directly to
+/// disk without blocking Tokio worker threads or buffering multi-hundred-MiB payloads in RAM.
+/// Always removes the file and any SQLite `-wal`/`-shm` sidecars on drop.
+pub(super) struct AsyncStagedUploadFile {
+    path: PathBuf,
+}
+
+impl AsyncStagedUploadFile {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Materialize a previously buffered `StreamedUpload` into a private `0600` staged file
+    /// on a blocking thread (fallback when `mode=restore_uploaded_backup` arrives in a form
+    /// text field after the file part).
+    pub(super) async fn from_streamed_upload(
+        streamed: StreamedUpload,
+        tmp_dir: PathBuf,
+        max_bytes: usize,
+    ) -> Result<Self, String> {
+        tokio::task::spawn_blocking(move || -> Result<Self, String> {
+            use std::io::{Seek, SeekFrom, Write};
+            let (staged, mut dst) = create_private_staged_file(&tmp_dir)
+                .map_err(|e| format!("Failed creating upload temp file: {e}"))?;
+            match streamed {
+                StreamedUpload::Mem(buf) => {
+                    if buf.len() > max_bytes {
+                        return Err(format!(
+                            "File upload exceeds maximum size of {max_bytes} bytes"
+                        ));
+                    }
+                    dst.write_all(&buf)
+                        .and_then(|_| dst.flush())
+                        .map_err(|e| format!("Failed writing upload temp file: {e}"))?;
+                }
+                StreamedUpload::File { mut file, len, .. } => {
+                    if len > max_bytes {
+                        return Err(format!(
+                            "File upload exceeds maximum size of {max_bytes} bytes"
+                        ));
+                    }
+                    file.seek(SeekFrom::Start(0))
+                        .map_err(|e| format!("Failed rewinding upload temp file: {e}"))?;
+                    std::io::copy(&mut file, &mut dst)
+                        .and_then(|_| dst.flush())
+                        .map_err(|e| format!("Failed writing upload temp file: {e}"))?;
+                }
+            }
+            drop(dst);
+            Ok(staged)
+        })
+        .await
+        .map_err(|e| format!("Failed staging upload temp file: {e}"))?
+    }
+}
+
+impl Drop for AsyncStagedUploadFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm"] {
+            let mut os = self.path.as_os_str().to_os_string();
+            os.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(os));
+        }
+    }
+}
+
+fn create_private_staged_file(
+    tmp_dir: &Path,
+) -> std::io::Result<(AsyncStagedUploadFile, std::fs::File)> {
+    std::fs::create_dir_all(tmp_dir)?;
+    let name = format!(
+        ".nzbrush-upload-restore-{}-{}.db",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let path = tmp_dir.join(name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
+    let staged = AsyncStagedUploadFile { path };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged.path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok((staged, file))
+}
+
+/// Async writer streaming multipart backup chunks into an [`AsyncStagedUploadFile`].
+/// Field declaration order guarantees the file handle closes before `staged` unlinks on drop.
+pub(super) struct AsyncStagedUploadWriter {
+    file: tokio::io::BufWriter<tokio::fs::File>,
+    staged: AsyncStagedUploadFile,
+    len: usize,
+}
+
+impl AsyncStagedUploadWriter {
+    pub(super) async fn create_in(tmp_dir: PathBuf) -> Result<Self, String> {
+        let (staged, std_file) =
+            tokio::task::spawn_blocking(move || create_private_staged_file(&tmp_dir))
+                .await
+                .map_err(|e| format!("Failed creating upload temp file: {e}"))?
+                .map_err(|e| format!("Failed creating upload temp file: {e}"))?;
+        let file =
+            tokio::io::BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(std_file));
+        Ok(Self {
+            file,
+            staged,
+            len: 0,
+        })
+    }
+
+    pub(super) async fn write_chunk(
+        &mut self,
+        chunk: &[u8],
+        max_bytes: usize,
+    ) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let new_len = self
+            .len
+            .checked_add(chunk.len())
+            .filter(|&n| n <= max_bytes)
+            .ok_or_else(|| format!("File upload exceeds maximum size of {max_bytes} bytes"))?;
+        self.file
+            .write_all(chunk)
+            .await
+            .map_err(|e| format!("Failed writing upload temp file: {e}"))?;
+        self.len = new_len;
+        Ok(())
+    }
+
+    pub(super) async fn finish(mut self) -> Result<AsyncStagedUploadFile, String> {
+        use tokio::io::AsyncWriteExt;
+        self.file
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing upload temp file: {e}"))?;
+        let mut inner = self.file.into_inner();
+        inner
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing upload temp file: {e}"))?;
+        drop(inner);
+        Ok(self.staged)
     }
 }
 

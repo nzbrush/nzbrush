@@ -1269,6 +1269,7 @@ impl NzbEngine {
             wal_busy_frames = report.wal_busy_frames,
             wal_log_frames = report.wal_log_frames,
             wal_checkpointed_frames = report.wal_checkpointed_frames,
+            checkpoint_busy = report.checkpoint_busy,
             duration_ms = report.duration_ms,
             "Completed SQLite storage maintenance"
         );
@@ -1410,6 +1411,81 @@ impl NzbEngine {
     /// Maximum accepted byte length for an uploaded SQLite state snapshot restore.
     pub const MAX_UPLOADED_BACKUP_RESTORE_BYTES: usize = MAX_UPLOADED_BACKUP_RESTORE_BYTES;
 
+    fn restore_staged_uploaded_backup_locked(
+        self: &Arc<Self>,
+        staged_path: &Path,
+        cfg: &Config,
+        run_state: &mut AutoBackupRunState,
+        display_name: &str,
+        size_bytes: u64,
+    ) -> Result<AutoBackupRestoreReport> {
+        let repair =
+            self.restore_live_state_db_impl(staged_path, cfg, run_state, true, display_name)?;
+
+        let now = Timestamp::now().as_second();
+        tracing::info!(
+            component = "auto_backup",
+            filename = %display_name,
+            size_bytes,
+            reset_jobs = repair.reset_jobs,
+            finalized_published_jobs = repair.finalized_published_jobs,
+            "Restored SQLite state database from uploaded snapshot"
+        );
+
+        Ok(AutoBackupRestoreReport {
+            filename: display_name.to_string(),
+            size_bytes,
+            modified_at: now,
+            restored_at: now,
+            reset_jobs: repair.reset_jobs,
+            finalized_published_jobs: repair.finalized_published_jobs,
+            restart_required: false,
+        })
+    }
+
+    /// Restore the live SQLite state database directly from an already-staged uploaded snapshot
+    /// file without copying the payload again.
+    pub fn restore_uploaded_backup_file(
+        self: &Arc<Self>,
+        original_filename: &str,
+        staged_path: &Path,
+    ) -> Result<AutoBackupRestoreReport> {
+        let display_name = sanitize_uploaded_backup_name(original_filename)?;
+        let meta = std::fs::symlink_metadata(staged_path).map_err(|err| {
+            tracing::error!(
+                component = "auto_backup",
+                filename = %display_name,
+                error = %err,
+                "Failed to inspect staged uploaded SQLite backup snapshot"
+            );
+            sanitize_restore_error(err.into())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(NzbError::Database(
+                "Uploaded backup path is not a regular file".into(),
+            ));
+        }
+        let size_bytes = meta.len();
+        if size_bytes == 0 {
+            return Err(NzbError::Database("Uploaded backup file is empty".into()));
+        }
+        if size_bytes > MAX_UPLOADED_BACKUP_RESTORE_BYTES as u64 {
+            return Err(NzbError::Storage(format!(
+                "Uploaded backup exceeds maximum restore size ({MAX_UPLOADED_BACKUP_RESTORE_BYTES} bytes)"
+            )));
+        }
+
+        let cfg = self.config_snapshot();
+        let mut run_state = self.auto_backup_lock.lock();
+        self.restore_staged_uploaded_backup_locked(
+            staged_path,
+            &cfg,
+            &mut run_state,
+            &display_name,
+            size_bytes,
+        )
+    }
+
     /// Restore the live SQLite state database from an uploaded `.db`/`.sqlite` snapshot byte
     /// buffer via a private `0600` temporary file inside `admin_dir` and the unified live-restore
     /// pipeline.
@@ -1445,34 +1521,15 @@ impl NzbEngine {
                 sanitize_restore_error(err)
             })?;
 
-        let repair = self.restore_live_state_db_impl(
+        let report = self.restore_staged_uploaded_backup_locked(
             temp_file.path(),
             &cfg,
             &mut run_state,
-            true,
             &display_name,
+            bytes.len() as u64,
         )?;
         drop(temp_file);
-
-        let now = Timestamp::now().as_second();
-        tracing::info!(
-            component = "auto_backup",
-            filename = %display_name,
-            size_bytes = bytes.len() as u64,
-            reset_jobs = repair.reset_jobs,
-            finalized_published_jobs = repair.finalized_published_jobs,
-            "Restored SQLite state database from uploaded snapshot"
-        );
-
-        Ok(AutoBackupRestoreReport {
-            filename: display_name,
-            size_bytes: bytes.len() as u64,
-            modified_at: now,
-            restored_at: now,
-            reset_jobs: repair.reset_jobs,
-            finalized_published_jobs: repair.finalized_published_jobs,
-            restart_required: false,
-        })
+        Ok(report)
     }
 }
 

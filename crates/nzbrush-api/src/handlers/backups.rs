@@ -313,6 +313,62 @@ pub(super) async fn restore_auto_backup(
     }
 }
 
+/// Restore the live SQLite state database from an already-staged uploaded `.db`/`.sqlite`/`.sqlite3`
+/// file without allocating the payload in RAM or copying it again.
+pub(super) async fn restore_uploaded_backup_file(
+    engine: Arc<NzbEngine>,
+    cfg: &Config,
+    client: &ClientAccess,
+    uploaded: Option<(String, super::upload::AsyncStagedUploadFile)>,
+) -> (StatusCode, Value) {
+    if let Err(resp) = check_backup_write_access(cfg, client) {
+        return resp;
+    }
+    let Some((filename, staged)) = uploaded else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "status": false,
+                "code": "missing_backup_file",
+                "error": "No SQLite backup file was uploaded"
+            }),
+        );
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        let restored = engine.restore_uploaded_backup_file(&filename, staged.path())?;
+        let status = engine.auto_backup_status();
+        Ok::<_, NzbError>((restored, status))
+    })
+    .await
+    {
+        Ok(Ok((restored, status))) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "restored": restored,
+                "auto_backup": sanitize_backup_dir_field(status, cfg, client),
+            }),
+        ),
+        Ok(Err(err)) => map_auto_backup_error(err, true),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                error = %err,
+                "Uploaded backup restore task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "code": "backup_io_error",
+                    "error": "Uploaded backup restore failed"
+                }),
+            )
+        }
+    }
+}
+
 /// Restore the live SQLite state database from an uploaded `.db`/`.sqlite`/`.sqlite3` snapshot.
 pub(super) async fn restore_uploaded_backup(
     engine: Arc<NzbEngine>,
@@ -407,6 +463,7 @@ pub(super) async fn sqlite_maintenance(
                 "wal_busy_frames": report.wal_busy_frames,
                 "wal_log_frames": report.wal_log_frames,
                 "wal_checkpointed_frames": report.wal_checkpointed_frames,
+                "checkpoint_busy": report.checkpoint_busy,
             });
             (
                 StatusCode::OK,

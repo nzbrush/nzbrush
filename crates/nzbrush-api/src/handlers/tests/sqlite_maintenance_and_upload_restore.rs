@@ -636,3 +636,191 @@ async fn restore_uploaded_backup_handles_spilled_file_over_2mib_without_truncati
     let restored_hist = api.engine.list_history(false, false, None, None).unwrap();
     assert_eq!(restored_hist.len(), 40);
 }
+
+#[tokio::test]
+async fn sqlite_maintenance_reports_checkpoint_busy_when_external_reader_holds_wal() {
+    let api = TestApiHarness::with_custom_state(|_| {}).await;
+
+    // Seed initial job so the SQLite DB and WAL exist.
+    api.engine
+        .add_nzb_bytes(
+            "wal_busy_init.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions {
+                name: Some("WalBusyInit".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Hold an open external read snapshot across WAL writes.
+    let read_hold = api
+        .engine
+        .state_store()
+        .hold_wal_read_snapshot_for_test()
+        .unwrap();
+
+    for i in 0..8 {
+        let mut rec = test_history_record(
+            &format!("wal_busy_hist_{i:02}"),
+            &format!("WalBusyHist_{i:02}"),
+            "Completed",
+            1_700_010_000 + i,
+        );
+        rec.fail_message = "W".repeat(8 * 1024);
+        api.engine.upsert_history_record(&rec).unwrap();
+    }
+
+    let busy = api
+        .post_form_json("mode=sqlite_maintenance", &[("action", "checkpoint")])
+        .await;
+    assert_eq!(busy["status"], true);
+    assert_eq!(busy["report"]["action"], "checkpoint");
+    assert_eq!(
+        busy["report"]["checkpoint_busy"], true,
+        "expected checkpoint_busy=true while external read transaction holds WAL: {busy}"
+    );
+    assert!(
+        busy["report"]["wal_busy_frames"].as_i64().unwrap() > 0,
+        "expected wal_busy_frames > 0: {busy}"
+    );
+
+    // Release the external read snapshot and verify a subsequent checkpoint succeeds cleanly.
+    drop(read_hold);
+
+    let clean = api
+        .post_form_json("mode=sqlite_maintenance", &[("action", "checkpoint")])
+        .await;
+    assert_eq!(clean["status"], true);
+    assert_eq!(clean["report"]["checkpoint_busy"], false);
+    assert_eq!(clean["report"]["wal_busy_frames"], 0);
+    assert_eq!(clean["sqlite_storage"]["wal_bytes"], 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_uploaded_backup_keeps_tokio_heartbeat_responsive_and_cleans_staged_file() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    let api = TestApiHarness::with_custom_state(|_| {}).await;
+
+    // Seed > 2 MiB snapshot so upload exercises multi-chunk async staging directly to disk.
+    let big_payload = "Z".repeat(64 * 1024);
+    for i in 0..40 {
+        let mut rec = test_history_record(
+            &format!("hist_hb_{i:02}"),
+            &format!("HeartbeatHist_{i:02}"),
+            "Completed",
+            1_700_020_000 + i,
+        );
+        rec.fail_message = big_payload.clone();
+        api.engine.upsert_history_record(&rec).unwrap();
+    }
+
+    let snap_path = api.path().join("heartbeat_over_2mib.db");
+    api.engine.backup_state_db(&snap_path).unwrap();
+    let big_bytes = std::fs::read(&snap_path).unwrap();
+    assert!(
+        big_bytes.len() > 2 * 1024 * 1024,
+        "expected snapshot > 2 MiB, got {} bytes",
+        big_bytes.len()
+    );
+
+    api.post_json("mode=history&name=delete&value=all").await;
+    assert!(api
+        .engine
+        .list_history(false, false, None, None)
+        .unwrap()
+        .is_empty());
+
+    // Run a 10ms heartbeat task on the same single-threaded Tokio runtime during upload + restore.
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let max_gap_ms = Arc::new(AtomicU64::new(0));
+    let hb_stop = Arc::clone(&stop);
+    let hb_ticks = Arc::clone(&ticks);
+    let hb_max_gap = Arc::clone(&max_gap_ms);
+    let heartbeat = tokio::spawn(async move {
+        let mut prev = tokio::time::Instant::now();
+        let mut interval = tokio::time::interval(Duration::from_millis(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        while !hb_stop.load(Ordering::Relaxed) {
+            interval.tick().await;
+            let now = tokio::time::Instant::now();
+            let gap =
+                u64::try_from(now.saturating_duration_since(prev).as_millis()).unwrap_or(u64::MAX);
+            hb_max_gap.fetch_max(gap, Ordering::Relaxed);
+            prev = now;
+            hb_ticks.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    // Stream the > 2 MiB snapshot in 32 KiB chunks with short yields so upload + async file writes
+    // overlap continuously with the single-threaded heartbeat task.
+    let expected_len = big_bytes.len() as u64;
+    let chunk_stream = futures::stream::unfold((big_bytes, 0usize), |(buf, offset)| async move {
+        if offset >= buf.len() {
+            return None;
+        }
+        let end = (offset + 32 * 1024).min(buf.len());
+        let piece = buf[offset..end].to_vec();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        Some((Ok::<Vec<u8>, std::io::Error>(piece), (buf, end)))
+    });
+    let part =
+        multipart::Part::stream_with_length(reqwest::Body::wrap_stream(chunk_stream), expected_len)
+            .file_name("heartbeat_over_2mib.db".to_string());
+    let form = multipart::Form::new().part("backup_file", part);
+
+    let body = api
+        .post_multipart_json("mode=restore_uploaded_backup", form)
+        .await;
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = heartbeat.await;
+
+    assert_eq!(body["status"], true);
+    assert_eq!(body["restored"]["size_bytes"], expected_len);
+    assert_eq!(
+        api.engine
+            .list_history(false, false, None, None)
+            .unwrap()
+            .len(),
+        40
+    );
+
+    let observed_ticks = ticks.load(Ordering::Relaxed);
+    let observed_max_gap_ms = max_gap_ms.load(Ordering::Relaxed);
+    assert!(
+        observed_ticks >= 5,
+        "expected Tokio current_thread heartbeat to tick cleanly during >2 MiB upload+restore, ticks={observed_ticks}"
+    );
+    assert!(
+        observed_max_gap_ms < 500,
+        "expected no blocking stall on Tokio worker during upload+restore, max_gap_ms={observed_max_gap_ms}"
+    );
+
+    // Verify zero staged temp files or SQLite sidecars remain in admin_dir or upload_tmp.
+    let admin_dir = api.engine.config_snapshot().admin_dir;
+    for dir in [admin_dir.clone(), admin_dir.join("upload_tmp")] {
+        let leftover = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with(".nzbrush-upload-restore-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            leftover,
+            0,
+            "staged upload temp file must be deleted after restore in {}",
+            dir.display()
+        );
+    }
+}

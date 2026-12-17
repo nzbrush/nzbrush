@@ -1339,3 +1339,91 @@ async fn restore_uploaded_backup_db_validates_guards_restores_and_cleans_temp_fi
         "uploaded restore temp file and sidecars must be cleaned up"
     );
 }
+
+#[tokio::test]
+async fn restore_uploaded_backup_file_validates_and_restores_staged_path_directly() {
+    let tmp = TempDir::new().unwrap();
+    let (engine, _) = test_engine_with_secrets(&tmp);
+    let admin_dir = engine.config_snapshot().admin_dir;
+
+    let nzb_v1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.test" date="1700000000" subject="StagedV1.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="64" number="1">staged-v1@example.invalid</segment></segments>
+  </file>
+</nzb>"#;
+    let nzb_v2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.test" date="1700000000" subject="StagedV2.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="64" number="1">staged-v2@example.invalid</segment></segments>
+  </file>
+</nzb>"#;
+
+    let job_v1_id = engine
+        .add_nzb_bytes("v1.nzb", nzb_v1.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let staged_valid = tmp.path().join("staged_valid.db");
+    engine.backup_state_db(&staged_valid).unwrap();
+    let expected_size = std::fs::metadata(&staged_valid).unwrap().len();
+
+    let job_v2_id = engine
+        .add_nzb_bytes("v2.nzb", nzb_v2.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    // Empty staged file -> Database error.
+    let empty_path = tmp.path().join("empty.db");
+    std::fs::write(&empty_path, []).unwrap();
+    let empty_err = engine
+        .restore_uploaded_backup_file("empty.db", &empty_path)
+        .unwrap_err();
+    assert!(
+        matches!(empty_err, NzbError::Database(_))
+            && empty_err
+                .to_string()
+                .contains("Uploaded backup file is empty"),
+        "unexpected empty error: {empty_err:?}"
+    );
+
+    // Directory path (not a regular file) -> Database error.
+    let dir_err = engine
+        .restore_uploaded_backup_file("dir.db", tmp.path())
+        .unwrap_err();
+    assert!(matches!(dir_err, NzbError::Database(_)));
+
+    // Bad extension -> Config error.
+    let bad_ext_err = engine
+        .restore_uploaded_backup_file("config.toml", &staged_valid)
+        .unwrap_err();
+    assert!(matches!(bad_ext_err, NzbError::Config(_)));
+
+    // Valid direct restore succeeds without staging any extra copy in admin_dir.
+    let report = engine
+        .restore_uploaded_backup_file("direct_restore.sqlite", &staged_valid)
+        .unwrap();
+    assert_eq!(report.filename, "direct_restore.sqlite");
+    assert_eq!(report.size_bytes, expected_size);
+    assert!(engine.store.get_job(&job_v1_id).unwrap().is_some());
+    assert!(engine.store.get_job(&job_v2_id).unwrap().is_none());
+
+    let leftover_temps = std::fs::read_dir(&admin_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".nzbrush-upload-restore-")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(leftover_temps, 0);
+}

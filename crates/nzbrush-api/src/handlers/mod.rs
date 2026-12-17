@@ -44,8 +44,9 @@ use queue::{handle_get_files, handle_move_nzf_bulk, handle_queue, handle_switch}
 use status::{handle_server_stats, handle_status, handle_telemetry_history};
 use upload::{
     acquire_upload_permit, handle_addfile, handle_addlocalfile, handle_addurl,
-    multipart_error_response, too_many_uploads_response, upload_timeout_response, StreamedUpload,
-    UploadMemoryReliefGuard, UploadRateTracker,
+    multipart_error_response, too_many_uploads_response, upload_timeout_response,
+    AsyncStagedUploadFile, AsyncStagedUploadWriter, StreamedUpload, UploadMemoryReliefGuard,
+    UploadRateTracker,
 };
 
 use formatting::{
@@ -282,21 +283,6 @@ fn backup_upload_error_response(
     )
 }
 
-fn streamed_upload_into_raw_bytes(streamed: StreamedUpload) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    match streamed {
-        StreamedUpload::Mem(buf) => Ok(buf),
-        StreamedUpload::File { mut file, len, .. } => {
-            file.seek(SeekFrom::Start(0))
-                .map_err(|e| format!("Failed rewinding upload temp file: {e}"))?;
-            let mut out = Vec::with_capacity(len);
-            file.read_to_end(&mut out)
-                .map_err(|e| format!("Failed reading upload temp file: {e}"))?;
-            Ok(out)
-        }
-    }
-}
-
 fn migrate_body_error_response(
     params: &HashMap<String, String>,
     status: StatusCode,
@@ -343,6 +329,7 @@ pub async fn api_get_handler(
         connect_info.map(|c| c.0),
         headers,
         params,
+        None,
         None,
         false,
     )
@@ -571,6 +558,7 @@ pub async fn api_post_handler(
 
         let mut _stream_permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
         let mut streamed_file: Option<(String, StreamedUpload)> = None;
+        let mut staged_backup: Option<(String, AsyncStagedUploadFile)> = None;
         let mut text_bytes_total: usize = 0;
 
         loop {
@@ -578,16 +566,22 @@ pub async fn api_post_handler(
                 rate_tracker.next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
             else {
                 drop(streamed_file);
+                drop(staged_backup);
                 return upload_timeout_response(&params);
             };
             let mut field = match tokio::time::timeout(wait, multipart.next_field()).await {
                 Err(_) => {
                     drop(streamed_file);
+                    drop(staged_backup);
                     return upload_timeout_response(&params);
                 }
                 Ok(Ok(Some(f))) => f,
                 Ok(Ok(None)) => break,
-                Ok(Err(e)) => return multipart_error_response(&engine, &params, e, authenticated),
+                Ok(Err(e)) => {
+                    drop(streamed_file);
+                    drop(staged_backup);
+                    return multipart_error_response(&engine, &params, e, authenticated);
+                }
             };
             let field_name = field.name().unwrap_or("").to_string();
             let file_name = field.file_name().map(String::from);
@@ -646,6 +640,7 @@ pub async fn api_post_handler(
                         }
                         Err(()) => {
                             drop(streamed_file);
+                            drop(staged_backup);
                             return too_many_uploads_response(&params);
                         }
                     }
@@ -653,78 +648,111 @@ pub async fn api_post_handler(
 
                 let cur_is_migrate = is_migrate_mode(&params);
                 let cur_is_backup_upload = is_backup_upload_mode(&params);
-                let max_file_bytes = if cur_is_migrate {
-                    MAX_MIGRATE_INI_BYTES
-                } else if cur_is_backup_upload {
-                    NzbEngine::MAX_UPLOADED_BACKUP_RESTORE_BYTES
-                } else {
-                    MAX_UPLOAD_FILE_BYTES
-                };
-                let mut streamed: Option<StreamedUpload> = None;
-                let read_res = read_field_chunks_timed(
-                    &mut field,
-                    &mut rate_tracker,
-                    state.upload_chunk_idle_timeout,
-                    upload_deadline,
-                    |chunk| {
-                        let target = streamed.get_or_insert_with(|| {
-                            streamed_file = None;
-                            StreamedUpload::new()
-                        });
-                        target.append(chunk, max_file_bytes, &upload_tmp_dir)
-                    },
-                )
-                .await;
-                if let Err(err) = read_res {
-                    drop(streamed);
-                    drop(streamed_file);
-                    return match err {
-                        FieldReadError::Timeout => upload_timeout_response(&params),
-                        FieldReadError::Multipart(msg) => {
-                            if cur_is_migrate {
-                                let status = if msg.contains("exceeds maximum size") {
-                                    StatusCode::PAYLOAD_TOO_LARGE
-                                } else {
-                                    StatusCode::BAD_REQUEST
-                                };
-                                migrate_body_error_response(
+                if cur_is_backup_upload {
+                    streamed_file = None;
+                    drop(staged_backup.take());
+                    let staged = match read_backup_field_to_staged_file(
+                        &mut field,
+                        &mut rate_tracker,
+                        state.upload_chunk_idle_timeout,
+                        upload_deadline,
+                        &upload_tmp_dir,
+                        NzbEngine::MAX_UPLOADED_BACKUP_RESTORE_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(file) => file,
+                        Err(FieldReadError::Timeout) => return upload_timeout_response(&params),
+                        Err(FieldReadError::Multipart(msg)) => {
+                            if msg.contains("exceeds maximum size") {
+                                return backup_upload_error_response(
                                     &params,
-                                    status,
-                                    &redact_urls_in_text(&msg),
-                                )
-                            } else if cur_is_backup_upload {
-                                if msg.contains("exceeds maximum size") {
-                                    backup_upload_error_response(
-                                        &params,
-                                        StatusCode::PAYLOAD_TOO_LARGE,
-                                        "backup_too_large",
-                                        "Uploaded backup exceeds maximum restore size",
-                                    )
-                                } else {
-                                    tracing::warn!(
-                                        component = "api",
-                                        error = %redact_urls_in_text(&msg),
-                                        "Uploaded SQLite backup multipart read failed"
-                                    );
-                                    backup_upload_error_response(
-                                        &params,
-                                        StatusCode::BAD_REQUEST,
-                                        "invalid_backup_upload",
-                                        "Failed reading uploaded SQLite backup file",
-                                    )
-                                }
-                            } else {
-                                multipart_error_response(&engine, &params, msg, authenticated)
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    "backup_too_large",
+                                    "Uploaded backup exceeds maximum restore size",
+                                );
                             }
+                            tracing::warn!(
+                                component = "api",
+                                error = %redact_urls_in_text(&msg),
+                                "Uploaded SQLite backup multipart read failed"
+                            );
+                            return backup_upload_error_response(
+                                &params,
+                                StatusCode::BAD_REQUEST,
+                                "invalid_backup_upload",
+                                "Failed reading uploaded SQLite backup file",
+                            );
+                        }
+                        Err(FieldReadError::Io(msg)) => {
+                            tracing::warn!(
+                                component = "api",
+                                error = %redact_urls_in_text(&msg),
+                                "Failed staging uploaded SQLite backup file"
+                            );
+                            return backup_upload_error_response(
+                                &params,
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "backup_io_error",
+                                "Failed staging uploaded SQLite backup file",
+                            );
                         }
                     };
-                }
+                    let fname = file_name.unwrap_or_else(|| "uploaded_backup.db".to_string());
+                    staged_backup = Some((fname, staged));
+                } else {
+                    let max_file_bytes = if cur_is_migrate {
+                        MAX_MIGRATE_INI_BYTES
+                    } else {
+                        MAX_UPLOAD_FILE_BYTES
+                    };
+                    let mut streamed: Option<StreamedUpload> = None;
+                    let read_res = read_field_chunks_timed(
+                        &mut field,
+                        &mut rate_tracker,
+                        state.upload_chunk_idle_timeout,
+                        upload_deadline,
+                        |chunk| {
+                            let target = streamed.get_or_insert_with(|| {
+                                streamed_file = None;
+                                staged_backup = None;
+                                StreamedUpload::new()
+                            });
+                            target.append(chunk, max_file_bytes, &upload_tmp_dir)
+                        },
+                    )
+                    .await;
+                    if let Err(err) = read_res {
+                        drop(streamed);
+                        drop(streamed_file);
+                        drop(staged_backup);
+                        return match err {
+                            FieldReadError::Timeout => upload_timeout_response(&params),
+                            FieldReadError::Multipart(msg) | FieldReadError::Io(msg) => {
+                                if cur_is_migrate {
+                                    let status = if msg.contains("exceeds maximum size") {
+                                        StatusCode::PAYLOAD_TOO_LARGE
+                                    } else {
+                                        StatusCode::BAD_REQUEST
+                                    };
+                                    migrate_body_error_response(
+                                        &params,
+                                        status,
+                                        &redact_urls_in_text(&msg),
+                                    )
+                                } else {
+                                    multipart_error_response(&engine, &params, msg, authenticated)
+                                }
+                            }
+                        };
+                    }
 
-                let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
-                if let Some(s) = streamed {
-                    streamed_file = Some((fname, s));
-                } else if streamed_file.is_none() {
-                    streamed_file = Some((fname, StreamedUpload::new()));
+                    let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
+                    if let Some(s) = streamed {
+                        streamed_file = Some((fname, s));
+                    } else if streamed_file.is_none() {
+                        streamed_file = Some((fname, StreamedUpload::new()));
+                    }
                 }
             } else {
                 let cur_is_migrate = is_migrate_mode(&params);
@@ -755,9 +783,10 @@ pub async fn api_post_handler(
                 .await;
                 if let Err(err) = read_res {
                     drop(streamed_file);
+                    drop(staged_backup);
                     return match err {
                         FieldReadError::Timeout => upload_timeout_response(&params),
-                        FieldReadError::Multipart(msg) => {
+                        FieldReadError::Multipart(msg) | FieldReadError::Io(msg) => {
                             if cur_is_migrate {
                                 let status = if msg.contains("exceed maximum cumulative size") {
                                     StatusCode::PAYLOAD_TOO_LARGE
@@ -779,6 +808,7 @@ pub async fn api_post_handler(
                     Ok(s) => s,
                     Err(e) => {
                         drop(streamed_file);
+                        drop(staged_backup);
                         return multipart_error_response(&engine, &params, e, authenticated);
                     }
                 };
@@ -790,12 +820,24 @@ pub async fn api_post_handler(
             }
         }
 
-        // Drop order (reverse of declaration): `uploaded` is moved into `dispatch_api` and
-        // dropped before `relief_guard` runs OS memory relief, and `_parse_permit` is released
-        // last so concurrent parse-phase memory remains bounded.
+        // Drop order (reverse of declaration): `uploaded`/`staged_backup` are moved into
+        // `dispatch_api` and dropped before `relief_guard` runs OS memory relief, and
+        // `_parse_permit` is released last so concurrent parse/restore memory remains bounded.
         let _parse_permit: Option<tokio::sync::SemaphorePermit<'_>>;
         let mut relief_guard = UploadMemoryReliefGuard::new();
-        let uploaded = if let Some((fname, streamed)) = streamed_file {
+        let (uploaded, staged_backup) = if let Some(staged) = staged_backup {
+            match acquire_upload_permit(&state.upload_semaphore, state.upload_permit_wait_timeout)
+                .await
+            {
+                Ok(permit) => _parse_permit = Some(permit),
+                Err(()) => {
+                    drop(staged);
+                    return too_many_uploads_response(&params);
+                }
+            }
+            drop(_stream_permit);
+            (None, Some(staged))
+        } else if let Some((fname, streamed)) = streamed_file {
             match acquire_upload_permit(&state.upload_semaphore, state.upload_permit_wait_timeout)
                 .await
             {
@@ -805,42 +847,68 @@ pub async fn api_post_handler(
                     return too_many_uploads_response(&params);
                 }
             }
-            let bytes_res = if is_backup_upload_mode(&params) {
-                streamed_upload_into_raw_bytes(streamed)
-            } else {
-                streamed.into_bytes(&fname)
-            };
-            let bytes = match bytes_res {
-                Ok(bytes) => {
-                    relief_guard.note_bytes(bytes.capacity().max(bytes.len()));
-                    bytes
-                }
-                Err(e) => {
-                    if is_backup_upload_mode(&params) {
+            if is_backup_upload_mode(&params) {
+                let staged = match AsyncStagedUploadFile::from_streamed_upload(
+                    streamed,
+                    upload_tmp_dir.clone(),
+                    NzbEngine::MAX_UPLOADED_BACKUP_RESTORE_BYTES,
+                )
+                .await
+                {
+                    Ok(file) => file,
+                    Err(msg) if msg.contains("exceeds maximum size") => {
+                        return backup_upload_error_response(
+                            &params,
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "backup_too_large",
+                            "Uploaded backup exceeds maximum restore size",
+                        );
+                    }
+                    Err(e) => {
                         tracing::warn!(
                             component = "api",
                             error = %e,
-                            "Failed materializing uploaded SQLite backup"
+                            "Failed staging uploaded SQLite backup"
                         );
                         return backup_upload_error_response(
                             &params,
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "backup_io_error",
-                            "Failed reading uploaded SQLite backup file",
+                            "Failed staging uploaded SQLite backup file",
                         );
                     }
-                    return multipart_error_response(&engine, &params, e, authenticated);
-                }
-            };
-            drop(_stream_permit);
-            Some((fname, bytes))
+                };
+                drop(_stream_permit);
+                (None, Some((fname, staged)))
+            } else {
+                let bytes = match streamed.into_bytes(&fname) {
+                    Ok(bytes) => {
+                        relief_guard.note_bytes(bytes.capacity().max(bytes.len()));
+                        bytes
+                    }
+                    Err(e) => {
+                        return multipart_error_response(&engine, &params, e, authenticated);
+                    }
+                };
+                drop(_stream_permit);
+                (Some((fname, bytes)), None)
+            }
         } else {
             _parse_permit = None;
             drop(_stream_permit);
-            None
+            (None, None)
         };
 
-        return dispatch_api(state.clone(), peer, headers, params, uploaded, true).await;
+        return dispatch_api(
+            state.clone(),
+            peer,
+            headers,
+            params,
+            uploaded,
+            staged_backup,
+            true,
+        )
+        .await;
     }
 
     if content_type_lower.starts_with("application/x-www-form-urlencoded") {
@@ -915,7 +983,7 @@ pub async fn api_post_handler(
             );
         }
 
-        return dispatch_api(state, peer, headers, params, None, true).await;
+        return dispatch_api(state, peer, headers, params, None, None, true).await;
     }
 
     if content_type_lower.starts_with("application/json") && is_migrate_mode(&params) {
@@ -999,17 +1067,56 @@ pub async fn api_post_handler(
                 merge_form_param(&mut params, k.clone(), val_str, query_has_apikey);
             }
         }
-        return dispatch_api(state, peer, headers, params, None, true).await;
+        return dispatch_api(state, peer, headers, params, None, None, true).await;
     }
 
     // Any other Content-Type, empty body, or missing Content-Type: do not read the body.
     drop(req);
-    dispatch_api(state, peer, headers, params, None, true).await
+    dispatch_api(state, peer, headers, params, None, None, true).await
 }
 
 enum FieldReadError {
     Timeout,
     Multipart(String),
+    Io(String),
+}
+
+async fn read_backup_field_to_staged_file(
+    field: &mut axum::extract::multipart::Field<'_>,
+    rate_tracker: &mut UploadRateTracker,
+    chunk_idle_timeout: Duration,
+    upload_deadline: tokio::time::Instant,
+    upload_tmp_dir: &std::path::Path,
+    max_bytes: usize,
+) -> Result<AsyncStagedUploadFile, FieldReadError> {
+    let mut writer = AsyncStagedUploadWriter::create_in(upload_tmp_dir.to_path_buf())
+        .await
+        .map_err(FieldReadError::Io)?;
+    loop {
+        let Some(wait) = rate_tracker.next_read_timeout(chunk_idle_timeout, upload_deadline) else {
+            return Err(FieldReadError::Timeout);
+        };
+        match tokio::time::timeout(wait, field.chunk()).await {
+            Err(_) => return Err(FieldReadError::Timeout),
+            Ok(Ok(Some(chunk))) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if !rate_tracker.record_bytes(chunk.len(), tokio::time::Instant::now()) {
+                    return Err(FieldReadError::Timeout);
+                }
+                if let Err(msg) = writer.write_chunk(&chunk, max_bytes).await {
+                    return Err(if msg.contains("exceeds maximum size") {
+                        FieldReadError::Multipart(msg)
+                    } else {
+                        FieldReadError::Io(msg)
+                    });
+                }
+            }
+            Ok(Ok(None)) => return writer.finish().await.map_err(FieldReadError::Io),
+            Ok(Err(e)) => return Err(FieldReadError::Multipart(e.to_string())),
+        }
+    }
 }
 
 async fn read_field_chunks_timed(
@@ -1046,6 +1153,7 @@ async fn dispatch_api(
     headers: HeaderMap,
     params: HashMap<String, String>,
     uploaded: Option<(String, Vec<u8>)>,
+    staged_backup: Option<(String, AsyncStagedUploadFile)>,
     is_post: bool,
 ) -> Response {
     let req_start = Instant::now();
@@ -1251,7 +1359,8 @@ async fn dispatch_api(
         headers,
     };
     let audit_mode = api_logging.then(|| mode.clone());
-    let (status, payload) = route_api_mode(state, cfg, mode, params, uploaded, caller).await;
+    let (status, payload) =
+        route_api_mode_inner(state, cfg, mode, params, uploaded, staged_backup, caller).await;
     if let Some(ref logged_mode) = audit_mode {
         emit_api_audit_log(true, logged_mode, status, req_start);
     }
@@ -1275,6 +1384,18 @@ pub(crate) async fn route_api_mode(
     mode: String,
     params: HashMap<String, String>,
     uploaded: Option<(String, Vec<u8>)>,
+    caller: ApiCaller,
+) -> (StatusCode, Value) {
+    route_api_mode_inner(state, cfg, mode, params, uploaded, None, caller).await
+}
+
+async fn route_api_mode_inner(
+    state: ApiState,
+    cfg: Config,
+    mode: String,
+    params: HashMap<String, String>,
+    uploaded: Option<(String, Vec<u8>)>,
+    staged_backup: Option<(String, AsyncStagedUploadFile)>,
     caller: ApiCaller,
 ) -> (StatusCode, Value) {
     let engine = state.engine.clone();
@@ -1707,7 +1828,13 @@ pub(crate) async fn route_api_mode(
             .await
         }
         "restore_uploaded_backup" => {
-            backups::restore_uploaded_backup(engine, &cfg, &client, uploaded).await
+            if staged_backup.is_some() {
+                backups::restore_uploaded_backup_file(engine, &cfg, &client, staged_backup).await
+            } else if uploaded.is_some() {
+                backups::restore_uploaded_backup(engine, &cfg, &client, uploaded).await
+            } else {
+                backups::restore_uploaded_backup_file(engine, &cfg, &client, None).await
+            }
         }
         "sqlite_maintenance" => {
             let action = params
