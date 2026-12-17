@@ -1268,5 +1268,12 @@
   "Enter Password & Retry": "ใส่รหัสผ่านและลองใหม่",
   "Please enter an archive password.": "โปรดใส่รหัสผ่านไฟล์บีบอัด",
   "Password saved; resuming “{name}”": "บันทึกรหัสผ่านแล้ว กำลังทำ “{name}” ต่อ",
-  "Selected job(s) are already in position.": "งานที่เลือกอยู่ในตำแหน่งนั้นแล้ว"
+  "Selected job(s) are already in position.": "งานที่เลือกอยู่ในตำแหน่งนั้นแล้ว",
+  "Config TOML": "ไฟล์ตั้งค่า TOML",
+  "Restore": "กู้คืน",
+  "Backup download failed": "ดาวน์โหลดไฟล์สำรองล้มเหลว",
+  "Restore State DB Backup": "กู้คืนไฟล์สำรองฐานข้อมูลสถานะ",
+  "Restore live queue and history from automatic backup “{name}”?": "กู้คืนคิวที่ใช้งานและประวัติจากไฟล์สำรองอัตโนมัติ “{name}” หรือไม่?",
+  "This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed.": "การดำเนินการนี้จะแทนที่ฐานข้อมูลสถานะ SQLite ที่ใช้งานอยู่ (คิว ประวัติ สถิติเซิร์ฟเวอร์ คำเตือน และรายการ RSS ที่เคยเห็น) ต้องหยุดชั่วคราวหรือรอให้การดาวน์โหลดและการประมวลผลหลังดาวน์โหลดเสร็จสิ้นก่อน การตั้งค่า TOML และข้อมูลรับรองที่ใช้งานอยู่จะไม่ถูกเปลี่ยนแปลง",
+  "State DB restored from {name}.": "กู้คืนฐานข้อมูลสถานะจาก {name} แล้ว"
 }

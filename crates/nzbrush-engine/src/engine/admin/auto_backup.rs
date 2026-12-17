@@ -9,6 +9,9 @@ const AUTO_STATE_PREFIX: &str = "auto_state_";
 const AUTO_STATE_EXT: &str = ".db";
 const MAX_SAME_SECOND_SUFFIX: u32 = 999;
 const SCHEDULED_FAILURE_BACKOFF_SECS: &[i64] = &[300, 900, 1800, 3600];
+const MAX_AUTO_BACKUP_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const RESTORE_ACTIVE_JOBS_MSG: &str =
+    "Pause or wait for active downloads and post-processing to finish before restoring a backup";
 
 /// In-memory scheduled auto-backup failure backoff state serialized under `auto_backup_lock`.
 #[derive(Debug, Default)]
@@ -82,6 +85,18 @@ pub struct AutoBackupRunReport {
     pub state_db_backup: Option<AutoBackupFileInfo>,
     pub pruned_config_files: Vec<String>,
     pub pruned_state_db_files: Vec<String>,
+}
+
+/// Summary of restoring a retained automatic SQLite state database backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoBackupRestoreReport {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub modified_at: i64,
+    pub restored_at: i64,
+    pub reset_jobs: usize,
+    pub finalized_published_jobs: usize,
+    pub restart_required: bool,
 }
 
 /// Current automatic backup configuration, schedule timestamps, and retained backup list.
@@ -347,6 +362,103 @@ fn list_auto_backup_files(backup_dir: &Path) -> Vec<AutoBackupFileInfo> {
             modified_at: e.modified_at,
         })
         .collect()
+}
+
+fn not_found_backup_err(filename: &str) -> NzbError {
+    NzbError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("Automatic backup file '{filename}' not found"),
+    ))
+}
+
+fn resolve_auto_backup_file(backup_dir: &Path, filename: &str) -> Result<MatchedBackupEntry> {
+    if filename.is_empty() {
+        return Err(NzbError::Config("Backup filename is required".into()));
+    }
+    if filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+        || filename.contains("..")
+    {
+        return Err(NzbError::SecurityBoundary(format!(
+            "Invalid automatic backup filename '{filename}'"
+        )));
+    }
+    let Some((kind, key)) = parse_auto_backup_filename(filename) else {
+        return Err(NzbError::Config(format!(
+            "Unrecognized automatic backup filename '{filename}'"
+        )));
+    };
+
+    let dir_meta = match std::fs::symlink_metadata(backup_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_found_backup_err(filename));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(NzbError::SecurityBoundary(format!(
+            "Auto-backup directory cannot be a symlink: {}",
+            backup_dir.display()
+        )));
+    }
+    if !dir_meta.file_type().is_dir() {
+        return Err(NzbError::Storage(format!(
+            "Auto-backup path exists and is not a directory: {}",
+            backup_dir.display()
+        )));
+    }
+
+    let candidate = backup_dir.join(filename);
+    let meta = match std::fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_found_backup_err(filename));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(NzbError::SecurityBoundary(format!(
+            "Refusing to access symlinked automatic backup '{filename}'"
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(NzbError::SecurityBoundary(format!(
+            "Automatic backup '{filename}' is not a regular file"
+        )));
+    }
+
+    let canon_dir = std::fs::canonicalize(backup_dir)?;
+    let canon_file = std::fs::canonicalize(&candidate)?;
+    if canon_file.parent() != Some(canon_dir.as_path()) {
+        return Err(NzbError::SecurityBoundary(format!(
+            "Automatic backup '{filename}' resolved outside backup directory"
+        )));
+    }
+
+    if !list_auto_backup_files(backup_dir)
+        .iter()
+        .any(|f| f.filename == filename && f.kind == kind)
+    {
+        return Err(not_found_backup_err(filename));
+    }
+
+    let modified_at = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    Ok(MatchedBackupEntry {
+        kind,
+        key,
+        filename: filename.to_string(),
+        path: canon_file,
+        size_bytes: meta.len(),
+        modified_at,
+    })
 }
 
 fn file_info_for_created(
@@ -700,6 +812,93 @@ impl NzbEngine {
             state_db_backup,
             pruned_config_files,
             pruned_state_db_files,
+        })
+    }
+
+    /// Read a retained automatic backup file (`.db` or `.toml`) from `admin_dir/backups` after
+    /// strict filename, symlink, canonical-parent, and size checks.
+    pub fn read_auto_backup_file(&self, filename: &str) -> Result<(String, &'static str, Vec<u8>)> {
+        use std::io::Read;
+
+        let cfg = self.config_snapshot();
+        let backup_dir = auto_backup_dir(&cfg);
+        let _guard = self.auto_backup_lock.lock();
+        let entry = resolve_auto_backup_file(&backup_dir, filename)?;
+
+        if entry.size_bytes > MAX_AUTO_BACKUP_DOWNLOAD_BYTES {
+            return Err(NzbError::Storage(format!(
+                "Automatic backup '{}' exceeds maximum download size ({} bytes)",
+                entry.filename, MAX_AUTO_BACKUP_DOWNLOAD_BYTES
+            )));
+        }
+
+        let file = std::fs::File::open(&entry.path)?;
+        if !file.metadata()?.is_file() {
+            return Err(NzbError::SecurityBoundary(format!(
+                "Automatic backup '{}' is not a regular file",
+                entry.filename
+            )));
+        }
+
+        let mut bytes = Vec::with_capacity(entry.size_bytes.min(1024 * 1024) as usize);
+        file.take(MAX_AUTO_BACKUP_DOWNLOAD_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_AUTO_BACKUP_DOWNLOAD_BYTES {
+            return Err(NzbError::Storage(format!(
+                "Automatic backup '{}' exceeds maximum download size ({} bytes)",
+                entry.filename, MAX_AUTO_BACKUP_DOWNLOAD_BYTES
+            )));
+        }
+
+        let content_type = match entry.kind {
+            AutoBackupKind::StateDb => "application/vnd.sqlite3",
+            AutoBackupKind::Config => "application/toml; charset=utf-8",
+        };
+        Ok((entry.filename, content_type, bytes))
+    }
+
+    /// Restore the live SQLite state database from a retained automatic `.db` backup, reload
+    /// quota/caches, reconcile queue state, and emit UI refresh notifications.
+    pub fn restore_auto_backup_db(&self, filename: &str) -> Result<AutoBackupRestoreReport> {
+        let cfg = self.config_snapshot();
+        let backup_dir = auto_backup_dir(&cfg);
+        let _guard = self.auto_backup_lock.lock();
+        let entry = resolve_auto_backup_file(&backup_dir, filename)?;
+
+        if entry.kind != AutoBackupKind::StateDb {
+            return Err(NzbError::Config(
+                "Redacted config TOML snapshots are download-only and cannot be restored directly so live credentials are never overwritten"
+                    .into(),
+            ));
+        }
+
+        if !self.active_download_ids.lock().is_empty()
+            || !self.active_postproc_ids.lock().is_empty()
+            || !self.local_unpack_ids.lock().is_empty()
+        {
+            return Err(NzbError::Config(RESTORE_ACTIVE_JOBS_MSG.into()));
+        }
+
+        self.restore_state_db(&entry.path)?;
+        let repair = self.queue_repair()?;
+
+        tracing::info!(
+            component = "auto_backup",
+            filename = %entry.filename,
+            size_bytes = entry.size_bytes,
+            reset_jobs = repair.reset_jobs,
+            finalized_published_jobs = repair.finalized_published_jobs,
+            "Restored SQLite state database from automatic backup"
+        );
+
+        Ok(AutoBackupRestoreReport {
+            filename: entry.filename,
+            size_bytes: entry.size_bytes,
+            modified_at: entry.modified_at,
+            restored_at: Timestamp::now().as_second(),
+            reset_jobs: repair.reset_jobs,
+            finalized_published_jobs: repair.finalized_published_jobs,
+            restart_required: false,
         })
     }
 }
@@ -1259,5 +1458,121 @@ mod tests {
         );
         assert_eq!(engine.auto_backup_lock.lock().consecutive_failures, 0);
         assert_eq!(engine.auto_backup_lock.lock().next_retry_at, None);
+    }
+
+    #[test]
+    fn read_and_restore_auto_backup_enforces_security_boundaries_and_active_worker_guard() {
+        let tmp = TempDir::new().unwrap();
+        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
+        engine
+            .store
+            .record_warning("WARNING", "Snapshot marker before mutation")
+            .unwrap();
+
+        let report = engine
+            .run_auto_backup_now_at(Timestamp::from_second(1_775_500_000).unwrap())
+            .unwrap();
+        let cfg_name = report.config_backup.unwrap().filename;
+        let db_name = report.state_db_backup.unwrap().filename;
+        let bdir = PathBuf::from(&report.backup_dir);
+
+        // 1. Reading valid .toml and .db backups returns exact file bytes and content types.
+        let (dl_cfg_name, dl_cfg_ct, dl_cfg_bytes) =
+            engine.read_auto_backup_file(&cfg_name).unwrap();
+        assert_eq!(dl_cfg_name, cfg_name);
+        assert_eq!(dl_cfg_ct, "application/toml; charset=utf-8");
+        assert_eq!(dl_cfg_bytes, std::fs::read(bdir.join(&cfg_name)).unwrap());
+
+        let (dl_db_name, dl_db_ct, dl_db_bytes) = engine.read_auto_backup_file(&db_name).unwrap();
+        assert_eq!(dl_db_name, db_name);
+        assert_eq!(dl_db_ct, "application/vnd.sqlite3");
+        assert_eq!(dl_db_bytes, std::fs::read(bdir.join(&db_name)).unwrap());
+
+        // 2. Traversal, unrecognized names, and missing files are rejected cleanly.
+        for bad in [
+            "../nzbrush.toml",
+            "sub/auto_state_20260401_120000.db",
+            "a\0b",
+        ] {
+            assert!(matches!(
+                engine.read_auto_backup_file(bad),
+                Err(NzbError::SecurityBoundary(_))
+            ));
+            assert!(matches!(
+                engine.restore_auto_backup_db(bad),
+                Err(NzbError::SecurityBoundary(_))
+            ));
+        }
+        assert!(matches!(
+            engine.read_auto_backup_file("manual_backup.db"),
+            Err(NzbError::Config(_))
+        ));
+        assert!(matches!(
+            engine.read_auto_backup_file("auto_state_20200101_000000.db"),
+            Err(NzbError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+
+        // 3. Symlinked backup files are rejected for both read and restore.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.db");
+            std::fs::write(&outside, b"not-a-backup").unwrap();
+            let link_name = "auto_state_20220101_000000.db";
+            std::os::unix::fs::symlink(&outside, bdir.join(link_name)).unwrap();
+            assert!(matches!(
+                engine.read_auto_backup_file(link_name),
+                Err(NzbError::SecurityBoundary(_))
+            ));
+            assert!(matches!(
+                engine.restore_auto_backup_db(link_name),
+                Err(NzbError::SecurityBoundary(_))
+            ));
+        }
+
+        // 4. Restoring a redacted config TOML is rejected with a clear Config error.
+        let toml_err = engine.restore_auto_backup_db(&cfg_name).unwrap_err();
+        assert!(
+            matches!(toml_err, NzbError::Config(ref m) if m.contains("download-only")),
+            "unexpected error for .toml restore: {toml_err:?}"
+        );
+
+        // 5. Active download or postproc worker blocks restore cleanly.
+        engine
+            .active_download_ids
+            .lock()
+            .insert("nzo_busy_dl".into());
+        let dl_err = engine.restore_auto_backup_db(&db_name).unwrap_err();
+        assert!(matches!(dl_err, NzbError::Config(ref m) if m == RESTORE_ACTIVE_JOBS_MSG));
+        engine.active_download_ids.lock().remove("nzo_busy_dl");
+
+        engine
+            .active_postproc_ids
+            .lock()
+            .insert("nzo_busy_pp".into());
+        let pp_err = engine.restore_auto_backup_db(&db_name).unwrap_err();
+        assert!(matches!(pp_err, NzbError::Config(ref m) if m == RESTORE_ACTIVE_JOBS_MSG));
+        engine.active_postproc_ids.lock().remove("nzo_busy_pp");
+
+        // 6. Mutate DB after snapshot, restore .db snapshot, and verify pre-mutation state returns.
+        engine
+            .store
+            .record_warning("WARNING", "Post-snapshot warning to discard")
+            .unwrap();
+        assert!(engine
+            .list_warnings()
+            .unwrap()
+            .iter()
+            .any(|w| w.text.contains("Post-snapshot warning to discard")));
+
+        let restored = engine.restore_auto_backup_db(&db_name).unwrap();
+        assert_eq!(restored.filename, db_name);
+        assert!(!restored.restart_required);
+        let warnings_after = engine.list_warnings().unwrap();
+        assert!(warnings_after
+            .iter()
+            .any(|w| w.text.contains("Snapshot marker before mutation")));
+        assert!(!warnings_after
+            .iter()
+            .any(|w| w.text.contains("Post-snapshot warning to discard")));
     }
 }

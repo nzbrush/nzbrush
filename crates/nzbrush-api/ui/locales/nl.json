@@ -1268,5 +1268,12 @@
   "Enter Password & Retry": "Wachtwoord invoeren & opnieuw proberen",
   "Please enter an archive password.": "Voer een archiefwachtwoord in.",
   "Password saved; resuming “{name}”": "Wachtwoord opgeslagen; ‘{name}’ wordt hervat",
-  "Selected job(s) are already in position.": "Geselecteerde taak/taken staan al op deze positie."
+  "Selected job(s) are already in position.": "Geselecteerde taak/taken staan al op deze positie.",
+  "Config TOML": "Configuratie-TOML",
+  "Restore": "Herstellen",
+  "Backup download failed": "Downloaden van back-up mislukt",
+  "Restore State DB Backup": "Status-DB-back-up herstellen",
+  "Restore live queue and history from automatic backup “{name}”?": "Actieve wachtrij en geschiedenis herstellen vanuit automatische back-up ‘{name}’?",
+  "This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed.": "Dit vervangt de actieve SQLite-statusdatabase (wachtrij, geschiedenis, serverstatistieken, waarschuwingen en geziene RSS-items). Actieve downloads en nabewerking moeten eerst worden gepauzeerd of voltooid. De actieve TOML-configuratie en inloggegevens worden niet gewijzigd.",
+  "State DB restored from {name}.": "Status-DB hersteld vanuit {name}."
 }

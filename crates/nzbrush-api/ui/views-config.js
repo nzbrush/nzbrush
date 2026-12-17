@@ -416,14 +416,73 @@
     }
 
     const abStatusEl = document.getElementById("autobackup-status");
+    const inFlightBackupDownloads = new Set();
+    const downloadAutoBackupFile = async (filename, btn) => {
+      const startIdentity = APP.getIdentitySeq();
+      const key = `${startIdentity}:${filename}`;
+      if (inFlightBackupDownloads.has(key)) return;
+      inFlightBackupDownloads.add(key);
+      if (btn) btn.disabled = true;
+      try {
+        const headers = { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" };
+        if (APP.state.apiKey) {
+          headers["X-Api-Key"] = APP.state.apiKey;
+        } else if (APP.state.csrfToken) {
+          headers["X-CSRF-Token"] = APP.state.csrfToken;
+        }
+        const form = new URLSearchParams();
+        form.set("value", filename);
+        const resp = await fetch(APP.buildUrl("download_auto_backup"), {
+          method: "POST",
+          headers,
+          body: form.toString(),
+          credentials: "same-origin",
+        });
+        if (APP.getIdentitySeq() !== startIdentity) return;
+        if (!resp.ok) {
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const txt = await resp.text();
+            const parsed = txt ? JSON.parse(txt) : null;
+            if (parsed && parsed.error) errMsg = parsed.error;
+          } catch (_) {}
+          APP.showToast(`${I18N.t("Backup download failed")}: ${errMsg}`, "danger", true);
+          return;
+        }
+        const blob = await resp.blob();
+        if (APP.getIdentitySeq() !== startIdentity) return;
+        const link = document.createElement("a");
+        link.download = filename;
+        link.href = URL.createObjectURL(blob);
+        document.body.appendChild(link);
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        }
+      } catch (err) {
+        if (APP.getIdentitySeq() !== startIdentity) return;
+        APP.showToast(`${I18N.t("Backup download failed")}: ${err?.message || String(err)}`, "danger", true);
+      } finally {
+        inFlightBackupDownloads.delete(key);
+        if (btn && btn.isConnected) btn.disabled = false;
+      }
+    };
+
     const renderAutoBackupStatus = (ab) => {
       if (!abStatusEl || !ab) return;
       const lastRun = ab.last_run_at ? I18N.formatTimestamp(ab.last_run_at) : I18N.t("Never");
       const nextRun = ab.next_due_at ? I18N.formatTimestamp(ab.next_due_at) : I18N.t("Disabled");
       const files = Array.isArray(ab.files) ? ab.files : [];
+      const locked = !!m.config_lock;
       const rows = files.map((f) => {
-        const kindLabel = f.kind === "config" ? I18N.t("Config") : I18N.t("State DB");
-        return `<tr><td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(kindLabel)}</span></td><td class="col-job mono" data-label="${esc(I18N.t("Filename"))}">${esc(f.filename)}</td><td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.size_bytes || 0))}</td><td data-label="${esc(I18N.t("Modified"))}">${esc(I18N.formatTimestamp(f.modified_at))}</td></tr>`;
+        const isStateDb = f.kind === "state_db" || String(f.filename || "").endsWith(".db");
+        const kindLabel = isStateDb ? I18N.t("State DB") : I18N.t("Config TOML");
+        const restoreBtn = isStateDb
+          ? ` <button type="button" class="warn sm" data-ab-restore="${esc(f.filename)}"${locked ? " disabled" : ""}>${esc(I18N.t("Restore"))}</button>`
+          : "";
+        return `<tr><td class="col-job mono" data-label="${esc(I18N.t("Filename"))}">${esc(f.filename)}</td><td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(kindLabel)}</span></td><td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.size_bytes || 0))}</td><td data-label="${esc(I18N.t("Modified"))}">${esc(I18N.formatTimestamp(f.modified_at))}</td><td class="col-actions" data-label="${esc(I18N.t("Actions"))}"><button type="button" class="secondary sm" data-ab-download="${esc(f.filename)}">${esc(I18N.t("Download"))}</button>${restoreBtn}</td></tr>`;
       });
       abStatusEl.innerHTML = `
         <div class="row muted">
@@ -432,12 +491,65 @@
           ${ab.backup_dir ? `<span><strong>${esc(I18N.t("Folder"))}:</strong> <code class="mono">${esc(ab.backup_dir)}</code></span>` : ""}
         </div>
         ${uiTable({
-          headers: [I18N.t("Type"), I18N.t("Filename"), I18N.t("Size"), I18N.t("Modified")],
+          headers: [I18N.t("Filename"), I18N.t("Type"), I18N.t("Size"), I18N.t("Modified"), I18N.t("Actions")],
           emptyText: I18N.t("No automatic backups yet."),
           rows,
         })}
       `;
     };
+
+    const confirmRestoreAutoBackup = (filename, triggerEl) => {
+      const startIdentity = APP.getIdentitySeq();
+      const bodyEl = document.createElement("div");
+      bodyEl.className = "stack";
+      bodyEl.innerHTML = `
+        <p>${esc(I18N.t("Restore live queue and history from automatic backup “{name}”?", { name: filename }))}</p>
+        <p class="muted">${esc(I18N.t("This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed."))}</p>
+      `;
+      APP.openModal({
+        title: I18N.t("Restore State DB Backup"),
+        bodyEl,
+        triggerEl,
+        actions: [
+          { label: I18N.t("Cancel"), className: "secondary" },
+          {
+            label: I18N.t("Restore"),
+            className: "warn",
+            onClick: async () => {
+              if (APP.getIdentitySeq() !== startIdentity) return;
+              const r = await APP.apiRequest("restore_auto_backup", { value: filename }, { method: "POST" });
+              if (r.stale || r.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) return;
+              if (r.ok) {
+                APP.showToast(I18N.t("State DB restored from {name}.", { name: filename }), "ok");
+                if (bkOut.isConnected) {
+                  bkOut.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("State DB restored from"))} <code>${esc(filename)}</code>.</span></div>`;
+                }
+                if (r.data.auto_backup) renderAutoBackupStatus(r.data.auto_backup);
+                await APP.refreshActiveView(true);
+              } else {
+                const msg = `${I18N.t("DB Restore failed")}: ${r.error}`;
+                APP.showToast(msg, "danger", true);
+                if (bkOut.isConnected) {
+                  bkOut.innerHTML = `<div class="banner danger"><span>${esc(msg)}</span></div>`;
+                }
+              }
+            },
+          },
+        ],
+      });
+    };
+
+    abStatusEl?.addEventListener("click", (ev) => {
+      const dlBtn = ev.target.closest("[data-ab-download]");
+      if (dlBtn) {
+        downloadAutoBackupFile(dlBtn.dataset.abDownload, dlBtn);
+        return;
+      }
+      const rsBtn = ev.target.closest("[data-ab-restore]");
+      if (rsBtn && !rsBtn.disabled) {
+        confirmRestoreAutoBackup(rsBtn.dataset.abRestore, rsBtn);
+      }
+    });
     const loadAutoBackupStatus = async () => {
       if (!abStatusEl) return;
       const startIdentity = APP.getIdentitySeq();

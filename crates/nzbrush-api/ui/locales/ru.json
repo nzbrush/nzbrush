@@ -1268,5 +1268,12 @@
   "Enter Password & Retry": "Ввести пароль и повторить",
   "Please enter an archive password.": "Введите пароль архива.",
   "Password saved; resuming “{name}”": "Пароль сохранён; возобновление «{name}»",
-  "Selected job(s) are already in position.": "Выбранные задачи уже находятся на этой позиции."
+  "Selected job(s) are already in position.": "Выбранные задачи уже находятся на этой позиции.",
+  "Config TOML": "Конфиг TOML",
+  "Restore": "Восстановить",
+  "Backup download failed": "Не удалось скачать резервную копию",
+  "Restore State DB Backup": "Восстановить резервную копию БД состояния",
+  "Restore live queue and history from automatic backup “{name}”?": "Восстановить активную очередь и историю из автоматической резервной копии «{name}»?",
+  "This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed.": "Это заменит активную базу данных состояния SQLite (очередь, историю, статистику серверов, предупреждения и просмотренные элементы RSS). Активные загрузки и постобработка должны быть сначала приостановлены или завершены. Текущая конфигурация TOML и учётные данные не изменяются.",
+  "State DB restored from {name}.": "БД состояния восстановлена из {name}."
 }

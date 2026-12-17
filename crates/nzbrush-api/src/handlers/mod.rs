@@ -6,6 +6,7 @@ macro_rules! json_map {
     };
 }
 
+mod backups;
 mod config;
 mod formatting;
 mod history;
@@ -1083,19 +1084,34 @@ async fn dispatch_api(
         );
     }
 
-    if !is_post && mode == "run_auto_backup" {
-        emit_api_audit_log(
-            api_logging,
-            &mode,
-            StatusCode::METHOD_NOT_ALLOWED,
-            req_start,
-        );
-        return auth_error_response(
-            &params,
-            &client,
-            StatusCode::METHOD_NOT_ALLOWED,
-            "run_auto_backup requires HTTP POST",
-        );
+    if matches!(
+        mode.as_str(),
+        "run_auto_backup" | "download_auto_backup" | "restore_auto_backup"
+    ) {
+        if !is_post {
+            emit_api_audit_log(
+                api_logging,
+                &mode,
+                StatusCode::METHOD_NOT_ALLOWED,
+                req_start,
+            );
+            return auth_error_response(
+                &params,
+                &client,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Auto-backup actions require HTTP POST",
+            );
+        }
+        if mode == "download_auto_backup" {
+            let response = backups::download_auto_backup(
+                engine,
+                params.get("value").cloned().unwrap_or_default(),
+                &output_fmt,
+            )
+            .await;
+            emit_api_audit_log(api_logging, &mode, response.status(), req_start);
+            return response;
+        }
     }
 
     if matches!(mode.as_str(), "history_rerun" | "history_export_nzb") {
@@ -1565,6 +1581,15 @@ pub(crate) async fn route_api_mode(
                 json!({ "status": false, "error": e.to_string() }),
             ),
         },
+        "restore_auto_backup" => {
+            backups::restore_auto_backup(
+                engine,
+                &cfg,
+                &client,
+                params.get("value").cloned().unwrap_or_default(),
+            )
+            .await
+        }
         "indexer_caps" => handle_indexer_caps(&state, &cfg, &params).await,
         "search_indexers" => handle_search_indexers(&state, &cfg, &params).await,
         _ => {

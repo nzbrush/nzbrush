@@ -860,3 +860,401 @@ async fn auto_backup_config_validation_status_and_manual_run_api() {
     let locked_status = api.get_json("mode=auto_backup_status").await;
     assert_eq!(locked_status["status"], true);
 }
+
+#[tokio::test]
+async fn auto_backup_download_and_restore_closed_loop_security_and_conflict_guard() {
+    use nzbrush_core::config::{QuotaPeriod, ServerConfig};
+    use nzbrush_core::state::HistoryRecord;
+    use nzbrush_engine::engine::AddJobOptions;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let api = TestApiHarness::with_custom_state(|st| {
+        st.engine.update_config(|cfg| {
+            cfg.auto_backup.enabled = true;
+            cfg.auto_backup.include_config = true;
+            cfg.auto_backup.include_state_db = true;
+            cfg.quota_period = QuotaPeriod::Day;
+            cfg.quota_size_bytes = 10_000;
+        });
+    })
+    .await;
+
+    // Seed live DB with a queued job, a job stuck in Downloading (to verify queue_repair on restore),
+    // a history entry, and recorded quota usage.
+    let job_a = api
+        .engine
+        .add_nzb_bytes(
+            "snapshot_job.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions {
+                name: Some("SnapshotJob".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let mut stuck_job = api.engine.get_job(&job_a).unwrap().unwrap();
+    stuck_job.status = JobStatus::Downloading;
+    api.engine.update_job_record(&stuck_job).unwrap();
+
+    api.engine
+        .upsert_history_record(&HistoryRecord {
+            nzo_id: "hist_before_backup".into(),
+            name: "BeforeBackupHistory".into(),
+            nzb_name: "before.nzb".into(),
+            category: "*".into(),
+            pp: "D".into(),
+            script: "Default".into(),
+            status: "Completed".into(),
+            fail_message: String::new(),
+            bytes: 4096,
+            storage: String::new(),
+            path: String::new(),
+            completed: 1_700_000_100,
+            download_time: 2,
+            postproc_time: 1,
+            archived: false,
+            stage_log: Vec::new(),
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: "hash_before_bk".into(),
+            perf_telemetry: None,
+            stage_timings: None,
+        })
+        .unwrap();
+
+    // Create an automatic backup pair (redacted config TOML + scrubbed state DB).
+    let run = api.post_form_json("mode=run_auto_backup", &[]).await;
+    assert_eq!(run["status"], true);
+    let bdir = Path::new(run["report"]["backup_dir"].as_str().unwrap()).to_path_buf();
+    let cfg_name = run["report"]["config_backup"]["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let db_name = run["report"]["state_db_backup"]["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Auth & method enforcement for download_auto_backup & restore_auto_backup.
+    for mode in ["download_auto_backup", "restore_auto_backup"] {
+        assert_eq!(
+            api.raw_post(&format!("mode={mode}&value={db_name}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "{mode} must reject anonymous caller"
+        );
+        assert_eq!(
+            api.raw_post(&format!("mode={mode}&apikey=test-nzb-key&value={db_name}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{mode} must reject scoped NZB key"
+        );
+        assert_eq!(
+            api.raw_get(&format!("mode={mode}&apikey=test-api-key&value={db_name}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{mode} must reject HTTP GET"
+        );
+    }
+
+    // 2. POST download_auto_backup downloads exact .db and .toml bytes with security headers.
+    let dl_db_resp = api
+        .post_form_resp("mode=download_auto_backup", &[("value", db_name.as_str())])
+        .await;
+    assert_eq!(dl_db_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dl_db_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.sqlite3")
+    );
+    assert_eq!(
+        dl_db_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("attachment; filename=\"{db_name}\"").as_str())
+    );
+    assert_eq!(
+        dl_db_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(dl_db_resp
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("no-store"));
+    let dl_db_bytes = dl_db_resp.bytes().await.unwrap();
+    assert_eq!(
+        dl_db_bytes.as_ref(),
+        std::fs::read(bdir.join(&db_name)).unwrap().as_slice()
+    );
+
+    let dl_cfg_resp = api
+        .post_form_resp("mode=download_auto_backup", &[("value", cfg_name.as_str())])
+        .await;
+    assert_eq!(dl_cfg_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dl_cfg_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/toml; charset=utf-8")
+    );
+    assert_eq!(
+        dl_cfg_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("attachment; filename=\"{cfg_name}\"").as_str())
+    );
+    assert_eq!(
+        dl_cfg_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let dl_cfg_bytes = dl_cfg_resp.bytes().await.unwrap();
+    assert_eq!(
+        dl_cfg_bytes.as_ref(),
+        std::fs::read(bdir.join(&cfg_name)).unwrap().as_slice()
+    );
+
+    // 3. Traversal, unrecognized filenames, missing files, and symlinks are rejected.
+    for bad in [
+        "../nzbrush.toml",
+        "foo/bar.db",
+        "..\\nzbrush.toml",
+        "manual_backup.db",
+        "",
+    ] {
+        assert_eq!(
+            api.post_form_resp("mode=download_auto_backup", &[("value", bad)])
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "download_auto_backup must reject '{bad}'"
+        );
+        assert_eq!(
+            api.post_form_resp("mode=restore_auto_backup", &[("value", bad)])
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "restore_auto_backup must reject '{bad}'"
+        );
+    }
+
+    assert_eq!(
+        api.post_form_resp(
+            "mode=download_auto_backup",
+            &[("value", "auto_state_20200101_000000.db")]
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.post_form_resp(
+            "mode=restore_auto_backup",
+            &[("value", "auto_state_20200101_000000.db")]
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = bdir.parent().unwrap().join("outside_secret.db");
+        std::fs::write(&outside, b"secret-bytes").unwrap();
+        let sym_name = "auto_state_20210101_000000.db";
+        std::os::unix::fs::symlink(&outside, bdir.join(sym_name)).unwrap();
+        assert_eq!(
+            api.post_form_resp("mode=download_auto_backup", &[("value", sym_name)])
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            api.post_form_resp("mode=restore_auto_backup", &[("value", sym_name)])
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // 4. Restoring a redacted .toml config snapshot is rejected with 400 Bad Request.
+    let toml_restore = api
+        .post_form_resp("mode=restore_auto_backup", &[("value", cfg_name.as_str())])
+        .await;
+    assert_eq!(toml_restore.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Mutate live state after snapshot (delete job_a, add a new job & new history record).
+    assert!(api.engine.delete_job(&job_a, false).unwrap());
+    let post_job = api
+        .engine
+        .add_nzb_bytes(
+            "after_backup.nzb",
+            sample_nzb()
+                .replace("seg1@example.invalid", "after-seg1@example.invalid")
+                .as_bytes(),
+            AddJobOptions {
+                name: Some("AfterBackupJob".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    api.engine
+        .upsert_history_record(&HistoryRecord {
+            nzo_id: "hist_after_backup".into(),
+            name: "AfterBackupHistory".into(),
+            nzb_name: "after.nzb".into(),
+            category: "*".into(),
+            pp: "D".into(),
+            script: "Default".into(),
+            status: "Completed".into(),
+            fail_message: String::new(),
+            bytes: 2048,
+            storage: String::new(),
+            path: String::new(),
+            completed: 1_700_000_200,
+            download_time: 1,
+            postproc_time: 1,
+            archived: false,
+            stage_log: Vec::new(),
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: "hash_after_bk".into(),
+            perf_telemetry: None,
+            stage_timings: None,
+        })
+        .unwrap();
+
+    // 6. Active download worker in-flight causes restore_auto_backup to return 409 Conflict.
+    let nntp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nntp_port = nntp_listener.local_addr().unwrap().port();
+    let release_nntp = Arc::new(Notify::new());
+    let release_bg = Arc::clone(&release_nntp);
+    let nntp_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = nntp_listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let _ = writer.write_all(b"200 Mock NNTP ready\r\n").await;
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.to_ascii_uppercase().starts_with("QUIT") {
+                    let _ = writer.write_all(b"205 Bye\r\n").await;
+                    break;
+                }
+                if line.to_ascii_uppercase().starts_with("BODY")
+                    || line.to_ascii_uppercase().starts_with("ARTICLE")
+                {
+                    release_bg.notified().await;
+                    let _ = writer.write_all(b"430 No such article\r\n").await;
+                } else {
+                    let _ = writer.write_all(b"200 OK\r\n").await;
+                }
+            }
+        }
+    });
+
+    api.engine.upsert_server(ServerConfig {
+        name: "mock-stall".into(),
+        host: "127.0.0.1".into(),
+        port: nntp_port,
+        ssl: false,
+        connections: 1,
+        priority: 0,
+        timeout_secs: 15,
+        ..ServerConfig::default()
+    });
+    let worker_eng = Arc::clone(&api.engine);
+    let worker_task = tokio::spawn(async move { worker_eng.run_until_idle().await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while api.engine.ui_event_fingerprint().active_downloads == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected active download worker to claim job"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let conflict_resp = api
+        .post_form_resp("mode=restore_auto_backup", &[("value", db_name.as_str())])
+        .await;
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+    // Pause and release the stalled worker so no downloads are in-flight.
+    api.engine
+        .pause_global(Some("prepare restore".into()))
+        .await;
+    release_nntp.notify_waiters();
+    let _ = tokio::time::timeout(Duration::from_secs(5), worker_task).await;
+    nntp_task.abort();
+
+    // Wait briefly for active_download_ids guard to drop cleanly.
+    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while api.engine.ui_event_fingerprint().active_downloads > 0 {
+        assert!(tokio::time::Instant::now() < idle_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 7. config_lock blocks restore_auto_backup with 403 while download_auto_backup still works.
+    api.engine.update_config(|c| c.config_lock = true);
+    assert_eq!(
+        api.post_form_resp("mode=restore_auto_backup", &[("value", db_name.as_str())])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.post_form_resp("mode=download_auto_backup", &[("value", db_name.as_str())])
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    api.engine.update_config(|c| c.config_lock = false);
+
+    // 8. POST restore_auto_backup restores the .db snapshot, runs queue_repair, and reloads state.
+    let restored = api
+        .post_form_json("mode=restore_auto_backup", &[("value", db_name.as_str())])
+        .await;
+    assert_eq!(restored["status"], true);
+    assert_eq!(restored["restored"]["filename"], db_name);
+    assert_eq!(restored["restored"]["restart_required"], false);
+    assert_eq!(restored["restored"]["reset_jobs"], 1);
+    assert!(restored["auto_backup"]["files"].is_array());
+
+    // Pre-snapshot job is back and repaired from Downloading -> Queued; post-snapshot job is gone.
+    let restored_job = api.engine.get_job(&job_a).unwrap().expect("job_a restored");
+    assert_eq!(restored_job.status, JobStatus::Queued);
+    assert!(api.engine.get_job(&post_job).unwrap().is_none());
+
+    // History matches snapshot state (before present, after gone).
+    let hist = api.engine.list_history(false, false, None, None).unwrap();
+    assert!(hist.iter().any(|h| h.nzo_id == "hist_before_backup"));
+    assert!(!hist.iter().any(|h| h.nzo_id == "hist_after_backup"));
+}

@@ -1268,5 +1268,12 @@
   "Enter Password & Retry": "Inserisci password e riprova",
   "Please enter an archive password.": "Inserisci la password dell’archivio.",
   "Password saved; resuming “{name}”": "Password salvata; ripresa di «{name}»",
-  "Selected job(s) are already in position.": "Le attività selezionate sono già in quella posizione."
+  "Selected job(s) are already in position.": "Le attività selezionate sono già in quella posizione.",
+  "Config TOML": "Config TOML",
+  "Restore": "Ripristina",
+  "Backup download failed": "Download del backup non riuscito",
+  "Restore State DB Backup": "Ripristina backup del DB di stato",
+  "Restore live queue and history from automatic backup “{name}”?": "Ripristinare la coda attiva e la cronologia dal backup automatico «{name}»?",
+  "This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed.": "Questo sostituisce il database di stato SQLite attivo (coda, cronologia, statistiche dei server, avvisi ed elementi RSS visti). I download e la post-elaborazione attivi devono prima essere messi in pausa o completati. La configurazione TOML attiva e le credenziali non vengono modificate.",
+  "State DB restored from {name}.": "DB di stato ripristinato da {name}."
 }

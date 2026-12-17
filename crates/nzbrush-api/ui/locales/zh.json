@@ -1268,5 +1268,12 @@
   "Enter Password & Retry": "输入密码并重试",
   "Please enter an archive password.": "请输入压缩包密码。",
   "Password saved; resuming “{name}”": "密码已保存，正在继续“{name}”",
-  "Selected job(s) are already in position.": "所选任务已在目标位置。"
+  "Selected job(s) are already in position.": "所选任务已在目标位置。",
+  "Config TOML": "配置 TOML",
+  "Restore": "恢复",
+  "Backup download failed": "下载备份失败",
+  "Restore State DB Backup": "恢复状态数据库备份",
+  "Restore live queue and history from automatic backup “{name}”?": "要从自动备份“{name}”恢复当前队列和历史记录吗？",
+  "This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed.": "此操作将替换当前运行的 SQLite 状态数据库（队列、历史记录、服务器统计、警告和已读 RSS 条目）。必须先暂停或等待进行中的下载与后处理完成。当前 TOML 配置与凭据不会被修改。",
+  "State DB restored from {name}.": "已从 {name} 恢复状态数据库。"
 }

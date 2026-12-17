@@ -1268,5 +1268,12 @@
   "Enter Password & Retry": "パスワードを入力して再試行",
   "Please enter an archive password.": "アーカイブパスワードを入力してください。",
   "Password saved; resuming “{name}”": "パスワードを保存しました。「{name}」を再開中",
-  "Selected job(s) are already in position.": "選択したジョブはすでにその位置にあります。"
+  "Selected job(s) are already in position.": "選択したジョブはすでにその位置にあります。",
+  "Config TOML": "設定 TOML",
+  "Restore": "復元",
+  "Backup download failed": "バックアップのダウンロードに失敗しました",
+  "Restore State DB Backup": "状態 DB バックアップを復元",
+  "Restore live queue and history from automatic backup “{name}”?": "自動バックアップ「{name}」から現在のキューと履歴を復元しますか？",
+  "This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed.": "これにより稼働中の SQLite 状態データベース（キュー、履歴、サーバー統計、警告、RSS 既読項目）が置き換えられます。実行中のダウンロードと後処理は事前に一時停止または完了している必要があります。現在の TOML 設定と認証情報は変更されません。",
+  "State DB restored from {name}.": "{name} から状態 DB を復元しました。"
 }
