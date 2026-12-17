@@ -321,6 +321,8 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "run_auto_backup"
             | "restore"
             | "restore_config"
+            | "restore_uploaded_backup"
+            | "sqlite_maintenance"
             | "migrate_preview"
             | "migrate_apply"
     )
@@ -870,6 +872,48 @@ mod tests {
             authorize_file_upload(&cfg, &retry_params, &good_headers, &local),
             Err((StatusCode::FORBIDDEN, "API Key Incorrect"))
         );
+
+        // restore_uploaded_backup & sqlite_maintenance are admin config-write modes:
+        // blocked for nzb_key, external FullWebNoConfig, and config_lock.
+        let mut api_headers = HeaderMap::new();
+        api_headers.insert("x-api-key", HeaderValue::from_static("full-key"));
+        for mode in ["restore_uploaded_backup", "sqlite_maintenance"] {
+            assert!(is_config_write_mode(mode));
+            assert!(!is_session_readonly_mode(mode, &empty_params));
+            let mode_params = HashMap::from([("mode".to_owned(), mode.to_owned())]);
+            assert_eq!(
+                authorize_file_upload(&cfg, &mode_params, &good_headers, &local),
+                Err((StatusCode::FORBIDDEN, "API Key Incorrect"))
+            );
+            assert_eq!(
+                validate_early_request_auth(&cfg, &mode_params, &api_headers, &external),
+                Err((
+                    StatusCode::FORBIDDEN,
+                    "External configuration modification denied"
+                ))
+            );
+            assert_eq!(
+                authorize_file_upload(&cfg, &mode_params, &api_headers, &external),
+                Err((
+                    StatusCode::FORBIDDEN,
+                    "External configuration modification denied"
+                ))
+            );
+            cfg.config_lock = true;
+            assert_eq!(
+                validate_early_request_auth(&cfg, &mode_params, &api_headers, &local),
+                Err((StatusCode::FORBIDDEN, "Configuration is locked"))
+            );
+            assert_eq!(
+                authorize_file_upload(&cfg, &mode_params, &api_headers, &local),
+                Err((StatusCode::FORBIDDEN, "Configuration is locked"))
+            );
+            cfg.config_lock = false;
+            assert_eq!(
+                authorize_file_upload(&cfg, &mode_params, &api_headers, &local),
+                Ok(KeyScope::ApiKey)
+            );
+        }
     }
 
     #[test]

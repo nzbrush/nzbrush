@@ -126,19 +126,38 @@ pub(crate) async fn metrics_handler(
     }
 
     let engine = state.engine.clone();
-    let body = tokio::task::spawn_blocking(move || render_prometheus_metrics(&engine))
-        .await
-        .unwrap_or_default();
-
-    (
-        StatusCode::OK,
-        [
-            (CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE),
-            (CACHE_CONTROL, "no-store"),
-        ],
-        body,
-    )
-        .into_response()
+    match tokio::task::spawn_blocking(move || render_prometheus_metrics(&engine)).await {
+        Ok(body) => (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE),
+                (CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                operation = "metrics",
+                error = %err,
+                "Blocking metrics rendering task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [
+                    (CONTENT_TYPE, "application/json; charset=utf-8"),
+                    (CACHE_CONTROL, "no-store"),
+                ],
+                serde_json::json!({
+                    "status": false,
+                    "error": "Internal server error during metrics"
+                })
+                .to_string(),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Render all NZBrush Prometheus metrics without exposing URLs, passwords, hosts, or API keys.

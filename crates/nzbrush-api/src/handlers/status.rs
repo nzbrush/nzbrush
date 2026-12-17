@@ -1,12 +1,34 @@
-use super::{build_shared_runtime_fields, format_speed, process_uptime, API_VERSION};
+use super::{
+    build_shared_runtime_fields, format_speed, process_uptime, run_blocking_api, API_VERSION,
+};
 use crate::web_api;
 use axum::http::StatusCode;
 use nzbrush_core::config::{collect_config_secrets, redact_url_secrets, scrub_secrets_in_text};
 use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
 
-pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
+pub(super) fn sqlite_storage_to_json(m: &nzbrush_core::state::SqliteStorageMetrics) -> Value {
+    json!({
+        "main_bytes": m.main_bytes,
+        "wal_bytes": m.wal_bytes,
+        "page_size": m.page_size,
+        "page_count": m.page_count,
+        "freelist_count": m.freelist_count,
+        "allocated_bytes": m.allocated_bytes(),
+        "live_bytes": m.live_bytes(),
+        "freelist_bytes": m.freelist_bytes(),
+        "freelist_ratio": m.freelist_ratio(),
+    })
+}
+
+pub(super) async fn handle_status(engine: Arc<NzbEngine>, full: bool) -> (StatusCode, Value) {
+    let op = if full { "fullstatus" } else { "status" };
+    run_blocking_api(op, move || handle_status_sync(&engine, full)).await
+}
+
+fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
     let secrets = collect_config_secrets(&cfg);
     let diag = engine.diagnostics();
@@ -75,6 +97,10 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     let local_tz = nzbrush_core::schedule::local_timezone();
     let pending_restart_fields = engine.pending_restart_fields();
     let cli_overridden_fields = engine.cli_overridden_fields();
+    let sqlite_storage = engine
+        .sqlite_storage_metrics()
+        .ok()
+        .map(|m| sqlite_storage_to_json(&m));
 
     obj.extend(json_map! {
         "uptime": process_uptime(),
@@ -135,6 +161,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         "pending_restart": !pending_restart_fields.is_empty(),
         "pending_restart_fields": pending_restart_fields,
         "cli_overridden_fields": cli_overridden_fields,
+        "sqlite_storage": sqlite_storage,
     });
 
     if full {
@@ -172,7 +199,11 @@ pub(super) fn local_today_key() -> String {
 }
 
 /// `server_stats` endpoint exposing per-server byte totals, daily breakdown, and `articles_failed` counters.
-pub(super) fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
+pub(super) async fn handle_server_stats(engine: Arc<NzbEngine>) -> (StatusCode, Value) {
+    run_blocking_api("server_stats", move || handle_server_stats_sync(&engine)).await
+}
+
+fn handle_server_stats_sync(engine: &NzbEngine) -> (StatusCode, Value) {
     let secrets = collect_config_secrets(&engine.config_snapshot());
     let stats = engine.server_stats();
     let today = local_today_key();

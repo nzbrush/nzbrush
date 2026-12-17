@@ -1,6 +1,6 @@
 use super::{
     build_shared_runtime_fields, format_mb, format_speed, parse_pause_duration_secs,
-    parse_speed_limit_spec, run_batch_delete,
+    parse_speed_limit_spec, run_batch_delete, run_blocking_api,
 };
 use crate::web_api;
 use axum::http::StatusCode;
@@ -11,6 +11,7 @@ use nzbrush_core::state::{JobRecord, JobStatus};
 use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub(super) fn is_password_failure_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
@@ -27,30 +28,35 @@ pub(super) fn queue_speed(bps: f64, sabconnect: bool) -> String {
 }
 
 pub(super) async fn handle_queue(
-    engine: &NzbEngine,
-    params: &HashMap<String, String>,
+    engine: Arc<NzbEngine>,
+    params: HashMap<String, String>,
     sabconnect: bool,
 ) -> (StatusCode, Value) {
     if let Some(action) = params.get("name").map(|s| s.to_ascii_lowercase()) {
         let value = params.get("value").map(|s| s.as_str()).unwrap_or("");
-        let value2 = params.get("value2").map(|s| s.as_str()).unwrap_or("");
         let ids: Vec<&str> = value
             .split(',')
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .collect();
-
         match action.as_str() {
-            "pause" => {
+            "pause" if ids.is_empty() => {
+                engine.pause_global(Some("Queue API pause".into())).await;
+                return (StatusCode::OK, json!({ "status": true }));
+            }
+            "resume" => {
                 if ids.is_empty() {
-                    engine.pause_global(Some("Queue API pause".into())).await;
-                    return (StatusCode::OK, json!({ "status": true }));
+                    engine.resume_global().await;
+                    return (
+                        StatusCode::OK,
+                        json!({ "status": true, "quota_paused": engine.is_quota_paused() }),
+                    );
                 }
                 let total = ids.len();
                 let mut updated = 0usize;
                 let mut failed_ids: Vec<&str> = Vec::new();
                 for id in ids {
-                    if engine.pause_job(id).unwrap_or(false) {
+                    if engine.resume_job_async(id).await.unwrap_or(false) {
                         updated += 1;
                     } else {
                         failed_ids.push(id);
@@ -67,19 +73,74 @@ pub(super) async fn handle_queue(
                     }),
                 );
             }
-            "resume" => {
-                if ids.is_empty() {
-                    engine.resume_global().await;
-                    return (
-                        StatusCode::OK,
-                        json!({ "status": true, "quota_paused": engine.is_quota_paused() }),
-                    );
-                }
+            "pause_for" => {
+                let secs = match parse_pause_duration_secs(Some(&value.to_string())) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            json!({ "status": false, "error": "Missing pause duration" }),
+                        );
+                    }
+                    Err(msg) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            json!({ "status": false, "error": msg }),
+                        );
+                    }
+                };
+                engine.pause_global_for(secs, None).await;
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "pause_secs": secs }),
+                );
+            }
+            "pause_all" => {
+                engine
+                    .pause_global(Some("Queue API pause_all".into()))
+                    .await;
+                engine.pause_pp();
+                return (StatusCode::OK, json!({ "status": true }));
+            }
+            "resume_all" => {
+                engine.resume_global().await;
+                engine.resume_pp();
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "quota_paused": engine.is_quota_paused() }),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    run_blocking_api("queue", move || {
+        handle_queue_sync(&engine, &params, sabconnect)
+    })
+    .await
+}
+
+fn handle_queue_sync(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+    sabconnect: bool,
+) -> (StatusCode, Value) {
+    if let Some(action) = params.get("name").map(|s| s.to_ascii_lowercase()) {
+        let value = params.get("value").map(|s| s.as_str()).unwrap_or("");
+        let value2 = params.get("value2").map(|s| s.as_str()).unwrap_or("");
+        let ids: Vec<&str> = value
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        match action.as_str() {
+            "pause" => {
                 let total = ids.len();
                 let mut updated = 0usize;
                 let mut failed_ids: Vec<&str> = Vec::new();
                 for id in ids {
-                    if engine.resume_job_async(id).await.unwrap_or(false) {
+                    if engine.pause_job(id).unwrap_or(false) {
                         updated += 1;
                     } else {
                         failed_ids.push(id);
@@ -252,46 +313,9 @@ pub(super) async fn handle_queue(
                     .unwrap_or(false);
                 return (StatusCode::OK, json!({ "status": ok }));
             }
-            "pause_for" => {
-                let secs = match parse_pause_duration_secs(Some(&value.to_string())) {
-                    Ok(Some(s)) => s,
-                    Ok(None) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            json!({ "status": false, "error": "Missing pause duration" }),
-                        );
-                    }
-                    Err(msg) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            json!({ "status": false, "error": msg }),
-                        );
-                    }
-                };
-                engine.pause_global_for(secs, None).await;
-                return (
-                    StatusCode::OK,
-                    json!({ "status": true, "pause_secs": secs }),
-                );
-            }
             "cancel_timed_pause" => {
                 engine.cancel_timed_pause();
                 return (StatusCode::OK, json!({ "status": true }));
-            }
-            "pause_all" => {
-                engine
-                    .pause_global(Some("Queue API pause_all".into()))
-                    .await;
-                engine.pause_pp();
-                return (StatusCode::OK, json!({ "status": true }));
-            }
-            "resume_all" => {
-                engine.resume_global().await;
-                engine.resume_pp();
-                return (
-                    StatusCode::OK,
-                    json!({ "status": true, "quota_paused": engine.is_quota_paused() }),
-                );
             }
             "delete_nzf" => {
                 let target_ids = if !value2.is_empty() {
@@ -735,7 +759,17 @@ fn job_to_queue_slot(
     })
 }
 
-pub(super) fn handle_move_nzf_bulk(
+pub(super) async fn handle_move_nzf_bulk(
+    engine: Arc<NzbEngine>,
+    params: HashMap<String, String>,
+) -> (StatusCode, Value) {
+    run_blocking_api("move_nzf_bulk", move || {
+        handle_move_nzf_bulk_sync(&engine, &params)
+    })
+    .await
+}
+
+fn handle_move_nzf_bulk_sync(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -853,7 +887,14 @@ fn format_age_short(age_secs: i64) -> String {
     }
 }
 
-pub(super) fn handle_get_files(
+pub(super) async fn handle_get_files(
+    engine: Arc<NzbEngine>,
+    params: HashMap<String, String>,
+) -> (StatusCode, Value) {
+    run_blocking_api("get_files", move || handle_get_files_sync(&engine, &params)).await
+}
+
+fn handle_get_files_sync(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -910,10 +951,14 @@ pub(super) fn handle_get_files(
     (StatusCode::OK, json!({ "files": list }))
 }
 
-pub(super) fn handle_switch(
-    engine: &NzbEngine,
-    params: &HashMap<String, String>,
+pub(super) async fn handle_switch(
+    engine: Arc<NzbEngine>,
+    params: HashMap<String, String>,
 ) -> (StatusCode, Value) {
+    run_blocking_api("switch", move || handle_switch_sync(&engine, &params)).await
+}
+
+fn handle_switch_sync(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
     let Some(nzo_id) = params.get("value").filter(|s| !s.trim().is_empty()) else {
         return (
             StatusCode::BAD_REQUEST,

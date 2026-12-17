@@ -1,5 +1,5 @@
 use super::queue::is_password_failure_message;
-use super::{format_mb, format_short_bytes, run_batch_delete, API_VERSION};
+use super::{format_mb, format_short_bytes, run_batch_delete, run_blocking_api, API_VERSION};
 use crate::web_api;
 use axum::http::StatusCode;
 use nzbrush_core::config::{collect_config_secrets, redact_url_secrets, scrub_secrets_in_text};
@@ -10,7 +10,14 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(super) fn handle_warnings(
+pub(super) async fn handle_warnings(
+    engine: Arc<NzbEngine>,
+    params: HashMap<String, String>,
+) -> (StatusCode, Value) {
+    run_blocking_api("warnings", move || handle_warnings_sync(&engine, &params)).await
+}
+
+fn handle_warnings_sync(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -35,7 +42,18 @@ pub(super) fn handle_warnings(
     (StatusCode::OK, json!({ "warnings": warnings }))
 }
 
-pub(super) fn handle_history(
+pub(super) async fn handle_history(
+    engine: Arc<NzbEngine>,
+    params: HashMap<String, String>,
+    sabconnect_history: bool,
+) -> (StatusCode, Value) {
+    run_blocking_api("history", move || {
+        handle_history_sync(&engine, &params, sabconnect_history)
+    })
+    .await
+}
+
+fn handle_history_sync(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
     sabconnect_history: bool,
@@ -423,7 +441,27 @@ pub(super) async fn handle_retry(
         .map(|(name, b)| (name.as_str(), b.as_slice()));
     // With no job data left (e.g. a failed URL fetch) an uploaded NZB replaces the source
     // rather than replaying the request that failed.
-    let has_job = matches!(engine.get_job(nzo_id), Ok(Some(_)));
+    let has_job = {
+        let engine = Arc::clone(engine);
+        let nzo_id = nzo_id.to_owned();
+        match tokio::task::spawn_blocking(move || matches!(engine.get_job(&nzo_id), Ok(Some(_))))
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(
+                    component = "api",
+                    operation = "retry_lookup",
+                    error = %err,
+                    "Blocking API handler task failed"
+                );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "status": false, "error": "Internal server error during retry" }),
+                );
+            }
+        }
+    };
     let mut outcome = match &uploaded {
         Some((name, bytes)) if !has_job => {
             engine
@@ -437,10 +475,33 @@ pub(super) async fn handle_retry(
         }
     };
     if let (Ok(RetryOutcome::Refused(_)), Some((name, bytes))) = (&outcome, &uploaded) {
-        if has_job && !engine.history_retry_available(nzo_id) {
-            outcome = engine
-                .retry_with_replacement_nzb(nzo_id, name, bytes, password)
-                .await;
+        if has_job {
+            let retry_available = {
+                let engine = Arc::clone(engine);
+                let nzo_id = nzo_id.to_owned();
+                match tokio::task::spawn_blocking(move || engine.history_retry_available(&nzo_id))
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        tracing::error!(
+                            component = "api",
+                            operation = "retry_availability",
+                            error = %err,
+                            "Blocking API handler task failed"
+                        );
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({ "status": false, "error": "Internal server error during retry" }),
+                        );
+                    }
+                }
+            };
+            if !retry_available {
+                outcome = engine
+                    .retry_with_replacement_nzb(nzo_id, name, bytes, password)
+                    .await;
+            }
         }
     }
     match outcome {
@@ -456,7 +517,14 @@ pub(super) async fn handle_retry(
 }
 
 /// `scriptlog` endpoint returning persisted script execution logs.
-pub(super) fn handle_scriptlog(
+pub(super) async fn handle_scriptlog(
+    engine: Arc<NzbEngine>,
+    params: HashMap<String, String>,
+) -> (StatusCode, Value) {
+    run_blocking_api("scriptlog", move || handle_scriptlog_sync(&engine, &params)).await
+}
+
+fn handle_scriptlog_sync(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -510,11 +578,24 @@ pub(super) async fn export_nzb(
             output_fmt,
             json!({"status":false,"error":"No saved NZB"}),
         ),
-        _ => super::format_api_response(
+        Ok(Err(_)) => super::format_api_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             output_fmt,
             json!({"status":false,"error":"Cannot export NZB"}),
         ),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                operation = "history_export_nzb",
+                error = %err,
+                "Blocking API handler task failed"
+            );
+            super::format_api_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                output_fmt,
+                json!({"status":false,"error":"Cannot export NZB"}),
+            )
+        }
     }
 }
 

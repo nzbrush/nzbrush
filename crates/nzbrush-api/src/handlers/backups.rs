@@ -66,6 +66,11 @@ fn map_auto_backup_error(err: NzbError, for_restore: bool) -> (StatusCode, Value
             "backup_not_found",
             "Requested automatic backup file was not found",
         ),
+        NzbError::Storage(msg) if for_restore && msg.contains("maximum restore size") => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "backup_too_large",
+            "Uploaded backup exceeds maximum restore size",
+        ),
         NzbError::Storage(msg) if msg.contains("maximum download size") => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "backup_too_large",
@@ -231,6 +236,38 @@ pub(super) async fn download_auto_backup(
     }
 }
 
+fn check_backup_write_access(
+    cfg: &Config,
+    client: &ClientAccess,
+) -> Result<(), (StatusCode, Value)> {
+    if !client.is_local
+        && matches!(
+            cfg.inet_exposure,
+            InetExposure::ApiOnly | InetExposure::FullApi | InetExposure::FullWebNoConfig
+        )
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({
+                "status": false,
+                "code": "forbidden",
+                "error": "External configuration modification denied"
+            }),
+        ));
+    }
+    if cfg.config_lock {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({
+                "status": false,
+                "code": "config_locked",
+                "error": "Configuration is locked"
+            }),
+        ));
+    }
+    Ok(())
+}
+
 /// Restore the live SQLite state database from a retained automatic `.db` snapshot.
 pub(super) async fn restore_auto_backup(
     engine: Arc<NzbEngine>,
@@ -238,30 +275,8 @@ pub(super) async fn restore_auto_backup(
     client: &ClientAccess,
     filename: String,
 ) -> (StatusCode, Value) {
-    if !client.is_local
-        && matches!(
-            cfg.inet_exposure,
-            InetExposure::ApiOnly | InetExposure::FullApi | InetExposure::FullWebNoConfig
-        )
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({
-                "status": false,
-                "code": "forbidden",
-                "error": "External configuration modification denied"
-            }),
-        );
-    }
-    if cfg.config_lock {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({
-                "status": false,
-                "code": "config_locked",
-                "error": "Configuration is locked"
-            }),
-        );
+    if let Err(resp) = check_backup_write_access(cfg, client) {
+        return resp;
     }
 
     match tokio::task::spawn_blocking(move || {
@@ -292,6 +307,155 @@ pub(super) async fn restore_auto_backup(
                     "status": false,
                     "code": "backup_io_error",
                     "error": "Auto-backup restore failed"
+                }),
+            )
+        }
+    }
+}
+
+/// Restore the live SQLite state database from an uploaded `.db`/`.sqlite`/`.sqlite3` snapshot.
+pub(super) async fn restore_uploaded_backup(
+    engine: Arc<NzbEngine>,
+    cfg: &Config,
+    client: &ClientAccess,
+    uploaded: Option<(String, Vec<u8>)>,
+) -> (StatusCode, Value) {
+    if let Err(resp) = check_backup_write_access(cfg, client) {
+        return resp;
+    }
+    let Some((filename, bytes)) = uploaded else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "status": false,
+                "code": "missing_backup_file",
+                "error": "No SQLite backup file was uploaded"
+            }),
+        );
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        let restored = engine.restore_uploaded_backup_db(&filename, &bytes)?;
+        let status = engine.auto_backup_status();
+        Ok::<_, NzbError>((restored, status))
+    })
+    .await
+    {
+        Ok(Ok((restored, status))) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "restored": restored,
+                "auto_backup": sanitize_backup_dir_field(status, cfg, client),
+            }),
+        ),
+        Ok(Err(err)) => map_auto_backup_error(err, true),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                error = %err,
+                "Uploaded backup restore task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "code": "backup_io_error",
+                    "error": "Uploaded backup restore failed"
+                }),
+            )
+        }
+    }
+}
+
+/// Run manual SQLite storage maintenance (`checkpoint` or `vacuum`).
+pub(super) async fn sqlite_maintenance(
+    engine: Arc<NzbEngine>,
+    cfg: &Config,
+    client: &ClientAccess,
+    action: String,
+) -> (StatusCode, Value) {
+    if let Err(resp) = check_backup_write_access(cfg, client) {
+        return resp;
+    }
+
+    let action_norm = action.trim().to_ascii_lowercase();
+    let vacuum = match action_norm.as_str() {
+        "checkpoint" => false,
+        "vacuum" => true,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "status": false,
+                    "code": "invalid_maintenance_action",
+                    "error": "Unsupported SQLite maintenance action; expected 'checkpoint' or 'vacuum'"
+                }),
+            );
+        }
+    };
+
+    match tokio::task::spawn_blocking(move || engine.run_sqlite_maintenance(vacuum)).await {
+        Ok(Ok(report)) => {
+            let before = super::status::sqlite_storage_to_json(&report.before);
+            let after = super::status::sqlite_storage_to_json(&report.after);
+            let report_json = json!({
+                "action": report.action,
+                "before": before,
+                "after": after.clone(),
+                "duration_ms": report.duration_ms,
+                "wal_busy_frames": report.wal_busy_frames,
+                "wal_log_frames": report.wal_log_frames,
+                "wal_checkpointed_frames": report.wal_checkpointed_frames,
+            });
+            (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "report": report_json,
+                    "sqlite_storage": after,
+                }),
+            )
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                component = "api",
+                action = %action_norm,
+                error = %err,
+                "SQLite maintenance request failed"
+            );
+            match &err {
+                NzbError::Config(msg) if msg.starts_with("Pause or wait for active downloads") => (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "status": false,
+                        "code": "maintenance_conflict",
+                        "error": "Pause or wait for active downloads and post-processing to finish before compacting the database"
+                    }),
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "status": false,
+                        "code": "sqlite_maintenance_error",
+                        "error": "SQLite storage maintenance failed due to a storage error"
+                    }),
+                ),
+            }
+        }
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                action = %action_norm,
+                error = %err,
+                "SQLite maintenance task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "code": "sqlite_maintenance_error",
+                    "error": "SQLite storage maintenance failed"
                 }),
             )
         }

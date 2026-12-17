@@ -36,54 +36,133 @@ const LOGIN_MAX_FAILURES: u32 = 5;
 const LOGIN_WINDOW_SECS: i64 = 300;
 const LOGIN_LOCKOUT_SECS: i64 = 300;
 
+/// Offload a synchronous SQLite or filesystem API handler onto Tokio's blocking pool.
+///
+/// Logs any `JoinError` and returns an HTTP 500 JSON payload instead of panicking or
+/// swallowing task failures.
+pub(crate) async fn run_blocking_api<F>(op: &'static str, f: F) -> (StatusCode, Value)
+where
+    F: FnOnce() -> (StatusCode, Value) + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                operation = op,
+                error = %err,
+                "Blocking API handler task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "error": format!("Internal server error during {op}")
+                }),
+            )
+        }
+    }
+}
+
 /// Route web-UI management, integration, and backup/restore API modes through a single facade.
 pub(crate) async fn dispatch_web_api(
     mode: &str,
     state: &ApiState,
-    cfg: &Config,
-    params: &HashMap<String, String>,
+    cfg: Config,
+    params: HashMap<String, String>,
     headers: &HeaderMap,
     uploaded: Option<&(String, Vec<u8>)>,
 ) -> Option<(StatusCode, Value)> {
     let engine = &state.engine;
     let res = match mode {
         "sessions" => handle_list_sessions(state, headers),
-        "revoke_session" => handle_revoke_session(state, params),
-        "reset_server_stats" => handle_reset_server_stats(engine, params),
-        "test_server" => handle_test_server(engine, params).await,
-        "set_sorting" => handle_set_sorting(engine, params),
-        "del_sorting" => handle_del_sorting(engine, params),
-        "reorder_sorting" => handle_reorder_sorting(engine, params),
-        "preview_sorting" => handle_preview_sorting(engine, params),
-        "set_notification" => handle_set_notification(engine, params),
-        "del_notification" => handle_del_notification(engine, params),
-        "test_notification" => handle_test_notification(engine, params).await,
-        "set_schedule" => handle_set_schedule(engine, params),
-        "del_schedule" => handle_del_schedule(engine, params),
-        "set_rss" => handle_set_rss(engine, params),
-        "del_rss" => handle_del_rss(engine, params),
-        "rss_preview" => handle_rss_preview(engine, params).await,
-        "rss_read" => handle_rss_read(engine, params, false).await,
-        "rss_force_download" => handle_rss_read(engine, params, true).await,
-        "rss_clear_downloaded" => handle_rss_clear_downloaded(engine, params),
-        "rss_items" => handle_rss_items(engine, params),
-        "set_indexer" => handle_set_indexer(engine, params),
-        "del_indexer" => handle_del_indexer(engine, params),
-        "test_indexer" => handle_test_indexer(state, params).await,
-        "set_proxy" => handle_set_proxy(engine, params),
-        "proxy_explain" => handle_proxy_explain(engine, params),
-        "proxy_test" => handle_proxy_test(engine, params).await,
-        "special_meta" => handle_special_meta(cfg, engine),
-        "reset_special" => handle_reset_special(engine, params),
-        "browse_dir" => handle_browse_dir(engine, params),
-        "get_ui_prefs" => handle_get_ui_prefs(engine),
-        "set_ui_prefs" => handle_set_ui_prefs(engine, params),
-        "backup" => handle_backup_state_db(engine, cfg, params),
-        "restore" => handle_restore_state_db(engine, cfg, params).await,
-        "backup_config" => handle_backup_config(engine, params),
-        "restore_config" => handle_restore_config(state, params),
-        "migrate_preview" => migrate::handle_migrate_preview(engine, params, uploaded),
-        "migrate_apply" => migrate::handle_migrate_apply(engine, params, uploaded),
+        "revoke_session" => handle_revoke_session(state, &params),
+        "reset_server_stats" => {
+            let engine = engine.clone();
+            run_blocking_api("reset_server_stats", move || {
+                handle_reset_server_stats(&engine, &params)
+            })
+            .await
+        }
+        "test_server" => handle_test_server(engine, &params).await,
+        "set_sorting" => handle_set_sorting(engine, &params),
+        "del_sorting" => handle_del_sorting(engine, &params),
+        "reorder_sorting" => handle_reorder_sorting(engine, &params),
+        "preview_sorting" => handle_preview_sorting(engine, &params),
+        "set_notification" => handle_set_notification(engine, &params),
+        "del_notification" => handle_del_notification(engine, &params),
+        "test_notification" => handle_test_notification(engine, &params).await,
+        "set_schedule" => handle_set_schedule(engine, &params),
+        "del_schedule" => handle_del_schedule(engine, &params),
+        "set_rss" => handle_set_rss(engine, &params),
+        "del_rss" => handle_del_rss(engine, &params),
+        "rss_preview" => handle_rss_preview(engine, &params).await,
+        "rss_read" => handle_rss_read(engine, &params, false).await,
+        "rss_force_download" => handle_rss_read(engine, &params, true).await,
+        "rss_clear_downloaded" => {
+            let engine = engine.clone();
+            run_blocking_api("rss_clear_downloaded", move || {
+                handle_rss_clear_downloaded(&engine, &params)
+            })
+            .await
+        }
+        "rss_items" => {
+            let engine = engine.clone();
+            run_blocking_api("rss_items", move || handle_rss_items(&engine, &params)).await
+        }
+        "set_indexer" => handle_set_indexer(engine, &params),
+        "del_indexer" => handle_del_indexer(engine, &params),
+        "test_indexer" => handle_test_indexer(state, &params).await,
+        "set_proxy" => handle_set_proxy(engine, &params),
+        "proxy_explain" => handle_proxy_explain(engine, &params),
+        "proxy_test" => handle_proxy_test(engine, &params).await,
+        "special_meta" => handle_special_meta(&cfg, engine),
+        "reset_special" => handle_reset_special(engine, &params),
+        "browse_dir" => {
+            let engine = engine.clone();
+            run_blocking_api("browse_dir", move || handle_browse_dir(&engine, &params)).await
+        }
+        "get_ui_prefs" => {
+            let engine = engine.clone();
+            run_blocking_api("get_ui_prefs", move || handle_get_ui_prefs(&engine)).await
+        }
+        "set_ui_prefs" => {
+            let engine = engine.clone();
+            run_blocking_api("set_ui_prefs", move || {
+                handle_set_ui_prefs(&engine, &params)
+            })
+            .await
+        }
+        "backup" => {
+            let engine = engine.clone();
+            run_blocking_api("backup", move || {
+                handle_backup_state_db(&engine, &cfg, &params)
+            })
+            .await
+        }
+        "restore" => {
+            let engine = engine.clone();
+            run_blocking_api("restore", move || {
+                handle_restore_state_db(&engine, &cfg, &params)
+            })
+            .await
+        }
+        "backup_config" => {
+            let engine = engine.clone();
+            run_blocking_api("backup_config", move || {
+                handle_backup_config(&engine, &params)
+            })
+            .await
+        }
+        "restore_config" => {
+            let state = state.clone();
+            run_blocking_api("restore_config", move || {
+                handle_restore_config(&state, &params)
+            })
+            .await
+        }
+        "migrate_preview" => migrate::handle_migrate_preview(engine, &params, uploaded),
+        "migrate_apply" => migrate::handle_migrate_apply(engine, &params, uploaded),
         _ => return None,
     };
     Some(res)
@@ -1071,7 +1150,7 @@ fn handle_backup_state_db(
     }
 }
 
-async fn handle_restore_state_db(
+fn handle_restore_state_db(
     engine: &std::sync::Arc<NzbEngine>,
     cfg: &Config,
     params: &HashMap<String, String>,
@@ -1088,10 +1167,8 @@ async fn handle_restore_state_db(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let eng = engine.clone();
-    let src_for_restore = src.clone();
-    match tokio::task::spawn_blocking(move || eng.restore_state_db(&src_for_restore)).await {
-        Ok(Ok(repair)) => (
+    match engine.restore_state_db(&src) {
+        Ok(repair) => (
             StatusCode::OK,
             json!({
                 "status": true,
@@ -1102,7 +1179,7 @@ async fn handle_restore_state_db(
                 "restart_required": false,
             }),
         ),
-        Ok(Err(nzbrush_core::error::NzbError::Config(msg)))
+        Err(nzbrush_core::error::NzbError::Config(msg))
             if msg.starts_with("Pause or wait for active downloads") =>
         {
             (
@@ -1114,13 +1191,9 @@ async fn handle_restore_state_db(
                 }),
             )
         }
-        Ok(Err(e)) => (
+        Err(e) => (
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": e.to_string() }),
-        ),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "status": false, "error": format!("Restore task failed: {e}") }),
         ),
     }
 }

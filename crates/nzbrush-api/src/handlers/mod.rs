@@ -63,7 +63,7 @@ use crate::auth::{
     NO_CREDENTIALS_CONFIGURED_MSG,
 };
 use crate::format::format_api_response;
-use crate::web_api;
+use crate::web_api::{self, run_blocking_api};
 use crate::{ApiState, MAX_FORM_TEXT_BYTES, MAX_MIGRATE_INI_BYTES, MAX_UPLOAD_FILE_BYTES};
 use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State};
@@ -71,7 +71,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config};
-use nzbrush_engine::engine::LogQuery;
+use nzbrush_engine::engine::{LogQuery, NzbEngine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -258,6 +258,45 @@ fn is_migrate_mode(params: &HashMap<String, String>) -> bool {
     })
 }
 
+fn is_backup_upload_mode(params: &HashMap<String, String>) -> bool {
+    params
+        .get("mode")
+        .is_some_and(|m| m.eq_ignore_ascii_case("restore_uploaded_backup"))
+}
+
+fn backup_upload_error_response(
+    params: &HashMap<String, String>,
+    status: StatusCode,
+    code: &str,
+    msg: &str,
+) -> Response {
+    let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
+    format_api_response(
+        status,
+        output_fmt,
+        json!({
+            "status": false,
+            "code": code,
+            "error": msg,
+        }),
+    )
+}
+
+fn streamed_upload_into_raw_bytes(streamed: StreamedUpload) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    match streamed {
+        StreamedUpload::Mem(buf) => Ok(buf),
+        StreamedUpload::File { mut file, len, .. } => {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Failed rewinding upload temp file: {e}"))?;
+            let mut out = Vec::with_capacity(len);
+            file.read_to_end(&mut out)
+                .map_err(|e| format!("Failed reading upload temp file: {e}"))?;
+            Ok(out)
+        }
+    }
+}
+
 fn migrate_body_error_response(
     params: &HashMap<String, String>,
     status: StatusCode,
@@ -424,14 +463,23 @@ fn auth_error_response(
         }
     }
     let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
-    format_api_response(
-        code,
-        output_fmt,
-        json!({
+    let payload = match err_msg {
+        "Configuration is locked" => json!({
+            "status": false,
+            "code": "config_locked",
+            "error": err_msg,
+        }),
+        "External configuration modification denied" => json!({
+            "status": false,
+            "code": "forbidden",
+            "error": err_msg,
+        }),
+        _ => json!({
             "status": false,
             "error": err_msg,
         }),
-    )
+    };
+    format_api_response(code, output_fmt, payload)
 }
 
 /// Unified POST `/api` handler supporting three request body modes:
@@ -491,6 +539,13 @@ pub async fn api_post_handler(
             }
         }
         let mut authenticated = if session_authed {
+            if is_backup_upload_mode(&params) {
+                if let Err(msg) =
+                    authorize_api_call(&cfg, "restore_uploaded_backup", KeyScope::ApiKey, &client)
+                {
+                    return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                }
+            }
             true
         } else {
             match validate_early_request_auth(&cfg, &params, &headers, &client) {
@@ -597,8 +652,11 @@ pub async fn api_post_handler(
                 }
 
                 let cur_is_migrate = is_migrate_mode(&params);
+                let cur_is_backup_upload = is_backup_upload_mode(&params);
                 let max_file_bytes = if cur_is_migrate {
                     MAX_MIGRATE_INI_BYTES
+                } else if cur_is_backup_upload {
+                    NzbEngine::MAX_UPLOADED_BACKUP_RESTORE_BYTES
                 } else {
                     MAX_UPLOAD_FILE_BYTES
                 };
@@ -634,6 +692,27 @@ pub async fn api_post_handler(
                                     status,
                                     &redact_urls_in_text(&msg),
                                 )
+                            } else if cur_is_backup_upload {
+                                if msg.contains("exceeds maximum size") {
+                                    backup_upload_error_response(
+                                        &params,
+                                        StatusCode::PAYLOAD_TOO_LARGE,
+                                        "backup_too_large",
+                                        "Uploaded backup exceeds maximum restore size",
+                                    )
+                                } else {
+                                    tracing::warn!(
+                                        component = "api",
+                                        error = %redact_urls_in_text(&msg),
+                                        "Uploaded SQLite backup multipart read failed"
+                                    );
+                                    backup_upload_error_response(
+                                        &params,
+                                        StatusCode::BAD_REQUEST,
+                                        "invalid_backup_upload",
+                                        "Failed reading uploaded SQLite backup file",
+                                    )
+                                }
                             } else {
                                 multipart_error_response(&engine, &params, msg, authenticated)
                             }
@@ -726,12 +805,30 @@ pub async fn api_post_handler(
                     return too_many_uploads_response(&params);
                 }
             }
-            let bytes = match streamed.into_bytes(&fname) {
+            let bytes_res = if is_backup_upload_mode(&params) {
+                streamed_upload_into_raw_bytes(streamed)
+            } else {
+                streamed.into_bytes(&fname)
+            };
+            let bytes = match bytes_res {
                 Ok(bytes) => {
                     relief_guard.note_bytes(bytes.capacity().max(bytes.len()));
                     bytes
                 }
                 Err(e) => {
+                    if is_backup_upload_mode(&params) {
+                        tracing::warn!(
+                            component = "api",
+                            error = %e,
+                            "Failed materializing uploaded SQLite backup"
+                        );
+                        return backup_upload_error_response(
+                            &params,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "backup_io_error",
+                            "Failed reading uploaded SQLite backup file",
+                        );
+                    }
                     return multipart_error_response(&engine, &params, e, authenticated);
                 }
             };
@@ -1086,7 +1183,11 @@ async fn dispatch_api(
 
     if matches!(
         mode.as_str(),
-        "run_auto_backup" | "download_auto_backup" | "restore_auto_backup"
+        "run_auto_backup"
+            | "download_auto_backup"
+            | "restore_auto_backup"
+            | "restore_uploaded_backup"
+            | "sqlite_maintenance"
     ) {
         if !is_post {
             emit_api_audit_log(
@@ -1095,12 +1196,12 @@ async fn dispatch_api(
                 StatusCode::METHOD_NOT_ALLOWED,
                 req_start,
             );
-            return auth_error_response(
-                &params,
-                &client,
-                StatusCode::METHOD_NOT_ALLOWED,
-                "Auto-backup actions require HTTP POST",
-            );
+            let err_msg = if mode == "sqlite_maintenance" {
+                "SQLite maintenance actions require HTTP POST"
+            } else {
+                "Auto-backup actions require HTTP POST"
+            };
+            return auth_error_response(&params, &client, StatusCode::METHOD_NOT_ALLOWED, err_msg);
         }
         if mode == "download_auto_backup" {
             let response = backups::download_auto_backup(
@@ -1282,10 +1383,10 @@ pub(crate) async fn route_api_mode(
             handle_addurl(&engine, &params)
         }
         "addlocalfile" => handle_addlocalfile(&engine, &params).await,
-        "queue" => handle_queue(&engine, &params, state.sabconnect_compat).await,
-        "get_files" => handle_get_files(&engine, &params),
-        "move_nzf_bulk" => handle_move_nzf_bulk(&engine, &params),
-        "switch" => handle_switch(&engine, &params),
+        "queue" => handle_queue(engine, params, state.sabconnect_compat).await,
+        "get_files" => handle_get_files(engine, params).await,
+        "move_nzf_bulk" => handle_move_nzf_bulk(engine, params).await,
+        "switch" => handle_switch(engine, params).await,
         "pause" => match parse_pause_duration_secs(params.get("value")) {
             Ok(Some(secs)) => {
                 engine.pause_global_for(secs, None).await;
@@ -1331,8 +1432,8 @@ pub(crate) async fn route_api_mode(
             engine.resume_pp();
             (StatusCode::OK, json!({ "status": true }))
         }
-        "warnings" => handle_warnings(&engine, &params),
-        "history" => handle_history(&engine, &params, state.sabconnect_compat),
+        "warnings" => handle_warnings(engine, params).await,
+        "history" => handle_history(engine, params, state.sabconnect_compat).await,
         "history_rerun" => {
             history::rerun(
                 &engine,
@@ -1343,16 +1444,19 @@ pub(crate) async fn route_api_mode(
         "retry" => handle_retry(&engine, &params, uploaded).await,
         "cancel_pp" => handle_cancel_pp(&engine, &params),
         // RC3 answers with the list of new attempt IDs as `status` (`[]` when none).
-        "retry_all" => match engine.retry_all_failed() {
-            Ok(ids) => (StatusCode::OK, json!({ "status": ids })),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "status": false, "error": e.to_string() }),
-            ),
-        },
-        "scriptlog" => handle_scriptlog(&engine, &params),
-        "status" | "fullstatus" => handle_status(&engine, mode == "fullstatus"),
-        "server_stats" => handle_server_stats(&engine),
+        "retry_all" => {
+            run_blocking_api("retry_all", move || match engine.retry_all_failed() {
+                Ok(ids) => (StatusCode::OK, json!({ "status": ids })),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "status": false, "error": e.to_string() }),
+                ),
+            })
+            .await
+        }
+        "scriptlog" => handle_scriptlog(engine, params).await,
+        "status" | "fullstatus" => handle_status(engine, mode == "fullstatus").await,
+        "server_stats" => handle_server_stats(engine).await,
         "telemetry_history" => handle_telemetry_history(&engine),
         "disconnect" => {
             engine.disconnect_idle_connections().await;
@@ -1363,8 +1467,11 @@ pub(crate) async fn route_api_mode(
             (StatusCode::OK, json!({ "categories": cats }))
         }
         "get_scripts" => {
-            let scripts = list_scripts(&cfg);
-            (StatusCode::OK, json!({ "scripts": scripts }))
+            run_blocking_api("get_scripts", move || {
+                let scripts = list_scripts(&cfg);
+                (StatusCode::OK, json!({ "scripts": scripts }))
+            })
+            .await
         }
         "get_config" => handle_get_config(&engine, &cfg, &params),
         "config" if is_config_pause(&mode, action_name) => {
@@ -1422,7 +1529,7 @@ pub(crate) async fn route_api_mode(
                 .or_else(|| params.get("value"))
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_else(|| "download".into());
-            match target.as_str() {
+            run_blocking_api("benchmark", move || match target.as_str() {
                 "both" => {
                     let d = engine.benchmark_directory("download");
                     let c = engine.benchmark_directory("complete");
@@ -1444,15 +1551,19 @@ pub(crate) async fn route_api_mode(
                         json!({ "status": false, "error": e.to_string() }),
                     ),
                 },
-            }
+            })
+            .await
         }
-        "orphans" => match engine.list_orphans() {
-            Ok(list) => (StatusCode::OK, json!({ "status": true, "orphans": list })),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "status": false, "error": e.to_string() }),
-            ),
-        },
+        "orphans" => {
+            run_blocking_api("orphans", move || match engine.list_orphans() {
+                Ok(list) => (StatusCode::OK, json!({ "status": true, "orphans": list })),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "status": false, "error": e.to_string() }),
+                ),
+            })
+            .await
+        }
         "orphan_action" => {
             let folder = params
                 .get("folder")
@@ -1540,13 +1651,16 @@ pub(crate) async fn route_api_mode(
                 "schedules": cfg.schedules,
             }),
         ),
-        "queue_repair" => match engine.queue_repair() {
-            Ok(rep) => (StatusCode::OK, json!({ "status": true, "report": rep })),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "status": false, "error": e.to_string() }),
-            ),
-        },
+        "queue_repair" => {
+            run_blocking_api("queue_repair", move || match engine.queue_repair() {
+                Ok(rep) => (StatusCode::OK, json!({ "status": true, "report": rep })),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "status": false, "error": e.to_string() }),
+                ),
+            })
+            .await
+        }
         "restart" => {
             engine.request_restart();
             (StatusCode::OK, json!({ "status": true }))
@@ -1592,11 +1706,22 @@ pub(crate) async fn route_api_mode(
             )
             .await
         }
+        "restore_uploaded_backup" => {
+            backups::restore_uploaded_backup(engine, &cfg, &client, uploaded).await
+        }
+        "sqlite_maintenance" => {
+            let action = params
+                .get("action")
+                .or_else(|| params.get("value"))
+                .cloned()
+                .unwrap_or_default();
+            backups::sqlite_maintenance(engine, &cfg, &client, action).await
+        }
         "indexer_caps" => handle_indexer_caps(&state, &cfg, &params).await,
         "search_indexers" => handle_search_indexers(&state, &cfg, &params).await,
         _ => {
             if let Some(res) =
-                web_api::dispatch_web_api(&mode, &state, &cfg, &params, &headers, uploaded.as_ref())
+                web_api::dispatch_web_api(&mode, &state, cfg, params, &headers, uploaded.as_ref())
                     .await
             {
                 res
