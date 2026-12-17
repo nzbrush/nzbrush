@@ -1,6 +1,7 @@
 mod batch;
 mod dedup;
 mod retry;
+mod storage_bench;
 pub(super) mod test_helpers;
 
 use super::*;
