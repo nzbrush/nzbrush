@@ -119,7 +119,7 @@
     const catSel = document.getElementById("q-batch-cat");
     if (catSel) {
       const catList = Array.isArray(cats) && cats.length ? cats : ["*"];
-      const lang = I18N.getLang();
+      const lang = I18N.renderKey();
       const sig = `${lang}|${catList.join("\0")}`;
       if (catSel.dataset.sig !== sig) {
         const prev = catSel.value;
@@ -134,7 +134,7 @@
     }
     const prioSel = document.getElementById("q-batch-prio");
     if (prioSel) {
-      const lang = I18N.getLang();
+      const lang = I18N.renderKey();
       if (prioSel.dataset.sig !== lang) {
         const prev = prioSel.value !== "" && prioSel.value != null ? String(prioSel.value) : "0";
         prioSel.dataset.sig = lang;

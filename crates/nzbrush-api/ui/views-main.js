@@ -280,7 +280,7 @@
     const badgeClass = noCreds || isInvalid || isNetErr ? "danger" : "warn";
     const statusDetail = st.authError || I18N.t("HTTP 401 — credentials required before loading queue, history, or providers.");
 
-    const sig = `${I18N.getLang()}|${st.authStatus}|${st.authError}|${info.has_web_login ? 1 : 0}|${noCreds ? 0 : 1}`;
+    const sig = `${I18N.renderKey()}|${st.authStatus}|${st.authError}|${info.has_web_login ? 1 : 0}|${noCreds ? 0 : 1}`;
     if (gate.dataset.sig === sig) return;
     gate.dataset.sig = sig;
 

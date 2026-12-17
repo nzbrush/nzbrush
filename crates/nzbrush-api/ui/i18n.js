@@ -276,6 +276,12 @@
     getLang() {
       return normalize(window.NZB_PREFS?.get().lang || document.documentElement.lang);
     },
+    // Render caches key on this instead of getLang(): it changes when a pending catalog
+    // arrives, so markup rendered with the English fallback is rebuilt in that language.
+    renderKey() {
+      const lang = this.getLang();
+      return isLoaded(lang) ? lang : `${lang}~pending`;
+    },
     locale(lang = this.getLang()) {
       return locales[normalize(lang)];
     },

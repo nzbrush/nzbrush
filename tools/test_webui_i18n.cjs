@@ -689,6 +689,36 @@ test("interface preferences live in Config and reflect local edits, shared defau
   assert.doesNotMatch(host.innerHTML, /id="pref-reset" disabled/);
 });
 
+test("a language switch re-renders cached views once the on-demand catalog arrives", async () => {
+  const { window, document, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  const i18n = window.NZB_I18N;
+  const host = getEl("config-content");
+  const intro = "Changes apply immediately in this browser. You can also save or load shared preferences on the server.";
+  // Every catalog but Japanese is present; Japanese loads through a script tag on demand.
+  window.NZB_LOCALES = Object.fromEntries(Object.entries(catalogs).filter(([lang]) => lang !== "ja"));
+  window.NZB_LOCALE_URLS = { ja: "/ui/locales/ja.js?v=test" };
+  const scripts = [];
+  document.head = { appendChild: (el) => scripts.push(el) };
+  app.state.route.configSection = "preferences";
+  app.state.config = { misc: {} };
+  app.bindActionButtons = () => {};
+  app.onPrefsChanged = window.NZB_VIEWS_CONFIG.renderConfig;
+
+  window.NZB_PREFS.set({ lang: "ja" });
+  assert.equal(i18n.getLang(), "ja");
+  assert.equal(i18n.renderKey(), "ja~pending");
+  assert.equal(scripts.length, 1);
+  assert.ok(host.innerHTML.includes(intro), "English fallback while the catalog loads");
+
+  window.NZB_LOCALES.ja = catalogs.ja;
+  scripts[0].onload();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(i18n.renderKey(), "ja");
+  assert.ok(host.innerHTML.includes(catalogs.ja[intro]), "the cached config view is rebuilt in Japanese");
+  assert.ok(!host.innerHTML.includes(intro));
+});
+
 test("config general view exposes CLI/env overridden listener fields as disabled and non-submittable", () => {
   const { window, getEl } = createWebUiHarness();
   const app = window.NZB_APP;

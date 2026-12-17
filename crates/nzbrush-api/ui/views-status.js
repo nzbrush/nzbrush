@@ -245,7 +245,7 @@
     const logs = st.logs || { loglevel: Number(s.loglevel || 1), entries: [] };
     const warnings = s.warnings || [];
     const servers = APP.byServerPriority(s.servers || [], (sv) => sv.serverpriority);
-    const shellKey = I18N.getLang();
+    const shellKey = I18N.renderKey();
     if (shellKey !== lastStatusShellKey || !document.getElementById("st-diag-tbody")) {
       lastStatusShellKey = shellKey;
       lastTelemetryHtml = null;

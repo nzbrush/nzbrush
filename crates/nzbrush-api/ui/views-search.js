@@ -178,7 +178,7 @@
     const indexers = st.config && Array.isArray(st.config.indexers) ? st.config.indexers : null;
     const noIndexer = !!indexers && indexers.length === 0;
     const isHttpsPage = !!(window.location && window.location.protocol === "https:");
-    const lang = I18N.getLang();
+    const lang = I18N.renderKey();
     const rawItems = (st.searchData && Array.isArray(st.searchData.items) && st.searchData.items) || [];
     const presence = buildPresenceLookup(st);
     const dupKey = rawItems
@@ -589,7 +589,7 @@
     document.getElementById("search-empty-cta").addEventListener("click", () => APP.navigate("config", "nzbsearch"));
     document.getElementById("search-type").addEventListener("change", (ev) => {
       APP.state.searchType = ev.target.value || "search";
-      syncSearchFormControls(APP.state, I18N.getLang());
+      syncSearchFormControls(APP.state, I18N.renderKey());
       renderSearch();
     });
     document.getElementById("search-cat").addEventListener("change", (ev) => {

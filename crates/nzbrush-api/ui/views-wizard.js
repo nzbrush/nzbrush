@@ -10,7 +10,7 @@
   function renderAdd() {
     const panel = document.getElementById("panel-add");
     if (!panel || panel.hidden) return;
-    if (panel.dataset.init === I18N.getLang()) {
+    if (panel.dataset.init === I18N.renderKey()) {
       // Refresh dynamic category & script dropdowns without clobbering user input!
       syncAddDropdowns();
       return;
@@ -19,7 +19,7 @@
     const draft = Array.from(panel.querySelectorAll("input:not([type=file]), select"), (el) => [el.id, el.value]);
     const files = pickedFiles.get(panel.querySelector("#add-files-input"));
     const expanded = Array.from(panel.querySelectorAll("details"), (el) => el.open);
-    panel.dataset.init = I18N.getLang();
+    panel.dataset.init = I18N.renderKey();
     // One card, ordered by how often each path is used: drop/pick files, paste a URL,
     // then the rarely-touched job options and server-path import folded away.
     panel.innerHTML = `
@@ -675,7 +675,7 @@
     const wizKey = JSON.stringify({
       step: wizardStep,
       test: wizardTestResult,
-      lang: I18N.getLang(),
+      lang: I18N.renderKey(),
       theme: prefs.theme,
       skin: prefs.skin,
       migOpen: wizardMigrateOpen,
