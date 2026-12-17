@@ -6,8 +6,8 @@ pub use ordering::{QueueMoveReport, QueueMoveTarget};
 use super::sql::{
     db_err, insert_job_row, insert_nzb_files_and_segments, persist_job_file_order,
     query_file_crc_flags, query_rows, replace_fetching_job_row, row_to_fetching_job, row_to_job,
-    row_to_job_file, row_to_segment, update_job_progress_row, update_job_row, upsert_job_payload,
-    EncodedJob, EncodedJobProgress, JOB_FILE_SELECT_COLS, JOB_SELECT_COLS,
+    row_to_job_file, row_to_segment, update_job_progress_row, update_job_row, EncodedJob,
+    EncodedJobProgress, JOB_FILE_SELECT_COLS, JOB_SELECT_COLS,
 };
 use super::*;
 
@@ -161,45 +161,52 @@ impl StateStore {
         job: &JobRecord,
         nzb: &NzbDocument,
     ) -> Result<bool> {
-        self.with_secret_reclaim(|reclaim| {
+        let snapshot = |conn: &Connection| {
+            conn.query_row(
+                "SELECT j.password, p.nzb_xml FROM jobs j LEFT JOIN job_payloads p USING(nzo_id)
+                 WHERE j.nzo_id=?1 AND j.status='Fetching'",
+                [&job.nzo_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<payload::Xml>>(1)?.map(|x| x.0),
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db_err)
+        };
+        let Some(previous) = snapshot(&self.read_conn())? else {
+            return Ok(false);
+        };
+        let mut created = Vec::new();
+        let result = self.with_secret_reclaim(|reclaim| {
+            let protected_pw = secret_lifecycle::protect_password_reusing(
+                self.secret_store.as_deref(), previous.0.as_deref(), job.password.as_deref(), reclaim,
+            )?;
+            if let Some(pw) = &protected_pw {
+                if Some(pw) != previous.0.as_ref() && Some(pw) != job.password.as_ref() {
+                    created.push(pw.clone());
+                }
+            }
+            let hints: Vec<_> = protected_pw.as_deref().into_iter().collect();
+            let nzb_xml = secret_lifecycle::protect_nzb_xml_tracking(
+                self.secret_store.as_deref(), previous.1.as_deref(), &hints,
+                &nzb.to_xml(), reclaim, Some(&mut created),
+            )?;
+            let encoded = payload::encode(&nzb_xml)?;
+            let enc = EncodedJob::new(job, protected_pw);
+            // Cancellation or replacement may have won while encoding outside the writer.
             let mut conn = self.conn.lock();
             let tx = conn.transaction().map_err(db_err)?;
-            let current: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT status, password FROM jobs WHERE nzo_id = ?1",
-                    params![job.nzo_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(db_err)?;
-            let Some((status, existing_pw)) = current else {
-                return Ok(false);
-            };
-            if status != JobStatus::Fetching.as_str() {
+            if snapshot(&tx)?.as_ref() != Some(&previous) {
                 return Ok(false);
             }
             if self.secret_store.is_some() {
                 secret_lifecycle::collect_pending_fetch_refs_on_conn(&tx, &job.nzo_id, reclaim)?;
             }
-            let existing_xml = tx.query_row(
-                "SELECT nzb_xml FROM job_payloads WHERE nzo_id = ?1",
-                [&job.nzo_id], |r| r.get::<_,payload::Xml>(0).map(|xml| xml.0)
-            ).optional().map_err(db_err)?;
-            let protected_pw = secret_lifecycle::protect_password_reusing(
-                self.secret_store.as_deref(),
-                existing_pw.as_deref(),
-                job.password.as_deref(),
-                reclaim,
-            )?;
-            let nzb_xml = self.protect_nzb_xml_with_pw_hint(
-                existing_xml.as_deref(),
-                protected_pw.as_deref(),
-                &nzb.to_xml(),
-                reclaim,
-            )?;
-            let enc = EncodedJob::new(job, protected_pw);
             replace_fetching_job_row(&tx, &enc)?;
-            upsert_job_payload(&tx, &job.nzo_id, &nzb_xml)?;
+            sql::store_encoded_payload(&tx, &job.nzo_id, &nzb_xml, encoded)?;
             for tbl in ["pending_fetches", "job_segments", "job_files"] {
                 tx.execute(&format!("DELETE FROM {tbl} WHERE nzo_id = ?1"), params![job.nzo_id])
                     .map_err(db_err)?;
@@ -214,7 +221,11 @@ impl StateStore {
             }
             tx.commit().map_err(db_err)?;
             Ok(true)
-        })
+        });
+        if !matches!(result, Ok(true)) {
+            self.reclaim_unreferenced_secret_refs(&created);
+        }
+        result
     }
 
     fn take_placeholder_job_inner(

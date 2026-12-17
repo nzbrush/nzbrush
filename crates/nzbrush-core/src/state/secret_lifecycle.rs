@@ -643,23 +643,6 @@ impl StateStore {
         self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         Ok(res)
     }
-
-    pub(super) fn protect_nzb_xml_with_pw_hint(
-        &self,
-        existing_raw_xml: Option<&str>,
-        pw_ref: Option<&str>,
-        nzb_xml: &str,
-        reclaim_candidates: &mut Vec<String>,
-    ) -> Result<String> {
-        let hints: Vec<&str> = pw_ref.filter(|s| is_secret_ref(s)).into_iter().collect();
-        protect_nzb_xml_reusing(
-            self.secret_store.as_deref(),
-            existing_raw_xml,
-            &hints,
-            nzb_xml,
-            reclaim_candidates,
-        )
-    }
 }
 
 pub(super) fn query_job_opt_col(
@@ -1588,6 +1571,43 @@ mod tests {
             list_indexed_payload_refs(&db_path).is_empty(),
             "subsequent opens must short-circuit on state_meta flag without rescanning job_payloads"
         );
+    }
+
+    #[test]
+    fn cancellation_during_placeholder_preparation_reclaims_new_credentials() {
+        let dir = tempdir().unwrap();
+        let ss = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(dir.path().join("state.db"), ss.clone()).unwrap();
+        let mut job = JobRecord::test_new("fetch", dir.path().join("fetch"));
+        job.status = JobStatus::Fetching;
+        store.insert_placeholder_job(&job).unwrap();
+        job.status = JobStatus::Queued;
+        let pw = "pending-replace-canary";
+        job.password = Some(pw.into());
+        let doc = crate::state::test_helpers::nzb_doc(
+            "hash",
+            vec![nzb_file("a.rar", "a", 128, 1024, 123)],
+        );
+        std::thread::scope(|scope| {
+            let writer = store.conn.lock();
+            let replace = scope.spawn(|| store.replace_placeholder_job_with_nzb(&job, &doc));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while count_occurrences_in_credentials(&ss, pw) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "preparation blocked on writer"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            writer
+                .execute("DELETE FROM jobs WHERE nzo_id='fetch'", [])
+                .unwrap();
+            drop(writer);
+            assert!(!replace.join().unwrap().unwrap());
+        });
+        assert_eq!(count_occurrences_in_credentials(&ss, pw), 0);
+        assert!(store.get_job("fetch").unwrap().is_none());
     }
 
     #[test]
