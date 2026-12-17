@@ -53,7 +53,7 @@
     if (!Array.isArray(streams) || !streams.length) return "";
     const names = new Map((queue?.slots || []).map((s) => [s.nzo_id, s.filename]));
     const signals = {
-      disk: I18N.t("Disk backpressure"),
+      disk: I18N.t("Waiting for disk writes"),
       memory: I18N.t("Waiting for decode memory"),
       admission: I18N.t("Waiting to open another file"),
       request_limit: I18N.t("Request window full"),
@@ -305,8 +305,8 @@
           <p class="muted">${esc(I18N.t("Monitor state database size and WAL growth, or run manual maintenance. Compact (VACUUM) requires downloads and post-processing to be paused or idle."))}</p>
           <div class="table-wrap"><table class="kv-table"><tbody id="st-sqlite-tbody"></tbody></table></div>
           <div class="row" style="flex-wrap:wrap;">
-            <button type="button" class="secondary" id="st-sqlite-checkpoint">${esc(I18N.t("WAL Checkpoint"))}</button>
-            <button type="button" class="secondary caution" id="st-sqlite-vacuum">${esc(I18N.t("Compact (VACUUM)"))}</button>
+            <button type="button" class="secondary" id="st-sqlite-checkpoint">${esc(I18N.t("Write WAL to database"))}</button>
+            <button type="button" class="secondary caution" id="st-sqlite-vacuum">${esc(I18N.t("Reclaim space (VACUUM)"))}</button>
           </div>
           <div id="st-sqlite-perm-note" class="muted" hidden></div>
           <div id="st-sqlite-out" aria-live="polite"></div>
@@ -501,7 +501,7 @@
               actions: [
                 { label: I18N.t("cancel"), className: "secondary" },
                 {
-                  label: I18N.t("Compact (VACUUM)"),
+                  label: I18N.t("Reclaim space (VACUUM)"),
                   className: "secondary caution",
                   onClick: () => runSqliteMaintenance("vacuum"),
                 },

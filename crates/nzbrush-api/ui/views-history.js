@@ -105,7 +105,7 @@
     metric("PAR2 · " + I18N.t("Repair"), p => p.par2_repair_ms);
     metric(I18N.t("Unpack"), p => p.unpack_ms);
     metric(I18N.t("Publish"), p => p.publish_ms);
-    metric(I18N.t("Publish method"), p => p.publish_method, method => {
+    metric(I18N.t("How files were saved"), p => p.publish_method, method => {
       switch (method) {
         case "direct_work_dir_rename":
         case "direct_unpack_dir_rename":
@@ -121,7 +121,7 @@
       `<dd><strong>${esc(item.name)}</strong><br>${esc(I18N.formatTimestamp(item.completed))}</dd>`).join("")}</div>` : "";
     return `<details class="history-perf${compare ? " paired" : ""}" data-perf="${esc(items[0].nzo_id)}">
       <summary>${esc(I18N.t(compare ? "perfCompare" : "perfTitle"))}</summary>
-      <p class="muted">${esc(I18N.t("perfNote"))}</p>
+      <p class="muted">${esc(I18N.t("perfNote"))} ${esc(I18N.t("P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first."))}</p>
       <dl>${head}${rows.join("")}</dl>
     </details>`;
   }
