@@ -889,10 +889,7 @@
       ${
         showServerForm
           ? `<div class="card">
-        <div class="row-between">
-          <h2>${editing ? esc(I18N.t("Edit provider: {name}", { name: serverLabel(editing.name) })) : esc(I18N.t("Add Provider"))}</h2>
-          <button type="button" class="secondary sm" id="btn-srv-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
-        </div>
+        <h2>${editing ? esc(I18N.t("Edit provider: {name}", { name: serverLabel(editing.name) })) : esc(I18N.t("Add Provider"))}</h2>
         <p class="muted">${
           editing
             ? I18N.t("Leave credentials blank to keep them. Select Clear to remove them.")
@@ -929,6 +926,7 @@
           <div class="row">
             <button type="submit" id="btn-srv-save">${editing ? I18N.t("Save Provider Changes") : I18N.t("Add Provider")}</button>
             <button type="button" class="secondary" id="btn-srv-test-form">${esc(I18N.t("Test Connection (No Save)"))}</button>
+            <button type="button" class="secondary" id="btn-srv-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
           </div>
         </form>
       </div>`
@@ -1088,10 +1086,7 @@
       ${
         showCatForm
           ? `<div class="card">
-        <div class="row-between">
-          <h2>${editCat ? esc(I18N.t("Edit category: {name}", { name: editCat.name })) : esc(I18N.t("Add Category"))}</h2>
-          <button type="button" class="secondary sm" id="c-cancel-edit">${esc(editCat ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
-        </div>
+        <h2>${editCat ? esc(I18N.t("Edit category: {name}", { name: editCat.name })) : esc(I18N.t("Add Category"))}</h2>
         <form id="cfg-cat-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "c-name", param: "name", trim: true, label: I18N.t("Category Name"), value: editCat ? editCat.name : "", required: true })}
@@ -1105,6 +1100,7 @@
           <div class="muted">${esc(I18N.t("Effective path preview:"))} <code class="mono" id="c-dir-preview">${esc(effectiveDirPreview(editCat ? editCat.dir : ""))}</code></div>
           <div class="row">
             <button type="submit">${esc(I18N.t("Save Category"))}</button>
+            <button type="button" class="secondary" id="c-cancel-edit">${esc(editCat ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
           </div>
         </form>
       </div>`
@@ -1307,10 +1303,7 @@
       ${
         creatingSection === "sorting"
           ? `<div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.t("Add Sorting Rule"))}</h2>
-          <button type="button" class="secondary sm" id="btn-sort-cancel">${esc(I18N.t("cancel"))}</button>
-        </div>
+        <h2>${esc(I18N.t("Add Sorting Rule"))}</h2>
         <form id="cfg-sort-form" class="stack">
           <div class="grid-2">
             ${uiField({ id: "so-name", param: "name", trim: true, label: I18N.t("Rule Name"), placeholder: I18N.t("e.g. TV Standard"), required: true })}
@@ -1324,7 +1317,10 @@
           </div>
           ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, anime" })}
           ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
-          <div class="row"><button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button></div>
+          <div class="row">
+            <button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button>
+            <button type="button" class="secondary" id="btn-sort-cancel">${esc(I18N.t("cancel"))}</button>
+          </div>
         </form>
       </div>`
           : ""
@@ -1460,10 +1456,7 @@
       ${
         creatingSection === "notify"
           ? `<div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.t("Add Notification Channel"))}</h2>
-          <button type="button" class="secondary sm" id="btn-notify-cancel">${esc(I18N.t("cancel"))}</button>
-        </div>
+        <h2>${esc(I18N.t("Add Notification Channel"))}</h2>
         <form id="cfg-notify-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "n-name", param: "name", trim: true, label: I18N.t("Channel Name"), placeholder: I18N.t("e.g. local-webhook"), required: true })}
@@ -1482,6 +1475,7 @@
           <div class="row">
             <button type="submit">${esc(I18N.t("Save Channel"))}</button>
             <button type="button" class="secondary" id="btn-n-test-draft">${esc(I18N.t("Test Draft (Unsaved)"))}</button>
+            <button type="button" class="secondary" id="btn-notify-cancel">${esc(I18N.t("cancel"))}</button>
           </div>
         </form>
       </div>`
@@ -1622,10 +1616,7 @@
       ${
         creatingSection === "scheduling"
           ? `<div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.t("Add Schedule"))}</h2>
-          <button type="button" class="secondary sm" id="btn-sch-cancel">${esc(I18N.t("cancel"))}</button>
-        </div>
+        <h2>${esc(I18N.t("Add Schedule"))}</h2>
         <form id="cfg-sch-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "sch-h", param: "hour", type: "number", min: 0, max: 23, label: I18N.t("Hour (0-23)"), value: 2, required: true })}
@@ -1635,7 +1626,10 @@
           </div>
           <div class="row">${dayNames.map((dn, idx) => uiCheck({ className: "sch-day", value: idx + 1, label: dn })).join("")}</div>
           ${uiCheck({ id: "sch-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
-          <div class="row"><button type="submit">${esc(I18N.t("Save Schedule"))}</button></div>
+          <div class="row">
+            <button type="submit">${esc(I18N.t("Save Schedule"))}</button>
+            <button type="button" class="secondary" id="btn-sch-cancel">${esc(I18N.t("cancel"))}</button>
+          </div>
         </form>
       </div>`
           : ""
@@ -1748,10 +1742,7 @@
       ${
         showRssForm
           ? `<div class="card">
-        <div class="row-between">
-          <h2>${editFeed ? esc(I18N.t("Edit feed and rules: {name}", { name: editFeed.name })) : esc(I18N.t("Add RSS Feed"))}</h2>
-          <button type="button" class="secondary sm" id="btn-rss-cancel-edit">${esc(editFeed ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
-        </div>
+        <h2>${editFeed ? esc(I18N.t("Edit feed and rules: {name}", { name: editFeed.name })) : esc(I18N.t("Add RSS Feed"))}</h2>
         <form id="cfg-rss-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "rss-name", param: "name", trim: true, label: I18N.t("Feed Name"), value: editFeed ? editFeed.name : "", required: true })}
@@ -1777,6 +1768,7 @@
           <div class="row">
             <button type="submit">${esc(I18N.t("Save RSS Feed"))}</button>
             <button type="button" class="secondary" id="btn-rss-preview-draft">${esc(I18N.t("Preview Current Rules (No Enqueue)"))}</button>
+            <button type="button" class="secondary" id="btn-rss-cancel-edit">${esc(editFeed ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
           </div>
         </form>
       </div>`
@@ -2052,17 +2044,12 @@
       ${
         showIndexerForm
           ? `<div class="card">
-        <div class="row-between">
-          <div class="row">
-            <h2>${editing ? esc(I18N.t("Edit indexer: {name}", { name: editing.name })) : esc(I18N.t("Add Indexer"))}</h2>
-            ${
-              editing
-                ? `<span class="pill ${editingKeyConfigured ? "ok" : ""}">${esc(editingKeyConfigured ? I18N.t("Configured") : I18N.t("Not set"))}</span>`
-                : ""
-            }
-          </div>
-          <button type="button" class="secondary sm" id="btn-idx-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
-        </div>
+        <h2>${editing ? esc(I18N.t("Edit indexer: {name}", { name: editing.name })) : esc(I18N.t("Add Indexer"))}</h2>
+        ${
+          editing
+            ? `<span class="pill ${editingKeyConfigured ? "ok" : ""}">${esc(editingKeyConfigured ? I18N.t("Configured") : I18N.t("Not set"))}</span>`
+            : ""
+        }
         <p class="muted">${esc(
           editing
             ? I18N.t("Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.")
@@ -2112,6 +2099,7 @@
           <div class="row">
             <button type="submit" id="btn-idx-save">${esc(editing ? I18N.t("Save Indexer Changes") : I18N.t("Save Indexer"))}</button>
             <button type="button" class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer (No Save)"))}</button>
+            <button type="button" class="secondary" id="btn-idx-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
           </div>
         </form>
       </div>`

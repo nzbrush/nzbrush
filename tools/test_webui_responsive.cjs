@@ -632,6 +632,16 @@ test("views-config.js renders responsive cards with data-labels across config se
   };
   app.collectFormParams = () => ({ display_name: "Renamed", host: "news.example.test" });
   click("[data-srv-edit]");
+  const assertCancelRow = (formId, cancelId) => {
+    const html = getEl("config-content").innerHTML;
+    const form = html.split(`<form id="${formId}"`)[1]?.split("</form>")[0];
+    assert.ok(form, formId);
+    const actions = form.slice(form.lastIndexOf('<div class="row">'));
+    assert.match(actions, /<button type="submit"/);
+    assert.ok(actions.includes(`type="button" class="secondary" id="${cancelId}"`), cancelId);
+    assert.ok(actions.indexOf(cancelId) > actions.indexOf('type="submit"'));
+  };
+  assertCancelRow("cfg-server-form", "btn-srv-cancel-edit");
   const serverHtml = getEl("config-content").innerHTML;
   assert.doesNotMatch(serverHtml, /id="srv-name"/);
   assert.ok(serverHtml.includes(win.NZB_I18N.t("Host (domain or IP)")));
@@ -646,6 +656,23 @@ test("views-config.js renders responsive cards with data-labels across config se
   click("#btn-srv-new");
   await click("#btn-srv-test-form");
   assert.notEqual(requests[1].name, requests[3].name);
+  click("#btn-srv-cancel-edit");
+  for (const [section, key, cancel] of [
+    ["server", "srv", "btn-srv-cancel-edit"],
+    ["categories", "cat", "c-cancel-edit"],
+    ["sorting", "sort", "btn-sort-cancel"],
+    ["notify", "notify", "btn-notify-cancel"],
+    ["scheduling", "sch", "btn-sch-cancel"],
+    ["rss", "rss", "btn-rss-cancel-edit"],
+    ["nzbsearch", "idx", "btn-idx-cancel-edit"],
+  ]) {
+    app.state.route = { tab: "config", configSection: section };
+    win.NZB_VIEWS_CONFIG.renderConfig();
+    click("#btn-" + key + "-new");
+    assertCancelRow("cfg-" + (key === "srv" ? "server" : key) + "-form", cancel);
+    click("#" + cancel);
+    assert.ok(!getEl("config-content").innerHTML.includes('id="' + cancel + '"'));
+  }
 });
 
 test("mobile navigation and selection controls keep a single accessible control per action", () => {
