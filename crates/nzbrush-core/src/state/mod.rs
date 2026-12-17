@@ -870,7 +870,9 @@ impl StateStore {
             .map_err(db_err)?;
         if has_inline_xml {
             let tx = conn.unchecked_transaction().map_err(db_err)?;
-            payload::move_inline(&tx, secret_store)?;
+            payload::move_inline(&tx, |xml| {
+                secret_lifecycle::protect_nzb_xml(secret_store, xml)
+            })?;
             tx.execute(
                 "UPDATE jobs SET nzb_xml = NULL WHERE nzb_xml IS NOT NULL",
                 [],

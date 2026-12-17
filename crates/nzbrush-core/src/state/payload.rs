@@ -1,9 +1,9 @@
 //! Payloads are either legacy UTF-8 TEXT or a single checksummed Zstd frame
 //! stored as a SQLite BLOB. All secret processing stays on the XML side.
-use super::{db_err, Connection, Result};
+use crate::error::{NzbError, Result};
 use crate::nzb::MAX_NZB_DECOMPRESSED_BYTES;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Value, ValueRef};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::io;
 use zstd::zstd_safe::{find_frame_compressed_size, get_frame_content_size, CParameter};
 
@@ -58,21 +58,25 @@ impl FromSql for Xml {
 
 /// Read one legacy inline document at a time. The caller clears the inline
 /// column and rebuilds the metadata reference index in the normal upgrade path.
-pub(super) fn move_inline(conn: &Connection, secrets: Option<&super::SecretStore>) -> Result<()> {
+pub(super) fn move_inline(
+    conn: &Connection,
+    mut protect: impl FnMut(&str) -> Result<String>,
+) -> Result<()> {
+    let map_err = |e: rusqlite::Error| NzbError::Database(e.to_string());
     let mut select = conn
         .prepare("SELECT nzo_id, nzb_xml FROM jobs WHERE nzb_xml IS NOT NULL AND nzb_xml != ''")
-        .map_err(db_err)?;
+        .map_err(map_err)?;
     let mut insert = conn
         .prepare("INSERT OR IGNORE INTO job_payloads(nzo_id,nzb_xml) VALUES (?1,?2)")
-        .map_err(db_err)?;
-    let mut rows = select.query([]).map_err(db_err)?;
-    while let Some(row) = rows.next().map_err(db_err)? {
-        let id: String = row.get(0).map_err(db_err)?;
-        let xml: String = row.get(1).map_err(db_err)?;
-        let protected = super::secret_lifecycle::protect_nzb_xml(secrets, &xml)?;
+        .map_err(map_err)?;
+    let mut rows = select.query([]).map_err(map_err)?;
+    while let Some(row) = rows.next().map_err(map_err)? {
+        let id: String = row.get(0).map_err(map_err)?;
+        let xml: String = row.get(1).map_err(map_err)?;
+        let protected = protect(&xml)?;
         insert
             .execute(params![id, encode(&protected)?])
-            .map_err(db_err)?;
+            .map_err(map_err)?;
     }
     Ok(())
 }
@@ -90,12 +94,12 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if done == Some(1) {
         return Ok(());
     }
-    let ids = super::sql::query_rows_raw(
-        conn,
-        "SELECT nzo_id FROM job_payloads WHERE typeof(nzb_xml)='text'",
-        [],
-        |r| r.get::<_, String>(0),
-    )?;
+    let ids: Vec<String> = {
+        let mut stmt =
+            conn.prepare_cached("SELECT nzo_id FROM job_payloads WHERE typeof(nzb_xml)='text'")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
     let mut ids = ids.into_iter().peekable();
     while ids.peek().is_some() {
         let tx = conn.unchecked_transaction()?;
