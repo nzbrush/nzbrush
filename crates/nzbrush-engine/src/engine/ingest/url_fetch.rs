@@ -104,6 +104,26 @@ impl PlaceholderInitialDefaults {
     }
 }
 
+/// RAII registration of an in-flight async URL fetch task so live DB restores cannot
+/// run concurrently with or double-dispatch active `Fetching` requests.
+struct ActiveUrlFetchGuard {
+    active_ids: Arc<Mutex<HashSet<String>>>,
+    nzo_id: String,
+}
+
+impl ActiveUrlFetchGuard {
+    fn enter(active_ids: Arc<Mutex<HashSet<String>>>, nzo_id: String) -> Self {
+        active_ids.lock().insert(nzo_id.clone());
+        Self { active_ids, nzo_id }
+    }
+}
+
+impl Drop for ActiveUrlFetchGuard {
+    fn drop(&mut self) {
+        self.active_ids.lock().remove(&self.nzo_id);
+    }
+}
+
 impl NzbEngine {
     /// Fetch and add an NZB from a URL (handling gzip, retries, and `X-DNZB-*` headers).
     pub async fn add_nzb_url(&self, url: &str, mut opts: AddJobOptions) -> Result<AddJobOutcome> {
@@ -302,30 +322,34 @@ impl NzbEngine {
 
         let persisted_source_str = source.to_db_string();
         let opts_json = serde_json::to_string(&persisted_opts).unwrap_or_else(|_| "{}".into());
-        self.store.insert_placeholder_job_with_fetch(
-            &placeholder,
-            &persisted_source_str,
-            &opts_json,
-        )?;
-
-        tracing::info!(
-            component = "ingest",
-            nzo_id = %nzo_id,
-            source_kind = %placeholder.source.kind,
-            url = %redact_braced_passwords(&safe_url),
-            name = %sanitize_log_filename(&placeholder.name),
-            explicit_cat = opts.category.as_deref().unwrap_or("-"),
-            category = %placeholder.category,
-            category_source = %matched_source,
-            priority = %placeholder.priority.label(),
-            pp = placeholder.pp_level.as_i32(),
-            has_password = opts.password.is_some(),
-            "Queued async URL fetch placeholder"
-        );
-
         let mut runtime_defaults = defaults;
         runtime_defaults.failure_url = protected_failure_url;
-        self.spawn_url_fetch_task(nzo_id.clone(), source, opts, runtime_defaults);
+        {
+            // Serialize placeholder insertion + active fetch registration against live DB restores.
+            let _restore_read = self.restore_gate.read();
+            self.store.insert_placeholder_job_with_fetch(
+                &placeholder,
+                &persisted_source_str,
+                &opts_json,
+            )?;
+
+            tracing::info!(
+                component = "ingest",
+                nzo_id = %nzo_id,
+                source_kind = %placeholder.source.kind,
+                url = %redact_braced_passwords(&safe_url),
+                name = %sanitize_log_filename(&placeholder.name),
+                explicit_cat = opts.category.as_deref().unwrap_or("-"),
+                category = %placeholder.category,
+                category_source = %matched_source,
+                priority = %placeholder.priority.label(),
+                pp = placeholder.pp_level.as_i32(),
+                has_password = opts.password.is_some(),
+                "Queued async URL fetch placeholder"
+            );
+
+            self.spawn_url_fetch_task(nzo_id.clone(), source, opts, runtime_defaults);
+        }
 
         Ok(nzo_id)
     }
@@ -382,7 +406,12 @@ impl NzbEngine {
                     url = %sanitize_log_filename(&safe_url),
                     "Failing orphaned URL fetch placeholder without stored URL after restart"
                 );
+                let fetch_guard = ActiveUrlFetchGuard::enter(
+                    Arc::clone(&eng.active_url_fetch_ids),
+                    nzo_id.clone(),
+                );
                 tokio::spawn(async move {
+                    let _fetch_guard = fetch_guard;
                     eng.fail_url_placeholder(
                         &nzo_id,
                         &safe_url,
@@ -406,7 +435,10 @@ impl NzbEngine {
         let eng = Arc::clone(self);
         let safe_url = source.display_url();
         let log_url = redact_braced_passwords(&safe_url);
+        let fetch_guard =
+            ActiveUrlFetchGuard::enter(Arc::clone(&eng.active_url_fetch_ids), bg_nzo_id.clone());
         tokio::spawn(async move {
+            let _fetch_guard = fetch_guard;
             if eng.is_shutdown_requested() || eng.cancelled_jobs.lock().contains(&bg_nzo_id) {
                 return;
             }

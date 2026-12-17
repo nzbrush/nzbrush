@@ -962,6 +962,10 @@ impl NzbEngine {
 
     /// Read a retained automatic backup file (`.db` or `.toml`) from `admin_dir/backups` after
     /// strict filename, symlink, canonical-parent, and size checks.
+    ///
+    /// For `.db` snapshots created before the current scrub version, bytes are served from a
+    /// freshly re-scrubbed temporary copy so legacy retained backups never leak braced archive
+    /// passwords or secrets.
     pub fn read_auto_backup_file(&self, filename: &str) -> Result<(String, &'static str, Vec<u8>)> {
         use std::io::Read;
 
@@ -977,60 +981,89 @@ impl NzbEngine {
             )));
         }
 
-        let file = std::fs::File::open(&entry.path).map_err(|e| {
-            tracing::warn!(
-                component = "auto_backup",
-                path = %entry.path.display(),
-                filename = %entry.filename,
-                error = %e,
-                "Failed to open automatic backup file"
-            );
-            NzbError::Io(std::io::Error::new(
-                e.kind(),
-                "Failed to read automatic backup file",
-            ))
-        })?;
-        let file_meta = file.metadata().map_err(|e| {
-            tracing::warn!(
-                component = "auto_backup",
-                path = %entry.path.display(),
-                filename = %entry.filename,
-                error = %e,
-                "Failed to stat automatic backup file"
-            );
-            NzbError::Io(std::io::Error::new(
-                e.kind(),
-                "Failed to read automatic backup file",
-            ))
-        })?;
-        if !file_meta.is_file() {
-            return Err(NzbError::SecurityBoundary(
-                "Automatic backup is not a regular file".into(),
-            ));
-        }
+        let bytes = match entry.kind {
+            AutoBackupKind::StateDb => {
+                let secrets = collect_config_secrets(&cfg);
+                self.store
+                    .read_scrubbed_backup_bytes(
+                        &entry.path,
+                        &secrets,
+                        MAX_AUTO_BACKUP_DOWNLOAD_BYTES,
+                    )
+                    .map_err(|err| {
+                        tracing::warn!(
+                            component = "auto_backup",
+                            path = %entry.path.display(),
+                            filename = %entry.filename,
+                            error = %err,
+                            "Failed to read or re-scrub automatic state DB backup for download"
+                        );
+                        match err {
+                            NzbError::Storage(ref msg) if msg.contains("maximum download size") => {
+                                err
+                            }
+                            other => sanitize_restore_error(other),
+                        }
+                    })?
+            }
+            AutoBackupKind::Config => {
+                let file = std::fs::File::open(&entry.path).map_err(|e| {
+                    tracing::warn!(
+                        component = "auto_backup",
+                        path = %entry.path.display(),
+                        filename = %entry.filename,
+                        error = %e,
+                        "Failed to open automatic backup file"
+                    );
+                    NzbError::Io(std::io::Error::new(
+                        e.kind(),
+                        "Failed to read automatic backup file",
+                    ))
+                })?;
+                let file_meta = file.metadata().map_err(|e| {
+                    tracing::warn!(
+                        component = "auto_backup",
+                        path = %entry.path.display(),
+                        filename = %entry.filename,
+                        error = %e,
+                        "Failed to stat automatic backup file"
+                    );
+                    NzbError::Io(std::io::Error::new(
+                        e.kind(),
+                        "Failed to read automatic backup file",
+                    ))
+                })?;
+                if !file_meta.is_file() {
+                    return Err(NzbError::SecurityBoundary(
+                        "Automatic backup is not a regular file".into(),
+                    ));
+                }
 
-        let mut bytes = Vec::with_capacity(entry.size_bytes.min(1024 * 1024) as usize);
-        file.take(MAX_AUTO_BACKUP_DOWNLOAD_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| {
-                tracing::warn!(
-                    component = "auto_backup",
-                    path = %entry.path.display(),
-                    filename = %entry.filename,
-                    error = %e,
-                    "Failed to read automatic backup file bytes"
-                );
-                NzbError::Io(std::io::Error::new(
-                    e.kind(),
-                    "Failed to read automatic backup file",
-                ))
-            })?;
-        if bytes.len() as u64 > MAX_AUTO_BACKUP_DOWNLOAD_BYTES {
-            return Err(NzbError::Storage(format!(
-                "Automatic backup '{}' exceeds maximum download size ({} bytes)",
-                entry.filename, MAX_AUTO_BACKUP_DOWNLOAD_BYTES
-            )));
-        }
+                let mut bytes = Vec::with_capacity(entry.size_bytes.min(1024 * 1024) as usize);
+                file.take(MAX_AUTO_BACKUP_DOWNLOAD_BYTES.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| {
+                        tracing::warn!(
+                            component = "auto_backup",
+                            path = %entry.path.display(),
+                            filename = %entry.filename,
+                            error = %e,
+                            "Failed to read automatic backup file bytes"
+                        );
+                        NzbError::Io(std::io::Error::new(
+                            e.kind(),
+                            "Failed to read automatic backup file",
+                        ))
+                    })?;
+                if bytes.len() as u64 > MAX_AUTO_BACKUP_DOWNLOAD_BYTES {
+                    return Err(NzbError::Storage(format!(
+                        "Automatic backup '{}' exceeds maximum download size ({} bytes)",
+                        entry.filename, MAX_AUTO_BACKUP_DOWNLOAD_BYTES
+                    )));
+                }
+                bytes
+            }
+        };
 
         let content_type = match entry.kind {
             AutoBackupKind::StateDb => "application/vnd.sqlite3",
@@ -1085,47 +1118,42 @@ impl NzbEngine {
         Ok(has_recoverable)
     }
 
-    /// Restore the live SQLite state database from a retained automatic `.db` backup, reload
-    /// quota/caches, reconcile queue and `Fetching` state, and emit UI refresh notifications.
-    pub fn restore_auto_backup_db(
+    fn restore_live_state_db_impl(
         self: &Arc<Self>,
-        filename: &str,
-    ) -> Result<AutoBackupRestoreReport> {
-        let cfg = self.config_snapshot();
-        let backup_dir = auto_backup_dir(&cfg);
-        let mut run_state = self.auto_backup_lock.lock();
-        let entry = resolve_auto_backup_file(&backup_dir, filename)?;
-
-        if entry.kind != AutoBackupKind::StateDb {
-            return Err(NzbError::Config(
-                "Redacted config TOML snapshots are download-only and cannot be restored directly so live credentials are never overwritten"
-                    .into(),
-            ));
-        }
-
+        backup_path: &Path,
+        cfg: &Config,
+        run_state: &mut AutoBackupRunState,
+        sanitize_errors: bool,
+        label: &str,
+    ) -> Result<QueueRepairReport> {
         let _restore_write = self.restore_gate.write();
         if !self.active_download_ids.lock().is_empty()
             || !self.active_postproc_ids.lock().is_empty()
             || !self.local_unpack_ids.lock().is_empty()
+            || !self.active_url_fetch_ids.lock().is_empty()
         {
             return Err(NzbError::Config(RESTORE_ACTIVE_JOBS_MSG.into()));
         }
 
-        if let Err(err) = self.restore_state_db_locked(&entry.path) {
+        if let Err(err) = self.restore_state_db_locked(backup_path) {
             tracing::error!(
                 component = "auto_backup",
-                filename = %entry.filename,
-                path = %entry.path.display(),
+                source = %label,
+                path = %backup_path.display(),
                 error = %err,
-                "Failed to restore SQLite state database from automatic backup"
+                "Failed to restore SQLite state database"
             );
-            return Err(sanitize_restore_error(err));
+            return Err(if sanitize_errors {
+                sanitize_restore_error(err)
+            } else {
+                err
+            });
         }
 
         let repair = self.queue_repair().map_err(|err| {
             tracing::error!(
                 component = "auto_backup",
-                filename = %entry.filename,
+                source = %label,
                 error = %err,
                 "Post-restore queue repair failed"
             );
@@ -1141,10 +1169,10 @@ impl NzbEngine {
         }
 
         let has_recoverable_fetches =
-            self.reconcile_restored_fetching_jobs(&cfg).map_err(|err| {
+            self.reconcile_restored_fetching_jobs(cfg).map_err(|err| {
                 tracing::error!(
                     component = "auto_backup",
-                    filename = %entry.filename,
+                    source = %label,
                     error = %err,
                     "Post-restore Fetching job reconciliation failed"
                 );
@@ -1163,6 +1191,48 @@ impl NzbEngine {
 
         let _ = self.store.bump_history_update();
         self.notify_queue();
+
+        Ok(repair)
+    }
+
+    /// Restore the live SQLite state database from an explicit backup path using the unified
+    /// live-restore pipeline (active-job conflict check, staging validation, runtime cache &
+    /// pause rebuild, queue repair, and `Fetching` reconciliation).
+    pub fn restore_state_db(self: &Arc<Self>, backup_path: &Path) -> Result<QueueRepairReport> {
+        let cfg = self.config_snapshot();
+        let mut run_state = self.auto_backup_lock.lock();
+        let label = backup_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "manual_backup.db".to_string());
+        self.restore_live_state_db_impl(backup_path, &cfg, &mut run_state, false, &label)
+    }
+
+    /// Restore the live SQLite state database from a retained automatic `.db` backup, reload
+    /// quota/caches, reconcile queue and `Fetching` state, and emit UI refresh notifications.
+    pub fn restore_auto_backup_db(
+        self: &Arc<Self>,
+        filename: &str,
+    ) -> Result<AutoBackupRestoreReport> {
+        let cfg = self.config_snapshot();
+        let backup_dir = auto_backup_dir(&cfg);
+        let mut run_state = self.auto_backup_lock.lock();
+        let entry = resolve_auto_backup_file(&backup_dir, filename)?;
+
+        if entry.kind != AutoBackupKind::StateDb {
+            return Err(NzbError::Config(
+                "Redacted config TOML snapshots are download-only and cannot be restored directly so live credentials are never overwritten"
+                    .into(),
+            ));
+        }
+
+        let repair = self.restore_live_state_db_impl(
+            &entry.path,
+            &cfg,
+            &mut run_state,
+            true,
+            &entry.filename,
+        )?;
 
         tracing::info!(
             component = "auto_backup",
@@ -1186,770 +1256,5 @@ impl NzbEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nzbrush_core::config::AutoBackupConfig;
-    use tempfile::TempDir;
-
-    fn test_engine_with_secrets(tmp: &TempDir) -> (Arc<NzbEngine>, PathBuf) {
-        let mut cfg = Config::with_base_dir(tmp.path());
-        cfg.api_key = "SuperSecretApiKey_918273".into();
-        cfg.nzb_key = "SuperSecretNzbKey_645342".into();
-        cfg.web_username = "admin".into();
-        cfg.web_password = "SuperSecretWebPass_112233".into();
-        cfg.servers.push(ServerConfig {
-            name: "primary".into(),
-            host: "news.example.test".into(),
-            username: "user1".into(),
-            password: "SuperSecretNntpPass_445566".into(),
-            ..ServerConfig::default()
-        });
-        cfg.indexers.push(IndexerConfig {
-            id: "idx-1".into(),
-            name: "ExampleIdx".into(),
-            url: "https://indexer.example.test/api".into(),
-            api_key: "SuperSecretIndexerKey_778899".into(),
-            ..IndexerConfig::default()
-        });
-        cfg.auto_backup = AutoBackupConfig {
-            enabled: true,
-            interval: AutoBackupInterval::Daily,
-            retention_count: 3,
-            include_config: true,
-            include_state_db: true,
-        };
-        let cfg_path = tmp.path().join("nzbrush.toml");
-        cfg.save_toml(&cfg_path).unwrap();
-        let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
-        (engine, cfg_path)
-    }
-
-    #[test]
-    fn filename_parser_strictly_matches_auto_backups_only() {
-        assert_eq!(
-            parse_auto_backup_filename("auto_config_20260401_123045.toml"),
-            Some((
-                AutoBackupKind::Config,
-                ParsedBackupKey {
-                    date: 20260401,
-                    time: 123045,
-                    suffix: 0
-                }
-            ))
-        );
-        assert_eq!(
-            parse_auto_backup_filename("auto_config_20260401_123045_02.toml"),
-            Some((
-                AutoBackupKind::Config,
-                ParsedBackupKey {
-                    date: 20260401,
-                    time: 123045,
-                    suffix: 2
-                }
-            ))
-        );
-        assert_eq!(
-            parse_auto_backup_filename("auto_state_20260401_235959_15.db"),
-            Some((
-                AutoBackupKind::StateDb,
-                ParsedBackupKey {
-                    date: 20260401,
-                    time: 235959,
-                    suffix: 15
-                }
-            ))
-        );
-
-        for rejected in [
-            "nzbrush_config_backup.toml",
-            "manual_backup.db",
-            "backup_1700000000.db",
-            "auto_config_20260401_123045.db",
-            "auto_state_20260401_123045.toml",
-            "auto_config_20260401_123045_00.toml",
-            "auto_config_20260401_123045_1.toml",
-            "auto_config_20261301_123045.toml",
-            "auto_config_20260401_240000.toml",
-            "auto_config_20260401_123045.toml.bak",
-            ".auto_config_20260401_123045.toml.tmp.123",
-            "auto_config_latest.toml",
-        ] {
-            assert_eq!(
-                parse_auto_backup_filename(rejected),
-                None,
-                "must reject non-auto-backup filename {rejected}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn daily_and_weekly_due_timing_and_restart_persistence() {
-        let tmp = TempDir::new().unwrap();
-        let (engine, cfg_path) = test_engine_with_secrets(&tmp);
-        let cfg_mtime_before = std::fs::metadata(&cfg_path).unwrap().modified().unwrap();
-        let cfg_bytes_before = std::fs::read(&cfg_path).unwrap();
-
-        let t0 = Timestamp::from_second(1_775_000_000).unwrap();
-        // First run when never run before -> due immediately.
-        let r1 = engine.run_auto_backup_if_due(t0).await.unwrap();
-        assert!(r1.is_some());
-        assert_eq!(
-            engine.auto_backup_status().last_run_at,
-            Some(t0.as_second())
-        );
-
-        // Automatic backup must NEVER rewrite nzbrush.toml just to record last_run_at!
-        assert_eq!(std::fs::read(&cfg_path).unwrap(), cfg_bytes_before);
-        assert_eq!(
-            std::fs::metadata(&cfg_path).unwrap().modified().unwrap(),
-            cfg_mtime_before
-        );
-
-        // 23h59m59s later -> NOT due yet for Daily.
-        let t_almost_day = Timestamp::from_second(t0.as_second() + 86_399).unwrap();
-        assert!(engine
-            .run_auto_backup_if_due(t_almost_day)
-            .await
-            .unwrap()
-            .is_none());
-
-        // Simulate daemon restart with a fresh NzbEngine instance on the same admin_dir.
-        drop(engine);
-        let reloaded_cfg = Config::load_toml(&cfg_path).unwrap();
-        let engine2 = NzbEngine::with_config_path(reloaded_cfg, cfg_path.clone()).unwrap();
-        assert_eq!(
-            engine2.auto_backup_status().last_run_at,
-            Some(t0.as_second())
-        );
-        // Still not due after restart before 86,400s elapsed.
-        assert!(engine2
-            .run_auto_backup_if_due(t_almost_day)
-            .await
-            .unwrap()
-            .is_none());
-
-        // Exactly 86,400s later -> due!
-        let t_day = Timestamp::from_second(t0.as_second() + 86_400).unwrap();
-        let r2 = engine2.run_auto_backup_if_due(t_day).await.unwrap();
-        assert!(r2.is_some());
-        assert_eq!(
-            engine2.auto_backup_status().last_run_at,
-            Some(t_day.as_second())
-        );
-
-        // Switch to Weekly -> not due after 6 days, due at 7 days (604,800s).
-        engine2.update_config(|c| c.auto_backup.interval = AutoBackupInterval::Weekly);
-        let t_six_days = Timestamp::from_second(t_day.as_second() + 604_799).unwrap();
-        assert!(engine2
-            .run_auto_backup_if_due(t_six_days)
-            .await
-            .unwrap()
-            .is_none());
-        let t_week = Timestamp::from_second(t_day.as_second() + 604_800).unwrap();
-        let r3 = engine2.run_auto_backup_if_due(t_week).await.unwrap();
-        assert!(r3.is_some());
-        assert_eq!(
-            engine2.auto_backup_status().last_run_at,
-            Some(t_week.as_second())
-        );
-    }
-
-    #[test]
-    fn backups_are_redacted_scrubbed_and_0600_on_unix() {
-        let tmp = TempDir::new().unwrap();
-        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
-        // Record a warning containing a secret so we verify state DB scrubbing too.
-        engine
-            .store
-            .record_warning(
-                "WARNING",
-                "Fetch failed with apikey=SuperSecretIndexerKey_778899",
-            )
-            .unwrap();
-
-        let t0 = Timestamp::from_second(1_775_100_000).unwrap();
-        let report = engine.run_auto_backup_now_at(t0).unwrap();
-        let bdir = PathBuf::from(&report.backup_dir);
-        let cfg_file = bdir.join(&report.config_backup.as_ref().unwrap().filename);
-        let db_file = bdir.join(&report.state_db_backup.as_ref().unwrap().filename);
-
-        let cfg_text = std::fs::read_to_string(&cfg_file).unwrap();
-        for secret in [
-            "SuperSecretApiKey_918273",
-            "SuperSecretNzbKey_645342",
-            "SuperSecretWebPass_112233",
-            "SuperSecretNntpPass_445566",
-            "SuperSecretIndexerKey_778899",
-            "sec:",
-        ] {
-            assert!(
-                !cfg_text.contains(secret),
-                "redacted config backup leaked {secret}"
-            );
-        }
-
-        let db_bytes = std::fs::read(&db_file).unwrap();
-        let db_lossy = String::from_utf8_lossy(&db_bytes);
-        assert!(
-            !db_lossy.contains("SuperSecretIndexerKey_778899"),
-            "scrubbed state DB backup leaked secret"
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir_mode = std::fs::symlink_metadata(&bdir)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            let cfg_mode = std::fs::symlink_metadata(&cfg_file)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            let db_mode = std::fs::symlink_metadata(&db_file)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(dir_mode, 0o700, "backups dir must be 0700");
-            assert_eq!(cfg_mode, 0o600, "config backup must be 0600");
-            assert_eq!(db_mode, 0o600, "state DB backup must be 0600");
-        }
-    }
-
-    #[test]
-    fn rotation_keeps_newest_n_handles_collisions_and_never_touches_manual_or_symlinks() {
-        let tmp = TempDir::new().unwrap();
-        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
-        engine.update_config(|c| c.auto_backup.retention_count = 2);
-
-        let bdir = auto_backup_dir(&engine.config_snapshot());
-        ensure_backup_dir(&bdir).unwrap();
-
-        // Plant manual backups, custom files, a subdirectory, and a symlink with a matching name.
-        let manual_cfg = bdir.join("nzbrush_config_backup.toml");
-        let manual_db = bdir.join("manual_backup.db");
-        let legacy_sched_db = bdir.join("backup_1700000000.db");
-        let custom_file = bdir.join("keep_me.txt");
-        let sub_dir = bdir.join("auto_config_20200101_000000.toml");
-        std::fs::write(&manual_cfg, "manual cfg").unwrap();
-        std::fs::write(&manual_db, "manual db").unwrap();
-        std::fs::write(&legacy_sched_db, "legacy").unwrap();
-        std::fs::write(&custom_file, "custom").unwrap();
-        std::fs::create_dir(&sub_dir).unwrap();
-
-        #[cfg(unix)]
-        let outside_target = {
-            let outside = tmp.path().join("outside_secret.toml");
-            std::fs::write(&outside, "do not delete").unwrap();
-            let link = bdir.join("auto_config_20210101_000000.toml");
-            std::os::unix::fs::symlink(&outside, &link).unwrap();
-            (outside, link)
-        };
-
-        // Run 3 backups at the exact same second (tests _01 and _02 collision suffixes + rotation to 2).
-        let t_same = Timestamp::from_second(1_775_200_000).unwrap();
-        let r1 = engine.run_auto_backup_now_at(t_same).unwrap();
-        let r2 = engine.run_auto_backup_now_at(t_same).unwrap();
-        let r3 = engine.run_auto_backup_now_at(t_same).unwrap();
-
-        let f1_cfg = r1.config_backup.unwrap().filename;
-        let f2_cfg = r2.config_backup.unwrap().filename;
-        let f3_cfg = r3.config_backup.unwrap().filename;
-        assert!(f1_cfg.ends_with(".toml") && !f1_cfg.contains("_01"));
-        assert!(f2_cfg.ends_with("_01.toml"));
-        assert!(f3_cfg.ends_with("_02.toml"));
-        assert_eq!(r3.pruned_config_files, vec![f1_cfg.clone()]);
-
-        let status = engine.auto_backup_status();
-        let cfg_files: Vec<&str> = status
-            .files
-            .iter()
-            .filter(|f| f.kind == AutoBackupKind::Config)
-            .map(|f| f.filename.as_str())
-            .collect();
-        let db_files: Vec<&str> = status
-            .files
-            .iter()
-            .filter(|f| f.kind == AutoBackupKind::StateDb)
-            .map(|f| f.filename.as_str())
-            .collect();
-        assert_eq!(cfg_files, vec![f3_cfg.as_str(), f2_cfg.as_str()]);
-        assert_eq!(db_files.len(), 2);
-
-        // All manual files, subdirectory, and symlink/target must be completely untouched.
-        assert!(manual_cfg.exists());
-        assert!(manual_db.exists());
-        assert!(legacy_sched_db.exists());
-        assert!(custom_file.exists());
-        assert!(sub_dir.is_dir());
-        #[cfg(unix)]
-        {
-            assert!(outside_target.0.exists());
-            assert!(std::fs::symlink_metadata(&outside_target.1).is_ok());
-        }
-    }
-
-    #[tokio::test]
-    async fn failure_preserves_existing_backups_does_not_advance_last_run_and_records_warning() {
-        let tmp = TempDir::new().unwrap();
-        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
-        engine.update_config(|c| c.auto_backup.retention_count = 1);
-
-        let t0 = Timestamp::from_second(1_775_300_000).unwrap();
-        let r0 = engine.run_auto_backup_if_due(t0).await.unwrap().unwrap();
-        let bdir = PathBuf::from(&r0.backup_dir);
-        let initial_cfg = bdir.join(&r0.config_backup.unwrap().filename);
-        let initial_db = bdir.join(&r0.state_db_backup.unwrap().filename);
-        assert!(initial_cfg.exists());
-        assert!(initial_db.exists());
-
-        // Plant a second older matching backup so retention=1 WOULD prune it if rotation ran on failure.
-        let older_cfg = bdir.join("auto_config_20250101_000000.toml");
-        let older_db = bdir.join("auto_state_20250101_000000.db");
-        std::fs::write(&older_cfg, "older cfg").unwrap();
-        std::fs::write(&older_db, "older db").unwrap();
-
-        // Simulate failure: make backups/ read-only (Unix) OR point admin_dir at a file if root.
-        #[cfg(unix)]
-        let restore_perms = {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o500)).unwrap();
-            true
-        };
-
-        let t_next = Timestamp::from_second(t0.as_second() + 86_400).unwrap();
-        let err_res = engine.run_auto_backup_if_due(t_next).await;
-
-        #[cfg(unix)]
-        if restore_perms {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o700));
-        }
-
-        // Note: if running as non-root on Unix, read-only dir causes write failure.
-        if err_res.is_err() {
-            // Existing backups (including older ones) must NOT have been deleted!
-            assert!(initial_cfg.exists());
-            assert!(initial_db.exists());
-            assert!(older_cfg.exists());
-            assert!(older_db.exists());
-            // last_run_at must NOT have advanced to t_next!
-            assert_eq!(
-                engine.auto_backup_status().last_run_at,
-                Some(t0.as_second())
-            );
-            // A warning must have been recorded for Status view.
-            let warnings = engine.list_warnings().unwrap();
-            assert!(
-                warnings
-                    .iter()
-                    .any(|w| w.text.contains("Scheduled automatic backup failed")),
-                "expected scheduled backup failure warning, got: {warnings:?}"
-            );
-        }
-
-        // Also test symlinked backups directory (fails even as root).
-        let tmp2 = TempDir::new().unwrap();
-        let (engine2, _) = test_engine_with_secrets(&tmp2);
-        let bdir2 = auto_backup_dir(&engine2.config_snapshot());
-        let real_target = tmp2.path().join("real_target");
-        std::fs::create_dir_all(&real_target).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_target, &bdir2).unwrap();
-        #[cfg(unix)]
-        {
-            let err = engine2.run_auto_backup_if_due(t_next).await.unwrap_err();
-            assert!(matches!(err, NzbError::SecurityBoundary(_)));
-            assert_eq!(engine2.auto_backup_status().last_run_at, None);
-            assert!(engine2
-                .list_warnings()
-                .unwrap()
-                .iter()
-                .any(|w| w.text.contains("Scheduled automatic backup failed")));
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn existing_permissive_backup_directory_is_tightened_to_0700() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = TempDir::new().unwrap();
-        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
-        let bdir = auto_backup_dir(&engine.config_snapshot());
-        std::fs::create_dir_all(&bdir).unwrap();
-        std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            std::fs::symlink_metadata(&bdir)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
-
-        let report = engine
-            .run_auto_backup_now_at(Timestamp::from_second(1_775_350_000).unwrap())
-            .unwrap();
-        assert!(report.config_backup.is_some());
-        assert!(report.state_db_backup.is_some());
-        assert_eq!(
-            std::fs::symlink_metadata(&bdir)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700,
-            "pre-existing 0755 backups dir must be tightened to 0700"
-        );
-    }
-
-    #[test]
-    fn partial_failure_rolls_back_new_files_preserves_old_pair_and_backs_off() {
-        let tmp = TempDir::new().unwrap();
-        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
-        engine.update_config(|c| {
-            c.auto_backup.enabled = true;
-            c.auto_backup.retention_count = 1;
-            c.auto_backup.include_config = true;
-            c.auto_backup.include_state_db = true;
-        });
-
-        let t0 = Timestamp::from_second(1_775_400_000).unwrap();
-        let initial = engine.run_auto_backup_if_due_sync(t0).unwrap().unwrap();
-        let bdir = PathBuf::from(&initial.backup_dir);
-        let old_cfg_name = initial.config_backup.unwrap().filename;
-        let old_db_name = initial.state_db_backup.unwrap().filename;
-        let old_cfg = bdir.join(&old_cfg_name);
-        let old_db = bdir.join(&old_db_name);
-        assert!(old_cfg.exists());
-        assert!(old_db.exists());
-
-        // Case A: Config backup succeeds, State DB backup fails -> new config rolled back,
-        // yesterday's config & DB pair both preserved, last_run_at unchanged, backoff armed.
-        let t1 = Timestamp::from_second(t0.as_second() + 86_400).unwrap();
-        {
-            let cfg = engine.config_snapshot();
-            let mut run_state = engine.auto_backup_lock.lock();
-            let err = engine
-                .execute_auto_backup_with_fault(
-                    &cfg,
-                    t1,
-                    true,
-                    &mut run_state,
-                    Some(AutoBackupFaultStep::StateDb),
-                )
-                .unwrap_err();
-            assert!(err.to_string().contains("State DB backup failed"));
-            assert_eq!(run_state.consecutive_failures, 1);
-            assert_eq!(run_state.next_retry_at, Some(t1.as_second() + 300));
-        }
-        assert!(
-            old_cfg.exists(),
-            "old config must not be pruned on DB failure"
-        );
-        assert!(old_db.exists(), "old DB must not be pruned on DB failure");
-        let files_after_a: Vec<String> = engine
-            .auto_backup_status()
-            .files
-            .into_iter()
-            .map(|f| f.filename)
-            .collect();
-        assert_eq!(
-            files_after_a.len(),
-            2,
-            "partial new config must be rolled back: {files_after_a:?}"
-        );
-        assert!(files_after_a.contains(&old_cfg_name));
-        assert!(files_after_a.contains(&old_db_name));
-        assert_eq!(
-            engine.auto_backup_status().last_run_at,
-            Some(t0.as_second())
-        );
-
-        // Backoff skips scheduled retries before +300s.
-        let t1_plus_60 = Timestamp::from_second(t1.as_second() + 60).unwrap();
-        assert!(
-            engine
-                .run_auto_backup_if_due_sync(t1_plus_60)
-                .unwrap()
-                .is_none(),
-            "scheduled tick must respect failure backoff"
-        );
-
-        // Case B: Config backup fails -> DB skipped, existing pair untouched.
-        let t2 = Timestamp::from_second(t1.as_second() + 300).unwrap();
-        {
-            let cfg = engine.config_snapshot();
-            let mut run_state = engine.auto_backup_lock.lock();
-            let err = engine
-                .execute_auto_backup_with_fault(
-                    &cfg,
-                    t2,
-                    true,
-                    &mut run_state,
-                    Some(AutoBackupFaultStep::Config),
-                )
-                .unwrap_err();
-            assert!(err.to_string().contains("Config backup failed"));
-            assert_eq!(run_state.consecutive_failures, 2);
-            assert_eq!(run_state.next_retry_at, Some(t2.as_second() + 900));
-        }
-        assert!(old_cfg.exists());
-        assert!(old_db.exists());
-        assert_eq!(engine.auto_backup_status().files.len(), 2);
-
-        // Case C: Both Config & State DB succeed, state_meta write fails -> BOTH new files
-        // rolled back and previous pair preserved without rotation!
-        let t3 = Timestamp::from_second(t2.as_second() + 900).unwrap();
-        {
-            let cfg = engine.config_snapshot();
-            let mut run_state = engine.auto_backup_lock.lock();
-            let err = engine
-                .execute_auto_backup_with_fault(
-                    &cfg,
-                    t3,
-                    true,
-                    &mut run_state,
-                    Some(AutoBackupFaultStep::StateMeta),
-                )
-                .unwrap_err();
-            assert!(err.to_string().contains("StateMeta"));
-        }
-        assert!(old_cfg.exists());
-        assert!(old_db.exists());
-        assert_eq!(engine.auto_backup_status().files.len(), 2);
-        assert_eq!(
-            engine.auto_backup_status().last_run_at,
-            Some(t0.as_second())
-        );
-
-        // Once backoff elapses and backup succeeds, old pair rotates to new pair and backoff resets.
-        let t4 = Timestamp::from_second(t3.as_second() + 1800).unwrap();
-        let recovered = engine.run_auto_backup_if_due_sync(t4).unwrap().unwrap();
-        assert_eq!(recovered.pruned_config_files, vec![old_cfg_name]);
-        assert_eq!(recovered.pruned_state_db_files, vec![old_db_name]);
-        assert!(!old_cfg.exists());
-        assert!(!old_db.exists());
-        assert_eq!(
-            engine.auto_backup_status().last_run_at,
-            Some(t4.as_second())
-        );
-        assert_eq!(engine.auto_backup_lock.lock().consecutive_failures, 0);
-        assert_eq!(engine.auto_backup_lock.lock().next_retry_at, None);
-    }
-
-    #[test]
-    fn read_and_restore_auto_backup_enforces_security_boundaries_and_active_worker_guard() {
-        let tmp = TempDir::new().unwrap();
-        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
-        engine
-            .store
-            .record_warning("WARNING", "Snapshot marker before mutation")
-            .unwrap();
-
-        let report = engine
-            .run_auto_backup_now_at(Timestamp::from_second(1_775_500_000).unwrap())
-            .unwrap();
-        let cfg_name = report.config_backup.unwrap().filename;
-        let db_name = report.state_db_backup.unwrap().filename;
-        let bdir = PathBuf::from(&report.backup_dir);
-
-        // 1. Reading valid .toml and .db backups returns exact file bytes and content types.
-        let (dl_cfg_name, dl_cfg_ct, dl_cfg_bytes) =
-            engine.read_auto_backup_file(&cfg_name).unwrap();
-        assert_eq!(dl_cfg_name, cfg_name);
-        assert_eq!(dl_cfg_ct, "application/toml; charset=utf-8");
-        assert_eq!(dl_cfg_bytes, std::fs::read(bdir.join(&cfg_name)).unwrap());
-
-        let (dl_db_name, dl_db_ct, dl_db_bytes) = engine.read_auto_backup_file(&db_name).unwrap();
-        assert_eq!(dl_db_name, db_name);
-        assert_eq!(dl_db_ct, "application/vnd.sqlite3");
-        assert_eq!(dl_db_bytes, std::fs::read(bdir.join(&db_name)).unwrap());
-
-        // 2. Traversal, unrecognized names, and missing files are rejected cleanly.
-        for bad in [
-            "../nzbrush.toml",
-            "sub/auto_state_20260401_120000.db",
-            "a\0b",
-        ] {
-            assert!(matches!(
-                engine.read_auto_backup_file(bad),
-                Err(NzbError::SecurityBoundary(_))
-            ));
-            assert!(matches!(
-                engine.restore_auto_backup_db(bad),
-                Err(NzbError::SecurityBoundary(_))
-            ));
-        }
-        assert!(matches!(
-            engine.read_auto_backup_file("manual_backup.db"),
-            Err(NzbError::Config(_))
-        ));
-        assert!(matches!(
-            engine.read_auto_backup_file("auto_state_20200101_000000.db"),
-            Err(NzbError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound
-        ));
-
-        // 3. Symlinked backup files are rejected for both read and restore.
-        #[cfg(unix)]
-        {
-            let outside = tmp.path().join("outside.db");
-            std::fs::write(&outside, b"not-a-backup").unwrap();
-            let link_name = "auto_state_20220101_000000.db";
-            std::os::unix::fs::symlink(&outside, bdir.join(link_name)).unwrap();
-            assert!(matches!(
-                engine.read_auto_backup_file(link_name),
-                Err(NzbError::SecurityBoundary(_))
-            ));
-            assert!(matches!(
-                engine.restore_auto_backup_db(link_name),
-                Err(NzbError::SecurityBoundary(_))
-            ));
-        }
-
-        // 4. Restoring a redacted config TOML is rejected with a clear Config error.
-        let toml_err = engine.restore_auto_backup_db(&cfg_name).unwrap_err();
-        assert!(
-            matches!(toml_err, NzbError::Config(ref m) if m.contains("download-only")),
-            "unexpected error for .toml restore: {toml_err:?}"
-        );
-
-        // 5. Active download or postproc worker blocks restore cleanly.
-        engine
-            .active_download_ids
-            .lock()
-            .insert("nzo_busy_dl".into());
-        let dl_err = engine.restore_auto_backup_db(&db_name).unwrap_err();
-        assert!(matches!(dl_err, NzbError::Config(ref m) if m == RESTORE_ACTIVE_JOBS_MSG));
-        engine.active_download_ids.lock().remove("nzo_busy_dl");
-
-        engine
-            .active_postproc_ids
-            .lock()
-            .insert("nzo_busy_pp".into());
-        let pp_err = engine.restore_auto_backup_db(&db_name).unwrap_err();
-        assert!(matches!(pp_err, NzbError::Config(ref m) if m == RESTORE_ACTIVE_JOBS_MSG));
-        engine.active_postproc_ids.lock().remove("nzo_busy_pp");
-
-        // 6. Mutate DB after snapshot, restore .db snapshot, and verify pre-mutation state returns.
-        engine
-            .store
-            .record_warning("WARNING", "Post-snapshot warning to discard")
-            .unwrap();
-        assert!(engine
-            .list_warnings()
-            .unwrap()
-            .iter()
-            .any(|w| w.text.contains("Post-snapshot warning to discard")));
-
-        let restored = engine.restore_auto_backup_db(&db_name).unwrap();
-        assert_eq!(restored.filename, db_name);
-        assert!(!restored.restart_required);
-        let warnings_after = engine.list_warnings().unwrap();
-        assert!(warnings_after
-            .iter()
-            .any(|w| w.text.contains("Snapshot marker before mutation")));
-        assert!(!warnings_after
-            .iter()
-            .any(|w| w.text.contains("Post-snapshot warning to discard")));
-    }
-
-    #[test]
-    fn restore_gate_serializes_worker_admission_resets_retry_and_hides_paths() {
-        use std::sync::mpsc;
-
-        let tmp = TempDir::new().unwrap();
-        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
-        let report = engine
-            .run_auto_backup_now_at(Timestamp::from_second(1_775_600_000).unwrap())
-            .unwrap();
-        let db_name = report.state_db_backup.unwrap().filename;
-        let bdir = PathBuf::from(&report.backup_dir);
-
-        // 1. Holding restore_gate.write() blocks both download and postproc worker admission.
-        let write_guard = engine.restore_gate.write();
-        let (dl_tx, dl_rx) = mpsc::channel();
-        let (pp_tx, pp_rx) = mpsc::channel();
-        let eng_dl = Arc::clone(&engine);
-        let dl_handle = std::thread::spawn(move || {
-            let res = eng_dl.claim_next_downloadable_job().is_ok();
-            let _ = dl_tx.send(res);
-        });
-        let eng_pp = Arc::clone(&engine);
-        let pp_handle = std::thread::spawn(move || {
-            let res = eng_pp.claim_next_postproc_job(false).is_ok();
-            let _ = pp_tx.send(res);
-        });
-        assert!(dl_rx.recv_timeout(Duration::from_millis(60)).is_err());
-        assert!(pp_rx.recv_timeout(Duration::from_millis(60)).is_err());
-        drop(write_guard);
-        assert!(dl_rx.recv_timeout(Duration::from_secs(2)).unwrap());
-        assert!(pp_rx.recv_timeout(Duration::from_secs(2)).unwrap());
-        dl_handle.join().unwrap();
-        pp_handle.join().unwrap();
-
-        // 2. Holding restore_gate.read() (worker mid-selection) blocks restore until claim finishes,
-        //    and if the worker registers an active download before dropping read(), restore returns conflict.
-        let read_guard = engine.restore_gate.read();
-        let (res_tx, res_rx) = mpsc::channel();
-        let eng_restore = Arc::clone(&engine);
-        let db_name_bg = db_name.clone();
-        let restore_handle = std::thread::spawn(move || {
-            let _ = res_tx.send(eng_restore.restore_auto_backup_db(&db_name_bg));
-        });
-        assert!(res_rx.recv_timeout(Duration::from_millis(60)).is_err());
-        engine
-            .active_download_ids
-            .lock()
-            .insert("nzo_claimed_mid_window".into());
-        drop(read_guard);
-        let conflict = res_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap_err();
-        assert!(matches!(conflict, NzbError::Config(ref m) if m == RESTORE_ACTIVE_JOBS_MSG));
-        restore_handle.join().unwrap();
-        engine
-            .active_download_ids
-            .lock()
-            .remove("nzo_claimed_mid_window");
-
-        // 3. Successful restore resets next_retry_at / consecutive_failures (P3-01 engine side).
-        {
-            let mut run_state = engine.auto_backup_lock.lock();
-            run_state.consecutive_failures = 3;
-            run_state.next_retry_at = Some(1_999_999_999);
-        }
-        engine.restore_auto_backup_db(&db_name).unwrap();
-        assert_eq!(engine.auto_backup_lock.lock().consecutive_failures, 0);
-        assert_eq!(engine.auto_backup_lock.lock().next_retry_at, None);
-
-        // 4. Error messages from backup directory security checks never leak absolute server paths.
-        #[cfg(unix)]
-        {
-            let tmp2 = TempDir::new().unwrap();
-            let (engine2, _) = test_engine_with_secrets(&tmp2);
-            let bdir2 = auto_backup_dir(&engine2.config_snapshot());
-            let target = tmp2.path().join("sym_target");
-            std::fs::create_dir_all(&target).unwrap();
-            std::os::unix::fs::symlink(&target, &bdir2).unwrap();
-            let err = engine2
-                .read_auto_backup_file("auto_state_20260401_120000.db")
-                .unwrap_err();
-            let msg = err.to_string();
-            assert!(
-                !msg.contains(&bdir2.display().to_string()),
-                "leaked path: {msg}"
-            );
-            assert!(
-                !msg.contains(&tmp2.path().display().to_string()),
-                "leaked temp root: {msg}"
-            );
-        }
-        let _ = bdir;
-    }
-}
+#[path = "auto_backup_tests.rs"]
+mod tests;

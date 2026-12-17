@@ -1507,6 +1507,7 @@ impl NzbEngine {
             ui_state_seq: AtomicU64::new(0),
             active_download_ids: Mutex::new(HashSet::new()),
             local_unpack_ids: Mutex::new(HashSet::new()),
+            active_url_fetch_ids: Arc::new(Mutex::new(HashSet::new())),
             direct_unpack_progress: Mutex::new(HashMap::new()),
             active_postproc_ids: Mutex::new(HashSet::new()),
             postproc_claim_lock: Mutex::new(()),

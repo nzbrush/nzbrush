@@ -563,6 +563,8 @@ pub struct NzbEngine {
     active_download_ids: Mutex<HashSet<String>>,
     /// Resumed jobs currently feeding a local RAR volume, before starting their NNTP stream.
     local_unpack_ids: Mutex<HashSet<String>>,
+    /// Async URL fetch tasks currently in flight (`Fetching` placeholders).
+    pub(in crate::engine) active_url_fetch_ids: Arc<Mutex<HashSet<String>>>,
     /// Live Direct Unpack sessions of running downloads: consumed-volume counter, optional
     /// single-set volume count, and active background OS worker teardown barriers.
     pub(in crate::engine) direct_unpack_progress: DirectUnpackProgressMap,
@@ -835,13 +837,6 @@ impl NzbEngine {
         }
         self.rebuild_runtime_state_after_restore();
         Ok(())
-    }
-
-    /// Restore the state database from a backup and rebuild in-memory per-job runtime state
-    /// so runtime caches and sets cannot diverge from the restored database.
-    pub fn restore_state_db(&self, backup_path: &Path) -> Result<()> {
-        let _restore_write = self.restore_gate.write();
-        self.restore_state_db_locked(backup_path)
     }
 
     pub fn config_snapshot(&self) -> Config {
