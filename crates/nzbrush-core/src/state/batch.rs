@@ -35,6 +35,7 @@ pub struct SqliteMaintenanceReport {
     pub wal_busy_frames: i64,
     pub wal_log_frames: i64,
     pub wal_checkpointed_frames: i64,
+    pub checkpoint_busy: bool,
 }
 
 impl SqliteStorageMetrics {
@@ -236,7 +237,24 @@ impl StateStore {
             wal_busy_frames,
             wal_log_frames,
             wal_checkpointed_frames,
+            checkpoint_busy: wal_busy_frames != 0,
         })
+    }
+
+    /// Open a separate read-only SQLite connection holding an active read transaction so
+    /// cross-crate tests can deterministically exercise busy WAL checkpoint reporting.
+    #[doc(hidden)]
+    pub fn hold_wal_read_snapshot_for_test(&self) -> Result<Box<dyn std::any::Any + Send>> {
+        struct WalReadSnapshotHold(Connection);
+        impl Drop for WalReadSnapshotHold {
+            fn drop(&mut self) {
+                let _ = self.0.execute_batch("ROLLBACK;");
+            }
+        }
+        let conn = ReadConnPool::open_one(&self.db_path)?;
+        conn.execute_batch("BEGIN; SELECT COUNT(*) FROM jobs;")
+            .map_err(db_err)?;
+        Ok(Box::new(WalReadSnapshotHold(conn)))
     }
 
     /// Query SQLite page and file storage utilization via a read-only connection so

@@ -1431,6 +1431,7 @@ fn run_sqlite_maintenance_checkpoint_truncates_wal_and_vacuum_reclaims_freelist_
     );
     assert_eq!(checkpoint_report.after.wal_bytes, 0);
     assert_eq!(checkpoint_report.wal_busy_frames, 0);
+    assert!(!checkpoint_report.checkpoint_busy);
     assert!(checkpoint_report.wal_log_frames >= 0);
     assert_eq!(
         checkpoint_report.wal_checkpointed_frames,
@@ -1464,6 +1465,7 @@ fn run_sqlite_maintenance_checkpoint_truncates_wal_and_vacuum_reclaims_freelist_
     );
     assert_eq!(vacuum_report.after.wal_bytes, 0);
     assert_eq!(vacuum_report.wal_busy_frames, 0);
+    assert!(!vacuum_report.checkpoint_busy);
 
     // Verify JSON round-trip serialization of SqliteMaintenanceReport.
     let encoded = serde_json::to_string(&vacuum_report).unwrap();
@@ -1481,4 +1483,78 @@ fn run_sqlite_maintenance_checkpoint_truncates_wal_and_vacuum_reclaims_freelist_
         store.get_file_segments(&keep_id, 0).unwrap().is_empty(),
         "temp.reclaim_published_segments trigger must remain active after VACUUM"
     );
+}
+
+#[test]
+fn run_sqlite_maintenance_reports_checkpoint_busy_when_reader_holds_wal_snapshot() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("busy_checkpoint.db");
+    let store = StateStore::open(&db_path).unwrap();
+
+    // Seed an initial job so the database and WAL file are initialized.
+    let doc0 = nzb_doc(
+        "hash_busy_00",
+        vec![nzb_file(
+            "busy_00.bin",
+            "busy-seg-00",
+            8,
+            4096,
+            1_700_000_000,
+        )],
+    );
+    store
+        .insert_job(
+            &JobRecord::test_new("busy_job_00", dir.path().join("b0")),
+            &doc0,
+        )
+        .unwrap();
+
+    // Hold an open read transaction on a second read-only connection pinned at the earlier WAL frame.
+    let reader_conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    reader_conn
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM jobs;")
+        .unwrap();
+
+    // Append new WAL frames while the reader still holds the older snapshot.
+    for idx in 1..=6 {
+        let id = format!("busy_job_{idx:02}");
+        let doc = nzb_doc(
+            &format!("hash_busy_{idx:02}"),
+            vec![nzb_file(
+                &format!("busy_{idx:02}.bin"),
+                &format!("busy-seg-{idx:02}-0123456789abcdef"),
+                20,
+                4096,
+                1_700_000_000,
+            )],
+        );
+        store
+            .insert_job(&JobRecord::test_new(&id, dir.path().join(&id)), &doc)
+            .unwrap();
+    }
+
+    // Truncating checkpoint cannot pass the pinned read snapshot and must report checkpoint_busy.
+    let busy_report = store.run_sqlite_maintenance(false).unwrap();
+    assert_eq!(busy_report.action, "checkpoint");
+    assert!(
+        busy_report.checkpoint_busy,
+        "expected checkpoint_busy=true while reader holds WAL snapshot, got {busy_report:?}"
+    );
+    assert!(
+        busy_report.wal_busy_frames > 0,
+        "expected wal_busy_frames > 0 while reader holds WAL snapshot, got {busy_report:?}"
+    );
+
+    // Releasing the reader allows the next checkpoint to complete and truncate the WAL.
+    reader_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(reader_conn);
+
+    let clean_report = store.run_sqlite_maintenance(false).unwrap();
+    assert!(!clean_report.checkpoint_busy);
+    assert_eq!(clean_report.wal_busy_frames, 0);
+    assert_eq!(clean_report.after.wal_bytes, 0);
 }
