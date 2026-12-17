@@ -20,20 +20,164 @@ fn sanitize_disposition_filename(filename: &str) -> String {
 }
 
 fn map_auto_backup_error(err: NzbError, for_restore: bool) -> (StatusCode, Value) {
-    let status = match &err {
+    tracing::warn!(
+        component = "api",
+        for_restore,
+        error = %err,
+        "Auto-backup API request failed"
+    );
+    let (status, code, message) = match &err {
         NzbError::Config(msg)
             if for_restore && msg.starts_with("Pause or wait for active downloads") =>
         {
-            StatusCode::CONFLICT
+            (
+                StatusCode::CONFLICT,
+                "restore_conflict",
+                "Pause or wait for active downloads and post-processing to finish before restoring a backup",
+            )
         }
-        NzbError::Config(_) | NzbError::SecurityBoundary(_) => StatusCode::BAD_REQUEST,
-        NzbError::Database(_) | NzbError::Integrity(_) if for_restore => StatusCode::BAD_REQUEST,
-        NzbError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
-            StatusCode::NOT_FOUND
-        }
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+        NzbError::Config(msg) if msg.contains("At least one automatic backup target") => (
+            StatusCode::BAD_REQUEST,
+            "no_backup_targets",
+            "At least one automatic backup target (config TOML or state DB) must be enabled",
+        ),
+        NzbError::Config(msg) if for_restore && msg.contains("download-only") => (
+            StatusCode::BAD_REQUEST,
+            "unsupported_restore_target",
+            "Redacted config TOML snapshots are download-only and cannot be restored directly",
+        ),
+        NzbError::SecurityBoundary(msg) if msg.contains("directory") => (
+            StatusCode::BAD_REQUEST,
+            "backup_security_error",
+            "Automatic backup directory failed security validation",
+        ),
+        NzbError::Config(_) | NzbError::SecurityBoundary(_) => (
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_name",
+            "Invalid or unsupported automatic backup filename",
+        ),
+        NzbError::Database(_) | NzbError::Integrity(_) if for_restore => (
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_snapshot",
+            "Backup file is not a valid NZBrush state database snapshot",
+        ),
+        NzbError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => (
+            StatusCode::NOT_FOUND,
+            "backup_not_found",
+            "Requested automatic backup file was not found",
+        ),
+        NzbError::Storage(msg) if msg.contains("maximum download size") => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "backup_too_large",
+            "Automatic backup exceeds maximum download size",
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "backup_io_error",
+            "Automatic backup operation failed due to a storage error",
+        ),
     };
-    (status, json!({ "status": false, "error": err.to_string() }))
+    (
+        status,
+        json!({ "status": false, "code": code, "error": message }),
+    )
+}
+
+fn should_hide_backup_dir(cfg: &Config, client: &ClientAccess) -> bool {
+    !client.is_local
+        && matches!(
+            cfg.inet_exposure,
+            InetExposure::ApiOnly
+                | InetExposure::FullApi
+                | InetExposure::FullWebNoConfig
+                | InetExposure::FullWeb
+        )
+}
+
+fn sanitize_backup_dir_field<T: serde::Serialize>(
+    payload: T,
+    cfg: &Config,
+    client: &ClientAccess,
+) -> Value {
+    let mut val = serde_json::to_value(payload).unwrap_or_else(|_| json!({}));
+    if should_hide_backup_dir(cfg, client) {
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("backup_dir");
+        }
+    }
+    val
+}
+
+/// Return current automatic backup configuration, schedule metadata, and retained backup files.
+pub(super) async fn auto_backup_status(
+    engine: Arc<NzbEngine>,
+    cfg: &Config,
+    client: &ClientAccess,
+) -> (StatusCode, Value) {
+    match tokio::task::spawn_blocking(move || engine.auto_backup_status()).await {
+        Ok(status) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "auto_backup": sanitize_backup_dir_field(status, cfg, client),
+            }),
+        ),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                error = %err,
+                "Auto-backup status task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "code": "backup_io_error",
+                    "error": "Auto-backup status check failed"
+                }),
+            )
+        }
+    }
+}
+
+/// Trigger an automatic backup immediately and return the sanitized run report and updated status.
+pub(super) async fn run_auto_backup(
+    engine: Arc<NzbEngine>,
+    cfg: &Config,
+    client: &ClientAccess,
+) -> (StatusCode, Value) {
+    match tokio::task::spawn_blocking(move || {
+        let report = engine.run_auto_backup_now()?;
+        let status = engine.auto_backup_status();
+        Ok::<_, NzbError>((report, status))
+    })
+    .await
+    {
+        Ok(Ok((report, status))) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "report": sanitize_backup_dir_field(report, cfg, client),
+                "auto_backup": sanitize_backup_dir_field(status, cfg, client),
+            }),
+        ),
+        Ok(Err(err)) => map_auto_backup_error(err, false),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                error = %err,
+                "Auto-backup run task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "code": "backup_io_error",
+                    "error": "Auto-backup execution failed"
+                }),
+            )
+        }
+    }
 }
 
 /// Download a retained automatic backup file (`.db` or `.toml`) as a binary attachment.
@@ -68,11 +212,22 @@ pub(super) async fn download_auto_backup(
             let (status, payload) = map_auto_backup_error(err, false);
             super::format_api_response(status, output_fmt, payload)
         }
-        Err(err) => super::format_api_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            output_fmt,
-            json!({ "status": false, "error": format!("Auto-backup download task failed: {err}") }),
-        ),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                error = %err,
+                "Auto-backup download task failed"
+            );
+            super::format_api_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                output_fmt,
+                json!({
+                    "status": false,
+                    "code": "backup_io_error",
+                    "error": "Auto-backup download failed"
+                }),
+            )
+        }
     }
 }
 
@@ -91,13 +246,21 @@ pub(super) async fn restore_auto_backup(
     {
         return (
             StatusCode::FORBIDDEN,
-            json!({ "status": false, "error": "External configuration modification denied" }),
+            json!({
+                "status": false,
+                "code": "forbidden",
+                "error": "External configuration modification denied"
+            }),
         );
     }
     if cfg.config_lock {
         return (
             StatusCode::FORBIDDEN,
-            json!({ "status": false, "error": "Configuration is locked" }),
+            json!({
+                "status": false,
+                "code": "config_locked",
+                "error": "Configuration is locked"
+            }),
         );
     }
 
@@ -113,13 +276,24 @@ pub(super) async fn restore_auto_backup(
             json!({
                 "status": true,
                 "restored": restored,
-                "auto_backup": status,
+                "auto_backup": sanitize_backup_dir_field(status, cfg, client),
             }),
         ),
         Ok(Err(err)) => map_auto_backup_error(err, true),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "status": false, "error": format!("Auto-backup restore task failed: {err}") }),
-        ),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                error = %err,
+                "Auto-backup restore task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "code": "backup_io_error",
+                    "error": "Auto-backup restore failed"
+                }),
+            )
+        }
     }
 }

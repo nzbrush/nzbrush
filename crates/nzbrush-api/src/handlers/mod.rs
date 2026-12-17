@@ -1581,6 +1581,8 @@ pub(crate) async fn route_api_mode(
                 json!({ "status": false, "error": e.to_string() }),
             ),
         },
+        "auto_backup_status" => backups::auto_backup_status(engine, &cfg, &client).await,
+        "run_auto_backup" => backups::run_auto_backup(engine, &cfg, &client).await,
         "restore_auto_backup" => {
             backups::restore_auto_backup(
                 engine,

@@ -82,8 +82,6 @@ pub(crate) async fn dispatch_web_api(
         "restore" => handle_restore_state_db(engine, cfg, params),
         "backup_config" => handle_backup_config(engine, params),
         "restore_config" => handle_restore_config(state, params),
-        "auto_backup_status" => handle_auto_backup_status(engine).await,
-        "run_auto_backup" => handle_run_auto_backup(engine).await,
         "migrate_preview" => migrate::handle_migrate_preview(engine, params, uploaded),
         "migrate_apply" => migrate::handle_migrate_apply(engine, params, uploaded),
         _ => return None,
@@ -1140,55 +1138,6 @@ fn handle_backup_config(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "status": false, "error": e.to_string() }),
-        ),
-    }
-}
-
-async fn handle_auto_backup_status(engine: &std::sync::Arc<NzbEngine>) -> (StatusCode, Value) {
-    let eng = engine.clone();
-    match tokio::task::spawn_blocking(move || eng.auto_backup_status()).await {
-        Ok(status) => (
-            StatusCode::OK,
-            json!({
-                "status": true,
-                "auto_backup": status,
-            }),
-        ),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "status": false, "error": format!("Auto-backup status task failed: {e}") }),
-        ),
-    }
-}
-
-async fn handle_run_auto_backup(engine: &std::sync::Arc<NzbEngine>) -> (StatusCode, Value) {
-    let eng = engine.clone();
-    match tokio::task::spawn_blocking(move || {
-        let report = eng.run_auto_backup_now()?;
-        let status = eng.auto_backup_status();
-        Ok::<_, nzbrush_core::error::NzbError>((report, status))
-    })
-    .await
-    {
-        Ok(Ok((report, status))) => (
-            StatusCode::OK,
-            json!({
-                "status": true,
-                "report": report,
-                "auto_backup": status,
-            }),
-        ),
-        Ok(Err(nzbrush_core::error::NzbError::Config(msg))) => (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": msg }),
-        ),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "status": false, "error": e.to_string() }),
-        ),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "status": false, "error": format!("Auto-backup task failed: {e}") }),
         ),
     }
 }
