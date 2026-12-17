@@ -79,7 +79,7 @@ pub(super) fn move_inline(conn: &Connection, secrets: Option<&super::SecretStore
 
 /// One pass over IDs, one XML in memory at a time. A crash between transactions
 /// leaves a readable mixed database. The next run skips already encoded rows.
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(super) fn migrate(conn: &Connection) -> Result<bool> {
     let done: Option<i64> = conn
         .query_row(
             "SELECT value FROM state_meta WHERE key=?1",
@@ -89,7 +89,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
         .optional()
         .map_err(db_err)?;
     if done == Some(1) {
-        return Ok(());
+        return Ok(false);
     }
     let ids = super::sql::query_rows(
         conn,
@@ -128,7 +128,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
         [MIGRATED],
     )
     .map_err(db_err)?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

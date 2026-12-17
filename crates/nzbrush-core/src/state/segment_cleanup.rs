@@ -62,6 +62,23 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Limit startup work. SQLite can reuse free pages without rewriting a large
+/// live database. VACUUM runs only after the data migrations have committed.
+pub(super) fn shrink_after_upgrade(conn: &Connection) -> rusqlite::Result<()> {
+    const MIB: u64 = 1024 * 1024;
+    let pragma = |name| conn.pragma_query_value(None, name, |r| r.get::<_, u64>(0));
+    let free = pragma("freelist_count")?;
+    let page_size = pragma("page_size")?;
+    if free * page_size < 16 * MIB {
+        return Ok(());
+    }
+    let live = pragma("page_count")?.saturating_sub(free);
+    if free >= live && live * page_size <= 128 * MIB {
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
+    Ok(())
+}
+
 pub(super) fn install(conn: &Connection) -> Result<()> {
     // Every write goes through this connection. Keep the trigger local so a
     // backup does not carry executable schema changes into an older binary.
@@ -81,6 +98,36 @@ mod tests {
     use super::*;
     use crate::state::test_helpers::{nzb_doc, nzb_file};
     use crate::state::{HistoryRecord, JobRecord, JobStatus, StateStore};
+
+    #[test]
+    fn upgrade_shrinks_large_legacy_payload_once_and_keeps_live_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("legacy.db");
+        let store = StateStore::open(&db).unwrap();
+        let doc = nzb_doc("active", vec![nzb_file("a.bin", "a", 2, 1024, 123)]);
+        let job = JobRecord::test_new("active", "active");
+        store.insert_job(&job, &doc).unwrap();
+        let xml = format!("<!--{}-->{}", "x".repeat(17 * 1024 * 1024), doc.to_xml());
+        {
+            let conn = store.conn.lock();
+            conn.execute("UPDATE job_payloads SET nzb_xml=?1", [&xml])
+                .unwrap();
+            conn.execute("DELETE FROM state_meta WHERE key='job_payload_zstd_v1'", [])
+                .unwrap();
+        }
+        drop(store);
+        let before = db.metadata().unwrap().len();
+        let store = StateStore::open(&db).unwrap();
+        assert!(db.metadata().unwrap().len() < before / 2);
+        assert_eq!(store.get_job_nzb_xml("active").unwrap().unwrap(), xml);
+        assert_eq!(store.get_file_segments("active", 0).unwrap().len(), 2);
+        let mut done = job;
+        done.status = JobStatus::Completed;
+        done.published = true;
+        store.update_job_progress(&done).unwrap();
+        assert!(store.get_file_segments("active", 0).unwrap().is_empty());
+        assert!(!super::super::payload::migrate(&store.conn.lock()).unwrap());
+    }
 
     #[test]
     fn only_committed_publication_reclaims_resume_rows_and_preserves_rerun() {

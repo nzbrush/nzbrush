@@ -469,6 +469,7 @@ impl StateStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA wal_autocheckpoint = 4000;
+             PRAGMA journal_size_limit = 16777216;
              PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -16000;
              PRAGMA temp_store = MEMORY;
@@ -885,8 +886,13 @@ impl StateStore {
         secret_lifecycle::backfill_job_payload_secret_refs_if_needed(conn)?;
         segment_cleanup::migrate(conn)?;
         segments::compact_segment_table(conn)?;
+        if payload::migrate(conn)? {
+            // At most once per upgrade, before readers or a TEMP trigger exist.
+            if let Err(err) = segment_cleanup::shrink_after_upgrade(conn) {
+                tracing::warn!(%err, "SQLite compaction skipped; free pages remain reusable");
+            }
+        }
         segment_cleanup::install(conn)?;
-        payload::migrate(conn)?;
         Ok(())
     }
 
