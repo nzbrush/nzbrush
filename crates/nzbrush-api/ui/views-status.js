@@ -244,7 +244,7 @@
     const orphans = st.orphans || [];
     const logs = st.logs || { loglevel: Number(s.loglevel || 1), entries: [] };
     const warnings = s.warnings || [];
-    const servers = APP.byServerPriority(s.servers || [], (sv) => sv.serverpriority);
+    const servers = APP.byServerPriority(s.servers || [], (sv) => sv.serverpriority, (sv) => sv.serveractive);
     const shellKey = I18N.renderKey();
     if (shellKey !== lastStatusShellKey || !document.getElementById("st-diag-tbody")) {
       lastStatusShellKey = shellKey;

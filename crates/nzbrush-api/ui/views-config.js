@@ -857,7 +857,7 @@
   function renderServers(host, cfg, lockBanner) {
     // Listed in the order the downloader tries them: priority 0 first; equal
     // priorities keep their configured order (Array.prototype.sort is stable).
-    const servers = APP.byServerPriority(cfg.servers || [], (sv) => sv.priority);
+    const servers = APP.byServerPriority(cfg.servers || [], (sv) => sv.priority, (sv) => sv.enabled);
     const sStats = (APP.state.serverStats && APP.state.serverStats.servers) || {};
     const liveByName = Object.fromEntries(((APP.state.status && APP.state.status.servers) || []).map((ls) => [ls.servername, ls]));
     const days = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "day" });

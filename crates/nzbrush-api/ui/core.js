@@ -2495,14 +2495,14 @@
     }
   }
 
-  // Providers in the order the downloader uses them: lower priority number first,
-  // ties in their configured order. A missing priority sorts last.
-  function byServerPriority(list, priorityOf) {
+  // Display only. Sort enabled providers first, then by ascending priority
+  // within each group. Stable ties preserve the configured order.
+  function byServerPriority(list, priorityOf, enabledOf) {
     const rank = (sv) => {
       const n = Number(priorityOf(sv));
       return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
     };
-    return list.slice().sort((a, b) => rank(a) - rank(b));
+    return list.slice().sort((a, b) => Number(!!enabledOf(b)) - Number(!!enabledOf(a)) || rank(a) - rank(b));
   }
 
   window.NZB_APP = {

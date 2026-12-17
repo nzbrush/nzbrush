@@ -378,8 +378,11 @@ test("views-status.js renders responsive cards with translated data-labels acros
       warnings: [{ type: "WARN", time: 1700000050, text: "Provider timeout" }],
       servers: [
         {
+          servername: "news.disabled.test", serverpriority: 0, serveractive: false,
+        },
+        {
           servername: "news.primary.test",
-          serverpriority: 0,
+          serverpriority: 8,
           serveractive: true,
           pipeline: { target_depth: 6, first_byte_ewma_us: 1200, backoff_secs: 9, auth_locked: false },
           serveractiveconn: 14,
@@ -399,6 +402,8 @@ test("views-status.js renders responsive cards with translated data-labels acros
     const statusShellHtml = getEl("status-content").innerHTML;
     assert.match(statusShellHtml, /<table class="kv-table"><tbody id="st-diag-tbody">/, `${lang}: diagnostics table missing kv-table`);
 
+    const serverRows = getEl("st-servers-host").innerHTML;
+    assert.match(serverRows, /news\.primary\.test[\s\S]*news\.disabled\.test/);
     const telemetryHtml = getEl("st-telemetry-host").innerHTML;
     assert.match(telemetryHtml, /<table class="responsive-cards">/, `${lang}: 15m provider health table must use responsive-cards`);
     assertEveryTdHasDataLabel(telemetryHtml, `${lang}: 15m provider health`);
@@ -642,12 +647,22 @@ test("views-config.js renders responsive cards with data-labels across config se
   // Test and save share a stable ID, independent of the visible name and host.
   ctx.setTimeout = () => {};
   win.crypto = require("node:crypto").webcrypto;
+  const providers = app.state.config.servers;
+  providers.push(...[["last", 10], ["first", 8], ["second", 8]].map(([name, priority]) =>
+    ({ ...providers[0], name, displayname: name, priority })));
   app.state.config.servers[0].required = true;
   app.state.config.servers[0].enabled = false;
   let buttons;
   app.bindActionButtons = (_root, bindings) => { buttons = bindings; };
   app.state.route = { tab: "config", configSection: "server" };
   win.NZB_VIEWS_CONFIG.renderConfig();
+  const displayedIds = () => Array.from(getEl("config-content").innerHTML.matchAll(/data-srv-edit="([^"]+)"/g), m => m[1]);
+  assert.deepEqual(displayedIds(), ["first", "second", "last", "srv1"]);
+  assert.deepEqual(providers.map(s => s.name), ["srv1", "last", "first", "second"]);
+  providers[0].enabled = true;
+  win.NZB_VIEWS_CONFIG.renderConfig();
+  assert.deepEqual(displayedIds(), ["srv1", "first", "second", "last"]);
+  providers[0].enabled = false;
   const click = selector => buttons.find(b => b.selector === selector).onClick({ dataset: { srvEdit: "srv1" } });
   const requests = [];
   app.apiRequest = async (_mode, params) => {
