@@ -1,6 +1,4 @@
-mod common;
-
-use common::{ApiTestServer, EngineTestHarness};
+use crate::common::{ApiTestServer, EngineTestHarness};
 use jiff::Timestamp;
 use nzbrush_core::config::{
     Config, EncryptedArchivePolicy, NotificationChannel, NotificationChannelKind, NotifyEvent,

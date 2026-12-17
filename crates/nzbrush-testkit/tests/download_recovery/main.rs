@@ -1,4 +1,6 @@
+#[path = "../common/mod.rs"]
 mod common;
+mod yenc_par2_size_conflicts;
 
 use axum::http::StatusCode;
 use common::EngineTestHarness;

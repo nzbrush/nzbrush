@@ -1,6 +1,4 @@
-mod common;
-
-use common::{make_nzb_file, nzb_doc_xml, EngineTestHarness};
+use crate::common::{make_nzb_file, nzb_doc_xml, EngineTestHarness};
 use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::nzb::{NzbFile, NzbSegment};
 use nzbrush_core::par2::{create_par2_set, load_par2_files, verify_par2_set};

@@ -1,4 +1,7 @@
+#[path = "../common/mod.rs"]
 mod common;
+mod gap_closure;
+mod review_fixes;
 
 use common::{await_engine_history, ApiTestServer, EngineTestHarness};
 use jiff::Timestamp;

@@ -1,6 +1,4 @@
-mod common;
-
-use common::{assert_job_completed_file_sha, EngineTestHarness};
+use crate::common::{assert_job_completed_file_sha, EngineTestHarness};
 use jiff::Timestamp;
 use nzbrush_core::config::{
     Config, EncryptedArchivePolicy, NotificationChannel, NotificationChannelKind, NotifyEvent,
