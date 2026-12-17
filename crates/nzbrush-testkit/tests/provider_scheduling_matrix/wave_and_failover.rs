@@ -573,12 +573,7 @@ async fn test_three_tier_chain_skips_dead_middle_provider_and_completes_in_wave_
 
             assert!(!h.engine.is_global_paused());
             assert_published_bin_sha(&j, "tier3.bin", &expected_sha);
-            assert!(h
-                .engine
-                .get_file_segments(&job_id, 0)
-                .unwrap()
-                .iter()
-                .all(|s| s.state == SegmentState::Verified));
+            assert!(h.engine.get_file_segments(&job_id, 0).unwrap().is_empty());
             assert_eq!(
                 b2_state.bodies_completed.load(Ordering::SeqCst),
                 missing_count

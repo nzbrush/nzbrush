@@ -7,6 +7,7 @@ mod perf;
 mod records;
 mod retry_merge;
 mod secret_lifecycle;
+mod segment_cleanup;
 mod segments;
 mod sql;
 
@@ -882,6 +883,9 @@ impl StateStore {
             tx.commit().map_err(db_err)?;
         }
         secret_lifecycle::backfill_job_payload_secret_refs_if_needed(conn)?;
+        segment_cleanup::migrate(conn)?;
+        segments::compact_segment_table(conn)?;
+        segment_cleanup::install(conn)?;
         payload::migrate(conn)?;
         Ok(())
     }

@@ -48,7 +48,7 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
         MockNntpTestServer,
         TestEngine,
         String,
-        tokio::task::JoinHandle<Result<usize>>,
+        tokio::task::JoinHandle<Result<bool>>,
         Option<nzbrush_core::storage::PathWriteDelayGuard>,
     ) {
         let payload = deterministic_payload(seed, 1024 * 1024); // 4 x 256 KiB = 1 MiB
@@ -74,7 +74,7 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
             .add_nzb(&format!("{tag}.nzb"), &xml, AddJobOptions::default())
             .await;
         let eng_bg = Arc::<NzbEngine>::clone(&engine);
-        let run_handle = tokio::spawn(async move { eng_bg.run_until_idle().await });
+        let run_handle = tokio::spawn(async move { eng_bg.download_next_job().await });
         wait_until(
             Duration::from_secs(5),
             Duration::from_millis(10),
@@ -115,13 +115,20 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
         );
 
         srv.release_all();
-        run_handle.await.unwrap().unwrap();
+        assert!(run_handle.await.unwrap().unwrap());
 
         let segs_done = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+        assert_eq!(segs_done.len(), 4);
         assert!(
             segs_done.iter().all(|s| s.state == SegmentState::Verified),
             "all segments must be Verified in SQLite once physically flushed and finalized"
         );
+        engine.run_until_idle().await.unwrap();
+        assert!(engine
+            .store
+            .get_file_segments(&nzo_id, 0)
+            .unwrap()
+            .is_empty());
         assert_completed_sha(&engine, &nzo_id, "payload.bin", &expected_sha);
     }
 
@@ -153,8 +160,15 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
 
         drop(delay_guard);
         srv.release_all();
-        run_handle.await.unwrap().unwrap();
+        assert!(run_handle.await.unwrap().unwrap());
 
+        assert_eq!(verified_segment_count(&engine, &nzo_id), 4);
+        engine.run_until_idle().await.unwrap();
+        assert!(engine
+            .store
+            .get_file_segments(&nzo_id, 0)
+            .unwrap()
+            .is_empty());
         assert_completed_sha(&engine, &nzo_id, "inflight.bin", &expected_sha);
     }
 }

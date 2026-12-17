@@ -1009,9 +1009,10 @@ pub(super) fn insert_job_file_row(
 
 pub(super) fn insert_nzb_files_and_segments(
     tx: &Transaction<'_>,
-    nzo_id: &str,
+    job: &JobRecord,
     nzb: &NzbDocument,
 ) -> Result<InsertedNzbStats> {
+    let nzo_id = job.nzo_id.as_str();
     let mut file_stmt = tx.prepare_cached(INSERT_JOB_FILE_SQL).map_err(db_err)?;
     let mut seg_batch_stmt = tx
         .prepare_cached(insert_job_segments_batch_sql())
@@ -1049,6 +1050,11 @@ pub(super) fn insert_nzb_files_and_segments(
             ])
             .map_err(db_err)?;
 
+        // Imported jobs can already be terminal at insertion time, with no
+        // subsequent status update to trigger journal reclamation.
+        if job.status == JobStatus::Completed && job.published {
+            continue;
+        }
         let (chunks, remainder) = file.segments.as_chunks::<SEGMENT_INSERT_BATCH>();
         for c in chunks {
             use rusqlite::types::{ToSqlOutput, ValueRef};

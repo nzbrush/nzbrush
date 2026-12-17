@@ -472,9 +472,13 @@ async fn history_rerun_and_export_keep_original_and_reject_active_duplicates() {
         .unwrap()
         .contains("<error>No saved NZB</error>"));
     let mut job = engine.get_job(&id).unwrap().unwrap();
+    let original_segments = engine.get_file_segments(&id, 0).unwrap();
+    assert!(!original_segments.is_empty());
     job.status = JobStatus::Completed;
     job.published = true;
     engine.update_job_record(&job).unwrap();
+    assert!(engine.get_file_segments(&id, 0).unwrap().is_empty());
+    assert!(!engine.get_job_files(&id).unwrap().is_empty());
     let mut h = test_history_record(&id, "demo", "Completed", jiff::Timestamp::now().as_second());
     h.archived = true;
     engine.upsert_history_record(&h).unwrap();
@@ -504,6 +508,10 @@ async fn history_rerun_and_export_keep_original_and_reject_active_duplicates() {
     assert_ne!(new_id, id);
     let new = engine.get_job(new_id).unwrap().unwrap();
     assert_ne!(new.work_dir, job.work_dir);
+    assert_eq!(
+        engine.get_file_segments(new_id, 0).unwrap().len(),
+        original_segments.len()
+    );
     assert_eq!(new.category, job.category);
     assert_eq!(new.pp_level, job.pp_level);
     assert_eq!(new.password.as_deref(), Some("TestSecret789"));

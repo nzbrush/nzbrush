@@ -96,7 +96,7 @@ impl StateStore {
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
         sql::store_encoded_payload(&tx, &job.nzo_id, &nzb_xml, encoded)?;
-        let stats = insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
+        let stats = insert_nzb_files_and_segments(&tx, job, nzb)?;
         if stats.dropped_duplicate_files > 0 {
             tx.execute(
                 "UPDATE jobs SET bytes_total = ?2, bytes_downloaded = MIN(bytes_downloaded, ?2) WHERE nzo_id = ?1",
@@ -204,7 +204,7 @@ impl StateStore {
                 tx.execute(&format!("DELETE FROM {tbl} WHERE nzo_id = ?1"), params![job.nzo_id])
                     .map_err(db_err)?;
             }
-            let stats = insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
+            let stats = insert_nzb_files_and_segments(&tx, job, nzb)?;
             if stats.dropped_duplicate_files > 0 {
                 tx.execute(
                     "UPDATE jobs SET bytes_total = ?2, bytes_downloaded = MIN(bytes_downloaded, ?2) WHERE nzo_id = ?1",

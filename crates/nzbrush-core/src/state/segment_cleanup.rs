@@ -1,0 +1,200 @@
+//! A completed publication no longer needs a per-article resume journal.
+//! History, files and the NZB used for export/rerun are intentionally retained.
+use super::{db_err, sql::query_rows, Connection, Result};
+
+const DONE: &str = "published_segments_reclaimed_v1";
+const BATCH: usize = 8192;
+
+pub(super) fn migrate(conn: &Connection) -> Result<()> {
+    // Restore reuses the writer and may rebuild job_segments after this step.
+    conn.execute_batch("DROP TRIGGER IF EXISTS temp.reclaim_published_segments")
+        .map_err(db_err)?;
+    let migrated: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM state_meta WHERE key=?1 AND value=1)",
+            [DONE],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    if migrated {
+        return Ok(());
+    }
+
+    // Keyset pagination bounds memory. Each capped DELETE commits independently
+    // so even a single large legacy job cannot pin the entire migration in WAL.
+    // A crash before the final marker only causes the remaining rows to be revisited.
+    let mut cursor = 0_i64;
+    loop {
+        let jobs = query_rows(
+            conn,
+            "SELECT rowid, nzo_id FROM jobs WHERE rowid>?1 AND published=1
+             AND status='Completed' ORDER BY rowid LIMIT 128",
+            [cursor],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        if jobs.is_empty() {
+            break;
+        }
+        let mut delete = conn
+            .prepare_cached(
+                "DELETE FROM job_segments WHERE (nzo_id, file_index, seg_number) IN (
+                 SELECT nzo_id, file_index, seg_number FROM job_segments
+                 WHERE nzo_id=?1 AND EXISTS (
+                     SELECT 1 FROM jobs WHERE nzo_id=?1 AND published=1 AND status='Completed'
+                 ) LIMIT ?2
+             )",
+            )
+            .map_err(db_err)?;
+        for (rowid, id) in jobs {
+            while delete
+                .execute(rusqlite::params![id, BATCH])
+                .map_err(db_err)?
+                == BATCH
+            {}
+            cursor = rowid;
+        }
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO state_meta(key,value) VALUES(?1,1)",
+        [DONE],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn install(conn: &Connection) -> Result<()> {
+    // Every write goes through this connection. Keep the trigger local so a
+    // backup does not carry executable schema changes into an older binary.
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER IF NOT EXISTS reclaim_published_segments
+         AFTER UPDATE OF status, published ON main.jobs
+         WHEN NEW.status='Completed' AND NEW.published=1
+         BEGIN
+             DELETE FROM job_segments WHERE nzo_id=NEW.nzo_id;
+         END;",
+    )
+    .map_err(db_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::test_helpers::{nzb_doc, nzb_file};
+    use crate::state::{HistoryRecord, JobRecord, JobStatus, StateStore};
+
+    #[test]
+    fn only_committed_publication_reclaims_resume_rows_and_preserves_rerun() {
+        let store = StateStore::open("").unwrap();
+        let doc = nzb_doc("hash", vec![nzb_file("a.bin", "a", 3, 1024, 123)]);
+        let mut job = JobRecord::test_new("source", "work");
+        store.insert_job(&job, &doc).unwrap();
+        let imported = JobRecord {
+            status: JobStatus::Completed,
+            published: true,
+            ..JobRecord::test_new("imported", "imported")
+        };
+        store.insert_job(&imported, &doc).unwrap();
+        assert!(store.get_file_segments("imported", 0).unwrap().is_empty());
+        assert_eq!(store.get_job_files("imported").unwrap().len(), 1);
+        let count = || store.get_file_segments("source", 0).unwrap().len();
+        for (status, published) in [
+            (JobStatus::Paused, false),
+            (JobStatus::Failed, false),
+            (JobStatus::Completed, false),
+            (JobStatus::RunningScript, true),
+            (JobStatus::Failed, true),
+        ] {
+            job.status = status;
+            job.published = published;
+            store.update_job_progress(&job).unwrap();
+            assert_eq!(count(), 3);
+        }
+        {
+            let mut conn = store.conn.lock();
+            let tx = conn.transaction().unwrap();
+            tx.execute("UPDATE jobs SET status='Completed'", [])
+                .unwrap();
+            assert_eq!(
+                tx.query_row("SELECT count(*) FROM job_segments", [], |row| row
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                0
+            );
+            tx.rollback().unwrap();
+        }
+        assert_eq!(count(), 3);
+        job.status = JobStatus::Completed;
+        store.update_job(&job).unwrap();
+        assert_eq!(count(), 0);
+        assert_eq!(store.get_job_files("source").unwrap().len(), 1);
+        let xml = store.get_job_nzb_xml("source").unwrap().unwrap();
+        let parsed = crate::nzb::parse_nzb(xml.as_bytes(), true)
+            .unwrap()
+            .document;
+        store
+            .upsert_history(&HistoryRecord::test_new("source", "fixture", "Completed"))
+            .unwrap();
+        assert!(store
+            .insert_history_rerun("source", &JobRecord::test_new("rerun", "other"), &parsed)
+            .unwrap());
+        assert_eq!(store.get_file_segments("rerun", 0).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn legacy_cleanup_is_batched_idempotent_and_leaves_failures_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        {
+            let store = StateStore::open(&db).unwrap();
+            {
+                let conn = store.conn.lock();
+                conn.execute_batch(
+                    "DROP TRIGGER temp.reclaim_published_segments; DROP TABLE job_segments;",
+                )
+                .unwrap();
+                conn.execute_batch(
+                    &super::super::segments::CREATE_TABLE.replace(" WITHOUT ROWID", ""),
+                )
+                .unwrap();
+            }
+            let doc = nzb_doc(
+                "legacy",
+                vec![nzb_file("a.bin", "a", (BATCH + 1) as u32, 1024, 123)],
+            );
+            store
+                .insert_job(&JobRecord::test_new("old", "old"), &doc)
+                .unwrap();
+            store
+                .insert_job(&JobRecord::test_new("failed", "failed"), &doc)
+                .unwrap();
+            let conn = store.conn.lock();
+            conn.execute_batch(
+                "UPDATE jobs SET status='Completed',published=1 WHERE nzo_id='old';
+                UPDATE jobs SET status='Failed' WHERE nzo_id='failed';",
+            )
+            .unwrap();
+            conn.execute("DELETE FROM state_meta WHERE key=?1", [DONE])
+                .unwrap();
+        }
+        // Restore replaces the database on an already-open writer that
+        // still has its TEMP trigger from the original schema.
+        let restored = StateStore::open("").unwrap();
+        restored.restore_from(&db).unwrap();
+        assert!(restored.get_file_segments("old", 0).unwrap().is_empty());
+        let mut retried = restored.get_job("failed").unwrap().unwrap();
+        retried.status = JobStatus::Completed;
+        retried.published = true;
+        restored.update_job_progress(&retried).unwrap();
+        assert!(restored.get_file_segments("failed", 0).unwrap().is_empty());
+
+        for _ in 0..2 {
+            let store = StateStore::open(&db).unwrap();
+            assert_eq!(store.get_state_meta_i64(DONE).unwrap(), Some(1));
+            assert!(store.get_file_segments("old", 0).unwrap().is_empty());
+            assert_eq!(
+                store.get_file_segments("failed", 0).unwrap().len(),
+                BATCH + 1
+            );
+        }
+    }
+}
