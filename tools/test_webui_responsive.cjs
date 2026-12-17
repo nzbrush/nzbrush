@@ -520,10 +520,12 @@ test("views-config.js renders responsive cards with data-labels across config se
   app.state.status = { servers: [] };
   app.state.serverStats = { servers: {} };
   app.state.scripts = [];
-  app.state.notificationHistory = [
+  app.state.notificationsLog = [
     { timestamp: 1700000000, channel: "hook-1", event: "complete", success: true, title: "Done" },
   ];
   app.state.specialMeta = [
+    { key: "par2_inplace", description: "PAR2", type: "boolean", effect: "next_use", current: false, default: true },
+    { key: "allowed_root_dirs", description: "Roots", type: "csv", effect: "hot", current: "", default: "" },
     { key: "article_timeout_secs", description: "Timeout", type: "integer", effect: "live", current: 30, default: 30, is_default: true },
   ];
   app.state.config = {
@@ -531,22 +533,39 @@ test("views-config.js renders responsive cards with data-labels across config se
     servers: [{ name: "srv1", displayname: "Primary", host: "news.example.test", port: 563, connections: 10, priority: 0, enabled: true, ssl: true, ssl_verify: 2 }],
     categories: [{ name: "tv", dir: "tv", priority: 0, pp: 3, script: "None", groups: ["alt.tv"] }],
     sorting: [{ name: "TV Rule", sort_type: "tv", categories: ["tv"], template: "%sn/S%0sE%0e.%ext", enabled: true }],
-    notifications: [{ name: "hook-1", kind: { type: "webhook" }, events: ["complete"], categories: ["tv"], enabled: true }],
-    scheduling: [{ id: "sch-1", hour: 2, minute: 30, days: [1, 2], action: { action: "pause_all" }, enabled: true }],
+    notifications: [{ name: "hook-1", kind: { type: "webhook" }, events: ["complete", "nzb_added", "post_process_start"], categories: ["tv"], enabled: true }],
+    scheduling: [{ id: "sch-1", hour: 2, minute: 30, days: [1, 2], action: { action: "pause_download" }, enabled: true }],
     rss: [{ name: "feed-1", uri: ["https://example.test/rss"], filters: [], enabled: true }],
     indexers: [{ name: "idx-1", url: "https://indexer.example.test", api_key_configured: true, enabled: true, use_proxy: true }],
     proxy: { socks5_url: "", http_proxy: "", https_proxy: "", no_proxy: [] },
   };
 
-  for (const section of ["general", "server", "categories", "sorting", "notify", "scheduling", "rss", "nzbsearch", "special"]) {
-    app.state.route = { tab: "config", configSection: section };
-    win.NZB_VIEWS_CONFIG.renderConfig();
-    const html = getEl("config-content").innerHTML;
-    const tables = [...html.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/g)].map((m) => m[0]);
-    assert.ok(tables.length > 0, `config/${section}: expected at least one rendered table`);
-    for (const tableHtml of tables) {
-      assert.match(tableHtml, /^<table class="responsive-cards">/, `config/${section}: table must have responsive-cards`);
-      assertEveryTdHasDataLabel(tableHtml, `config/${section}`);
+  for (const [lang] of win.NZB_I18N.languages) {
+    if (lang !== "en") catalogs[lang] = JSON.parse(readUi(`locales/${lang}.json`));
+    win.NZB_PREFS.get = () => ({ lang });
+    for (const section of ["general", "server", "categories", "sorting", "notify", "scheduling", "rss", "nzbsearch", "special"]) {
+      app.state.route = { tab: "config", configSection: section };
+      win.NZB_VIEWS_CONFIG.renderConfig();
+      const html = getEl("config-content").innerHTML;
+      const translated = (key) => app.esc(win.NZB_I18N.t(key));
+      if (section === "special") {
+        assert.ok(html.includes(translated("Comma-separated")), lang);
+        assert.ok(html.includes(translated("Disabled")), lang);
+        assert.doesNotMatch(html, />(?:boolean|csv|true|false|integer)</);
+      }
+      if (section === "notify") {
+        assert.ok(html.includes(translated("NZB added")), lang);
+        assert.ok(html.includes(translated("Post-processing started")), lang);
+      }
+      if (section === "categories") assert.ok(html.includes(translated("postProcessing")), lang);
+      if (section === "scheduling") assert.ok(html.includes(translated("Pause Download")), lang);
+      if (section === "sorting") assert.ok(html.includes(translated("TV")), lang);
+      const tables = [...html.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/g)].map((m) => m[0]);
+      assert.ok(tables.length > 0, `config/${section}: expected at least one rendered table`);
+      for (const tableHtml of tables) {
+        assert.match(tableHtml, /^<table class="responsive-cards">/, `config/${section}: table must have responsive-cards`);
+        assertEveryTdHasDataLabel(tableHtml, `config/${section}`);
+      }
     }
   }
 

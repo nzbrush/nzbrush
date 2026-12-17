@@ -35,6 +35,8 @@
     [4, I18N.t("4 - Full Web UI (no config writes)")],
     [5, I18N.t("5 - Full Web UI (including config)")],
   ];
+  // Reuse form labels for saved values. Unknown values from newer daemons stay visible.
+  const optionLabel = (options, value) => options.find(([key]) => key === value)?.[1] ?? value;
   const dupOptions = () => [[0, I18N.t("Off")], [1, I18N.t("Ignore")], [2, I18N.t("pauseDownloads")], [3, I18N.t("Fail")], [4, I18N.t("Tag")]];
   const scheduleActions = () => [
     ["pause_download", I18N.t("Pause Download")],
@@ -249,8 +251,8 @@
         <div class="card stack">
           <h2>${esc(I18N.t("API Credentials"))}</h2>
           <p class="muted">${esc(I18N.t("Admin API Key grants full control; NZB Key can only submit NZBs (returns HTTP 403 on queue/history/config)."))}</p>
-          <div class="row-between"><span>${esc(I18N.t("Admin API Key:"))} <code class="mono">${esc(m.api_key || "(unset)")}</code></span><button type="button" class="warn sm" id="btn-rot-api">${esc(I18N.t("Rotate Admin Key"))}</button></div>
-          <div class="row-between"><span>${esc(I18N.t("Add-Only NZB Key:"))} <code class="mono">${esc(m.nzb_key || "(unset)")}</code></span><button type="button" class="secondary sm" id="btn-rot-nzb">${esc(I18N.t("Rotate NZB Key"))}</button></div>
+          <div class="row-between"><span>${esc(I18N.t("Admin API Key:"))} <code class="mono">${esc(m.api_key || I18N.t("Not set"))}</code></span><button type="button" class="warn sm" id="btn-rot-api">${esc(I18N.t("Rotate Admin Key"))}</button></div>
+          <div class="row-between"><span>${esc(I18N.t("Add-Only NZB Key:"))} <code class="mono">${esc(m.nzb_key || I18N.t("Not set"))}</code></span><button type="button" class="secondary sm" id="btn-rot-nzb">${esc(I18N.t("Rotate NZB Key"))}</button></div>
           <div id="rotated-key-box" class="banner ok" hidden></div>
         </div>
 
@@ -273,7 +275,7 @@
             headers: [I18N.t("Session"), I18N.t("User"), "IP", I18N.t("Last Seen"), I18N.t("Action")],
             emptyText: I18N.t("No active web login sessions."),
             rows: sessions.map(
-              (s) => `<tr><td data-label="${esc(I18N.t("Session"))}" class="col-job mono">${esc(s.id_short)}${s.current ? " (this)" : ""}</td><td data-label="${esc(I18N.t("User"))}">${esc(s.username)}</td><td data-label="IP" class="mono">${esc(s.remote_ip)}</td><td data-label="${esc(I18N.t("Last Seen"))}">${esc(I18N.formatTimestamp(s.last_seen))}</td><td data-label="${esc(I18N.t("Action"))}" class="col-actions"><button type="button" class="secondary danger sm" data-revoke-sid="${esc(s.id)}">${esc(I18N.t("Revoke"))}</button></td></tr>`
+              (s) => `<tr><td data-label="${esc(I18N.t("Session"))}" class="col-job mono">${esc(s.id_short)}${s.current ? ` (${esc(I18N.t("Current"))})` : ""}</td><td data-label="${esc(I18N.t("User"))}">${esc(s.username)}</td><td data-label="IP" class="mono">${esc(s.remote_ip)}</td><td data-label="${esc(I18N.t("Last Seen"))}">${esc(I18N.formatTimestamp(s.last_seen))}</td><td data-label="${esc(I18N.t("Action"))}" class="col-actions"><button type="button" class="secondary danger sm" data-revoke-sid="${esc(s.id)}">${esc(I18N.t("Revoke"))}</button></td></tr>`
             ),
           })}
         </div>
@@ -715,7 +717,7 @@
     wrap.className = "stack";
     wrap.innerHTML = `
       <div class="row-between">
-        <strong class="mono" id="dir-cur-path">Loading...</strong>
+        <strong class="mono" id="dir-cur-path">${esc(I18N.t("loading"))}</strong>
         <button type="button" class="secondary sm" id="dir-up-btn">${esc(I18N.t("Up"))}</button>
       </div>
       <div id="dir-list" class="stack" style="max-height:260px;overflow:auto;"></div>
@@ -801,6 +803,8 @@
     const servers = APP.byServerPriority(cfg.servers || [], (sv) => sv.priority);
     const sStats = (APP.state.serverStats && APP.state.serverStats.servers) || {};
     const liveByName = Object.fromEntries(((APP.state.status && APP.state.status.servers) || []).map((ls) => [ls.servername, ls]));
+    const days = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "day" });
+    const seconds = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "second" });
     const editing = editingServerName ? servers.find((s) => s.name === editingServerName) || null : null;
     const showServerForm = creatingSection === "server" || Boolean(editing);
 
@@ -825,7 +829,7 @@
             const availText =
               triedSum === 0
                 ? I18N.t("Unknown (0 tried)")
-                : `${Number(st.availability ?? 100).toFixed(1)}% (${triedSum - failedSum}/${triedSum} ok, ${failedSum} failed)`;
+                : `${Number(st.availability ?? 100).toFixed(1)}% (${triedSum - failedSum}/${triedSum}, ${I18N.t("Failed")} ${failedSum})`;
             const policyTags = [
               sv.enabled ? `<span class="pill ok">${esc(I18N.t("Enabled"))}</span>` : `<span class="pill warn">${esc(I18N.t("Disabled"))}</span>`,
               sv.required ? `<span class="pill danger">${esc(I18N.t("Required"))}</span>` : "",
@@ -837,15 +841,15 @@
             const sn = esc(sv.name);
             return `
               <tr>
-                <td data-label="${esc(I18N.t("Provider"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div><div class="muted mono">${sn}${sv.expire_date ? ` · exp ${esc(sv.expire_date)}` : ""}</div></td>
+                <td data-label="${esc(I18N.t("Provider"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div><div class="muted mono">${sn}${sv.expire_date ? ` · ${esc(I18N.t("Expiry date"))} ${esc(sv.expire_date)}` : ""}</div></td>
                 <td data-label="${esc(I18N.t("Host:Port"))}" class="mono">${esc(sv.host)}:${esc(sv.port)}</td>
                 <td data-label="${esc(I18N.t("Live Conns"))}">
                   <div>${policyTags}</div>
-                  <div class="muted">${esc(I18N.t("Active"))}: ${Number(live.serveractiveconn || 0)}/${sv.connections} (idle ${Number(live.serveridleconn || 0)}) · ${esc(I18N.formatSpeed(live.serverbps || 0))}</div>
+                  <div class="muted">${esc(I18N.t("Active"))}: ${Number(live.serveractiveconn || 0)}/${sv.connections} (${esc(I18N.t("Idle"))} ${Number(live.serveridleconn || 0)}) · ${esc(I18N.formatSpeed(live.serverbps || 0))}</div>
                   ${live.servererror ? `<div class="field-error">${esc(live.servererror)}</div>` : ""}
                 </td>
-                <td data-label="${esc(I18N.t("Priority"))}">${esc(I18N.t("Prio"))} ${esc(sv.priority)} · Ret ${esc(sv.retention || 0)}d · TO ${esc(sv.timeout || 30)}s</td>
-                <td data-label="${esc(I18N.t("Usage"))}"><div>${esc(I18N.t("Total"))} ${esc(I18N.formatBytes(st.total || 0))} (Day ${esc(I18N.formatBytes(st.day || 0))})</div><div class="muted">${esc(availText)}</div></td>
+                <td data-label="${esc(I18N.t("Priority"))}">${esc(I18N.t("Priority"))} ${esc(sv.priority)} · ${esc(I18N.t("Retention"))} ${esc(sv.retention ? days.format(sv.retention) : I18N.t("No retention limit"))} · ${esc(I18N.t("Timeout"))} ${esc(seconds.format(sv.timeout ?? 30))}</td>
+                <td data-label="${esc(I18N.t("Usage"))}"><div>${esc(I18N.t("Total"))} ${esc(I18N.formatBytes(st.total || 0))} (${esc(I18N.t("Today"))} ${esc(I18N.formatBytes(st.day || 0))})</div><div class="muted">${esc(availText)}</div></td>
                 <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                   <div class="action-group">
                     <button type="button" class="secondary sm" data-srv-edit="${sn}">${esc(I18N.t("editJob"))}</button>
@@ -1034,13 +1038,13 @@
         <p class="muted">${esc(I18N.t("End the category path with * to extract directly into that folder without creating a job subfolder."))}
           ${esc(I18N.t("Script environment variable prefixes"))}: <code>${esc(prefixes)}</code></p>
         ${uiTable({
-          headers: [I18N.t("Name"), I18N.t("Priority"), "PP", I18N.t("Script"), I18N.t("Effective Target Path"), I18N.t("Groups / Tags"), I18N.t("Actions")],
+          headers: [I18N.t("Name"), I18N.t("Priority"), I18N.t("postProcessing"), I18N.t("Script"), I18N.t("Effective Target Path"), I18N.t("Groups / Tags"), I18N.t("Actions")],
           rows: cats.map(
             (c) => `
             <tr>
               <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${esc(c.name)}</td>
               <td data-label="${esc(I18N.t("Priority"))}">${c.priority == null ? `<span class="pill">${esc(I18N.t("Inherit default"))}</span>` : `<span class="pill info">${esc(c.priority)}</span>`}</td>
-              <td data-label="PP">${c.pp == null ? `<span class="pill">${esc(I18N.t("Inherit"))} (${esc(m.default_pp ?? 3)})</span>` : `<span class="pill info">${esc(c.pp)}</span>`}</td>
+              <td data-label="${esc(I18N.t("postProcessing"))}">${c.pp == null ? `<span class="pill">${esc(I18N.t("Inherit"))} (${esc(m.default_pp ?? 3)})</span>` : `<span class="pill info">${esc(I18N.t(optionLabel(APP.PP_LEVELS, c.pp)))}</span>`}</td>
               <td data-label="${esc(I18N.t("Script"))}">${c.script == null ? `<span class="pill">${esc(I18N.t("Inherit"))}</span>` : c.script === "None" ? `<span class="pill warn">${esc(I18N.t("Explicitly Disabled (None)"))}</span>` : `<span class="pill ok">${esc(c.script)}</span>`}</td>
               <td data-label="${esc(I18N.t("Target Path"))}" class="mono">${esc(effectiveDirPreview(c.dir))}</td>
               <td data-label="${esc(I18N.t("Groups"))}">${esc((c.groups || []).join(", ") || "—")}</td>
@@ -1068,7 +1072,7 @@
             ${uiField({ id: "c-dir", param: "dir", label: I18N.t("Folder / Path (append * to omit job subdir)"), value: editCat ? editCat.dir || "" : "", placeholder: I18N.t("e.g. tv or /media/tv*") })}
             ${uiField({ id: "c-order", param: "order", type: "number", label: I18N.t("Order"), value: editCat ? editCat.order || 0 : 10 })}
             ${uiSelect({ id: "c-prio", param: "priority", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: editCat && editCat.priority != null ? editCat.priority : "inherit", prefix: ["inherit", I18N.t("Inherit global default")] }) })}
-            ${uiSelect({ id: "c-pp", param: "pp", label: I18N.t("statusPostProcessing"), optionsHtml: APP.ppOptions({ selected: editCat && editCat.pp != null ? editCat.pp : "inherit", prefix: ["inherit", `${I18N.t("Inherit global default")} (${m.default_pp ?? 3})`] }) })}
+            ${uiSelect({ id: "c-pp", param: "pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: editCat && editCat.pp != null ? editCat.pp : "inherit", prefix: ["inherit", `${I18N.t("Inherit global default")} (${m.default_pp ?? 3})`] }) })}
             ${uiSelect({ id: "c-script", param: "script", label: I18N.t("Script"), options: scriptOpts, selected: editCat && editCat.script != null ? editCat.script : "inherit" })}
           </div>
           ${uiField({ id: "c-groups", param: "groups", label: listLabel(I18N.t("Indexer categories and newsgroups")), value: editCat ? (editCat.groups || []).join(", ") : "", placeholder: "tv, alt.binaries.tv*" })}
@@ -1237,6 +1241,7 @@
 
   /* ==================== 6. SORTING ==================== */
   function renderSorting(host, cfg, lockBanner) {
+    const mediaTypes = [["tv", I18N.t("TV")], ["movie", I18N.t("Movie")], ["date", I18N.t("Date")], ["generic", I18N.t("Generic")]];
     const rules = cfg.sorting || [];
     host.innerHTML = `
       ${lockBanner}
@@ -1257,7 +1262,7 @@
             <tr>
               <td data-label="#">${i + 1}</td>
               <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${esc(r.name)}</td>
-              <td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(r.sort_type)}</span></td>
+              <td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(optionLabel(mediaTypes, r.sort_type))}</span></td>
               <td data-label="${esc(I18N.t("Categories"))}">${esc((r.categories || []).join(", ") || I18N.t("All (*)"))}</td>
               <td data-label="${esc(I18N.t("Template"))}" class="mono">${esc(r.template)}</td>
               <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${r.enabled ? "ok" : "warn"}">${r.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
@@ -1283,7 +1288,7 @@
         <form id="cfg-sort-form" class="stack">
           <div class="grid-2">
             ${uiField({ id: "so-name", param: "name", trim: true, label: I18N.t("Rule Name"), placeholder: I18N.t("e.g. TV Standard"), required: true })}
-            ${uiSelect({ id: "so-type", param: "sort_type", label: I18N.t("Media Type"), options: [["tv", "TV"], ["movie", I18N.t("Movie")], ["date", I18N.t("Date")], ["generic", I18N.t("Generic")]] })}
+            ${uiSelect({ id: "so-type", param: "sort_type", label: I18N.t("Media Type"), options: mediaTypes })}
           </div>
           ${uiField({ id: "so-tpl", param: "template", trim: true, label: I18N.t("Template"), value: "%sn/Season %0s/%sn - S%0sE%0e.%ext", required: true })}
           <div class="row">
@@ -1374,7 +1379,20 @@
   function renderNotifications(host, cfg, lockBanner) {
     const channels = cfg.notifications || [];
     const recs = APP.state.notificationsLog || [];
-    const allEvents = ["startup", "shutdown", "pause_resume", "download", "pp", "complete", "failed", "queue_done", "warning", "error", "disk_full", "quota"];
+    const events = new Map([
+      ["startup", I18N.t("Service started")], ["shutdown", I18N.t("Service stopped")],
+      ["pause_resume", I18N.t("Paused or resumed")], ["download", I18N.t("NZB added")],
+      ["pp", I18N.t("Post-processing started")], ["complete", I18N.t("Completed")],
+      ["failed", I18N.t("Failed")], ["queue_done", I18N.t("Queue finished")],
+      ["warning", I18N.t("Warnings")], ["error", I18N.t("Error")],
+      ["disk_full", I18N.t("Disk full")], ["quota", I18N.t("Quota reached")],
+    ]);
+    // Saved channels use serialized enum names while delivery records use API tokens.
+    const aliases = new Map([["nzb_added", "download"], ["post_process_start", "pp"], ["quota_reached", "quota"]]);
+    const eventLabel = (value) => {
+      if (value === "login_failed" || value === "new_login") return I18N.t("Login failed");
+      return events.get(aliases.get(value) || value) ?? value;
+    };
     const kindOptions = [
       ["webhook", I18N.t("Webhook (HTTP POST)")],
       ["smtp", I18N.t("SMTP Email")],
@@ -1398,8 +1416,8 @@
             (c) => `
             <tr>
               <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${esc(c.name)}</td>
-              <td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc((c.kind && c.kind.type) || "channel")}</span></td>
-              <td data-label="${esc(I18N.t("Events"))}">${esc((c.events || []).join(", ") || I18N.t("All events"))}</td>
+              <td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(optionLabel(kindOptions, c.kind?.type) || "—")}</span></td>
+              <td data-label="${esc(I18N.t("Events"))}">${esc((c.events || []).map(eventLabel).join(", ") || I18N.t("All events"))}</td>
               <td data-label="${esc(I18N.t("Categories"))}">${esc((c.categories || []).join(", ") || I18N.t("All (*)"))}</td>
               <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${c.enabled ? "ok" : "warn"}">${c.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
               <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
@@ -1431,7 +1449,7 @@
           </div>
           <div>
             <div class="muted" style="margin-bottom:0.35rem;">${esc(I18N.t("Trigger Events (leave all unchecked for ALL events):"))}</div>
-            <div class="row">${allEvents.map((ev) => uiCheck({ className: "n-ev-chk", value: ev, label: ev })).join("")}</div>
+            <div class="row">${Array.from(events, ([value, label]) => uiCheck({ className: "n-ev-chk", value, label })).join("")}</div>
           </div>
           ${uiCheck({ id: "n-enabled", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div id="n-test-out" aria-live="polite"></div>
@@ -1453,7 +1471,7 @@
             .slice(-20)
             .reverse()
             .map(
-              (r) => `<tr><td data-label="${esc(I18N.t("Time"))}" class="mono">${esc(I18N.formatTimestamp(r.timestamp))}</td><td data-label="${esc(I18N.t("Channel"))}">${esc(r.channel)}</td><td data-label="${esc(I18N.t("Event"))}">${esc(r.event)}</td><td data-label="${esc(I18N.t("Result"))}"><span class="pill ${r.success ? "ok" : "danger"}">${r.success ? I18N.t("Delivered") : I18N.t("Failed")}</span></td><td data-label="${esc(I18N.t("Details"))}">${esc(r.error || r.title)}</td></tr>`
+              (r) => `<tr><td data-label="${esc(I18N.t("Time"))}" class="mono">${esc(I18N.formatTimestamp(r.timestamp))}</td><td data-label="${esc(I18N.t("Channel"))}">${esc(r.channel)}</td><td data-label="${esc(I18N.t("Event"))}">${esc(eventLabel(r.event))}</td><td data-label="${esc(I18N.t("Result"))}"><span class="pill ${r.success ? "ok" : "danger"}">${r.success ? I18N.t("Delivered") : I18N.t("Failed")}</span></td><td data-label="${esc(I18N.t("Details"))}">${esc(r.error || r.title)}</td></tr>`
             ),
         })}
       </div>
@@ -1537,6 +1555,7 @@
   /* ==================== 8. SCHEDULING ==================== */
   function renderScheduling(host, cfg, lockBanner) {
     const list = cfg.scheduling || [];
+    const actions = scheduleActions();
     const serverNames = new Set((cfg.servers || []).map((s) => s.name));
     const tz = (APP.state.status && APP.state.status.timezone) || Intl.DateTimeFormat().resolvedOptions().timeZone || "Local";
     const weekday = new Intl.DateTimeFormat(I18N.locale(), { weekday: "short", timeZone: "UTC" });
@@ -1563,9 +1582,9 @@
                 <td data-label="${esc(I18N.t("Time"))}" class="mono">${String(s.hour).padStart(2, "0")}:${String(s.minute).padStart(2, "0")}</td>
                 <td data-label="${esc(I18N.t("Days"))}">${esc(daysTxt)}</td>
                 <td data-label="${esc(I18N.t("Action"))}">
-                  <code>${esc(act.action || JSON.stringify(act))}</code>
+                  <code>${esc(optionLabel(actions, act.action) || JSON.stringify(act))}</code>
                   ${act.bps != null ? ` (${esc(I18N.formatSpeed(act.bps))})` : ""}${act.server ? ` [${esc(act.server)}]` : ""}${act.category ? ` [${esc(act.category)}]` : ""}
-                  ${missingSrv ? `<div class="field-error">Warning: referenced provider "${esc(targetSrv)}" does not exist</div>` : ""}
+                  ${missingSrv ? `<div class="field-error">${esc(I18N.t("Provider “{name}” does not exist.", { name: targetSrv }))}</div>` : ""}
                 </td>
                 <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${s.enabled ? "ok" : "warn"}">${s.enabled ? I18N.t("Enabled (Saved)") : I18N.t("Disabled")}</span></td>
                 <td data-label="${esc(I18N.t("Actions"))}" class="col-actions"><button type="button" class="secondary danger sm" data-sch-del="${esc(s.id)}">${esc(I18N.t("delete"))}</button></td>
@@ -1585,7 +1604,7 @@
           <div class="grid-3">
             ${uiField({ id: "sch-h", param: "hour", type: "number", min: 0, max: 23, label: I18N.t("Hour (0-23)"), value: 2, required: true })}
             ${uiField({ id: "sch-m", param: "minute", type: "number", min: 0, max: 59, label: I18N.t("Minute (0-59)"), value: 0, required: true })}
-            ${uiSelect({ id: "sch-act", param: "action", label: I18N.t("Action"), options: scheduleActions() })}
+            ${uiSelect({ id: "sch-act", param: "action", label: I18N.t("Action"), options: actions })}
             ${uiField({ id: "sch-arg", param: "arg", trim: true, label: I18N.t("Argument (bps / server / category)"), placeholder: I18N.t("Optional depending on action") })}
             ${uiField({ id: "sch-arg2", param: "arg2", trim: true, label: I18N.t("Second Argument (priority -2..2)"), placeholder: I18N.t("Only for set_priority") })}
           </div>
@@ -1655,7 +1674,7 @@
             <tr>
               <td data-label="${esc(I18N.t("Feed"))}" class="col-job job-title">${fn}</td>
               <td data-label="${esc(I18N.t("URLs"))}" class="mono">${(f.uri || []).map(esc).join("<br>")}</td>
-              <td data-label="${esc(I18N.t("Rules"))}">${(f.filters || []).length} rule(s)</td>
+              <td data-label="${esc(I18N.t("Rules"))}">${(f.filters || []).length}</td>
               <td data-label="${esc(I18N.t("Options"))}">
                 <span class="pill ${f.enabled ? "ok" : "warn"}">${f.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span>
                 ${f.is_cart ? `<span class="pill info">${esc(I18N.t("Cart"))}</span>` : ""}${f.allow_duplicates ? `<span class="pill">${esc(I18N.t("Allow Dupes"))}</span>` : ""}
@@ -1686,7 +1705,7 @@
           <div class="grid-3">
             ${uiField({ id: "rss-name", param: "name", trim: true, label: I18N.t("Feed Name"), value: editFeed ? editFeed.name : "", required: true })}
             ${uiField({ id: "rss-cat", param: "category", trim: true, label: I18N.t("Default Category"), value: editFeed ? editFeed.cat || "" : "", placeholder: I18N.t("Optional") })}
-            ${uiField({ id: "rss-prio", param: "priority", trim: true, type: "number", label: I18N.t("Default Priority"), value: editFeed && editFeed.priority !== -100 ? editFeed.priority : "", placeholder: "blank=inherit" })}
+            ${uiField({ id: "rss-prio", param: "priority", trim: true, type: "number", label: I18N.t("Default Priority"), value: editFeed && editFeed.priority !== -100 ? editFeed.priority : "", placeholder: I18N.t("Inherit default") })}
           </div>
           ${uiField({ id: "rss-uris", param: "uris", type: "textarea", label: I18N.t("Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"), value: editFeed ? (editFeed.uri || []).join("\n") : "", placeholder: "https://indexer.example/rss?t=5000&apikey=..." })}
           <div class="row">
@@ -1726,7 +1745,7 @@
             .map(
               (rl, idx) => `
           <div class="row detail-box" style="justify-content:space-between;">
-            <span><strong>#${idx + 1}</strong> <span class="pill">${esc(rl.action)}</span> <code>${esc(rl.pattern)}</code> ${rl.category ? `→ cat:${esc(rl.category)}` : ""}</span>
+            <span><strong>#${idx + 1}</strong> <span class="pill">${esc(optionLabel(rssRuleActions(), rl.action))}</span> <code>${esc(rl.pattern)}</code> ${rl.category ? `→ ${esc(I18N.t("Category"))} · ${esc(rl.category)}` : ""}</span>
             <div class="action-group">
               <button type="button" class="secondary sm" data-rf-move="up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
               <button type="button" class="secondary sm" data-rf-move="down" data-idx="${idx}" ${idx === editingRssFilters.length - 1 ? "disabled" : ""}>↓</button>
@@ -2309,6 +2328,16 @@
 
   function renderSpecial(host, _cfg, lockBanner) {
     const items = APP.state.specialMeta || [];
+    const types = new Map([
+      ["integer", I18N.t("Integer")], ["optional_integer", I18N.t("Optional integer")],
+      ["boolean", I18N.t("Boolean")], ["bytes", I18N.t("Bytes")],
+      ["optional_path", I18N.t("Optional path")], ["csv", I18N.t("Comma-separated")],
+    ]);
+    const boolOptions = [[1, I18N.t("Enabled")], [0, I18N.t("Disabled")]];
+    const defaultLabel = (value) => {
+      if (value == null || value === "") return I18N.t("Not set");
+      return typeof value === "boolean" ? optionLabel(boolOptions, Number(value)) : value;
+    };
     host.innerHTML = `
       ${lockBanner}
       <div class="card">
@@ -2324,15 +2353,15 @@
             (it) => `
             <tr data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))}">
               <td data-label="${esc(I18N.t("Key"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> ${it.is_default ? "" : `<span class="pill warn">${esc(I18N.t("Modified"))}</span>`}</div><div class="muted">${esc(I18N.message(it.description))}</div></td>
-              <td data-label="${esc(I18N.t("Timing"))}"><span class="pill">${esc(it.type === "csv" ? I18N.t("Comma-separated") : it.type)}</span> <span class="pill ${it.effect.startsWith("restart") ? "warn" : "ok"}">${esc(settingTiming(it.effect))}</span></td>
+              <td data-label="${esc(I18N.t("Timing"))}"><span class="pill">${esc(types.get(it.type) ?? it.type)}</span> <span class="pill ${it.effect.startsWith("restart") ? "warn" : "ok"}">${esc(settingTiming(it.effect))}</span></td>
               <td data-label="${esc(I18N.t("Current"))}">
                 ${
                   it.type === "boolean"
-                    ? `<select data-spec-input="${esc(it.key)}">${uiOptions([[1, "true"], [0, "false"]], it.current ? 1 : 0)}</select>`
+                    ? `<select data-spec-input="${esc(it.key)}">${uiOptions(boolOptions, it.current ? 1 : 0)}</select>`
                     : `<input type="text" data-spec-input="${esc(it.key)}" value="${esc(it.current == null ? "" : it.current)}" style="min-width:130px;" />`
                 }
               </td>
-              <td data-label="${esc(I18N.t("Default"))}" class="mono">${esc(it.default == null ? "(none)" : it.default)}</td>
+              <td data-label="${esc(I18N.t("Default"))}" class="mono">${esc(defaultLabel(it.default))}</td>
               <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
                   <button type="button" class="ok sm" data-spec-save="${esc(it.key)}">${esc(I18N.t("save"))}</button>
