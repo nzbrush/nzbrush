@@ -326,6 +326,14 @@
             <div class="muted">${esc(I18N.t("Loading..."))}</div>
           </div>
         </div>
+        <div class="detail-box stack">
+          <h3>${esc(I18N.t("Upload & Restore State DB (.db)"))}</h3>
+          <p class="muted">${esc(I18N.t("Upload a previously downloaded SQLite state database snapshot (.db, .sqlite, .sqlite3) to restore queue, history, server statistics, warnings, and RSS seen items without changing live TOML configuration or credentials."))}</p>
+          <div class="row" style="flex-wrap:wrap;align-items:center;">
+            <input type="file" id="bk-upload-file" accept=".db,.sqlite,.sqlite3"${m.config_lock ? " disabled" : ""} />
+            <button type="button" class="warn" id="btn-upload-restore-db"${m.config_lock ? " disabled" : ""}>${esc(I18N.t("Upload & Restore .db"))}</button>
+          </div>
+        </div>
         <div id="bk-result" aria-live="polite"></div>
       </div>
     `;
@@ -579,6 +587,82 @@
       } else {
         bkOut.innerHTML = `<div class="banner danger"><span>${esc(I18N.t("Auto-backup failed"))}: ${esc(r.error)}</span></div>`;
       }
+    });
+
+    let uploadRestoreInFlight = false;
+    const uploadFileInput = document.getElementById("bk-upload-file");
+    const uploadRestoreBtn = document.getElementById("btn-upload-restore-db");
+    uploadRestoreBtn?.addEventListener("click", () => {
+      if (m.config_lock || uploadRestoreInFlight) return;
+      const file = uploadFileInput?.files?.[0];
+      if (!file) {
+        const msg = I18N.t("Please choose a SQLite backup file (.db, .sqlite, .sqlite3) first.");
+        APP.showToast(msg, "warn", true);
+        if (bkOut && bkOut.isConnected) {
+          bkOut.innerHTML = `<div class="banner warn"><span>${esc(msg)}</span></div>`;
+        }
+        return;
+      }
+      const startIdentity = APP.getIdentitySeq();
+      const bodyEl = document.createElement("div");
+      bodyEl.className = "stack";
+      bodyEl.innerHTML = `
+        <p>${esc(I18N.t("Restore live queue and history from uploaded backup “{name}” ({size})?", { name: file.name, size: I18N.formatBytes(file.size || 0) }))}</p>
+        <p class="muted">${esc(I18N.t("This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed."))}</p>
+      `;
+      APP.openModal({
+        title: I18N.t("Restore State DB Backup"),
+        bodyEl,
+        triggerEl: uploadRestoreBtn,
+        actions: [
+          { label: I18N.t("Cancel"), className: "secondary" },
+          {
+            label: I18N.t("Restore"),
+            className: "warn",
+            onClick: async () => {
+              if (uploadRestoreInFlight || APP.getIdentitySeq() !== startIdentity) return;
+              uploadRestoreInFlight = true;
+              const origLabel = uploadRestoreBtn.textContent;
+              uploadRestoreBtn.disabled = true;
+              uploadRestoreBtn.textContent = I18N.t("Uploading and restoring...");
+              if (uploadFileInput) uploadFileInput.disabled = true;
+              try {
+                const fd = new FormData();
+                fd.append("backup_file", file, file.name);
+                const r = await APP.apiRequest("restore_uploaded_backup", {}, { method: "POST", body: fd });
+                if (r.stale || r.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) return;
+                if (r.ok) {
+                  if (uploadFileInput) uploadFileInput.value = "";
+                  const restored = r.data?.restored || {};
+                  const restoredName = restored.filename || file.name;
+                  const restoredSize = I18N.formatBytes(restored.size_bytes ?? file.size ?? 0);
+                  APP.showToast(I18N.t("State DB restored from {name}.", { name: restoredName }), "ok");
+                  if (bkOut && bkOut.isConnected) {
+                    bkOut.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("State DB restored from"))} <code>${esc(restoredName)}</code> (${esc(restoredSize)}).</span></div>`;
+                  }
+                  if (r.data?.auto_backup) renderAutoBackupStatus(r.data.auto_backup);
+                  await APP.refreshActiveView(true);
+                } else {
+                  const msg = `${I18N.t("DB Restore failed")}: ${r.error}`;
+                  APP.showToast(msg, "danger", true);
+                  if (bkOut && bkOut.isConnected) {
+                    bkOut.innerHTML = `<div class="banner danger"><span>${esc(msg)}</span></div>`;
+                  }
+                }
+              } finally {
+                uploadRestoreInFlight = false;
+                if (uploadRestoreBtn && uploadRestoreBtn.isConnected) {
+                  uploadRestoreBtn.disabled = !!m.config_lock;
+                  uploadRestoreBtn.textContent = origLabel;
+                }
+                if (uploadFileInput && uploadFileInput.isConnected) {
+                  uploadFileInput.disabled = !!m.config_lock;
+                }
+              }
+            },
+          },
+        ],
+      });
     });
 
     loadAutoBackupStatus();

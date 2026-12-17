@@ -12,10 +12,12 @@
   let lastStatusShellKey = null;
   let lastTelemetryHtml = null;
   let lastDiagHtml = null;
+  let lastSqliteHtml = null;
   let lastServersHtml = null;
   let lastOrphansHtml = null;
   let lastWarningsHtml = null;
   let lastLogsText = null;
+  let sqliteMaintInFlight = false;
 
   function buildPressureHtml(streams, queue) {
     if (!Array.isArray(streams) || !streams.length) return "";
@@ -218,6 +220,7 @@
       lastStatusShellKey = shellKey;
       lastTelemetryHtml = null;
       lastDiagHtml = null;
+      lastSqliteHtml = null;
       lastServersHtml = null;
       lastOrphansHtml = null;
       lastWarningsHtml = null;
@@ -265,6 +268,19 @@
           </div>
         </div>
 
+        <div class="card stack" id="st-sqlite-card" hidden>
+          <div class="row-between">
+            <h2>${esc(I18N.t("SQLite State Database"))}</h2>
+          </div>
+          <p class="muted">${esc(I18N.t("Monitor state database size and WAL growth, or run manual maintenance. Compact (VACUUM) requires downloads and post-processing to be paused or idle."))}</p>
+          <div class="table-wrap"><table class="kv-table"><tbody id="st-sqlite-tbody"></tbody></table></div>
+          <div class="row" style="flex-wrap:wrap;">
+            <button type="button" class="secondary" id="st-sqlite-checkpoint">${esc(I18N.t("WAL Checkpoint"))}</button>
+            <button type="button" class="secondary caution" id="st-sqlite-vacuum">${esc(I18N.t("Compact (VACUUM)"))}</button>
+          </div>
+          <div id="st-sqlite-out" aria-live="polite"></div>
+        </div>
+
         <div class="grid-2">
           <div class="card stack">
             <div class="row-between">
@@ -300,6 +316,55 @@
       `;
 
       const maintOut = document.getElementById("st-maint-out");
+      const sqliteOut = document.getElementById("st-sqlite-out");
+      const setSqliteButtonsDisabled = (disabled) => {
+        const cpBtn = document.getElementById("st-sqlite-checkpoint");
+        const vacBtn = document.getElementById("st-sqlite-vacuum");
+        if (cpBtn) cpBtn.disabled = disabled;
+        if (vacBtn) vacBtn.disabled = disabled;
+      };
+      const runSqliteMaintenance = async (action) => {
+        if (sqliteMaintInFlight) return;
+        const startIdentity = APP.getIdentitySeq();
+        sqliteMaintInFlight = true;
+        setSqliteButtonsDisabled(true);
+        try {
+          const r = await APP.apiRequest("sqlite_maintenance", { action }, { method: "POST" });
+          if (r.stale || r.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) return;
+          if (r.ok) {
+            const rep = r.data?.report || {};
+            const after = r.data?.sqlite_storage || rep.after || {};
+            const msg = action === "vacuum"
+              ? I18N.t("Database compaction completed in {ms} ms (Main: {main}, WAL: {wal}).", {
+                  ms: rep.duration_ms ?? 0,
+                  main: I18N.formatBytes(after.main_bytes || 0),
+                  wal: I18N.formatBytes(after.wal_bytes || 0),
+                })
+              : I18N.t("WAL checkpoint completed in {ms} ms (Main: {main}, WAL: {wal}).", {
+                  ms: rep.duration_ms ?? 0,
+                  main: I18N.formatBytes(after.main_bytes || 0),
+                  wal: I18N.formatBytes(after.wal_bytes || 0),
+                });
+            APP.showToast(msg, "ok");
+            if (sqliteOut && sqliteOut.isConnected) {
+              sqliteOut.innerHTML = `<div class="banner ok"><span>${esc(msg)}</span></div>`;
+            }
+            if (APP.state.status && r.data?.sqlite_storage) {
+              APP.state.status.sqlite_storage = r.data.sqlite_storage;
+            }
+            await APP.refreshActiveView(true);
+          } else {
+            const errMsg = `${I18N.t("SQLite maintenance failed")}: ${r.error}`;
+            APP.showToast(errMsg, "danger", true);
+            if (sqliteOut && sqliteOut.isConnected) {
+              sqliteOut.innerHTML = `<div class="banner danger"><span>${esc(errMsg)}</span></div>`;
+            }
+          }
+        } finally {
+          sqliteMaintInFlight = false;
+          setSqliteButtonsDisabled(false);
+        }
+      };
       const runBenchmark = async (btn, target) => {
         const origLabel = btn.textContent;
         btn.disabled = true;
@@ -385,6 +450,24 @@
         },
         { selector: "#st-bench-dl", onClick: (btn) => runBenchmark(btn, "download") },
         { selector: "#st-bench-comp", onClick: (btn) => runBenchmark(btn, "complete") },
+        { selector: "#st-sqlite-checkpoint", onClick: () => runSqliteMaintenance("checkpoint") },
+        {
+          selector: "#st-sqlite-vacuum",
+          onClick: (btn) =>
+            APP.openModal({
+              title: I18N.t("Compact SQLite State Database"),
+              bodyEl: I18N.t("Compact (VACUUM) rewrites the SQLite state database to reclaim free space. Active downloads and post-processing must be paused or idle first. Continue?"),
+              triggerEl: btn,
+              actions: [
+                { label: I18N.t("cancel"), className: "secondary" },
+                {
+                  label: I18N.t("Compact (VACUUM)"),
+                  className: "secondary caution",
+                  onClick: () => runSqliteMaintenance("vacuum"),
+                },
+              ],
+            }),
+        },
         { selector: "#st-refresh-orphans", onClick: () => APP.refreshActiveView(true) },
         { selector: "#st-clear-warnings", mode: "warnings", params: { name: "clear" } },
       ]);
@@ -457,6 +540,24 @@
     if (diagTbody && diagHtml !== lastDiagHtml) {
       lastDiagHtml = diagHtml;
       diagTbody.innerHTML = diagHtml;
+    }
+
+    const sqliteCard = document.getElementById("st-sqlite-card");
+    const sqliteTbody = document.getElementById("st-sqlite-tbody");
+    const db = s.sqlite_storage;
+    if (sqliteCard) sqliteCard.hidden = !db;
+    if (db && sqliteTbody) {
+      const freePct = (Number(db.freelist_ratio || 0) * 100).toFixed(1);
+      const sqliteHtml = `
+        <tr><th>${esc(I18N.t("Main DB Size"))}</th><td class="mono">${esc(I18N.formatBytes(db.main_bytes || 0))}</td></tr>
+        <tr><th>${esc(I18N.t("WAL Size"))}</th><td class="mono">${esc(I18N.formatBytes(db.wal_bytes || 0))}</td></tr>
+        <tr><th>${esc(I18N.t("Live Data"))}</th><td class="mono">${esc(I18N.formatBytes(db.live_bytes || 0))}</td></tr>
+        <tr><th>${esc(I18N.t("Freelist"))}</th><td class="mono">${esc(I18N.formatBytes(db.freelist_bytes || 0))} <span class="muted">(${esc(freePct)}%)</span></td></tr>
+      `;
+      if (sqliteHtml !== lastSqliteHtml) {
+        lastSqliteHtml = sqliteHtml;
+        sqliteTbody.innerHTML = sqliteHtml;
+      }
     }
 
     const benchDlHtml = formatBench(s.download_benchmark);
