@@ -429,7 +429,7 @@
           onClick: (btn) =>
             APP.openModal({
               title: I18N.t("Restart NZBrush Daemon"),
-              bodyEl: I18N.t("Request daemon restart? Active downloads will flush cleanly and the UI will poll until the daemon reconnects."),
+              bodyEl: I18N.t("Restart NZBrush now? Downloads will pause and progress will be saved. This page will reconnect automatically."),
               triggerEl: btn,
               actions: [
                 { label: I18N.t("cancel"), className: "secondary" },

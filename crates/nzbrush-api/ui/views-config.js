@@ -286,9 +286,9 @@
         <div class="grid-2">
           <div class="detail-box stack">
             <h3>${esc(I18N.t("Configuration Backup (TOML)"))}</h3>
-            <p class="muted">${esc(I18N.t("Backs up servers, categories, sorting, RSS, schedules, notifications, indexers, proxy, and keys."))}</p>
+            <p class="muted">${esc(I18N.t("Back up settings without passwords or API keys. After restoring, check your servers and indexers."))}</p>
             ${uiField({ id: "bk-cfg-path", label: I18N.t("Config Backup File Path"), value: (m.admin_dir || "") + "/nzbrush_config_backup.toml" })}
-            ${uiCheck({ id: "bk-preserve-keys", checked: true, label: I18N.t("Preserve current API/NZB/web credentials when restoring") })}
+            ${uiCheck({ id: "bk-preserve-keys", checked: true, label: I18N.t("Keep current API and NZB keys and web login on restore") })}
             <div class="row">
               <button type="button" id="btn-bk-cfg">${esc(I18N.t("Backup Config"))}</button>
               <button type="button" class="warn" id="btn-rs-cfg">${esc(I18N.t("Restore Config"))}</button>
@@ -429,17 +429,38 @@
     const cfgPath = () => document.getElementById("bk-cfg-path").value.trim();
     const dbPath = () => document.getElementById("bk-db-path").value.trim();
     for (const [btnId, mode, getParams, failPrefix, renderOk, refreshOnOk] of [
-      ["btn-bk-cfg", "backup_config", () => ({ value: cfgPath() }), I18N.t("Backup failed"), (d) => `${esc(I18N.t("Config backed up to"))} <code>${esc(d.path)}</code> · ${esc(I18N.formatTimestamp(d.timestamp))}. ${esc(d.note)}`, false],
-      ["btn-rs-cfg", "restore_config", () => ({ value: cfgPath(), preserve_keys: document.getElementById("bk-preserve-keys").checked ? "1" : "0" }), I18N.t("Restore failed"), (d) => `${esc(I18N.t("Config restored from"))} <code>${esc(d.path)}</code> (${esc(I18N.t("Credentials preserved"))}: ${esc(d.preserved_credentials ? I18N.t("Yes") : I18N.t("No"))} · ${esc(I18N.t("Restart required"))}: ${esc(d.restart_required ? I18N.t("Yes") : I18N.t("No"))}).`, true],
-      ["btn-bk-db", "backup", () => ({ value: dbPath() }), I18N.t("DB Backup failed"), (d) => `${esc(I18N.t("State DB backed up to"))} <code>${esc(d.path)}</code>. ${esc(d.note || "")}`, false],
-      ["btn-rs-db", "restore", () => ({ value: dbPath() }), I18N.t("DB Restore failed"), (d) => `${esc(I18N.t("State DB restored from"))} <code>${esc(d.path)}</code>.`, true],
+      ["btn-bk-cfg", "backup_config", () => ({ value: cfgPath() }), I18N.t("Backup failed"), (d) => `${esc(I18N.t("Config backed up to"))} <code>${esc(d.path)}</code> · ${esc(I18N.formatTimestamp(d.timestamp))}. ${esc(I18N.t("Passwords, API keys and signed URLs are excluded."))}`, false],
+      ["btn-rs-cfg", "restore_config", () => ({ value: cfgPath(), preserve_keys: document.getElementById("bk-preserve-keys").checked ? "1" : "0" }), I18N.t("Restore failed"), (d) => `${esc(I18N.t("Settings restored from {name}.", { name: d.path }))} (${esc(I18N.t("Credentials preserved"))}: ${esc(d.preserved_credentials ? I18N.t("Yes") : I18N.t("No"))} · ${esc(I18N.t("Restart required"))}: ${esc(d.restart_required ? I18N.t("Yes") : I18N.t("No"))}).`, true],
+      ["btn-bk-db", "backup", () => ({ value: dbPath() }), I18N.t("DB Backup failed"), (d) => `${esc(I18N.t("State DB backed up to"))} <code>${esc(d.path)}</code>. ${esc(I18N.t("Passwords, API keys and signed URLs are excluded."))}`, false],
+      ["btn-rs-db", "restore", () => ({ value: dbPath() }), I18N.t("DB Restore failed"), (d) => `${esc(I18N.t("State DB restored from {name}.", { name: d.path }))}`, true],
     ]) {
       document.getElementById(btnId).addEventListener("click", async () => {
+        const identity = APP.getIdentitySeq();
         const r = await APP.apiRequest(mode, getParams(), { method: "POST" });
+        if (r.stale || identity !== APP.getIdentitySeq() || r.httpStatus === 401) return;
         bkOut.innerHTML = r.ok
           ? `<div class="banner ok"><span>${renderOk(r.data)}</span></div>`
           : `<div class="banner danger"><span>${failPrefix}: ${esc(r.error)}</span></div>`;
         if (r.ok && refreshOnOk) await APP.refreshActiveView(true);
+        if (!r.ok || identity !== APP.getIdentitySeq() || mode !== "restore_config") return;
+        // A refresh replaces the form. Keep the follow-up notice visible across that redraw.
+        const missing = r.data.missing_credentials;
+        if (Array.isArray(missing) && missing.length) {
+          const sections = new Map([
+            ["servers", "server"], ["indexers", "nzbsearch"], ["notifications", "notify"],
+            ["rss_feeds", "rss"], ["proxy", "proxy"], ["misc", "general"],
+          ]);
+          const entries = new Set(missing.map(({ section, name }) => {
+            const label = I18N.configLabel(sections.get(section) || "general");
+            return name && sections.has(section) && !["misc", "proxy"].includes(section)
+              ? `${label} · ${name}` : label;
+          }));
+          const body = document.createElement("div");
+          body.innerHTML = `<p>${esc(I18N.t("Check these settings and re-enter missing credentials."))}</p>
+            <ul>${Array.from(entries, item => `<li>${esc(item)}</li>`).join("")}</ul>`;
+          APP.openModal({ title: I18N.t("Settings restored from {name}.", { name: r.data.path }), bodyEl: body,
+            actions: [{ label: I18N.t("close") }] });
+        }
       });
     }
 
@@ -550,7 +571,7 @@
               if (r.ok) {
                 APP.showToast(I18N.t("State DB restored from {name}.", { name: filename }), "ok");
                 if (bkOut.isConnected) {
-                  bkOut.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("State DB restored from"))} <code>${esc(filename)}</code>.</span></div>`;
+                  bkOut.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("State DB restored from {name}.", { name: filename }))}</span></div>`;
                 }
                 if (r.data.auto_backup) renderAutoBackupStatus(r.data.auto_backup);
                 await APP.refreshActiveView(true);
@@ -682,7 +703,7 @@
                   const restoredSize = I18N.formatBytes(restored.size_bytes ?? file.size ?? 0);
                   APP.showToast(I18N.t("State DB restored from {name}.", { name: restoredName }), "ok");
                   if (bkOut && bkOut.isConnected) {
-                    bkOut.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("State DB restored from"))} <code>${esc(restoredName)}</code> (${esc(restoredSize)}).</span></div>`;
+                    bkOut.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("State DB restored from {name}.", { name: restoredName }))} (${esc(restoredSize)}).</span></div>`;
                   }
                   if (r.data?.auto_backup) renderAutoBackupStatus(r.data.auto_backup);
                   await APP.refreshActiveView(true);
@@ -1213,7 +1234,7 @@
           </div>
         </div>
 
-        <div class="row"><button type="submit">${esc(I18N.t("Save All Switches"))}</button></div>
+        <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
       </form>
     `;
 
@@ -2697,7 +2718,7 @@
         if (restartBtn.disabled) return;
         APP.openModal({
           title: I18N.t("Restart NZBrush Daemon"),
-          bodyEl: I18N.t("Request daemon restart? Active downloads will flush cleanly and the UI will poll until the daemon reconnects."),
+          bodyEl: I18N.t("Restart NZBrush now? Downloads will pause and progress will be saved. This page will reconnect automatically."),
           triggerEl: restartBtn,
           actions: [
             { label: I18N.t("cancel"), className: "secondary" },

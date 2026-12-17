@@ -326,7 +326,7 @@
                 ? inlinePw.renderHtml(
                     item.nzo_id,
                     item.can_repostprocess ? I18N.t("Enter Password & Unpack") : I18N.t("Enter Password & Retry"),
-                    item.can_repostprocess ? I18N.t("Re-run Post-Processing") : I18N.t("Retry Now")
+                    item.can_repostprocess ? I18N.t("Run post-processing again") : I18N.t("Retry Now")
                   )
                 : "";
               return `
@@ -649,12 +649,12 @@
       const identity = APP.getIdentitySeq();
       if (act === "export-nzb") return submitHistoryNzb(item, true, identity);
       APP.openModal({
-        title: I18N.t("Run again"),
+        title: I18N.t("Download again"),
         bodyEl: I18N.t("Download “{name}” again as a new job? The original history entry will be kept.", { name: item.name }),
         triggerEl: trigger,
         actions: [
           { label: I18N.t("cancel"), className: "secondary" },
-          { label: I18N.t("Run again"), className: "ok", onClick: () => submitHistoryNzb(item, false, identity) },
+          { label: I18N.t("Download again"), className: "ok", onClick: () => submitHistoryNzb(item, false, identity) },
         ],
       });
     } else if (act === "toggle") {
@@ -747,9 +747,9 @@
       },
       needsPw && { sep: true },
       { label: expanded ? I18N.t("hideDetails") : I18N.t("showDetails"), onSelect: run("toggle") },
-      !isActive && { label: I18N.t("Run again"), disabled: !item.has_saved_nzb, onSelect: run("rerun") },
+      !isActive && { label: I18N.t("Download again"), disabled: !item.has_saved_nzb, onSelect: run("rerun") },
       !isActive && { label: I18N.t("Export NZB"), disabled: !item.has_saved_nzb, hint: item.has_saved_nzb ? "" : I18N.t("NZB unavailable"), onSelect: run("export-nzb") },
-      isFailed && item.can_repostprocess && { label: I18N.t("Re-run Post-Processing"), onSelect: run("repostprocess") },
+      isFailed && item.can_repostprocess && { label: I18N.t("Run post-processing again"), onSelect: run("repostprocess") },
       isFailed && { label: `${I18N.t("retryWithOptions")}…`, onSelect: run("retry-opts") },
       !isActive && (item.archive
         ? { label: I18N.t("unarchive"), onSelect: run("unarchive") }

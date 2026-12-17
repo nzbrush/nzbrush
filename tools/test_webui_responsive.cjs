@@ -569,6 +569,25 @@ test("views-config.js renders responsive cards with data-labels across config se
     }
   }
 
+  // The last general form retains the same identity even after an ordinary refresh.
+  const request = app.apiRequest;
+  let notice;
+  app.openModal = opts => { notice = opts; };
+  app.refreshActiveView = async () => {};
+  app.apiRequest = async () => ({ ok: true, data: {
+    path: "settings.toml", missing_credentials: [
+      { section: "servers", name: "A<B", reason: "do not display raw details" },
+      { section: "servers", name: "A<B" },
+      { section: "indexers", name: "Indexer 2" },
+    ],
+  } });
+  await getEl("btn-rs-cfg").trigger("click");
+  assert.match(notice.title, /settings\.toml/);
+  assert.equal(notice.bodyEl.innerHTML.split("A&lt;B").length, 2);
+  assert.match(notice.bodyEl.innerHTML, /Indexer 2/);
+  assert.doesNotMatch(notice.bodyEl.innerHTML, /raw details|A<B/);
+
+  app.apiRequest = request;
   // Also test Proxy Effective Route Inspector table
   app.state.route = { tab: "config", configSection: "proxy" };
   win.NZB_VIEWS_CONFIG.renderConfig();

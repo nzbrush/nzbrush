@@ -1292,7 +1292,7 @@ test("postproc-only retry menu action and modal checkbox disable NZB upload and 
   };
   views.renderHistory();
 
-  // Clicking row menu button on can_repostprocess=true exposes "Re-run Post-Processing".
+  // Clicking row menu button on can_repostprocess=true exposes "Run post-processing again".
   const triggerRePP = {
     dataset: { hAct: "menu", id: "h-repp" },
     closest(sel) {
@@ -1300,7 +1300,7 @@ test("postproc-only retry menu action and modal checkbox disable NZB upload and 
     },
   };
   getEl("history-body").dispatch("click", { target: triggerRePP });
-  const reppMenuItem = openedMenuItems.find((m) => m.label === "Re-run Post-Processing");
+  const reppMenuItem = openedMenuItems.find((m) => m.label === "Run post-processing again");
   assert.ok(reppMenuItem, "expected Re-run Post-Processing menu action");
   await reppMenuItem.onSelect(triggerRePP);
   assert.equal(apiCalls.length, 1);
@@ -1331,7 +1331,7 @@ test("postproc-only retry menu action and modal checkbox disable NZB upload and 
   assert.deepEqual({ ...apiCalls[1].params }, { value: "h-repp", password: "SecretPass", postproc_only: 1 });
   assert.equal(apiCalls[1].opts.body, undefined);
 
-  // Clicking row menu on can_repostprocess=false omits "Re-run Post-Processing" and omits modal checkbox.
+  // Clicking row menu on can_repostprocess=false omits "Run post-processing again" and omits modal checkbox.
   const triggerNoRePP = {
     dataset: { hAct: "menu", id: "h-norepp" },
     closest(sel) {
@@ -1340,7 +1340,7 @@ test("postproc-only retry menu action and modal checkbox disable NZB upload and 
   };
   getEl("history-body").dispatch("click", { target: triggerNoRePP });
   assert.equal(
-    openedMenuItems.some((m) => m.label === "Re-run Post-Processing"),
+    openedMenuItems.some((m) => m.label === "Run post-processing again"),
     false
   );
   const optsNoRePP = openedMenuItems.find((m) => String(m.label || "").includes("Retry with password"));
@@ -1511,7 +1511,7 @@ test("history menu confirms reruns, exports a named NZB and disables missing pay
   const open = () => getEl("history-body").dispatch("click", { target });
   const find = (label) => menu.find((m) => m.label === label);
   open();
-  await find("Run again").onSelect(target);
+  await find("Download again").onSelect(target);
   assert.equal(calls.length, 0);
   await modal.actions[1].onClick();
   await find("Export NZB").onSelect(target);
@@ -1523,7 +1523,7 @@ test("history menu confirms reruns, exports a named NZB and disables missing pay
   app.refreshActiveView = async () => { refreshes++; };
   for (const code of ["pre_queue_rejected", "pre_queue_failed"]) {
     app.apiRequest = async () => ({ ok: false, httpStatus: 422, data: { code } });
-    await find("Run again").onSelect(target);
+    await find("Download again").onSelect(target);
     await modal.actions[1].onClick();
   }
   assert.deepEqual(notices, [
@@ -1533,10 +1533,10 @@ test("history menu confirms reruns, exports a named NZB and disables missing pay
   assert.equal(refreshes, 1);
   job.has_saved_nzb = false;
   open();
-  assert.ok(find("Run again").disabled && find("Export NZB").disabled);
+  assert.ok(find("Download again").disabled && find("Export NZB").disabled);
   job.status = "Verifying";
   open();
-  assert.ok(!find("Run again") && !find("Export NZB"));
+  assert.ok(!find("Download again") && !find("Export NZB"));
 });
 
 test("history export recognizes NZB media types with mixed case and parameters", async () => {
