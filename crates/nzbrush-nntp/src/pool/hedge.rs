@@ -1,9 +1,13 @@
 //! One-shot rendezvous with a warm, idle primary worker. Speculative BODY
 //! commands never enter the ordinary retry, ramp or lower-priority queues.
-use super::dynamic_stream::{is_dynamic_stop_sending, DynamicGroupState};
-use super::{DynamicWorkItem, FetchWorkResult, NntpError, ProviderRuntime, StreamControl};
+use super::{
+    DynamicWorkItem, FetchWorkItem, FetchWorkResult, NntpError, ProviderRuntime, StreamControl,
+};
 use parking_lot::Mutex;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Default)]
@@ -18,8 +22,18 @@ impl std::fmt::Debug for IdlePrimary {
 }
 
 struct Cancellation {
-    internal_stop: Arc<AtomicBool>,
-    shared: Arc<Mutex<DynamicGroupState>>,
+    stop_sending: Arc<AtomicBool>,
+    abort_reads: Arc<AtomicBool>,
+    tail_stop: Arc<AtomicBool>,
+    on_cancel: Option<Box<dyn FnOnce(FetchWorkItem) + Send>>,
+}
+
+impl Cancellation {
+    fn is_stopping(&self) -> bool {
+        self.stop_sending.load(Ordering::SeqCst)
+            || self.abort_reads.load(Ordering::SeqCst)
+            || self.tail_stop.load(Ordering::SeqCst)
+    }
 }
 
 struct Slot {
@@ -31,7 +45,6 @@ struct Slot {
 }
 
 pub(super) struct Hedge {
-    control: StreamControl,
     cancellation: Cancellation,
     pub work: DynamicWorkItem,
     pub date: Option<i64>,
@@ -50,14 +63,12 @@ impl Hedge {
 impl Drop for Hedge {
     fn drop(&mut self) {
         if let Some(reply) = self.reply.take() {
-            if is_dynamic_stop_sending(&self.control, &self.cancellation.internal_stop) {
+            if self.cancellation.is_stopping() {
                 // Keep the copy ID. The engine deduplicates it against the
                 // original and drops cancellations for already settled pairs.
-                self.cancellation
-                    .shared
-                    .lock()
-                    .cancelled_out
-                    .push(self.work.item.clone());
+                if let Some(on_cancel) = self.cancellation.on_cancel.take() {
+                    on_cancel(self.work.item.clone());
+                }
                 return;
             }
             reply.send(FetchWorkResult {
@@ -80,7 +91,7 @@ impl StreamControl {
     }
 
     pub fn try_dispatch_hedge(&self, work: DynamicWorkItem, date: Option<i64>) -> bool {
-        if self.is_stop_sending() {
+        if self.is_stream_stop_sending() {
             return false;
         }
         let mut slots = self.idle_primary.0.lock();
@@ -110,7 +121,6 @@ impl StreamControl {
         // the group summary before the receiver has taken or dropped the copy.
         // Even if the receiver just closed, Drop settles the reserved result.
         let _ = slot.tx.send(Hedge {
-            control: self.clone(),
             cancellation: slot.cancellation,
             work,
             date,
@@ -124,14 +134,15 @@ impl StreamControl {
         provider: &Arc<ProviderRuntime>,
         group: &Option<String>,
         replies: &mpsc::Sender<FetchWorkResult>,
-        shared: &Arc<Mutex<DynamicGroupState>>,
-        internal_stop: &Arc<AtomicBool>,
+        on_cancel: impl FnOnce(FetchWorkItem) + Send + 'static,
     ) -> Hedge {
         let (tx, rx) = oneshot::channel();
         self.idle_primary.0.lock().push(Slot {
             cancellation: Cancellation {
-                shared: shared.clone(),
-                internal_stop: internal_stop.clone(),
+                stop_sending: Arc::clone(&self.stop_sending),
+                abort_reads: Arc::clone(&self.abort_reads),
+                tail_stop: Arc::clone(&self.tail_stop),
+                on_cancel: Some(Box::new(on_cancel)),
             },
             provider: Arc::clone(provider),
             group: group.clone(),

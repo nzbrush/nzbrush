@@ -2,12 +2,13 @@ mod adaptive_pipeline;
 mod connection_limits;
 mod dynamic_failover;
 mod dynamic_workers;
+mod fair_share_and_shrink;
 mod retention_and_proxy;
 mod retry_and_pipeline;
 mod shrink_open_input;
 mod static_stream;
 
-use super::dynamic_stream::{DynamicGroupState, DynamicQueuedItem};
+use super::dynamic_queue::{DynamicGroupState, DynamicQueuedItem};
 use super::*;
 use crate::protocol::dot_stuff_body;
 use std::collections::VecDeque;

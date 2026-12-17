@@ -330,7 +330,7 @@ async fn test_dynamic_stream_hp_preemption_flap_stress_both_budgets() {
 
 #[tokio::test]
 async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_queue() {
-    use super::super::dynamic_stream::NextDynamicGroup;
+    use super::super::dynamic_queue::NextDynamicGroup;
     use std::collections::VecDeque;
 
     let make_blocker = |mid: &str| FetchWorkResult {
@@ -410,7 +410,6 @@ async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_q
                     downstream_groups,
                     result_tx,
                     StreamControl::new(),
-                    Arc::new(AtomicBool::new(false)),
                     Arc::new(AtomicBool::new(true)),
                     false,
                     false,
@@ -533,7 +532,7 @@ async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_q
 
 #[tokio::test]
 async fn test_dynamic_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
-    use super::super::dynamic_stream::NextDynamicGroup;
+    use super::super::dynamic_queue::NextDynamicGroup;
 
     let pool = Arc::new(ProviderPool::new(
         vec![make_server_cfg("prov_a", 1, 0, 2, 2)],
@@ -572,7 +571,6 @@ async fn test_dynamic_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
             downstream_groups,
             result_tx,
             StreamControl::new(),
-            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
             false,
             false,
@@ -610,7 +608,6 @@ async fn test_dynamic_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
             downstream_groups,
             result_tx,
             StreamControl::new(),
-            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
             false,
             false,
@@ -653,7 +650,6 @@ async fn test_dynamic_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
             result_tx,
             control,
             Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
             false,
             false,
         )
@@ -675,7 +671,7 @@ async fn test_dynamic_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
 #[tokio::test]
 async fn test_handle_dynamic_conn_error_dead_provider_connect_limit_exits_cleanly() {
     use super::super::dynamic_error::DynamicWorkerCtx;
-    use super::super::dynamic_stream::{NextDynamicGroup, TerminalErrorEntry};
+    use super::super::dynamic_queue::{NextDynamicGroup, TerminalErrorEntry};
     use std::collections::VecDeque;
 
     let pool = Arc::new(ProviderPool::new(
@@ -722,7 +718,6 @@ async fn test_handle_dynamic_conn_error_dead_provider_connect_limit_exits_cleanl
     let mut to_send = Vec::new();
     let work_notify = DynamicGroupNotify::new();
     let control = StreamControl::new();
-    let internal_stop = AtomicBool::new(false);
     let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
 
     let ctx = ArticleProviderContext::default();
@@ -731,7 +726,7 @@ async fn test_handle_dynamic_conn_error_dead_provider_connect_limit_exits_cleanl
         (0, 0, 2),
         &ctx,
         (&shared, &work_notify, &downstream_groups),
-        (&control, &internal_stop),
+        &control,
     );
     let should_exit = pool.handle_dynamic_conn_error(
         &env,
@@ -774,7 +769,7 @@ async fn test_handle_dynamic_conn_error_dead_provider_connect_limit_exits_cleanl
 
 #[tokio::test]
 async fn test_parked_excess_dynamic_worker_exits_when_only_done_items_remain_in_queue() {
-    use super::super::dynamic_stream::NextDynamicGroup;
+    use super::super::dynamic_queue::NextDynamicGroup;
 
     let st_mock = MockServerState::empty()
         .with_max_concurrent(Arc::new(AtomicUsize::new(0)), "502 Too many connections")
@@ -820,7 +815,6 @@ async fn test_parked_excess_dynamic_worker_exits_when_only_done_items_remain_in_
                 downstream_groups,
                 result_tx,
                 StreamControl::new(),
-                Arc::new(AtomicBool::new(false)),
                 feeder_done,
                 false,
                 false,
@@ -863,7 +857,7 @@ async fn test_parked_excess_dynamic_worker_exits_when_only_done_items_remain_in_
 
 #[tokio::test]
 async fn test_dynamic_worker_hp_yield_exits_immediately_when_provider_dead() {
-    use super::super::dynamic_stream::NextDynamicGroup;
+    use super::super::dynamic_queue::NextDynamicGroup;
 
     let pool = Arc::new(ProviderPool::new(
         vec![make_server_cfg("prov_a", 1, 0, 2, 2)],
@@ -898,7 +892,6 @@ async fn test_dynamic_worker_hp_yield_exits_immediately_when_provider_dead() {
             result_tx,
             StreamControl::new(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
             false,
             false,
         ),
@@ -914,7 +907,7 @@ async fn test_dynamic_worker_hp_yield_exits_immediately_when_provider_dead() {
 
 #[tokio::test]
 async fn test_requeue_dynamic_unsent_routes_immediately_when_group_dead() {
-    use super::super::dynamic_stream::{
+    use super::super::dynamic_queue::{
         requeue_dynamic_unsent, NextDynamicGroup, TerminalErrorEntry,
     };
 
@@ -939,7 +932,6 @@ async fn test_requeue_dynamic_unsent_routes_immediately_when_group_dead() {
     let mut to_send = vec![item];
     let work_notify = DynamicGroupNotify::new();
     let control = StreamControl::new();
-    let internal_stop = AtomicBool::new(false);
     let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
 
     requeue_dynamic_unsent(
@@ -950,7 +942,6 @@ async fn test_requeue_dynamic_unsent_routes_immediately_when_group_dead() {
         &work_notify,
         &downstream_groups,
         &control,
-        &internal_stop,
         &mut terminal_errors,
     );
 

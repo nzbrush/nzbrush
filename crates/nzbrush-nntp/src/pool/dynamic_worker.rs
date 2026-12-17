@@ -2,11 +2,10 @@ mod connection_depth;
 
 use super::adaptive_depth::StreamPipelineTelemetry;
 use super::dynamic_error::{ConnRecovery, DynamicWorkerCtx};
-use super::dynamic_stream::{
-    is_dynamic_abort_reads, is_dynamic_stop_sending, pop_or_wait_dynamic_work,
-    try_pop_dynamic_work, wait_dynamic_abort_reads, wait_dynamic_stop_sending,
-    wait_for_permit_or_stream_done, DynamicGroupState, DynamicPermitAcquire, DynamicQueuedItem,
-    FairShareWake, NextDynamicGroup, TerminalErrorEntry,
+use super::dynamic_queue::{
+    pop_or_wait_dynamic_work, try_pop_dynamic_work, wait_for_permit_or_stream_done,
+    DynamicGroupState, DynamicPermitAcquire, DynamicQueuedItem, FairShareWake, NextDynamicGroup,
+    TerminalErrorEntry,
 };
 use super::slots::DynamicGroupNotify;
 use super::{
@@ -156,7 +155,6 @@ impl ProviderPool {
         downstream_groups: Arc<[NextDynamicGroup]>,
         result_tx: mpsc::Sender<FetchWorkResult>,
         control: StreamControl,
-        internal_stop: Arc<AtomicBool>,
         feeder_done: Arc<AtomicBool>,
         decode_yenc_inline: bool,
         high_priority: bool,
@@ -172,7 +170,6 @@ impl ProviderPool {
             downstream_groups,
             result_tx,
             control,
-            internal_stop,
             feeder_done,
             decode_yenc_inline,
             high_priority,
@@ -197,7 +194,6 @@ impl ProviderPool {
         downstream_groups: Arc<[NextDynamicGroup]>,
         result_tx: mpsc::Sender<FetchWorkResult>,
         control: StreamControl,
-        internal_stop: Arc<AtomicBool>,
         feeder_done: Arc<AtomicBool>,
         decode_yenc_inline: bool,
         high_priority: bool,
@@ -244,20 +240,20 @@ impl ProviderPool {
             (g_idx, p_idx, max_tries),
             &article_ctx,
             (&shared, &work_notify, &downstream_groups),
-            (&control, &internal_stop),
+            &control,
         );
         let send_group = env.send_group();
         let hedge_eligible = g_idx == 0
             && !high_priority
             && decode_yenc_inline
-            && control.tail_stop.is_some()
+            && control.is_hedge_enabled()
             && !self.is_backup_priority_provider(&provider);
         let initial_depth = provider.target_pipeline_depth().max(1);
         // A temporary feeder gap is not a tail. Use the job-wide remainder
         // and only sockets currently held by this stream in this priority tier.
         let refill_depth = |fair_cap| {
             let depth = self.pipeline_depth_for_capped(&provider, fair_cap).max(1);
-            if depth <= 1 || !provider.adaptive_pipeline_controller().is_adaptive() {
+            if depth <= 1 || !provider.is_adaptive_pipeline() {
                 return depth;
             }
             tail_depth(
@@ -296,7 +292,7 @@ impl ProviderPool {
         };
 
         loop {
-            if is_dynamic_abort_reads(&control, &internal_stop) {
+            if control.is_stream_abort_reads() {
                 break;
             }
 
@@ -319,7 +315,7 @@ impl ProviderPool {
                 }
                 tokio::select! {
                     biased;
-                    _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
+                    _ = control.wait_stream_stop_sending() => break,
                     _ = provider.wait_high_priority_done() => {}
                 }
                 continue;
@@ -342,7 +338,7 @@ impl ProviderPool {
             }
 
             // Never carry a slow link's penalty across checkout or reconnect.
-            if conn.is_none() || !provider.adaptive_pipeline_controller().is_adaptive() {
+            if conn.is_none() || !provider.is_adaptive_pipeline() {
                 conn_adapt = connection_depth::ConnectionDepth::default();
             }
 
@@ -350,7 +346,7 @@ impl ProviderPool {
             let mut hedge = None;
             let mut hp_preempted = false;
             let mut shrink_triggered = false;
-            if !is_dynamic_stop_sending(&control, &internal_stop) {
+            if !control.is_stream_stop_sending() {
                 if local_in_flight.is_empty() && to_send.is_empty() {
                     if !high_priority && provider.has_high_priority_waiters() {
                         hp_preempted = true;
@@ -363,7 +359,6 @@ impl ProviderPool {
                             p_idx,
                             &work_notify,
                             &control,
-                            &internal_stop,
                             &feeder_done,
                             high_priority,
                         )
@@ -403,12 +398,14 @@ impl ProviderPool {
                                     p_idx,
                                     &work_notify,
                                     &control,
-                                    &internal_stop,
                                     &feeder_done,
                                 ) => res,
                                 // Last in the biased select: only advertise after
                                 // ordinary work, preemption and shrink all park.
-                                h = control.wait_hedge(&provider, &active_group, &result_tx, &shared, &internal_stop),
+                                h = control.wait_hedge(&provider, &active_group, &result_tx, {
+                                    let shared = Arc::clone(&shared);
+                                    move |item| shared.lock().cancelled_out.push(item)
+                                }),
                                     if has_open_conn && hedge_eligible => {
                                     hedge = Some(h);
                                     None
@@ -430,7 +427,6 @@ impl ProviderPool {
                                     p_idx,
                                     &work_notify,
                                     &control,
-                                    &internal_stop,
                                     &feeder_done,
                                 ) => res,
                             }
@@ -444,7 +440,6 @@ impl ProviderPool {
                                 p_idx,
                                 &work_notify,
                                 &control,
-                                &internal_stop,
                                 &feeder_done,
                             )
                             .await
@@ -459,7 +454,7 @@ impl ProviderPool {
                     && !hp_preempted
                     && !shrink_triggered
                     && !provider.has_shrink_debt()
-                    && !is_dynamic_stop_sending(&control, &internal_stop)
+                    && !control.is_stream_stop_sending()
                 {
                     let live = shared.lock().live_workers_by_provider[p_idx];
                     let fair_cap =
@@ -469,9 +464,7 @@ impl ProviderPool {
                         tel.record_effective_depth(target_depth);
                     }
                     while local_in_flight.len() + to_send.len() < target_depth {
-                        if is_dynamic_stop_sending(&control, &internal_stop)
-                            || provider.has_shrink_debt()
-                        {
+                        if control.is_stream_stop_sending() || provider.has_shrink_debt() {
                             break;
                         }
                         if !high_priority && provider.has_high_priority_waiters() {
@@ -502,12 +495,12 @@ impl ProviderPool {
             }
 
             // If `stop_sending` flipped while popping, NEVER send `to_send`: return them immediately!
-            if is_dynamic_stop_sending(&control, &internal_stop) && !to_send.is_empty() {
+            if control.is_stream_stop_sending() && !to_send.is_empty() {
                 env.cancel_unsent(&mut to_send);
             }
 
             if let Some(h) = &hedge {
-                if is_dynamic_stop_sending(&control, &internal_stop)
+                if control.is_stream_stop_sending()
                     || provider.has_high_priority_waiters()
                     || provider.has_shrink_debt()
                     || self.is_backup_priority_provider(&provider)
@@ -520,7 +513,7 @@ impl ProviderPool {
                 c.queue_body_command(&h.work.item.message_id);
                 let sent = tokio::select! {
                     biased;
-                    _ = wait_dynamic_abort_reads(&control, &internal_stop) => false,
+                    _ = control.wait_stream_abort_reads() => false,
                     result = c.flush_commands() => result.is_ok(),
                 };
                 if !sent {
@@ -531,12 +524,12 @@ impl ProviderPool {
                     continue;
                 }
             } else if local_in_flight.is_empty() && to_send.is_empty() {
-                if shrink_triggered && !is_dynamic_stop_sending(&control, &internal_stop) {
+                if shrink_triggered && !control.is_stream_stop_sending() {
                     continue;
                 }
                 if !high_priority
                     && (hp_preempted || provider.has_high_priority_waiters())
-                    && !is_dynamic_stop_sending(&control, &internal_stop)
+                    && !control.is_stream_stop_sending()
                 {
                     continue;
                 }
@@ -582,7 +575,6 @@ impl ProviderPool {
                             p_idx,
                             &work_notify,
                             &control,
-                            &internal_stop,
                             &feeder_done,
                             high_priority,
                         )
@@ -605,7 +597,7 @@ impl ProviderPool {
                     }
                 }
 
-                if is_dynamic_stop_sending(&control, &internal_stop) {
+                if control.is_stream_stop_sending() {
                     env.cancel_unsent(&mut to_send);
                     if local_in_flight.is_empty() {
                         break;
@@ -616,7 +608,7 @@ impl ProviderPool {
                 if conn.is_none() {
                     let connect_res = tokio::select! {
                         biased;
-                        _ = wait_dynamic_stop_sending(&control, &internal_stop) => None,
+                        _ = control.wait_stream_stop_sending() => None,
                         res = self.checkout_conn(&provider, &article_ctx) => Some(res),
                     };
                     match connect_res {
@@ -644,7 +636,7 @@ impl ProviderPool {
                             if !e.is_no_such_group() {
                                 provider.record_pipeline_backoff();
                             }
-                            if is_dynamic_stop_sending(&control, &internal_stop) {
+                            if control.is_stream_stop_sending() {
                                 break;
                             }
                             let need_backoff = e.is_transient_reconnectable();
@@ -697,7 +689,7 @@ impl ProviderPool {
                             let group_res = if let Some(ref mut c) = conn {
                                 tokio::select! {
                                     biased;
-                                    _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                                    _ = control.wait_stream_abort_reads() => None,
                                     res = c.ensure_group(&target_g) => Some(res),
                                 }
                             } else {
@@ -726,7 +718,7 @@ impl ProviderPool {
                                 sent_times.clear();
                                 provider.record_pipeline_backoff();
                                 provider.record_conn_closed();
-                                if is_dynamic_stop_sending(&control, &internal_stop) {
+                                if control.is_stream_stop_sending() {
                                     break;
                                 }
                                 let need_backoff = e.is_transient_reconnectable();
@@ -753,7 +745,7 @@ impl ProviderPool {
                 }
 
                 // Final race-free gate IMMEDIATELY before writing any `BODY` command to the wire.
-                if is_dynamic_stop_sending(&control, &internal_stop) {
+                if control.is_stream_stop_sending() {
                     env.cancel_unsent(&mut to_send);
                     if local_in_flight.is_empty() {
                         break;
@@ -785,7 +777,7 @@ impl ProviderPool {
                     }
                     let flush_res = tokio::select! {
                         biased;
-                        _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                        _ = control.wait_stream_abort_reads() => None,
                         res = c.flush_commands() => Some(res),
                     };
                     match flush_res {
@@ -812,7 +804,7 @@ impl ProviderPool {
                             sent_times.clear();
                             provider.record_pipeline_backoff();
                             provider.record_conn_closed();
-                            if is_dynamic_stop_sending(&control, &internal_stop) {
+                            if control.is_stream_stop_sending() {
                                 break;
                             }
                             let need_backoff = e.is_transient_reconnectable();
@@ -855,7 +847,7 @@ impl ProviderPool {
             let hedge_start = hedge.as_ref().map(|_| c.response_bytes_received());
             let status_step = tokio::select! {
                 biased;
-                _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                _ = control.wait_stream_abort_reads() => None,
                 res = c.begin_body_response() => Some(res),
             };
             let Some((start_wire, status_res)) = status_step else {
@@ -877,7 +869,7 @@ impl ProviderPool {
                     if let Some(ref dbudget) = decode_budget {
                         let peek_res = tokio::select! {
                             biased;
-                            _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                            _ = control.wait_stream_abort_reads() => None,
                             res = c.peek_yenc_payload_len_hint() => Some(res),
                         };
                         let header_len = match peek_res {
@@ -899,10 +891,7 @@ impl ProviderPool {
                             dbudget.capacity_bytes(),
                         );
                         let wait_started = Instant::now();
-                        match dbudget
-                            .acquire_for_article(reserve_bytes, &control, &internal_stop)
-                            .await
-                        {
+                        match dbudget.acquire_for_article(reserve_bytes, &control).await {
                             Some(p) => {
                                 permit_wait_elapsed = wait_started.elapsed();
                                 body_permit = Some(p);
@@ -915,7 +904,7 @@ impl ProviderPool {
                     if decode_yenc_inline {
                         tokio::select! {
                             biased;
-                            _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                            _ = control.wait_stream_abort_reads() => None,
                             res = c.finish_yenc_body_payload(start_wire, size_hint) => {
                                 let (out, wire, healthy) = res;
                                 Some((
@@ -928,7 +917,7 @@ impl ProviderPool {
                     } else {
                         tokio::select! {
                             biased;
-                            _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                            _ = control.wait_stream_abort_reads() => None,
                             res = c.finish_raw_body_payload(start_wire, size_hint) => {
                                 let (out, wire, healthy) = res;
                                 Some((out.map(|body| (body.len() as u64, body, None)), wire, healthy))
@@ -974,8 +963,7 @@ impl ProviderPool {
                             provider.on_article_failed();
                             provider.record_bytes_at(bytes, Timestamp::now());
                         }
-                        self.record_downloaded_bytes(bytes, &control, &internal_stop)
-                            .await;
+                        self.record_downloaded_bytes(bytes, &control).await;
                         (Ok(body), decoded)
                     }
                     Err(err) => {
@@ -1048,8 +1036,7 @@ impl ProviderPool {
                     provider.on_command_success();
                     provider.on_article_failed();
                     provider.record_bytes_at(blen, Timestamp::now());
-                    self.record_downloaded_bytes(blen, &control, &internal_stop)
-                        .await;
+                    self.record_downloaded_bytes(blen, &control).await;
 
                     tracing::debug!(
                         component = "nntp",
@@ -1090,8 +1077,7 @@ impl ProviderPool {
                         p.adjust_to(actual_resident);
                     }
                     provider.on_article_success(blen, Timestamp::now());
-                    self.record_downloaded_bytes(blen, &control, &internal_stop)
-                        .await;
+                    self.record_downloaded_bytes(blen, &control).await;
 
                     let mut post_wake = FairShareWake::None;
                     {
@@ -1111,16 +1097,13 @@ impl ProviderPool {
                         let queue_has_backlog = !self.is_downstream_backpressured()
                             && !local_memory_waited
                             && st.queue.iter().any(|q| !q.done_providers[p_idx]);
-                        let ctrl = provider.adaptive_pipeline_controller();
-                        if queue_has_backlog && ctrl.is_adaptive() && self.limiter.limit_bps() == 0
+                        if queue_has_backlog
+                            && provider.is_adaptive_pipeline()
+                            && self.limiter.limit_bps() == 0
                         {
-                            let active = provider.active_conn_count();
-                            if active > 1 {
+                            if let Some(peer_bps) = provider.adaptive_peer_bps_share() {
                                 // Bound instantaneous rates (buffered responses)
                                 // by the provider's sustained per-socket share.
-                                let peer_bps = ctrl
-                                    .per_conn_bps_ewma()
-                                    .min(ctrl.bytes_per_sec_ewma() / active as u64);
                                 conn_adapt.observe(
                                     wire_bytes.max(blen),
                                     service_elapsed,
@@ -1145,7 +1128,7 @@ impl ProviderPool {
                         let can_topup = healthy
                             && conn.is_some()
                             && !provider.has_shrink_debt()
-                            && !is_dynamic_stop_sending(&control, &internal_stop)
+                            && !control.is_stream_stop_sending()
                             && (high_priority || !provider.has_high_priority_waiters())
                             && (!send_group || active_group.is_some());
                         if can_topup
@@ -1199,7 +1182,7 @@ impl ProviderPool {
 
                     let mut topup_conn_err: Option<NntpError> = None;
                     if !to_send.is_empty() {
-                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                        if control.is_stream_stop_sending() {
                             env.cancel_unsent(&mut to_send);
                         } else if let Some(ref mut c) = conn {
                             c.clear_queued_commands();
@@ -1208,7 +1191,7 @@ impl ProviderPool {
                             }
                             let flush_res = tokio::select! {
                                 biased;
-                                _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                                _ = control.wait_stream_abort_reads() => None,
                                 res = c.flush_commands() => Some(res),
                             };
                             match flush_res {
@@ -1259,24 +1242,22 @@ impl ProviderPool {
                         Err(mpsc::error::TrySendError::Full(work_res)) => {
                             let sent = tokio::select! {
                                 biased;
-                                _ = wait_dynamic_abort_reads(&control, &internal_stop) => false,
+                                _ = control.wait_stream_abort_reads() => false,
                                 r = result_tx.send(work_res) => r.is_ok(),
                             };
                             if !sent {
-                                internal_stop.store(true, Ordering::SeqCst);
-                                control.notify.notify_waiters();
+                                control.request_tail_stop();
                                 break;
                             }
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
-                            internal_stop.store(true, Ordering::SeqCst);
-                            control.notify.notify_waiters();
+                            control.request_tail_stop();
                             break;
                         }
                     }
 
                     if let Some(e) = topup_conn_err {
-                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                        if control.is_stream_stop_sending() {
                             break;
                         }
                         let need_backoff = e.is_transient_reconnectable();
@@ -1362,7 +1343,7 @@ impl ProviderPool {
                     if !e.is_temporary_provider_backoff() {
                         provider.on_article_failed();
                     }
-                    if is_dynamic_stop_sending(&control, &internal_stop) {
+                    if control.is_stream_stop_sending() {
                         env.cancel_inflight_and_unsent(
                             Some(current),
                             &mut local_in_flight,
@@ -1407,22 +1388,17 @@ impl ProviderPool {
         drop(permit);
     }
 
-    async fn record_downloaded_bytes(
-        &self,
-        blen: u64,
-        control: &StreamControl,
-        internal_stop: &AtomicBool,
-    ) {
+    async fn record_downloaded_bytes(&self, blen: u64, control: &StreamControl) {
         self.total_bytes_downloaded
             .fetch_add(blen, Ordering::Relaxed);
         self.speed_meter.record(blen);
         if self.limiter.limit_bps() == 0 {
             return;
         }
-        if !is_dynamic_stop_sending(control, internal_stop) {
+        if !control.is_stream_stop_sending() {
             tokio::select! {
                 biased;
-                _ = wait_dynamic_stop_sending(control, internal_stop) => {}
+                _ = control.wait_stream_stop_sending() => {}
                 _ = self.limiter.consume(blen) => {}
             }
         }

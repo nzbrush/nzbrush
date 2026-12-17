@@ -262,8 +262,42 @@ impl ProviderRuntime {
         true
     }
 
-    pub fn adaptive_pipeline_controller(&self) -> &AdaptivePipelineController {
+    #[cfg(test)]
+    pub(crate) fn adaptive_pipeline_controller(&self) -> &AdaptivePipelineController {
         &self.adaptive_pipeline
+    }
+
+    #[inline]
+    pub(super) fn is_adaptive_pipeline(&self) -> bool {
+        self.adaptive_pipeline.is_adaptive()
+    }
+
+    pub(super) fn pipeline_status(&self) -> super::ProviderPipelineStatus {
+        super::ProviderPipelineStatus {
+            target_depth: self.adaptive_pipeline.target_depth(),
+            first_byte_ewma_us: self.adaptive_pipeline.first_byte_rtt_ewma_us(),
+            backoff_secs: self
+                .remaining_backoff()
+                .map_or(0, |d| d.as_secs_f64().ceil() as u64),
+            auth_locked: self.is_auth_locked(),
+        }
+    }
+
+    /// Sustained per-socket throughput share across active connections when adaptive
+    /// pipelining is enabled and more than one connection is active.
+    pub(super) fn adaptive_peer_bps_share(&self) -> Option<u64> {
+        if !self.adaptive_pipeline.is_adaptive() {
+            return None;
+        }
+        let active = self.slots.active_count();
+        if active <= 1 {
+            return None;
+        }
+        Some(
+            self.adaptive_pipeline
+                .per_conn_bps_ewma()
+                .min(self.adaptive_pipeline.bytes_per_sec_ewma() / active as u64),
+        )
     }
 
     pub(super) fn target_pipeline_depth(&self) -> usize {

@@ -1,6 +1,7 @@
 mod adaptive_depth;
 mod batch;
 mod dynamic_error;
+mod dynamic_queue;
 mod dynamic_stream;
 mod dynamic_worker;
 mod health;
@@ -125,7 +126,8 @@ pub struct StreamControl {
     starvation_tracker: Arc<StarvationWaitTracker>,
     retrying_tracker: Arc<RetryingWorkTracker>,
     idle_primary: Arc<hedge::IdlePrimary>,
-    tail_stop: Option<Arc<AtomicBool>>,
+    tail_stop: Arc<AtomicBool>,
+    hedge_enabled: bool,
     remaining_articles: Arc<AtomicU64>,
 }
 
@@ -144,7 +146,8 @@ impl StreamControl {
             starvation_tracker: Arc::new(StarvationWaitTracker::new()),
             retrying_tracker: Arc::new(RetryingWorkTracker::new()),
             idle_primary: Arc::default(),
-            tail_stop: None,
+            tail_stop: Arc::new(AtomicBool::new(false)),
+            hedge_enabled: false,
             remaining_articles: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
@@ -160,8 +163,64 @@ impl StreamControl {
     /// Private to one ordered stream. Stop redundant socket reads without
     /// signalling a job pause to disk, DB or the postprocessing phase.
     pub fn with_tail_stop(mut self, stop: Arc<AtomicBool>) -> Self {
-        self.tail_stop = Some(stop);
+        self.tail_stop = stop;
+        self.hedge_enabled = true;
         self
+    }
+
+    /// Stop redundant or stream-scoped socket reads without signalling a job-wide pause.
+    /// Returns `true` if this call transitioned the tail-stop flag from `false` to `true`.
+    pub fn request_tail_stop(&self) -> bool {
+        if !self.tail_stop.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ensure streams without an external `tail_stop` get their own isolated stop flag so
+    /// stream-internal aborts never leak into sibling streams sharing the same `StreamControl`.
+    pub(super) fn with_stream_stop_scope(mut self) -> Self {
+        if !self.hedge_enabled {
+            self.tail_stop = Arc::new(AtomicBool::new(false));
+        }
+        self
+    }
+
+    #[inline]
+    pub(super) fn is_hedge_enabled(&self) -> bool {
+        self.hedge_enabled
+    }
+
+    #[inline]
+    pub(super) fn is_stream_stop_sending(&self) -> bool {
+        self.is_stop_sending() || self.tail_stop.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub(super) fn is_stream_abort_reads(&self) -> bool {
+        self.is_abort_reads() || self.tail_stop.load(Ordering::SeqCst)
+    }
+
+    async fn wait_until(&self, ready: impl Fn(&Self) -> bool) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if ready(self) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(super) async fn wait_stream_stop_sending(&self) {
+        self.wait_until(Self::is_stream_stop_sending).await;
+    }
+
+    pub(super) async fn wait_stream_abort_reads(&self) {
+        self.wait_until(Self::is_stream_abort_reads).await;
     }
 
     #[inline]
@@ -324,7 +383,6 @@ impl AsyncDecodeBudget {
         &self,
         expected_bytes: usize,
         control: &StreamControl,
-        internal_stop: &AtomicBool,
     ) -> Option<nzbrush_core::storage::DecodeMemoryPermit> {
         const DEFAULT_ARTICLE_CHARGE_BYTES: usize = 768 * 1024;
         let req = if expected_bytes > 0 {
@@ -332,7 +390,7 @@ impl AsyncDecodeBudget {
         } else {
             DEFAULT_ARTICLE_CHARGE_BYTES
         };
-        if dynamic_stream::is_dynamic_abort_reads(control, internal_stop) {
+        if control.is_stream_abort_reads() {
             return None;
         }
         if let Some(p) = self.budget.try_acquire(req) {
@@ -344,7 +402,7 @@ impl AsyncDecodeBudget {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if dynamic_stream::is_dynamic_abort_reads(control, internal_stop) {
+            if control.is_stream_abort_reads() {
                 return None;
             }
             if let Some(p) = self.budget.try_acquire(req) {
@@ -352,7 +410,7 @@ impl AsyncDecodeBudget {
             }
             tokio::select! {
                 biased;
-                _ = dynamic_stream::wait_dynamic_abort_reads(control, internal_stop) => return None,
+                _ = control.wait_stream_abort_reads() => return None,
                 _ = notified => {}
             }
         }
@@ -1566,21 +1624,7 @@ impl ProviderPool {
         let providers = self.providers.lock().clone();
         providers
             .iter()
-            .map(|p| {
-                (
-                    p.name(),
-                    ProviderPipelineStatus {
-                        target_depth: p.target_pipeline_depth(),
-                        first_byte_ewma_us: p
-                            .adaptive_pipeline_controller()
-                            .first_byte_rtt_ewma_us(),
-                        backoff_secs: p
-                            .remaining_backoff()
-                            .map_or(0, |d| d.as_secs_f64().ceil() as u64),
-                        auth_locked: p.is_auth_locked(),
-                    },
-                )
-            })
+            .map(|p| (p.name(), p.pipeline_status()))
             .collect()
     }
 

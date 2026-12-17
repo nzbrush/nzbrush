@@ -697,7 +697,7 @@ fn test_allocate_group_workers_fair_and_min_one_per_provider() {
 
 #[tokio::test]
 async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_providers() {
-    use super::super::dynamic_stream::{
+    use super::super::dynamic_queue::{
         flush_group_stragglers, DynamicQueuedItem, NextDynamicGroup,
     };
     use std::collections::VecDeque;
@@ -730,7 +730,6 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
 
     let (result_tx, mut result_rx) = mpsc::channel::<FetchWorkResult>(8);
     let control = StreamControl::new();
-    let internal_stop = AtomicBool::new(false);
 
     flush_group_stragglers(
         None,
@@ -738,7 +737,6 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
         &downstream_groups,
         &result_tx,
         &control,
-        &internal_stop,
         true,
     )
     .await;
@@ -778,16 +776,7 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
         &["prov_a", "prov_b"],
         VecDeque::from([terminal_untried, terminal_tried_a]),
     );
-    flush_group_stragglers(
-        None,
-        &terminal_group,
-        &[],
-        &result_tx,
-        &control,
-        &internal_stop,
-        true,
-    )
-    .await;
+    flush_group_stragglers(None, &terminal_group, &[], &result_tx, &control, true).await;
 
     {
         let st = terminal_group.lock();
@@ -1036,6 +1025,7 @@ async fn interrupted_tail_hedge_is_cancelled_not_a_second_430() {
             let control = StreamControl::new();
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stream = control.clone().with_tail_stop(stop.clone());
+            let stream_for_task = stream.clone();
             let task = tokio::spawn(async move {
                 pool.fetch_stream_ordered(
                     rx,
@@ -1044,7 +1034,7 @@ async fn interrupted_tail_hedge_is_cancelled_not_a_second_430() {
                         ..Default::default()
                     },
                     out,
-                    stream,
+                    stream_for_task,
                 )
                 .await
             });
@@ -1058,8 +1048,7 @@ async fn interrupted_tail_hedge_is_cancelled_not_a_second_430() {
                 tokio::task::yield_now().await;
             }
             if pool_stop {
-                stop.store(true, Ordering::SeqCst);
-                control.notify.notify_waiters();
+                assert!(stream.request_tail_stop());
             } else {
                 control.request_stop_sending();
                 control.request_abort();
@@ -1093,10 +1082,12 @@ async fn unclaimed_hedge_distinguishes_pause_from_live_preemption() {
             &[true],
             &[1],
         )));
-        let internal = Arc::new(AtomicBool::new(false));
         let (out, mut results) = mpsc::channel(2);
         {
-            let mut wait = Box::pin(control.wait_hedge(&provider, &None, &out, &shared, &internal));
+            let mut wait = Box::pin(control.wait_hedge(&provider, &None, &out, {
+                let shared = Arc::clone(&shared);
+                move |item| shared.lock().cancelled_out.push(item)
+            }));
             tokio::select! {
                 biased;
                 _ = &mut wait => panic!("no hedge dispatched yet"),

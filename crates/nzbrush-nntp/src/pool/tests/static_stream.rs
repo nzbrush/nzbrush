@@ -53,7 +53,7 @@ async fn test_static_stream_transient_disconnect_after_provider_death_fails_over
 
 #[tokio::test]
 async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
-    use super::super::dynamic_stream::NextDynamicGroup;
+    use super::super::dynamic_queue::NextDynamicGroup;
 
     let pool = Arc::new(ProviderPool::new(
         vec![make_server_cfg("prov_a", 1, 0, 2, 2)],
@@ -94,7 +94,6 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
             downstream,
             result_tx,
             StreamControl::new(),
-            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
             false,
             false,
@@ -133,7 +132,6 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
             downstream,
             result_tx,
             StreamControl::new(),
-            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
             false,
             false,
@@ -174,7 +172,6 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
             downstream,
             result_tx,
             control,
-            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
             false,
             false,
@@ -195,7 +192,7 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
 #[tokio::test]
 async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_preserves_limit() {
     use super::super::dynamic_error::DynamicWorkerCtx;
-    use super::super::dynamic_stream::{NextDynamicGroup, TerminalErrorEntry};
+    use super::super::dynamic_queue::{NextDynamicGroup, TerminalErrorEntry};
     use std::collections::VecDeque;
 
     let pool = Arc::new(ProviderPool::new(
@@ -260,7 +257,6 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
         let mut to_send = Vec::new();
         let work_notify = DynamicGroupNotify::new();
         let control = StreamControl::new();
-        let internal_stop = AtomicBool::new(false);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
         let ctx = ArticleProviderContext::default();
         let env = DynamicWorkerCtx::new(
@@ -268,7 +264,7 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
             (0, 0, 2),
             &ctx,
             (&shared, &work_notify, &downstream_groups),
-            (&control, &internal_stop),
+            &control,
         );
 
         let should_exit = pool.handle_dynamic_conn_error(
@@ -326,7 +322,6 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
         let mut to_send = Vec::new();
         let work_notify = DynamicGroupNotify::new();
         let control = StreamControl::new();
-        let internal_stop = AtomicBool::new(false);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
         let ctx = ArticleProviderContext::default();
         let env = DynamicWorkerCtx::new(
@@ -334,7 +329,7 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
             (0, 0, 2),
             &ctx,
             (&shared, &work_notify, &downstream_groups),
-            (&control, &internal_stop),
+            &control,
         );
 
         let should_exit = pool.handle_dynamic_conn_error(
@@ -369,7 +364,7 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
 
 #[test]
 fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead() {
-    use super::super::dynamic_stream::{
+    use super::super::dynamic_queue::{
         requeue_or_route_dynamic_item, NextDynamicGroup, TerminalErrorEntry,
     };
 
@@ -403,7 +398,6 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
         let (backup, downstream_groups) = make_backup();
         let item = make_test_queued_item(21, "<s5-dead-requeue@test>", 1);
         let control = StreamControl::new();
-        let internal_stop = AtomicBool::new(false);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
 
         requeue_or_route_dynamic_item(
@@ -412,7 +406,6 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
             item,
             &downstream_groups,
             &control,
-            &internal_stop,
             &mut terminal_errors,
         );
 
@@ -438,7 +431,6 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
         let mut item = make_test_queued_item(22, "<s5-alive-requeue@test>", 1);
         item.attempts_by_provider = vec![1];
         let control = StreamControl::new();
-        let internal_stop = AtomicBool::new(false);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
 
         requeue_or_route_dynamic_item(
@@ -447,7 +439,6 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
             item,
             &downstream_groups,
             &control,
-            &internal_stop,
             &mut terminal_errors,
         );
 
@@ -461,7 +452,7 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
 #[tokio::test]
 async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
     use super::super::dynamic_error::DynamicWorkerCtx;
-    use super::super::dynamic_stream::{NextDynamicGroup, TerminalErrorEntry};
+    use super::super::dynamic_queue::{NextDynamicGroup, TerminalErrorEntry};
     use std::collections::VecDeque;
 
     let pool = Arc::new(ProviderPool::new(
@@ -501,7 +492,6 @@ async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
     let mut to_send = Vec::new();
     let work_notify = DynamicGroupNotify::new();
     let control = StreamControl::new();
-    let internal_stop = AtomicBool::new(false);
     let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
     let ctx = ArticleProviderContext::default();
     let env = DynamicWorkerCtx::new(
@@ -509,7 +499,7 @@ async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
         (0, 0, 2),
         &ctx,
         (&shared, &work_notify, &downstream_groups),
-        (&control, &internal_stop),
+        &control,
     );
 
     let should_exit = pool.handle_dynamic_conn_error(

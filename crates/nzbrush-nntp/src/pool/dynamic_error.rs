@@ -1,7 +1,7 @@
-use super::dynamic_stream::{
-    emit_terminal_errors, is_dynamic_stop_sending, requeue_dynamic_unsent,
-    requeue_or_route_dynamic_item, route_dynamic_after_provider_done, wait_dynamic_stop_sending,
-    DynamicGroupState, DynamicQueuedItem, LimitEscalator, NextDynamicGroup, TerminalErrorEntry,
+use super::dynamic_queue::{
+    emit_terminal_errors, requeue_dynamic_unsent, requeue_or_route_dynamic_item,
+    route_dynamic_after_provider_done, DynamicGroupState, DynamicQueuedItem, LimitEscalator,
+    NextDynamicGroup, TerminalErrorEntry,
 };
 use super::slots::DynamicGroupNotify;
 use super::{
@@ -37,7 +37,6 @@ pub(super) struct DynamicWorkerCtx<'a> {
     work_notify: &'a DynamicGroupNotify,
     downstream_groups: &'a [NextDynamicGroup],
     control: &'a StreamControl,
-    internal_stop: &'a AtomicBool,
 }
 
 impl<'a> DynamicWorkerCtx<'a> {
@@ -50,12 +49,11 @@ impl<'a> DynamicWorkerCtx<'a> {
             &'a DynamicGroupNotify,
             &'a [NextDynamicGroup],
         ),
-        stop_io: (&'a StreamControl, &'a AtomicBool),
+        control: &'a StreamControl,
     ) -> Self {
         let cfg = provider.config_snapshot();
         let (g_idx, p_idx, max_tries) = ids;
         let (shared, work_notify, downstream_groups) = group_io;
-        let (control, internal_stop) = stop_io;
         Self {
             provider,
             g_idx,
@@ -70,7 +68,6 @@ impl<'a> DynamicWorkerCtx<'a> {
             work_notify,
             downstream_groups,
             control,
-            internal_stop,
         }
     }
 
@@ -150,7 +147,7 @@ impl<'a> DynamicWorkerCtx<'a> {
             notified.as_mut().enable();
             {
                 let mut st = self.shared.lock();
-                if is_dynamic_stop_sending(self.control, self.internal_stop)
+                if self.control.is_stream_stop_sending()
                     || !st.alive_providers[p_idx]
                     || st.required_failure.is_some()
                     || st.temporary_unavailable.is_some()
@@ -179,7 +176,7 @@ impl<'a> DynamicWorkerCtx<'a> {
             }
             tokio::select! {
                 biased;
-                _ = wait_dynamic_stop_sending(self.control, self.internal_stop) => {
+                _ = self.control.wait_stream_stop_sending() => {
                     let provider_exhausted = {
                         let mut st = self.shared.lock();
                         unpark_and_check_exhausted(&mut st, p_idx)
@@ -224,7 +221,6 @@ impl<'a> DynamicWorkerCtx<'a> {
             item,
             self.downstream_groups,
             self.control,
-            self.internal_stop,
             terminal_errors,
         );
     }
@@ -260,17 +256,10 @@ impl ProviderPool {
             ctx.work_notify,
             ctx.downstream_groups,
             ctx.control,
-            ctx.internal_stop,
             terminal_errors,
         );
         if !terminal_errors.is_empty() {
-            return emit_terminal_errors(
-                terminal_errors,
-                result_tx,
-                ctx.control,
-                ctx.internal_stop,
-            )
-            .await;
+            return emit_terminal_errors(terminal_errors, result_tx, ctx.control).await;
         }
         true
     }
@@ -286,7 +275,7 @@ impl ProviderPool {
         {
             let mut st = ctx.shared.lock();
             st.in_flight_total = st.in_flight_total.saturating_sub(1);
-            if is_dynamic_stop_sending(ctx.control, ctx.internal_stop) {
+            if ctx.control.is_stream_stop_sending() {
                 st.cancelled_out.push(current.item);
             } else {
                 current.done_providers[ctx.p_idx] = true;
@@ -299,13 +288,12 @@ impl ProviderPool {
                     current,
                     ctx.downstream_groups,
                     ctx.control,
-                    ctx.internal_stop,
                     terminal_errors,
                 );
             }
             ctx.work_notify.notify_waiters();
         }
-        emit_terminal_errors(terminal_errors, result_tx, ctx.control, ctx.internal_stop).await
+        emit_terminal_errors(terminal_errors, result_tx, ctx.control).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -330,7 +318,7 @@ impl ProviderPool {
             to_send,
             terminal_errors,
         );
-        if !emit_terminal_errors(terminal_errors, result_tx, ctx.control, ctx.internal_stop).await {
+        if !emit_terminal_errors(terminal_errors, result_tx, ctx.control).await {
             return ConnRecovery::Exit {
                 provider_stopped: should_exit,
                 emitted_ok: false,
@@ -345,7 +333,7 @@ impl ProviderPool {
         if need_backoff {
             tokio::select! {
                 biased;
-                _ = wait_dynamic_stop_sending(ctx.control, ctx.internal_stop) => {
+                _ = ctx.control.wait_stream_stop_sending() => {
                     return ConnRecovery::Exit {
                         provider_stopped: false,
                         emitted_ok: true,
@@ -475,7 +463,6 @@ impl ProviderPool {
                                 item,
                                 ctx.downstream_groups,
                                 ctx.control,
-                                ctx.internal_stop,
                                 terminal_errors,
                             );
                         };
@@ -535,7 +522,6 @@ impl ProviderPool {
                                 item,
                                 ctx.downstream_groups,
                                 ctx.control,
-                                ctx.internal_stop,
                                 terminal_errors,
                             );
                         };
@@ -616,7 +602,6 @@ impl ProviderPool {
                                 h,
                                 ctx.downstream_groups,
                                 ctx.control,
-                                ctx.internal_stop,
                                 terminal_errors,
                             );
                         }
@@ -636,7 +621,6 @@ impl ProviderPool {
                                     item,
                                     ctx.downstream_groups,
                                     ctx.control,
-                                    ctx.internal_stop,
                                     terminal_errors,
                                 );
                             }
@@ -686,8 +670,7 @@ impl ProviderPool {
                             while let Some(q) = st.queue.pop_front() {
                                 st.cancelled_out.push(q.item);
                             }
-                            ctx.internal_stop.store(true, Ordering::SeqCst);
-                            ctx.control.notify.notify_waiters();
+                            ctx.control.request_tail_stop();
                             ctx.work_notify.notify_waiters();
                             return true;
                         }
@@ -701,7 +684,6 @@ impl ProviderPool {
                             h,
                             ctx.downstream_groups,
                             ctx.control,
-                            ctx.internal_stop,
                             terminal_errors,
                         );
                     }
@@ -743,8 +725,7 @@ impl ProviderPool {
                             reason: err.to_string(),
                         });
                         st.cancelled_out.push(h.item);
-                        ctx.internal_stop.store(true, Ordering::SeqCst);
-                        ctx.control.notify.notify_waiters();
+                        ctx.control.request_tail_stop();
                         should_exit = true;
                     } else {
                         route_dynamic_after_provider_done(
@@ -753,7 +734,6 @@ impl ProviderPool {
                             h,
                             ctx.downstream_groups,
                             ctx.control,
-                            ctx.internal_stop,
                             terminal_errors,
                         );
                     }
@@ -766,7 +746,6 @@ impl ProviderPool {
                         h,
                         ctx.downstream_groups,
                         ctx.control,
-                        ctx.internal_stop,
                         terminal_errors,
                     );
                 }
@@ -796,7 +775,6 @@ impl ProviderPool {
                     h,
                     ctx.downstream_groups,
                     ctx.control,
-                    ctx.internal_stop,
                     terminal_errors,
                 );
             }
@@ -823,8 +801,7 @@ impl ProviderPool {
             for item in collateral {
                 st.cancelled_out.push(item.item);
             }
-            ctx.internal_stop.store(true, Ordering::SeqCst);
-            ctx.control.notify.notify_waiters();
+            ctx.control.request_tail_stop();
             ctx.work_notify.notify_waiters();
             return true;
         }
@@ -933,7 +910,6 @@ impl ProviderPool {
                 item,
                 ctx.downstream_groups,
                 ctx.control,
-                ctx.internal_stop,
                 terminal_errors,
             );
         };
