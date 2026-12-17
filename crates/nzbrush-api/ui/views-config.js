@@ -3,6 +3,9 @@
   const I18N = window.NZB_I18N;
   const { esc, uiField, uiSelect, uiCheck, uiOptions, uiTable, bindPostForm } = APP;
 
+  // The API splits these fields on literal commas. Line-based URL fields use separate labels.
+  const listLabel = (label) => I18N.t("{label} (comma-separated)", { label });
+
   // Keep canonical mode references explicit for contract checks
   const CFG_MODES = { setServer: "mode=set_server", setCat: "mode=set_category" };
   void CFG_MODES;
@@ -227,8 +230,8 @@
             ${uiField({ id: "g-urlbase", param: "url_base", trim: true, label: I18N.t("URL Base Prefix (Restart required)"), value: m.url_base || "", placeholder: "/nzbrush" })}
             ${uiSelect({ id: "g-exposure", param: "inet_exposure", label: I18N.t("External Access (inet_exposure)"), options: exposureOptions(), selected: Number(m.inet_exposure ?? 5) })}
             ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: I18N.t("Max Line Speed (bandwidth_max, e.g. 100M)"), value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
-            ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: I18N.t("Trusted Proxy Hosts (CSV / CIDR)"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
-            ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: I18N.t("Script Env Prefixes (CSV)"), value: (m.script_env_prefixes || []).join(",") })}
+            ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges")), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
+            ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: listLabel(I18N.t("Script environment variable prefixes")), value: (m.script_env_prefixes || []).join(", ") })}
             <div class="stack">
               ${uiSelect({ id: "g-lang", param: "language", label: I18N.t("Default UI Language"), options: APP.LANG_OPTIONS, selected: I18N.normalize(m.language) })}
               ${I18N.getLang() !== I18N.normalize(m.language) ? `<button type="button" class="secondary sm" id="g-follow-language">${esc(I18N.t("useServerDefault"))}</button>` : ""}
@@ -781,7 +784,7 @@
           <div class="grid-3">
             ${uiField({ id: "f-minfree", param: "min_free_space_bytes", trim: true, label: I18N.t("Minimum Free Space (bytes or e.g. 2G)"), value: m.min_free_space_bytes || 0 })}
             ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, label: I18N.t("Watch Scan Interval (seconds)"), value: m.watch_dir_scan_secs || 5 })}
-            ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: I18N.t("Allowed Root Dirs (CSV)"), value: (m.allowed_root_dirs || []).join(",") })}
+            ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: listLabel(I18N.t("Allowed root directories")), value: (m.allowed_root_dirs || []).join(", ") })}
           </div>
           <div class="row"><button type="submit">${esc(I18N.t("Save Folder Settings"))}</button></div>
         </form>
@@ -1068,7 +1071,7 @@
             ${uiSelect({ id: "c-pp", param: "pp", label: I18N.t("statusPostProcessing"), optionsHtml: APP.ppOptions({ selected: editCat && editCat.pp != null ? editCat.pp : "inherit", prefix: ["inherit", `${I18N.t("Inherit global default")} (${m.default_pp ?? 3})`] }) })}
             ${uiSelect({ id: "c-script", param: "script", label: I18N.t("Script"), options: scriptOpts, selected: editCat && editCat.script != null ? editCat.script : "inherit" })}
           </div>
-          ${uiField({ id: "c-groups", param: "groups", label: I18N.t("Indexer Categories / Groups Mapping (CSV)"), value: editCat ? (editCat.groups || []).join(", ") : "", placeholder: "tv, alt.binaries.tv*" })}
+          ${uiField({ id: "c-groups", param: "groups", label: listLabel(I18N.t("Indexer categories and newsgroups")), value: editCat ? (editCat.groups || []).join(", ") : "", placeholder: "tv, alt.binaries.tv*" })}
           <div class="muted">${esc(I18N.t("Effective path preview:"))} <code class="mono" id="c-dir-preview">${esc(effectiveDirPreview(editCat ? editCat.dir : ""))}</code></div>
           <div class="row">
             <button type="submit">${esc(I18N.t("Save Category"))}</button>
@@ -1181,12 +1184,12 @@
 
         <div class="grid-2">
           <div class="card stack">
-            <h2>${esc(I18N.t("Encrypted, Unwanted & Duplicate Guards"))}</h2>
+            <h2>${esc(I18N.t("Encrypted archives, file extensions and duplicate jobs"))}</h2>
             ${uiSelect({ id: "sw-pwrar", param: "pause_on_pwrar", label: I18N.t("Encrypted Archive Policy (pause_on_pwrar)"), options: [[0, I18N.t("0 - Ignore / try anyway")], [1, I18N.t("1 - Pause job")], [2, I18N.t("2 - Abort / fail job")]], selected: Number(m.pause_on_pwrar || 0) })}
-            ${uiSelect({ id: "sw-unwmode", param: "unwanted_extensions_mode", label: I18N.t("Unwanted Extensions Action"), options: [[0, I18N.t("0 - Off")], [1, I18N.t("1 - Pause")], [2, I18N.t("2 - Fail")]], selected: Number(m.unwanted_extensions_mode || 0) })}
-            ${uiField({ id: "sw-unwext", param: "unwanted_extensions", label: I18N.t("Unwanted Extensions (CSV)"), value: (m.unwanted_extensions || []).join(", "), placeholder: "exe, scr, vbs" })}
-            ${uiField({ id: "sw-cleanup", param: "cleanup_list", label: I18N.t("Cleanup List Extensions (CSV)"), value: (m.cleanup_list || []).join(", "), placeholder: "nfo, sfv, srr" })}
-            ${uiField({ id: "sw-qcignore", param: "quick_check_ext_ignore", label: I18N.t("PAR2 Quick Check Ignore Extensions (CSV)"), value: (m.quick_check_ext_ignore || []).join(", "), placeholder: "nfo, sfv, srr" })}
+            ${uiField({ id: "sw-unwext", param: "unwanted_extensions", label: listLabel(I18N.t("File extensions to check")), value: (m.unwanted_extensions || []).join(", "), placeholder: "exe, scr, vbs" })}
+            ${uiSelect({ id: "sw-unwmode", param: "unwanted_extensions_mode", label: I18N.t("Action on extension match"), options: [[0, I18N.t("0 - Off")], [1, I18N.t("1 - Pause")], [2, I18N.t("2 - Fail")]], selected: Number(m.unwanted_extensions_mode || 0) })}
+            ${uiField({ id: "sw-cleanup", param: "cleanup_list", label: listLabel(I18N.t("File extensions to remove after processing")), value: (m.cleanup_list || []).join(", "), placeholder: "nfo, sfv, srr" })}
+            ${uiField({ id: "sw-qcignore", param: "quick_check_ext_ignore", label: listLabel(I18N.t("File extensions to ignore during PAR2 quick checks")), value: (m.quick_check_ext_ignore || []).join(", "), placeholder: "nfo, sfv, srr" })}
             <div class="grid-3">
               ${uiSelect({ id: "sw-nodup", param: "no_dupes", label: I18N.t("Exact Dupes"), options: dupOptions(), selected: Number(m.no_dupes || 0) })}
               ${uiSelect({ id: "sw-noserdup", param: "no_series_dupes", label: I18N.t("Series Dupes"), options: dupOptions(), selected: Number(m.no_series_dupes || 0) })}
@@ -1288,7 +1291,7 @@
             <button type="button" class="secondary sm" data-preset="%title (%y)/%title (%y).%ext" data-ptype="movie">${esc(I18N.t("Preset: Movie"))}</button>
             <button type="button" class="secondary sm" data-preset="%sn/%y/%sn - %y-%m-%d.%ext" data-ptype="date">${esc(I18N.t("Preset: Date"))}</button>
           </div>
-          ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (CSV, empty = all)"), placeholder: "tv, anime" })}
+          ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, anime" })}
           ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div class="row"><button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button></div>
         </form>
@@ -1421,7 +1424,7 @@
           <div class="grid-3">
             ${uiField({ id: "n-name", param: "name", trim: true, label: I18N.t("Channel Name"), placeholder: I18N.t("e.g. local-webhook"), required: true })}
             ${uiSelect({ id: "n-kind", param: "kind", label: I18N.t("Type"), options: kindOptions })}
-            ${uiField({ id: "n-cats", param: "categories", trim: true, label: I18N.t("Categories (CSV, empty=all)"), placeholder: "tv, movies" })}
+            ${uiField({ id: "n-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, movies" })}
           </div>
           <div id="n-kind-fields" class="grid-2">
             ${uiField({ id: "n-url", param: "url", type: "url", label: I18N.t("Webhook URL"), placeholder: "http://127.0.0.1:9999/hook" })}
@@ -1465,7 +1468,7 @@
               uiField({ id: "n-smtp-host", param: "host", trim: true, label: I18N.t("SMTP Host"), placeholder: "127.0.0.1" }),
               uiField({ id: "n-smtp-port", param: "port", type: "number", label: I18N.t("SMTP Port"), value: 25 }),
               uiField({ id: "n-smtp-from", param: "from", trim: true, label: I18N.t("From"), value: "nzbrush@localhost" }),
-              uiField({ id: "n-smtp-to", param: "to", trim: true, label: I18N.t("To (CSV)"), placeholder: "admin@example.test" }),
+              uiField({ id: "n-smtp-to", param: "to", trim: true, label: listLabel(I18N.t("Recipients")), placeholder: "admin@example.test" }),
               uiField({ id: "n-smtp-user", param: "username", label: I18N.t("Username (optional)") }),
               uiField({ id: "n-smtp-pass", param: "password", type: "password", label: I18N.t("Password (optional)") }),
             ].join("")
@@ -2321,7 +2324,7 @@
             (it) => `
             <tr data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))}">
               <td data-label="${esc(I18N.t("Key"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> ${it.is_default ? "" : `<span class="pill warn">${esc(I18N.t("Modified"))}</span>`}</div><div class="muted">${esc(I18N.message(it.description))}</div></td>
-              <td data-label="${esc(I18N.t("Timing"))}"><span class="pill">${esc(it.type)}</span> <span class="pill ${it.effect.startsWith("restart") ? "warn" : "ok"}">${esc(settingTiming(it.effect))}</span></td>
+              <td data-label="${esc(I18N.t("Timing"))}"><span class="pill">${esc(it.type === "csv" ? I18N.t("Comma-separated") : it.type)}</span> <span class="pill ${it.effect.startsWith("restart") ? "warn" : "ok"}">${esc(settingTiming(it.effect))}</span></td>
               <td data-label="${esc(I18N.t("Current"))}">
                 ${
                   it.type === "boolean"
@@ -2384,7 +2387,7 @@
             ${uiField({ id: "px-socks5", param: "socks5_url", trim: true, labelHtml: `${esc(I18N.t("SOCKS5 Proxy URL"))} (<code>socks5://</code> ${esc(I18N.t("or"))} <code>socks5h://</code>)`, value: px.socks5_url || "", placeholder: "socks5://user:pass@127.0.0.1:1080" })}
             ${uiField({ id: "px-http", param: "http_proxy", trim: true, label: I18N.t("HTTP Proxy URL"), value: px.http_proxy || "", placeholder: "http://127.0.0.1:8888" })}
             ${uiField({ id: "px-https", param: "https_proxy", trim: true, label: I18N.t("HTTPS Proxy URL"), value: px.https_proxy || "", placeholder: "http://127.0.0.1:8888" })}
-            ${uiField({ id: "px-noproxy", param: "no_proxy", trim: true, labelHtml: `${esc(I18N.t("Bypass Rules"))} (<code>no_proxy</code> CSV)`, value: (px.no_proxy || []).join(", "), placeholder: "localhost, 127.0.0.1, .internal" })}
+            ${uiField({ id: "px-noproxy", param: "no_proxy", trim: true, label: listLabel(`${I18N.t("Bypass Rules")} · no_proxy`), value: (px.no_proxy || []).join(", "), placeholder: "localhost, 127.0.0.1, .internal" })}
           </div>
           ${uiSelect({
             id: "px-nntp-connect",

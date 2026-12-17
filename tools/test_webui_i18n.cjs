@@ -2056,3 +2056,20 @@ test("queue onboarding is only offered when truly empty", () => {
   state.queue.pp_running = 1;
   assert.match(render(), /Post-processing 1/);
 });
+
+test("list fields share the localized delimiter hint in every language", () => {
+  const config = read("views-config.js");
+  assert.doesNotMatch(config, /\bCSV\b/);
+  for (const field of ["g-xff", "g-prefixes", "f-roots", "c-groups", "sw-unwext", "sw-cleanup", "sw-qcignore", "n-smtp-to", "px-noproxy"]) {
+    const line = config.split("\n").find(l => l.includes('id: "' + field + '"'));
+    assert.match(line, /label: listLabel\(/, field);
+  }
+  assert.equal(config.split("Categories (comma-separated, blank for all)").length - 1, 2);
+  for (const [lang, catalog] of Object.entries(catalogs)) {
+    const label = catalog["{label} (comma-separated)"];
+    assert.ok(label.includes("{label}"), lang);
+    assert.doesNotMatch(label, /csv/i, lang);
+    const hint = label.replace("{label}", "").replace(/[()（）]/g, "").trim();
+    assert.ok(catalog["Categories (comma-separated, blank for all)"].includes(hint), lang);
+  }
+});
