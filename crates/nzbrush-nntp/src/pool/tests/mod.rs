@@ -13,6 +13,7 @@ use super::*;
 use crate::protocol::dot_stuff_body;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;

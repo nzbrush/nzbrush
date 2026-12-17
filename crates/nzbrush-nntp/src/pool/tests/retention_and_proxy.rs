@@ -1053,3 +1053,62 @@ async fn test_raising_or_removing_local_quota_at_runtime_restores_availability()
         .results[0]
         .is_ok());
 }
+
+fn expired_server(name: &str, expire_date: &str) -> ServerConfig {
+    ServerConfig {
+        name: name.to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 119,
+        enabled: true,
+        expire_date: Some(expire_date.to_string()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn daily_expiry_alerts_dedup_within_day_rollover_and_reset_on_upsert_remove() {
+    let pool = ProviderPool::new(
+        vec![expired_server("exp_srv", "2020-01-01")],
+        ProxyConfig::default(),
+        4,
+        1,
+        0,
+        &[],
+    );
+
+    // First call on day 1 returns alert; pure check_expiry_alerts still reports it.
+    let first = pool.take_due_daily_expiry_alerts_for_day("2026-12-09");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, "exp_srv");
+    assert!(first[0].1.contains("expired"));
+    assert_eq!(pool.check_expiry_alerts().len(), 1);
+
+    // Second call on same UTC day is deduped to empty, while check_expiry_alerts stays pure.
+    assert!(pool
+        .take_due_daily_expiry_alerts_for_day("2026-12-09")
+        .is_empty());
+    assert_eq!(pool.check_expiry_alerts().len(), 1);
+
+    // Next UTC day fires once again, then dedups.
+    let next_day = pool.take_due_daily_expiry_alerts_for_day("2026-12-10");
+    assert_eq!(next_day.len(), 1);
+    assert!(pool
+        .take_due_daily_expiry_alerts_for_day("2026-12-10")
+        .is_empty());
+
+    // upsert_server clears dedup state so reconfigured expiring server alerts immediately.
+    pool.upsert_server(expired_server("exp_srv", "2020-02-02"));
+    let after_upsert = pool.take_due_daily_expiry_alerts_for_day("2026-12-10");
+    assert_eq!(after_upsert.len(), 1);
+    assert!(after_upsert[0].1.contains("2020-02-02"));
+
+    // remove_server clears dedup state as well.
+    assert!(pool.remove_server("exp_srv"));
+    assert!(pool
+        .take_due_daily_expiry_alerts_for_day("2026-12-10")
+        .is_empty());
+    pool.upsert_server(expired_server("exp_srv", "2020-03-03"));
+    let after_readd = pool.take_due_daily_expiry_alerts_for_day("2026-12-10");
+    assert_eq!(after_readd.len(), 1);
+    assert!(after_readd[0].1.contains("2020-03-03"));
+}
