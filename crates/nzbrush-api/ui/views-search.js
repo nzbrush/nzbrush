@@ -1,0 +1,748 @@
+(function () {
+  const APP = window.NZB_APP;
+  const I18N = window.NZB_I18N;
+  const SHARED = window.NZB_VIEWS_SHARED;
+  const { esc } = APP;
+
+  let lastSearchRender = null;
+  let lastSearchDataRef = null;
+  let lastSearchCapsRef = null;
+  let lastSearchCapsLang = "";
+  let searchSort = "default";
+  let searchIndexerFilter = "";
+  let searchMinSize = 0;
+  let searchBatchAdding = false;
+  const selectedSearchTokens = new Set();
+  const queuedSearchTokens = new Map();
+
+  function hasActiveStructuredId(st) {
+    if (st.searchType === "tvsearch") {
+      return Boolean(
+        String(st.searchTvdbId || "").trim() ||
+        String(st.searchImdbId || "").trim() ||
+        String(st.searchTmdbId || "").trim()
+      );
+    }
+    if (st.searchType === "movie") {
+      return Boolean(
+        String(st.searchImdbId || "").trim() ||
+        String(st.searchTmdbId || "").trim()
+      );
+    }
+    return false;
+  }
+
+  function hasRunnableSearch(st) {
+    return Boolean(String(st.searchQuery || "").trim() || hasActiveStructuredId(st));
+  }
+
+  function syncSearchFormControls(st, lang) {
+    const mode = st.searchType || "search";
+    const typeEl = document.getElementById("search-type");
+    if (typeEl && typeEl.value !== mode) typeEl.value = mode;
+
+    const structuredRow = document.getElementById("search-structured-row");
+    const isTv = mode === "tvsearch";
+    const isMovie = mode === "movie";
+    if (structuredRow) structuredRow.hidden = !(isTv || isMovie);
+
+    const seasonEl = document.getElementById("search-season");
+    const epEl = document.getElementById("search-ep");
+    const tvdbEl = document.getElementById("search-tvdbid");
+    const imdbEl = document.getElementById("search-imdbid");
+    const tmdbEl = document.getElementById("search-tmdbid");
+    if (seasonEl) seasonEl.hidden = !isTv;
+    if (epEl) epEl.hidden = !isTv;
+    if (tvdbEl) tvdbEl.hidden = !isTv;
+    if (imdbEl) imdbEl.hidden = !(isTv || isMovie);
+    if (tmdbEl) tmdbEl.hidden = !(isTv || isMovie);
+
+    const qEl = document.getElementById("search-q");
+    if (qEl) {
+      qEl.required = !hasActiveStructuredId(st);
+    }
+
+    const catEl = document.getElementById("search-cat");
+    if (catEl && (st.searchCaps !== lastSearchCapsRef || lang !== lastSearchCapsLang)) {
+      lastSearchCapsRef = st.searchCaps;
+      lastSearchCapsLang = lang;
+      const cats = (st.searchCaps && Array.isArray(st.searchCaps.categories) && st.searchCaps.categories) || [];
+      const curCat = String(st.searchCat || "");
+      const opts = [`<option value="">${esc(I18N.t("All categories"))}</option>`];
+      let hasCur = curCat === "";
+      for (const c of cats) {
+        if (!c || !c.id || !c.name) continue;
+        const id = String(c.id);
+        if (id === curCat) hasCur = true;
+        const prefix = c.parent_id ? "\u00A0\u00A0" : "";
+        opts.push(`<option value="${esc(id)}">${esc(`${prefix}${id} — ${c.name}`)}</option>`);
+      }
+      if (!hasCur && curCat) {
+        opts.push(`<option value="${esc(curCat)}">${esc(curCat)}</option>`);
+      }
+      catEl.innerHTML = opts.join("");
+      catEl.value = curCat;
+    } else if (catEl && catEl.value !== String(st.searchCat || "")) {
+      catEl.value = String(st.searchCat || "");
+    }
+  }
+
+  async function loadIndexerCaps(opts = {}) {
+    const st = APP.state;
+    if (st.searchCapsLoading && !opts.refresh) return;
+    const startIdentity = APP.getIdentitySeq();
+    st.searchCapsLoading = true;
+    const params = opts && opts.refresh ? { refresh: "1" } : {};
+    const res = await APP.apiRequest("indexer_caps", params, { channel: "indexer_caps" });
+    if (APP.getIdentitySeq() !== startIdentity) return;
+    st.searchCapsLoading = false;
+    if (res.stale) return;
+    st.searchCapsLoaded = true;
+    if (res.ok && res.data) {
+      st.searchCaps = res.data;
+    }
+    renderSearch();
+  }
+
+  function normalizeReleaseTitle(raw) {
+    return String(raw || "")
+      .toLowerCase()
+      .replace(/\.nzb$/i, "")
+      .replace(/[._\-\[\]()]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function buildPresenceLookup(st) {
+    const inQueue = new Set();
+    const inHistory = new Set();
+    const qSlots = (st.queue && Array.isArray(st.queue.slots) && st.queue.slots) || [];
+    for (const s of qSlots) {
+      const k = normalizeReleaseTitle(s && (s.filename || s.name));
+      if (k) inQueue.add(k);
+    }
+    const hSlots = (st.history && Array.isArray(st.history.slots) && st.history.slots) || [];
+    for (const s of hSlots) {
+      const k = normalizeReleaseTitle(s && (s.name || s.filename));
+      if (k) inHistory.add(k);
+    }
+    return { inQueue, inHistory };
+  }
+
+  function filterAndSortSearchItems(items) {
+    const indexed = items.map((item, idx) => ({ item, idx }));
+    const filtered = indexed.filter(({ item }) => {
+      if (searchIndexerFilter && item.indexer !== searchIndexerFilter) return false;
+      if (searchMinSize > 0 && Number(item.size_bytes || 0) < searchMinSize) return false;
+      return true;
+    });
+    if (searchSort !== "default") {
+      filtered.sort((a, b) => {
+        const ia = a.item;
+        const ib = b.item;
+        let cmp = 0;
+        if (searchSort === "pub_desc") cmp = Number(ib.pub_date || 0) - Number(ia.pub_date || 0);
+        else if (searchSort === "pub_asc") cmp = Number(ia.pub_date || 0) - Number(ib.pub_date || 0);
+        else if (searchSort === "size_desc") cmp = Number(ib.size_bytes || 0) - Number(ia.size_bytes || 0);
+        else if (searchSort === "size_asc") cmp = Number(ia.size_bytes || 0) - Number(ib.size_bytes || 0);
+        else if (searchSort === "indexer_asc") cmp = String(ia.indexer || "").localeCompare(String(ib.indexer || ""));
+        else if (searchSort === "title_asc") cmp = String(ia.title || "").localeCompare(String(ib.title || ""));
+        return cmp !== 0 ? cmp : a.idx - b.idx;
+      });
+    }
+    return filtered.map((x) => x.item);
+  }
+
+  function renderSearch() {
+    const st = APP.state;
+    const panel = document.getElementById("panel-search");
+    if (!panel || panel.hidden || st.authStatus === "scoped_nzb_only") return;
+    const statusBox = document.getElementById("search-status-box");
+    const toolbar = document.getElementById("search-toolbar");
+    const tbody = document.getElementById("search-body");
+    const pager = document.getElementById("search-pager");
+    if (!tbody || !statusBox) return;
+
+    if (st.searchData !== lastSearchDataRef) {
+      lastSearchDataRef = st.searchData;
+      selectedSearchTokens.clear();
+      queuedSearchTokens.clear();
+      const newItems = (st.searchData && Array.isArray(st.searchData.items) && st.searchData.items) || [];
+      if (searchIndexerFilter && !newItems.some((it) => it.indexer === searchIndexerFilter)) {
+        searchIndexerFilter = "";
+      }
+    }
+
+    // With no indexer there is nothing to search: point at the setup instead of a box
+    // that can only fail. An unloaded config keeps the search box (never guess "none").
+    const indexers = st.config && Array.isArray(st.config.indexers) ? st.config.indexers : null;
+    const noIndexer = !!indexers && indexers.length === 0;
+    const isHttpsPage = !!(window.location && window.location.protocol === "https:");
+    const lang = I18N.getLang();
+    const rawItems = (st.searchData && Array.isArray(st.searchData.items) && st.searchData.items) || [];
+    const presence = buildPresenceLookup(st);
+    const dupKey = rawItems
+      .map((it) => {
+        const norm = normalizeReleaseTitle(it.title);
+        if (!norm) return "";
+        if (presence.inQueue.has(norm)) return "q";
+        if (presence.inHistory.has(norm)) return "h";
+        return "";
+      })
+      .join(",");
+    const selectionKey = Array.from(selectedSearchTokens).sort().join("|");
+    const queuedKey = Array.from(queuedSearchTokens.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .sort()
+      .join("|");
+
+    if (
+      lastSearchRender &&
+      lastSearchRender.noIndexer === noIndexer &&
+      lastSearchRender.loading === st.searchLoading &&
+      lastSearchRender.error === st.searchError &&
+      lastSearchRender.data === st.searchData &&
+      lastSearchRender.searchType === st.searchType &&
+      lastSearchRender.searchCat === st.searchCat &&
+      lastSearchRender.capsRef === st.searchCaps &&
+      lastSearchRender.capsLoaded === st.searchCapsLoaded &&
+      lastSearchRender.offset === st.searchOffset &&
+      lastSearchRender.limit === st.searchLimit &&
+      lastSearchRender.lang === lang &&
+      lastSearchRender.isHttpsPage === isHttpsPage &&
+      lastSearchRender.sort === searchSort &&
+      lastSearchRender.indexerFilter === searchIndexerFilter &&
+      lastSearchRender.minSize === searchMinSize &&
+      lastSearchRender.selectionKey === selectionKey &&
+      lastSearchRender.queuedKey === queuedKey &&
+      lastSearchRender.batchAdding === searchBatchAdding &&
+      lastSearchRender.dupKey === dupKey
+    ) {
+      return;
+    }
+    lastSearchRender = {
+      noIndexer,
+      loading: st.searchLoading,
+      error: st.searchError,
+      data: st.searchData,
+      searchType: st.searchType,
+      searchCat: st.searchCat,
+      capsRef: st.searchCaps,
+      capsLoaded: st.searchCapsLoaded,
+      offset: st.searchOffset,
+      limit: st.searchLimit,
+      lang,
+      isHttpsPage,
+      sort: searchSort,
+      indexerFilter: searchIndexerFilter,
+      minSize: searchMinSize,
+      selectionKey,
+      queuedKey,
+      batchAdding: searchBatchAdding,
+      dupKey,
+    };
+
+    const emptyEl = document.getElementById("search-empty");
+    const mainEl = document.getElementById("search-main");
+    if (emptyEl) emptyEl.hidden = !noIndexer;
+    if (mainEl) mainEl.hidden = noIndexer;
+    if (noIndexer) return;
+
+    if (!st.searchCapsLoaded && !st.searchCapsLoading) {
+      loadIndexerCaps();
+    }
+    syncSearchFormControls(st, lang);
+
+    const selectAllEl = document.getElementById("search-select-all");
+    const limitEl = document.getElementById("search-limit");
+    if (limitEl && String(limitEl.value) !== String(st.searchLimit)) {
+      limitEl.value = String(st.searchLimit);
+    }
+
+    const batchAddBtn = document.getElementById("btn-search-add-selected");
+    const filterCountEl = document.getElementById("search-filter-count");
+
+    if (st.searchLoading) {
+      statusBox.innerHTML = `<div class="banner info" role="status"><span>${esc(I18N.t("Querying enabled indexers in parallel..."))}</span></div>`;
+      if (selectAllEl) selectAllEl.disabled = true;
+      if (batchAddBtn) batchAddBtn.disabled = true;
+      tbody.querySelectorAll("button, input.search-sel").forEach((el) => {
+        el.disabled = true;
+      });
+      if (pager) {
+        pager.querySelectorAll("button").forEach((el) => {
+          el.disabled = true;
+        });
+      }
+      return;
+    }
+    if (st.searchError) {
+      selectedSearchTokens.clear();
+      queuedSearchTokens.clear();
+      lastSearchDataRef = null;
+      if (toolbar) toolbar.hidden = true;
+      if (selectAllEl) {
+        selectAllEl.checked = false;
+        selectAllEl.indeterminate = false;
+        selectAllEl.disabled = true;
+      }
+      if (batchAddBtn) {
+        batchAddBtn.textContent = I18N.t("Add Selected ({n})", { n: 0 });
+        batchAddBtn.disabled = true;
+      }
+      if (filterCountEl) {
+        filterCountEl.hidden = true;
+        filterCountEl.textContent = "";
+      }
+      statusBox.innerHTML = `<div class="banner danger" role="alert"><span>${esc(st.searchError)}</span></div>`;
+      tbody.innerHTML = "";
+      if (pager) pager.innerHTML = "";
+      return;
+    }
+    if (!st.searchData) {
+      selectedSearchTokens.clear();
+      queuedSearchTokens.clear();
+      lastSearchDataRef = null;
+      if (toolbar) toolbar.hidden = true;
+      if (selectAllEl) {
+        selectAllEl.checked = false;
+        selectAllEl.indeterminate = false;
+        selectAllEl.disabled = true;
+      }
+      if (batchAddBtn) {
+        batchAddBtn.textContent = I18N.t("Add Selected ({n})", { n: 0 });
+        batchAddBtn.disabled = true;
+      }
+      if (filterCountEl) {
+        filterCountEl.hidden = true;
+        filterCountEl.textContent = "";
+      }
+      statusBox.innerHTML = `<div class="muted">${esc(I18N.t("Enter a search query to search all enabled indexers concurrently. Download links use opaque server-side tokens so indexer API keys are never exposed in the browser."))}</div>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(I18N.t("No search executed yet."))}</td></tr>`;
+      if (pager) pager.innerHTML = "";
+      return;
+    }
+
+    const d = st.searchData;
+    const items = rawItems;
+    const errors = d.errors || [];
+    const quotaSkipped = Array.isArray(d.quota_skipped) ? d.quota_skipped : [];
+    const enabledCount = Number(d.enabled_indexers || 0);
+    const queriedCount = Math.max(0, enabledCount - quotaSkipped.length);
+    const errText = errors.map(([n, e]) => `${esc(n)}: ${esc(e)}`).join(" | ");
+    const cacheAgeSecs = Number(d.cache_age_secs || 0);
+    const cacheBadge = d.cached
+      ? `<span class="pill info" title="${esc(I18N.t("Served from cache ({secs}s ago)", { secs: cacheAgeSecs }))}">${esc(I18N.t("Cached ({secs}s ago)", { secs: cacheAgeSecs }))}</span>`
+      : `<span class="pill ok" title="${esc(I18N.t("Live results from indexers"))}">${esc(I18N.t("Live"))}</span>`;
+    const cachedControls = `<span class="search-cache-meta">${cacheBadge}<button type="button" class="secondary sm" id="btn-search-refresh" title="${esc(I18N.t("Bypass cache and re-query indexers"))}">${esc(I18N.t("Refresh"))}</button></span>`;
+    const banners = [];
+    if (d.enabled === false) {
+      banners.push(
+        `<div class="banner warn"><span>${esc(I18N.t("Global indexer search is disabled (enable under Config → Indexers)."))}</span></div>`
+      );
+    } else if (enabledCount === 0) {
+      banners.push(
+        `<div class="banner warn"><span>${esc(I18N.t("No enabled indexers configured. Add and enable an indexer under Config → Indexers."))}</span></div>`
+      );
+    } else {
+      if (errors.length && !items.length) {
+        banners.push(
+          `<div class="banner danger search-status-row" role="alert"><span>${esc(I18N.t("All queried indexers failed"))}: ${errText}</span>${cachedControls}</div>`
+        );
+      } else if (errors.length) {
+        banners.push(
+          `<div class="banner warn search-status-row"><span>${esc(I18N.t("Some indexers failed"))}: ${errText}</span>${cachedControls}</div>`
+        );
+      } else if (queriedCount === 0 && quotaSkipped.length > 0 && !items.length) {
+        // All enabled indexers were skipped due to quota; the dedicated quota banner below is shown alone.
+      } else if (!items.length) {
+        banners.push(
+          `<div class="banner info search-status-row"><span>${esc(I18N.t("No results. Indexers queried: {n}.", { n: queriedCount }))}</span>${cachedControls}</div>`
+        );
+      } else {
+        banners.push(
+          `<div class="banner ok search-status-row"><span>${esc(I18N.t("Results: {count}. Indexers queried: {n}.", { count: items.length, n: queriedCount }))}</span>${cachedControls}</div>`
+        );
+      }
+      if (quotaSkipped.length > 0) {
+        const skippedList = quotaSkipped
+          .map((s) =>
+            I18N.t("{name} ({used}/{limit} in {hours}h, next request in {wait})", {
+              name: s.indexer,
+              used: s.used,
+              limit: s.limit,
+              hours: s.window_hours,
+              wait: I18N.formatQuotaWait(s.retry_after_secs),
+            })
+          )
+          .join(" | ");
+        banners.push(
+          `<div class="banner warn" role="status"><span>${esc(I18N.t("Skipped due to API call limit (not searched): {list}", { list: skippedList }))}</span></div>`
+        );
+      }
+    }
+    statusBox.innerHTML =
+      banners.length > 1 ? `<div class="search-status-stack">${banners.join("")}</div>` : banners.join("");
+
+    // Sync toolbar controls
+    if (toolbar) toolbar.hidden = items.length === 0;
+    const sortEl = document.getElementById("search-sort");
+    if (sortEl) sortEl.value = searchSort;
+    const minSizeEl = document.getElementById("search-filter-min-size");
+    if (minSizeEl) minSizeEl.value = String(searchMinSize);
+    const idxFilterEl = document.getElementById("search-filter-indexer");
+    if (idxFilterEl) {
+      const uniqueIndexers = Array.from(new Set(items.map((it) => it.indexer).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b)
+      );
+      idxFilterEl.innerHTML =
+        `<option value="">${esc(I18N.t("All indexers"))}</option>` +
+        uniqueIndexers.map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+      idxFilterEl.value = uniqueIndexers.includes(searchIndexerFilter) ? searchIndexerFilter : "";
+    }
+
+    const visibleItems = filterAndSortSearchItems(items);
+    if (filterCountEl) {
+      const isFiltered = Boolean(searchIndexerFilter || searchMinSize > 0);
+      filterCountEl.hidden = !isFiltered;
+      if (isFiltered) {
+        filterCountEl.textContent = I18N.t("Showing {shown} of {total}", {
+          shown: visibleItems.length,
+          total: items.length,
+        });
+      }
+    }
+
+    const selectableVisible = visibleItems.filter((it) => !queuedSearchTokens.has(it.download_token));
+    const selectedVisibleCount = selectableVisible.filter((it) => selectedSearchTokens.has(it.download_token)).length;
+    if (selectAllEl) {
+      selectAllEl.disabled = selectableVisible.length === 0 || searchBatchAdding;
+      selectAllEl.checked = selectableVisible.length > 0 && selectedVisibleCount === selectableVisible.length;
+      selectAllEl.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < selectableVisible.length;
+    }
+    if (batchAddBtn) {
+      batchAddBtn.textContent = I18N.t("Add Selected ({n})", { n: selectedVisibleCount });
+      batchAddBtn.disabled = selectedVisibleCount === 0 || searchBatchAdding;
+    }
+
+    const thumbSchemeRe = isHttpsPage ? /^https:\/\//i : /^https?:\/\//i;
+    tbody.innerHTML = visibleItems.length
+      ? visibleItems
+          .map((it) => {
+            const tok = it.download_token;
+            const queuedId = queuedSearchTokens.get(tok);
+            const isQueued = queuedId !== undefined;
+            const isSelected = !isQueued && selectedSearchTokens.has(tok);
+            const normTitle = normalizeReleaseTitle(it.title);
+            const dupBadge =
+              normTitle && presence.inQueue.has(normTitle)
+                ? `<span class="pill ok search-dup-pill">${esc(I18N.t("In Queue"))}</span>`
+                : normTitle && presence.inHistory.has(normTitle)
+                  ? `<span class="pill search-dup-pill">${esc(I18N.t("In History"))}</span>`
+                  : "";
+            const thumb =
+              typeof it.thumbnail_url === "string" && thumbSchemeRe.test(it.thumbnail_url)
+                ? it.thumbnail_url
+                : "";
+            const titleBody = `<span class="search-title-wrap"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}</span>`;
+            const titleCell = thumb
+              ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" />${titleBody}</div>`
+              : titleBody;
+            const actionBtn = isQueued
+              ? `<button type="button" class="sm ok" disabled>${esc(`${I18N.stageLabel("Queued")}${queuedId ? ` (${queuedId.slice(-6)})` : ""}`)}</button>`
+              : `<button type="button" class="sm ok" data-search-add="${esc(tok)}" data-search-title="${esc(it.title)}" data-search-cat="${esc(it.category || "")}" ${searchBatchAdding ? "disabled" : ""}>${esc(I18N.t("Add to Queue"))}</button>`;
+            return `
+          <tr>
+            <td data-label="${esc(I18N.t("Select"))}" class="col-check"><input type="checkbox" class="search-sel" data-search-sel="${esc(tok)}" aria-label="${esc(I18N.t("Select"))} ${esc(it.title)}" ${isSelected ? "checked" : ""} ${isQueued || searchBatchAdding ? "disabled" : ""} /></td>
+            <td data-label="${esc(I18N.t("Title"))}" class="job-title">${titleCell}</td>
+            <td data-label="${esc(I18N.t("Indexer"))}"><span class="pill">${esc(it.indexer)}</span></td>
+            <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(it.size_bytes))}</td>
+            <td data-label="${esc(I18N.t("Category"))}">${esc(it.category || "—")}</td>
+            <td data-label="${esc(I18N.t("Published"))}" class="col-hide-sm">${esc(I18N.formatTimestamp(it.pub_date))}</td>
+            <td data-label="${esc(I18N.t("Action"))}">${actionBtn}</td>
+          </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="7" class="muted">${esc(items.length ? I18N.t("No results match the active filters.") : I18N.t("No items to display."))}</td></tr>`;
+
+    tbody.querySelectorAll("img.search-thumb").forEach((img) => {
+      img.addEventListener(
+        "error",
+        () => {
+          img.hidden = true;
+        },
+        { once: true }
+      );
+    });
+
+    APP.renderPager(pager, {
+      prevId: "s-prev",
+      nextId: "s-next",
+      label: I18N.t("Offset {start} (limit {limit})", { start: st.searchOffset, limit: st.searchLimit }),
+      hasPrev: st.searchOffset > 0,
+      hasNext: items.length >= st.searchLimit,
+      onPrev: () => { st.searchOffset = Math.max(0, st.searchOffset - st.searchLimit); executeIndexerSearch(); },
+      onNext: () => { st.searchOffset += st.searchLimit; executeIndexerSearch(); },
+    });
+  }
+
+  async function executeIndexerSearch(opts = {}) {
+    const st = APP.state;
+    const q = String(st.searchQuery || "").trim();
+    if (!hasRunnableSearch(st)) {
+      st.searchLoading = false;
+      st.searchData = null;
+      st.searchError = I18N.t("Enter a search query or structured ID.");
+      renderSearch();
+      return;
+    }
+    const startIdentity = APP.getIdentitySeq();
+    st.searchLoading = true;
+    st.searchError = "";
+    renderSearch();
+    const params = {
+      q,
+      search_type: st.searchType || "search",
+      cat: String(st.searchCat || "").trim(),
+      offset: st.searchOffset,
+      limit: st.searchLimit,
+    };
+    if (st.searchType === "tvsearch") {
+      if (String(st.searchSeason || "").trim()) params.season = String(st.searchSeason).trim();
+      if (String(st.searchEp || "").trim()) params.ep = String(st.searchEp).trim();
+      if (String(st.searchTvdbId || "").trim()) params.tvdbid = String(st.searchTvdbId).trim();
+      if (String(st.searchImdbId || "").trim()) params.imdbid = String(st.searchImdbId).trim();
+      if (String(st.searchTmdbId || "").trim()) params.tmdbid = String(st.searchTmdbId).trim();
+    } else if (st.searchType === "movie") {
+      if (String(st.searchImdbId || "").trim()) params.imdbid = String(st.searchImdbId).trim();
+      if (String(st.searchTmdbId || "").trim()) params.tmdbid = String(st.searchTmdbId).trim();
+    }
+    if (opts && opts.nocache) params.nocache = "1";
+    const res = await APP.apiRequest(
+      "search_indexers",
+      params,
+      { channel: "indexer_search" }
+    );
+    if (res.stale || APP.getIdentitySeq() !== startIdentity) return;
+    st.searchLoading = false;
+    st.searchError = res.ok ? "" : res.error || I18N.t("Search failed");
+    st.searchData = res.ok ? (res.data && res.data.search) || { items: [], errors: [] } : null;
+    renderSearch();
+  }
+
+  async function addSelectedSearchItems() {
+    if (searchBatchAdding || APP.state.searchLoading || APP.state.searchError) return;
+    const st = APP.state;
+    const rawItems = (st.searchData && Array.isArray(st.searchData.items) && st.searchData.items) || [];
+    const visible = filterAndSortSearchItems(rawItems);
+    const targets = visible.filter(
+      (it) => selectedSearchTokens.has(it.download_token) && !queuedSearchTokens.has(it.download_token)
+    );
+    if (!targets.length) return;
+    const startIdentity = APP.getIdentitySeq();
+    searchBatchAdding = true;
+    renderSearch();
+    let added = 0;
+    let failed = 0;
+    let stopped = false;
+    try {
+      for (const it of targets) {
+        if (APP.getIdentitySeq() !== startIdentity) {
+          stopped = true;
+          break;
+        }
+        const res = await APP.apiRequest(
+          "addurl",
+          { download_token: it.download_token, nzbname: it.title, cat: it.category || "" },
+          { method: "POST" }
+        );
+        if (res.stale || res.status === 401 || res.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) {
+          stopped = true;
+          break;
+        }
+        if (res.ok) {
+          const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
+          queuedSearchTokens.set(it.download_token, id);
+          selectedSearchTokens.delete(it.download_token);
+          added++;
+        } else {
+          failed++;
+        }
+      }
+    } finally {
+      searchBatchAdding = false;
+      if (APP.getIdentitySeq() === startIdentity) {
+        renderSearch();
+      }
+    }
+    if (stopped || APP.getIdentitySeq() !== startIdentity) return;
+    if (failed === 0 && added > 0) {
+      APP.showToast(I18N.t("Added {added} item(s) to the queue.", { added }), "ok");
+    } else if (added > 0 && failed > 0) {
+      APP.showToast(I18N.t("Added {added} item(s); {failed} failed.", { added, failed }), "warn", true);
+    } else if (failed > 0) {
+      APP.showToast(I18N.t("Failed to add {failed} selected item(s).", { failed }), "danger", true);
+    }
+  }
+
+  function bindSearchControls() {
+    document.getElementById("search-empty-cta").addEventListener("click", () => APP.navigate("config", "nzbsearch"));
+    document.getElementById("search-type").addEventListener("change", (ev) => {
+      APP.state.searchType = ev.target.value || "search";
+      syncSearchFormControls(APP.state, I18N.getLang());
+      renderSearch();
+    });
+    document.getElementById("search-cat").addEventListener("change", (ev) => {
+      APP.state.searchCat = ev.target.value || "";
+    });
+    document.getElementById("search-q").addEventListener("input", (ev) => {
+      APP.state.searchQuery = ev.target.value;
+    });
+    for (const [id, key] of [
+      ["search-season", "searchSeason"],
+      ["search-ep", "searchEp"],
+      ["search-tvdbid", "searchTvdbId"],
+      ["search-imdbid", "searchImdbId"],
+      ["search-tmdbid", "searchTmdbId"],
+    ]) {
+      document.getElementById(id).addEventListener("input", (ev) => {
+        APP.state[key] = ev.target.value;
+        const qEl = document.getElementById("search-q");
+        if (qEl) qEl.required = !hasActiveStructuredId(APP.state);
+      });
+    }
+    document.getElementById("search-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      APP.state.searchType = document.getElementById("search-type").value || "search";
+      APP.state.searchQuery = document.getElementById("search-q").value;
+      APP.state.searchCat = document.getElementById("search-cat").value;
+      APP.state.searchSeason = document.getElementById("search-season").value;
+      APP.state.searchEp = document.getElementById("search-ep").value;
+      APP.state.searchTvdbId = document.getElementById("search-tvdbid").value;
+      APP.state.searchImdbId = document.getElementById("search-imdbid").value;
+      APP.state.searchTmdbId = document.getElementById("search-tmdbid").value;
+      if (!hasRunnableSearch(APP.state)) {
+        APP.state.searchError = I18N.t("Enter a search query or structured ID.");
+        renderSearch();
+        document.getElementById("search-q")?.focus();
+        return;
+      }
+      APP.state.searchOffset = 0;
+      executeIndexerSearch();
+    });
+    document.getElementById("search-status-box").addEventListener("click", (ev) => {
+      if (ev.target.closest("#btn-search-refresh")) {
+        executeIndexerSearch({ nocache: true });
+      }
+    });
+    document.getElementById("search-sort").addEventListener("change", (ev) => {
+      searchSort = ev.target.value || "default";
+      renderSearch();
+    });
+    document.getElementById("search-filter-indexer").addEventListener("change", (ev) => {
+      searchIndexerFilter = ev.target.value || "";
+      renderSearch();
+    });
+    document.getElementById("search-filter-min-size").addEventListener("change", (ev) => {
+      searchMinSize = Number(ev.target.value) || 0;
+      renderSearch();
+    });
+    document.getElementById("search-limit").addEventListener("change", (ev) => {
+      const nextLimit = Number(ev.target.value) || 25;
+      if (APP.state.searchLimit === nextLimit) return;
+      APP.state.searchLimit = nextLimit;
+      APP.state.searchOffset = 0;
+      if (hasRunnableSearch(APP.state)) {
+        executeIndexerSearch();
+      } else {
+        renderSearch();
+      }
+    });
+    document.getElementById("search-select-all").addEventListener("change", (ev) => {
+      const rawItems = (APP.state.searchData && Array.isArray(APP.state.searchData.items) && APP.state.searchData.items) || [];
+      const visible = filterAndSortSearchItems(rawItems);
+      const checked = Boolean(ev.target.checked);
+      for (const it of visible) {
+        if (queuedSearchTokens.has(it.download_token)) continue;
+        if (checked) selectedSearchTokens.add(it.download_token);
+        else selectedSearchTokens.delete(it.download_token);
+      }
+      renderSearch();
+    });
+    document.getElementById("btn-search-add-selected").addEventListener("click", () => {
+      addSelectedSearchItems();
+    });
+    document.getElementById("search-body").addEventListener("change", (ev) => {
+      if (APP.state.searchLoading || APP.state.searchError || !APP.state.searchData) return;
+      const chk = ev.target.closest("input[data-search-sel]");
+      if (!chk) return;
+      const tok = chk.dataset.searchSel;
+      if (!tok || queuedSearchTokens.has(tok)) return;
+      if (chk.checked) selectedSearchTokens.add(tok);
+      else selectedSearchTokens.delete(tok);
+      renderSearch();
+    });
+    document.getElementById("search-body").addEventListener("click", async (ev) => {
+      if (APP.state.searchLoading || APP.state.searchError || !APP.state.searchData) return;
+      const btn = ev.target.closest("button[data-search-add]");
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      const startIdentity = APP.getIdentitySeq();
+      const tok = btn.dataset.searchAdd;
+      const title = btn.dataset.searchTitle;
+      const cat = btn.dataset.searchCat;
+      const res = await APP.apiRequest(
+        "addurl",
+        { download_token: tok, nzbname: title, cat },
+        { method: "POST" }
+      );
+      if (res.stale || res.status === 401 || res.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) return;
+      if (!res.ok) {
+        APP.showToast(I18N.t("Could not add “{title}”: {error}", { title, error: res.error }), "danger", true);
+        btn.disabled = false;
+      } else {
+        const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
+        queuedSearchTokens.set(tok, id);
+        selectedSearchTokens.delete(tok);
+        renderSearch();
+        APP.showToast(I18N.t("Added “{name}” to the queue (ID: {id})", { name: title, id }), "ok");
+      }
+    });
+  }
+
+  SHARED.registerReset(() => {
+    selectedSearchTokens.clear();
+    queuedSearchTokens.clear();
+    searchBatchAdding = false;
+    lastSearchRender = null;
+    lastSearchDataRef = null;
+    lastSearchCapsRef = null;
+    lastSearchCapsLang = "";
+    searchSort = "default";
+    searchIndexerFilter = "";
+    searchMinSize = 0;
+    for (const id of [
+      "search-q",
+      "search-season",
+      "search-ep",
+      "search-tvdbid",
+      "search-imdbid",
+      "search-tmdbid",
+    ]) {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    }
+    const typeEl = document.getElementById("search-type");
+    if (typeEl) typeEl.value = "search";
+    const catEl = document.getElementById("search-cat");
+    if (catEl) {
+      catEl.innerHTML = `<option value="">${esc(I18N.t("All categories"))}</option>`;
+      catEl.value = "";
+    }
+    const structuredRow = document.getElementById("search-structured-row");
+    if (structuredRow) structuredRow.hidden = true;
+  });
+
+  window.addEventListener("DOMContentLoaded", bindSearchControls);
+  SHARED.registerView({ renderSearch });
+})();

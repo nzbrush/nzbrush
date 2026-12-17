@@ -163,8 +163,96 @@ test("styles.css defines language-neutral responsive card, breakpoint, and anti-
 });
 
 test("edited WebUI JavaScript files parse cleanly without syntax errors", () => {
-  for (const rel of ["core.js", "views-main.js", "views-status.js", "views-config.js"]) {
+  for (const rel of [
+    "core.js",
+    "views-main.js",
+    "views-queue.js",
+    "views-history.js",
+    "views-search.js",
+    "views-wizard.js",
+    "views-status.js",
+    "views-config.js",
+  ]) {
     assert.doesNotThrow(() => new vm.Script(readUi(rel), { filename: rel }), `${rel} syntax error`);
+  }
+});
+
+test("all split WebUI view scripts load cleanly in exact index.html order", () => {
+  const catalogs = { de: JSON.parse(readUi("locales/de.json")) };
+  const elements = new Map();
+  const makeEl = (id) => ({
+    id,
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    dataset: {},
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    appendChild() {},
+    append() {},
+    replaceChildren() {},
+    classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+    addEventListener() {},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  });
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const win = {
+    NZB_LOCALES: catalogs,
+    NZB_PREFS: { get: () => ({ lang: "en" }), set() {}, reset() {} },
+    location: { pathname: "/queue", protocol: "http:", host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080" },
+    addEventListener() {},
+  };
+  const doc = {
+    documentElement: { lang: "en", dataset: {} },
+    body: { hidden: false, appendChild() {} },
+    getElementById: getEl,
+    createElement: (tag) => makeEl(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    Intl,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    HTMLSelectElement: class {},
+    Element: class {},
+    MutationObserver: class { observe() {} },
+  });
+  for (const rel of [
+    "i18n.js",
+    "core.js",
+    "views-main.js",
+    "views-queue.js",
+    "views-history.js",
+    "views-search.js",
+    "views-wizard.js",
+    "views-config.js",
+    "views-status.js",
+  ]) {
+    vm.runInContext(readUi(rel), ctx);
+  }
+  assert.ok(win.NZB_VIEWS_SHARED && typeof win.NZB_VIEWS_SHARED.registerView === "function");
+  for (const method of [
+    "renderHeaderAndAuth",
+    "renderQueue",
+    "renderAdd",
+    "renderHistory",
+    "renderSearch",
+    "renderWizard",
+    "resetWizardMigrationState",
+    "resetSensitiveViewState",
+  ]) {
+    assert.equal(typeof win.NZB_VIEWS_MAIN[method], "function", `missing NZB_VIEWS_MAIN.${method}`);
   }
 });
 

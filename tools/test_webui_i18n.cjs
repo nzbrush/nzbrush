@@ -23,7 +23,17 @@ test("every static UI label has a translation in each selectable language", () =
     labels.add(i18n.t(key.replaceAll("&amp;", "&").replaceAll("&quot;", '"')));
   }
   for (const [, desc] of html.matchAll(/desc: "([^"]+)"/g)) labels.add(desc);
-  for (const file of ["core.js", "views-config.js", "views-main.js", "views-status.js", "i18n.js"]) {
+  for (const file of [
+    "core.js",
+    "views-config.js",
+    "views-main.js",
+    "views-queue.js",
+    "views-history.js",
+    "views-search.js",
+    "views-wizard.js",
+    "views-status.js",
+    "i18n.js",
+  ]) {
     for (const [, key] of read(file).matchAll(/(?:\btr|I18N\.t|this\.t)\(("(?:\\.|[^"\\])*")/g)) {
       labels.add(i18n.t(JSON.parse(key)));
     }
@@ -289,6 +299,10 @@ function createWebUiHarness(options = {}) {
   vm.runInContext(read("i18n.js"), context);
   vm.runInContext(read("core.js"), context);
   vm.runInContext(read("views-main.js"), context);
+  vm.runInContext(read("views-queue.js"), context);
+  vm.runInContext(read("views-history.js"), context);
+  vm.runInContext(read("views-search.js"), context);
+  vm.runInContext(read("views-wizard.js"), context);
   vm.runInContext(read("views-config.js"), context);
   return {
     window,
@@ -1921,4 +1935,53 @@ test("history performance shows optional tail metrics and compares two selection
   render();
   assert.equal(report.innerHTML, "");
   assert.equal(report.hidden, true);
+});
+
+test("split main view modules stay under 1800 lines and expose full NZB_VIEWS_MAIN API", () => {
+  const splitModules = [
+    "views-main.js",
+    "views-queue.js",
+    "views-history.js",
+    "views-search.js",
+    "views-wizard.js",
+    "views-status.js",
+  ];
+  for (const file of splitModules) {
+    const lines = read(file).split("\n").length;
+    assert.ok(lines < 1800, `${file} has ${lines} lines (must stay < 1800)`);
+  }
+
+  const expectedOrder = [
+    "/*__I18N_JS__*/",
+    "/*__CORE_JS__*/",
+    "/*__MAIN_JS__*/",
+    "/*__QUEUE_JS__*/",
+    "/*__HISTORY_JS__*/",
+    "/*__SEARCH_JS__*/",
+    "/*__WIZARD_JS__*/",
+    "/*__CONFIG_JS__*/",
+    "/*__STATUS_JS__*/",
+  ];
+  let prevIdx = -1;
+  for (const token of expectedOrder) {
+    const idx = html.indexOf(token);
+    assert.ok(idx > prevIdx, `index.html missing or misordered script placeholder: ${token}`);
+    prevIdx = idx;
+  }
+
+  const { window } = createWebUiHarness();
+  const views = window.NZB_VIEWS_MAIN;
+  assert.ok(views && typeof views === "object");
+  for (const method of [
+    "renderHeaderAndAuth",
+    "renderQueue",
+    "renderAdd",
+    "renderHistory",
+    "renderSearch",
+    "renderWizard",
+    "resetWizardMigrationState",
+    "resetSensitiveViewState",
+  ]) {
+    assert.equal(typeof views[method], "function", `NZB_VIEWS_MAIN.${method} must be a function`);
+  }
 });

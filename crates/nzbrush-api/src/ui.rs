@@ -177,6 +177,10 @@ pub async fn ui_stylesheet_handler() -> Response {
 const I18N_JS: &str = include_str!("../ui/i18n.js");
 const CORE_JS: &str = include_str!("../ui/core.js");
 const MAIN_JS: &str = include_str!("../ui/views-main.js");
+const QUEUE_JS: &str = include_str!("../ui/views-queue.js");
+const HISTORY_JS: &str = include_str!("../ui/views-history.js");
+const SEARCH_JS: &str = include_str!("../ui/views-search.js");
+const WIZARD_JS: &str = include_str!("../ui/views-wizard.js");
 const CONFIG_JS: &str = include_str!("../ui/views-config.js");
 const STATUS_JS: &str = include_str!("../ui/views-status.js");
 
@@ -203,6 +207,10 @@ pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Response 
         .replace("/*__I18N_JS__*/", I18N_JS)
         .replace("/*__CORE_JS__*/", CORE_JS)
         .replace("/*__MAIN_JS__*/", MAIN_JS)
+        .replace("/*__QUEUE_JS__*/", QUEUE_JS)
+        .replace("/*__HISTORY_JS__*/", HISTORY_JS)
+        .replace("/*__SEARCH_JS__*/", SEARCH_JS)
+        .replace("/*__WIZARD_JS__*/", WIZARD_JS)
         .replace("/*__CONFIG_JS__*/", CONFIG_JS)
         .replace("/*__STATUS_JS__*/", STATUS_JS);
 
@@ -321,7 +329,12 @@ mod tests {
             ] {
                 assert!(catalog.contains_key(source), "{lang}: missing {source}");
                 assert!(
-                    MAIN_JS.contains(source) || CONFIG_JS.contains(source),
+                    MAIN_JS.contains(source)
+                        || QUEUE_JS.contains(source)
+                        || HISTORY_JS.contains(source)
+                        || SEARCH_JS.contains(source)
+                        || WIZARD_JS.contains(source)
+                        || CONFIG_JS.contains(source),
                     "unused UI message: {source}"
                 );
             }
@@ -389,19 +402,19 @@ mod tests {
     #[test]
     fn add_category_dropdown_separates_auto_and_explicit_default_star() {
         assert!(
-            MAIN_JS.contains(r#"<option value="">${esc(I18N.t("Auto (detect)"))}</option>"#),
+            WIZARD_JS.contains(r#"<option value="">${esc(I18N.t("Auto (detect)"))}</option>"#),
             "Web UI add dropdown must provide an explicit Auto option that omits cat"
         );
         assert!(
-            MAIN_JS.contains(r#"<option value="*">${esc(I18N.t("Default (*)"))}</option>"#),
+            WIZARD_JS.contains(r#"<option value="*">${esc(I18N.t("Default (*)"))}</option>"#),
             "Web UI add dropdown must provide an explicit Default (*) option"
         );
         assert!(
-            MAIN_JS.contains("if (cat) p.cat = cat;"),
+            WIZARD_JS.contains("if (cat) p.cat = cat;"),
             "collectSharedAddParams must serialize explicit cat=* while omitting empty Auto"
         );
         assert!(
-            !MAIN_JS.contains(r#"if (cat && cat !== "*") p.cat = cat;"#),
+            !WIZARD_JS.contains(r#"if (cat && cat !== "*") p.cat = cat;"#),
             "collectSharedAddParams must not drop explicit Default (*) selection"
         );
     }
