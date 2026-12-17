@@ -991,12 +991,6 @@ pub struct QueueRepairReport {
 }
 
 #[cfg(test)]
-mod test_helpers;
-#[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_batch;
-#[cfg(test)]
-mod tests_dedup;
-#[cfg(test)]
-mod tests_retry;
+use tests::test_helpers;

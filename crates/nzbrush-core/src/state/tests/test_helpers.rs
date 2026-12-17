@@ -1,7 +1,7 @@
-use super::*;
+use super::super::*;
 use crate::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
 
-pub(super) const LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL: &str = r#"
+pub(in crate::state) const LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL: &str = r#"
 CREATE TABLE jobs (
     nzo_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -37,13 +37,17 @@ CREATE TABLE jobs (
 );
 "#;
 
-pub(super) fn seed_legacy_sqlite(db_path: &Path, ddl_and_seed_sql: &str) {
+pub(in crate::state) fn seed_legacy_sqlite(db_path: &Path, ddl_and_seed_sql: &str) {
     let conn = Connection::open(db_path).unwrap();
     conn.execute_batch(ddl_and_seed_sql).unwrap();
 }
 
 impl JobSource {
-    pub(super) fn test_new(kind: &str, origin: &str, original_filename: Option<&str>) -> Self {
+    pub(in crate::state) fn test_new(
+        kind: &str,
+        origin: &str,
+        original_filename: Option<&str>,
+    ) -> Self {
         Self {
             kind: kind.into(),
             origin: origin.into(),
@@ -53,7 +57,7 @@ impl JobSource {
 }
 
 impl JobRecord {
-    pub(super) fn test_new(nzo_id: &str, work_dir: impl Into<PathBuf>) -> Self {
+    pub(in crate::state) fn test_new(nzo_id: &str, work_dir: impl Into<PathBuf>) -> Self {
         Self {
             nzo_id: nzo_id.into(),
             name: nzo_id.into(),
@@ -88,7 +92,7 @@ impl JobRecord {
         }
     }
 
-    pub(super) fn test_failed(
+    pub(in crate::state) fn test_failed(
         nzo_id: &str,
         work_dir: impl Into<PathBuf>,
         content_hash: &str,
@@ -110,7 +114,7 @@ impl JobRecord {
 
 impl JobFileRecord {
     #[allow(dead_code)]
-    pub(super) fn test_new(
+    pub(in crate::state) fn test_new(
         nzo_id: &str,
         file_index: usize,
         filename: &str,
@@ -136,7 +140,7 @@ impl JobFileRecord {
 }
 
 impl HistoryRecord {
-    pub(super) fn test_new(nzo_id: &str, name: &str, status: &str) -> Self {
+    pub(in crate::state) fn test_new(nzo_id: &str, name: &str, status: &str) -> Self {
         Self {
             nzo_id: nzo_id.into(),
             name: name.into(),
@@ -165,7 +169,7 @@ impl HistoryRecord {
 }
 
 impl CleanRestartFileRecord {
-    pub(super) fn test_new(file_index: usize, filename: &str, file_len: u64) -> Self {
+    pub(in crate::state) fn test_new(file_index: usize, filename: &str, file_len: u64) -> Self {
         Self {
             file_index,
             filename: filename.into(),
@@ -185,7 +189,7 @@ impl CleanRestartFileRecord {
     }
 }
 
-pub(super) fn empty_nzb() -> NzbDocument {
+pub(in crate::state) fn empty_nzb() -> NzbDocument {
     NzbDocument {
         meta: Default::default(),
         files: Vec::new(),
@@ -193,7 +197,7 @@ pub(super) fn empty_nzb() -> NzbDocument {
     }
 }
 
-pub(super) fn nzb_doc(content_hash: &str, files: Vec<NzbFile>) -> NzbDocument {
+pub(in crate::state) fn nzb_doc(content_hash: &str, files: Vec<NzbFile>) -> NzbDocument {
     NzbDocument {
         meta: Default::default(),
         files,
@@ -201,7 +205,7 @@ pub(super) fn nzb_doc(content_hash: &str, files: Vec<NzbFile>) -> NzbDocument {
     }
 }
 
-pub(super) fn nzb_doc_with_pw(
+pub(in crate::state) fn nzb_doc_with_pw(
     content_hash: &str,
     password: &str,
     files: Vec<NzbFile>,
@@ -216,7 +220,7 @@ pub(super) fn nzb_doc_with_pw(
     }
 }
 
-pub(super) fn nzb_file(
+pub(in crate::state) fn nzb_file(
     filename: &str,
     prefix: &str,
     seg_count: u32,
@@ -239,7 +243,11 @@ pub(super) fn nzb_file(
     }
 }
 
-pub(super) fn nzb_file_segs(filename: &str, date: i64, segs: &[(&str, u32, u64)]) -> NzbFile {
+pub(in crate::state) fn nzb_file_segs(
+    filename: &str,
+    date: i64,
+    segs: &[(&str, u32, u64)],
+) -> NzbFile {
     NzbFile {
         poster: "p@ex".into(),
         date,
@@ -257,7 +265,7 @@ pub(super) fn nzb_file_segs(filename: &str, date: i64, segs: &[(&str, u32, u64)]
     }
 }
 
-pub(super) fn nzb_file_sized(
+pub(in crate::state) fn nzb_file_sized(
     filename: &str,
     prefix: &str,
     seg_bytes: &[u64],
@@ -281,7 +289,7 @@ pub(super) fn nzb_file_sized(
     }
 }
 
-pub(super) fn mark_file_completed(store: &StateStore, nzo_id: &str, fidx: usize) {
+pub(in crate::state) fn mark_file_completed(store: &StateStore, nzo_id: &str, fidx: usize) {
     let segs = store.get_file_segments(nzo_id, fidx).unwrap();
     for s in &segs {
         store

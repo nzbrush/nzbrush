@@ -1,9 +1,14 @@
-use super::test_helpers::{
+mod batch;
+mod dedup;
+mod retry;
+pub(super) mod test_helpers;
+
+use super::*;
+use tempfile::tempdir;
+use test_helpers::{
     empty_nzb, nzb_doc, nzb_file, nzb_file_segs, seed_legacy_sqlite,
     LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL,
 };
-use super::*;
-use tempfile::tempdir;
 
 #[test]
 fn test_state_store_enables_secure_delete() {

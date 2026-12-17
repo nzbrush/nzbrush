@@ -1,7 +1,7 @@
+use super::super::*;
 use super::test_helpers::{
     nzb_doc, nzb_doc_with_pw, nzb_file, seed_legacy_sqlite, LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL,
 };
-use super::*;
 use rusqlite::{Transaction, TransactionBehavior};
 use std::sync::Barrier;
 use tempfile::tempdir;

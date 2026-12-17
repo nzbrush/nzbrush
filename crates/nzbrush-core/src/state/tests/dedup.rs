@@ -1,5 +1,5 @@
+use super::super::*;
 use super::test_helpers::{empty_nzb, mark_file_completed, nzb_doc, nzb_file, nzb_file_segs};
-use super::*;
 use tempfile::tempdir;
 
 fn job_file_names(store: &StateStore, nzo_id: &str) -> Vec<String> {
@@ -905,7 +905,7 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
 
 #[test]
 fn is_archive_or_split_member_filename_classifies_archives_and_standalone_media() {
-    use super::sql::is_archive_or_split_member_filename;
+    use super::super::sql::is_archive_or_split_member_filename;
 
     for archive in [
         "rel.part01.rar",
@@ -1190,12 +1190,12 @@ fn file_has_archive_or_par2_magic_detects_rar_7z_zip_par2_and_rejects_other() {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(
-            super::retry_merge::file_has_archive_or_par2_magic(&path),
+            super::super::retry_merge::file_has_archive_or_par2_magic(&path),
             *expected,
             "magic check mismatch for {name}"
         );
     }
-    assert!(!super::retry_merge::file_has_archive_or_par2_magic(
+    assert!(!super::super::retry_merge::file_has_archive_or_par2_magic(
         &dir.path().join("does_not_exist")
     ));
 }

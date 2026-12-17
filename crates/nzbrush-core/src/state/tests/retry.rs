@@ -1,11 +1,11 @@
-use super::retry_merge::{
+use super::super::retry_merge::{
     archive_member_key, archive_set_stem, is_deliverable_package_filename, is_sidecar_filename,
     par2_set_stem, ArchiveMemberKey,
 };
+use super::super::*;
 use super::test_helpers::{
     mark_file_completed, nzb_doc, nzb_doc_with_pw, nzb_file, nzb_file_sized,
 };
-use super::*;
 use crate::nzb::{NzbDocument, NzbFile, NzbMeta};
 use tempfile::tempdir;
 
