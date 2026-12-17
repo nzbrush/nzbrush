@@ -261,7 +261,7 @@
                 ? I18N.formatSpeed(s.rate?.bps) : "—";
               let progressText = I18N.t("downloadedSize", { size: I18N.formatBytes(done) });
               // An ETA only means something for a job that will actually move; paused and
-              // waiting rows show a dash instead of "Unknown".
+              // waiting rows leave the estimate blank.
               let etaText = "";
               if (showTransferProgress) {
                 progressText = unknownTotal ? I18N.t("unknownSize") : I18N.t("downloadProgress", {
@@ -290,7 +290,7 @@
                       ? `<button type="button" class="ghost icon-btn sm" data-q-act="resume" data-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("resumeDownloads"))} ${name}" title="${esc(I18N.t("resumeDownloads"))}"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></button>`
                       : `<button type="button" class="ghost icon-btn sm" data-q-act="pause" data-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("pauseDownloads"))} ${name}" title="${esc(I18N.t("pauseDownloads"))}"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg></button>`
                   }${menuBtn}`;
-              const cat = s.cat && s.cat !== "*" ? esc(s.cat) : `<span class="muted">—</span>`;
+              const cat = s.cat && s.cat !== "*" ? esc(s.cat) : "";
               const meta = [labelsHtml, pwBadge].filter(Boolean).join(" ");
               const script = s.script && s.script !== "None" && s.script !== "Default" ? s.script : "";
               const canUp = canSlotMoveUp(s, totalCount, rowIdx);
@@ -318,12 +318,12 @@
                   <td data-label="${esc(I18N.t("Progress"))}">
                     <div>${esc(progressText)}</div>
                     ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
-                    ${activity === "Downloading" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
+                    ${activity === "Downloading" && speed !== "—" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
                     ${s.direct_unpack ? `<div class="muted">${esc(I18N.t("directUnpackProgress", { progress: s.direct_unpack }))}</div>` : ""}
                   </td>
-                  <td data-label="${esc(I18N.t("downloadEta"))}"${etaText ? "" : ` class="cell-empty"`}>${etaText ? esc(etaText) : `<span class="muted">—</span>`}</td>
+                  <td data-label="${esc(I18N.t("downloadEta"))}"${etaText ? "" : ` class="cell-empty"`}>${esc(etaText)}</td>
                   <td data-label="${esc(I18N.t("Age / Script"))}" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">
-                    <div>${esc(s.avg_age || "—")}</div>
+                    <div>${esc(s.avg_age || "")}</div>
                     ${script ? `<div class="muted">${esc(script)}</div>` : ""}
                   </td>
                   <td data-label="" class="col-actions">
