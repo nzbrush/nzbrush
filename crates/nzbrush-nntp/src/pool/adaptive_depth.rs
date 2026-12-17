@@ -12,6 +12,11 @@ pub const HARD_MAX_PIPELINE_DEPTH: usize = 64;
 const NON_TRIVIAL_RTT_US: u64 = 5_000;
 /// High-RTT threshold (20 ms) allowing `+2` ramp steps per evaluation window.
 const HIGH_RTT_FAST_STEP_US: u64 = 20_000;
+/// High-BDP / high-RTT threshold (80 ms) enabling BDP-aware cold-start fast ramp.
+const HIGH_BDP_RTT_US: u64 = 80_000;
+/// Post-error window during which high-BDP cold-start fast ramp stays disabled so recovery climbs
+/// conservatively instead of jumping straight back into a fault threshold.
+const RECENT_ERROR_WINDOW: Duration = Duration::from_secs(30);
 /// Turnaround cap (2 s) above which each socket already holds >= 2 s of pipelined work on the
 /// wire; scaling deeper on a slow or throttled link only adds bufferbloat and pause drain lag.
 const MAX_RAMP_TURNAROUND_US: u64 = 2_000_000;
@@ -543,6 +548,7 @@ struct RollingWindow {
     window_articles: usize,
     window_wire_bytes: u64,
     window_sojourn_us: u64,
+    window_service_us: u64,
     window_first_byte_rtt_us: u64,
     window_first_byte_samples: usize,
     bps_window_started_at: Option<Instant>,
@@ -550,10 +556,12 @@ struct RollingWindow {
     bps_window_articles: usize,
     bps_window_wire_bytes: u64,
     prev_window_bps: u64,
+    prev_window_avg_sojourn_us: u64,
     prev_per_article_wall_us: u64,
     cooldown_until: Option<Instant>,
     cooldown_healthy_articles: usize,
     cooldown_errors: usize,
+    last_error_at: Option<Instant>,
     cooldown_duration: Duration,
     cooldown_article_threshold: usize,
 }
@@ -567,6 +575,7 @@ impl RollingWindow {
             window_articles: 0,
             window_wire_bytes: 0,
             window_sojourn_us: 0,
+            window_service_us: 0,
             window_first_byte_rtt_us: 0,
             window_first_byte_samples: 0,
             bps_window_started_at: None,
@@ -574,10 +583,12 @@ impl RollingWindow {
             bps_window_articles: 0,
             bps_window_wire_bytes: 0,
             prev_window_bps: 0,
+            prev_window_avg_sojourn_us: 0,
             prev_per_article_wall_us: 0,
             cooldown_until: None,
             cooldown_healthy_articles: 0,
             cooldown_errors: 0,
+            last_error_at: None,
             cooldown_duration: DEFAULT_ERROR_COOLDOWN,
             cooldown_article_threshold: DEFAULT_COOLDOWN_HEALTHY_ARTICLES,
         }
@@ -589,6 +600,7 @@ impl RollingWindow {
         self.window_articles = 0;
         self.window_wire_bytes = 0;
         self.window_sojourn_us = 0;
+        self.window_service_us = 0;
         self.window_first_byte_rtt_us = 0;
         self.window_first_byte_samples = 0;
     }
@@ -677,7 +689,9 @@ impl AdaptivePipelineController {
         win.cooldown_until = None;
         win.cooldown_healthy_articles = 0;
         win.cooldown_errors = 0;
+        win.last_error_at = None;
         win.prev_window_bps = 0;
+        win.prev_window_avg_sojourn_us = 0;
         win.prev_per_article_wall_us = 0;
         win.reset_scaling_window(None);
         win.reset_bps_window(None);
@@ -886,6 +900,12 @@ impl AdaptivePipelineController {
         let fb_rtt_us = sample
             .first_byte_rtt
             .map(|d| (d.as_micros().min(u64::MAX as u128) as u64).max(1));
+        let body_service_us = body_service_time_us(
+            sojourn_us,
+            service_us,
+            sample.service_time.is_some(),
+            fb_rtt_us,
+        );
         let sample_bps = sample.wire_bytes.saturating_mul(1_000_000) / service_us;
 
         let new_sojourn = update_ewma(&self.sojourn_ewma_us, sojourn_us);
@@ -926,6 +946,7 @@ impl AdaptivePipelineController {
         }) {
             win.reset_bps_window(None);
             win.prev_window_bps = 0;
+            win.prev_window_avg_sojourn_us = 0;
             win.prev_per_article_wall_us = 0;
             win.reset_scaling_window(None);
         }
@@ -974,6 +995,7 @@ impl AdaptivePipelineController {
 
         if !sample.queue_has_backlog {
             win.prev_window_bps = 0;
+            win.prev_window_avg_sojourn_us = 0;
             win.prev_per_article_wall_us = 0;
             win.reset_scaling_window(None);
             return;
@@ -992,17 +1014,42 @@ impl AdaptivePipelineController {
         win.window_articles = win.window_articles.saturating_add(articles);
         win.window_wire_bytes = win.window_wire_bytes.saturating_add(sample.wire_bytes);
         win.window_sojourn_us = win.window_sojourn_us.saturating_add(sojourn_us);
+        win.window_service_us = win.window_service_us.saturating_add(body_service_us);
         if let Some(fb_us) = fb_rtt_us {
             win.window_first_byte_rtt_us = win.window_first_byte_rtt_us.saturating_add(fb_us);
             win.window_first_byte_samples = win.window_first_byte_samples.saturating_add(articles);
         }
 
-        if win.window_articles < eval_threshold {
+        let base = self.base_depth();
+        let sojourn_ewma = self.sojourn_ewma_us();
+        let fb_rtt_ewma = self.first_byte_rtt_ewma_us();
+        let est_eff_rtt_ewma = if fb_rtt_ewma > 0 {
+            fb_rtt_ewma
+        } else {
+            sojourn_ewma
+        };
+        let no_recent_errors = win.cooldown_until.is_none()
+            && win.cooldown_errors == 0
+            && win
+                .last_error_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= RECENT_ERROR_WINDOW);
+        let high_bdp_healthy = est_eff_rtt_ewma >= HIGH_BDP_RTT_US
+            && no_recent_errors
+            && sojourn_ewma < MAX_RAMP_TURNAROUND_US;
+        let scaling_eval_threshold =
+            if high_bdp_healthy && cur < max && cur <= base.saturating_mul(2) {
+                (cur * sample.active_workers.clamp(1, 8)).clamp(4, 48)
+            } else {
+                eval_threshold
+            };
+
+        if win.window_articles < scaling_eval_threshold {
             return;
         }
 
         let window_articles_u64 = win.window_articles as u64;
         let window_avg_sojourn_us = win.window_sojourn_us / window_articles_u64.max(1);
+        let window_avg_service_us = (win.window_service_us / window_articles_u64.max(1)).max(1);
         let scaling_started_at = win.window_started_at.unwrap_or(est_transfer_start);
         let wall_us = (now
             .saturating_duration_since(scaling_started_at)
@@ -1012,17 +1059,25 @@ impl AdaptivePipelineController {
         let window_bps = win.window_wire_bytes.saturating_mul(1_000_000) / wall_us;
         let per_article_wall_us = wall_us / window_articles_u64.max(1);
 
-        let sojourn_ewma = self.sojourn_ewma_us();
         let (eff_rtt_ewma, window_avg_rtt_us) = if win.window_first_byte_samples > 0 {
             (
-                self.first_byte_rtt_ewma_us(),
+                fb_rtt_ewma,
                 win.window_first_byte_rtt_us / (win.window_first_byte_samples as u64).max(1),
             )
         } else {
             (sojourn_ewma, window_avg_sojourn_us)
         };
 
-        let base = self.base_depth();
+        let per_conn_bps = self.per_conn_bps_ewma();
+        let avg_article_bytes = win.window_wire_bytes / window_articles_u64.max(1);
+        let est_service_us = if per_conn_bps > 0 && avg_article_bytes > 0 {
+            let bps_service_us =
+                (avg_article_bytes.saturating_mul(1_000_000) / per_conn_bps).max(1);
+            window_avg_service_us.min(bps_service_us)
+        } else {
+            window_avg_service_us
+        };
+
         let sojourn_high = sojourn_ewma >= MAX_RAMP_TURNAROUND_US
             || window_avg_sojourn_us >= MAX_RAMP_TURNAROUND_US;
         let congested = window_avg_sojourn_us >= CONGESTED_TURNAROUND_US;
@@ -1035,26 +1090,42 @@ impl AdaptivePipelineController {
             || sub_ms_fast
             || per_article_wall_us.saturating_mul(100)
                 <= win.prev_per_article_wall_us.saturating_mul(150);
+        let diminishing_returns = cur > base
+            && win.prev_window_bps > 0
+            && win.prev_window_avg_sojourn_us > 0
+            && window_bps.saturating_mul(100) < win.prev_window_bps.saturating_mul(97)
+            && window_avg_sojourn_us.saturating_mul(100)
+                > win.prev_window_avg_sojourn_us.saturating_mul(135);
 
         if congested && cur > base {
             let next = (cur / 2).max(base);
             self.current_depth.store(next, Ordering::Relaxed);
         } else if !sojourn_high
+            && !diminishing_returns
             && cur < max
             && (rtt_non_trivial || sub_ms_fast || (throughput_sustained && service_time_bounded))
         {
-            let step = if eff_rtt_ewma >= HIGH_RTT_FAST_STEP_US
+            let base_step = if eff_rtt_ewma >= HIGH_RTT_FAST_STEP_US
                 || window_avg_rtt_us >= HIGH_RTT_FAST_STEP_US
             {
                 2
             } else {
                 1
             };
+            let step = if high_bdp_healthy && eff_rtt_ewma >= HIGH_BDP_RTT_US {
+                let bdp_depth = estimate_bdp_depth(eff_rtt_ewma, est_service_us, base, max);
+                let bdp_gap = bdp_depth.saturating_sub(cur);
+                let bdp_step = cur.min(4).min(bdp_gap);
+                base_step.max(bdp_step)
+            } else {
+                base_step
+            };
             let next = (cur + step).min(max);
             self.current_depth.store(next, Ordering::Relaxed);
         }
 
         win.prev_window_bps = window_bps;
+        win.prev_window_avg_sojourn_us = window_avg_sojourn_us;
         win.prev_per_article_wall_us = per_article_wall_us;
         win.reset_scaling_window(Some(now));
     }
@@ -1092,11 +1163,39 @@ impl AdaptivePipelineController {
             (cur / 2).max(1)
         };
         self.current_depth.store(backed_off, Ordering::Relaxed);
+        win.last_error_at = Some(now);
         win.cooldown_until = Some(now + win.cooldown_duration);
         win.cooldown_healthy_articles = 0;
         win.prev_window_bps = 0;
+        win.prev_window_avg_sojourn_us = 0;
         win.prev_per_article_wall_us = 0;
         win.reset_scaling_window(None);
+    }
+}
+
+#[inline]
+fn estimate_bdp_depth(rtt_us: u64, avg_service_us: u64, base: usize, max: usize) -> usize {
+    let service = avg_service_us.max(1);
+    let est = rtt_us.div_ceil(service).saturating_add(1).min(max as u64) as usize;
+    est.clamp(base, max)
+}
+
+#[inline]
+fn body_service_time_us(
+    sojourn_us: u64,
+    service_us: u64,
+    has_explicit_service: bool,
+    fb_rtt_us: Option<u64>,
+) -> u64 {
+    match (has_explicit_service, fb_rtt_us) {
+        (true, Some(fb_us))
+            if service_us >= fb_us && sojourn_us.saturating_sub(service_us) < fb_us / 2 =>
+        {
+            (service_us - fb_us).max(1_000)
+        }
+        (true, _) => service_us,
+        (false, Some(fb_us)) if sojourn_us >= fb_us => (sojourn_us - fb_us).max(1_000),
+        (false, _) => service_us,
     }
 }
 

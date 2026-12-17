@@ -1127,3 +1127,236 @@ async fn throughput_metrics_stay_invariant_across_pipeline_depth_without_fencepo
         "post-idle-gap window must reflect ~3.2 MB/s active burst rather than 560 ms idle dilution, got {post_gap_bps}"
     );
 }
+
+#[test]
+fn high_bdp_fast_start_ramps_faster_than_low_rtt_within_bounds() {
+    let high_rtt = AdaptivePipelineController::new(2, true, 0);
+    let low_rtt = AdaptivePipelineController::new(2, true, 0);
+
+    let mut high_steps = vec![high_rtt.target_depth()];
+    let mut high_articles_to_8 = None;
+    let mut high_articles_to_12 = None;
+    let mut low_articles_to_8 = None;
+    let mut low_articles_to_12 = None;
+
+    for i in 1..=512usize {
+        high_rtt.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(162),
+            service_time: Some(Duration::from_millis(12)),
+            first_byte_rtt: Some(Duration::from_millis(150)),
+            active_workers: 16,
+            queue_has_backlog: true,
+        });
+        let hd = high_rtt.target_depth();
+        if *high_steps.last().unwrap() != hd {
+            high_steps.push(hd);
+        }
+        if hd >= 8 && high_articles_to_8.is_none() {
+            high_articles_to_8 = Some(i);
+        }
+        if hd >= 12 && high_articles_to_12.is_none() {
+            high_articles_to_12 = Some(i);
+        }
+
+        low_rtt.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(37),
+            service_time: Some(Duration::from_millis(12)),
+            first_byte_rtt: Some(Duration::from_millis(25)),
+            active_workers: 16,
+            queue_has_backlog: true,
+        });
+        let ld = low_rtt.target_depth();
+        if ld >= 8 && low_articles_to_8.is_none() {
+            low_articles_to_8 = Some(i);
+        }
+        if ld >= 12 && low_articles_to_12.is_none() {
+            low_articles_to_12 = Some(i);
+        }
+    }
+
+    assert_eq!(
+        high_steps,
+        vec![2, 4, 8, 12],
+        "healthy 150 ms high-BDP link should fast-start 2 -> 4 -> 8 -> 12"
+    );
+    let hi_8 = high_articles_to_8.expect("high-RTT link must reach depth 8");
+    let lo_8 = low_articles_to_8.expect("low-RTT link must reach depth 8");
+    let hi_12 = high_articles_to_12.expect("high-RTT link must reach depth 12");
+    let lo_12 = low_articles_to_12.expect("low-RTT link must reach depth 12");
+    assert!(
+        hi_8 * 3 <= lo_8,
+        "high-RTT BDP fast-start should reach depth 8 much faster than low-RTT (high={hi_8}, low={lo_8})"
+    );
+    assert!(
+        hi_12 * 2 <= lo_12,
+        "high-RTT BDP fast-start should reach max_depth=12 much faster than low-RTT (high={hi_12}, low={lo_12})"
+    );
+    assert_eq!(high_rtt.target_depth(), 12);
+
+    // Explicit lower max_depth still bounds fast-start strictly.
+    let capped = AdaptivePipelineController::new(2, true, 6);
+    for _ in 0..64 {
+        capped.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(162),
+            service_time: Some(Duration::from_millis(12)),
+            first_byte_rtt: Some(Duration::from_millis(150)),
+            active_workers: 8,
+            queue_has_backlog: true,
+        });
+    }
+    assert_eq!(capped.target_depth(), 6);
+
+    // After a recent error, post-error recovery climbs conservatively (+2) rather than jumping +4.
+    let post_err = AdaptivePipelineController::new(2, true, 12);
+    post_err.set_cooldown_policy(Duration::from_millis(1), 1);
+    post_err.record_error_with_workers(16);
+    std::thread::sleep(Duration::from_millis(5));
+    let mut recovery_steps = vec![post_err.target_depth()];
+    for _ in 0..256 {
+        post_err.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(162),
+            service_time: Some(Duration::from_millis(12)),
+            first_byte_rtt: Some(Duration::from_millis(150)),
+            active_workers: 1,
+            queue_has_backlog: true,
+        });
+        let d = post_err.target_depth();
+        if *recovery_steps.last().unwrap() != d {
+            let prev = *recovery_steps.last().unwrap();
+            assert!(
+                d <= prev + 2,
+                "post-error recovery must not take > +2 fast-start jumps: {prev} -> {d}"
+            );
+            recovery_steps.push(d);
+        }
+    }
+    assert_eq!(post_err.target_depth(), 12);
+}
+
+#[test]
+fn adaptive_pipeline_diminishing_returns_plateau_holds_depth() {
+    let ctrl = AdaptivePipelineController::new(2, true, 12);
+
+    // Window 1 at base=2: 4 fast articles (~10 ms total wall time, 100 ms sojourn) -> ramps 2 -> 4.
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(2));
+        ctrl.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(100),
+            service_time: Some(Duration::from_millis(2)),
+            first_byte_rtt: Some(Duration::from_millis(30)),
+            active_workers: 1,
+            queue_has_backlog: true,
+        });
+    }
+    assert_eq!(ctrl.target_depth(), 4);
+
+    // Window 2 at cur=4 (> base): throughput drops significantly (< 97% of window 1) AND average
+    // sojourn jumps sharply (> 135% of window 1: 220 ms vs 100 ms). Plateau guard must hold at 4.
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(12));
+        ctrl.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(220),
+            service_time: Some(Duration::from_millis(12)),
+            first_byte_rtt: Some(Duration::from_millis(30)),
+            active_workers: 1,
+            queue_has_backlog: true,
+        });
+    }
+    assert_eq!(
+        ctrl.target_depth(),
+        4,
+        "plateau guard must hold depth at 4 when throughput drops and sojourn spikes > 135%"
+    );
+
+    // Window 3: when throughput recovers and sojourn stabilizes, depth resumes scaling upward.
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(2));
+        ctrl.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(210),
+            service_time: Some(Duration::from_millis(2)),
+            first_byte_rtt: Some(Duration::from_millis(30)),
+            active_workers: 1,
+            queue_has_backlog: true,
+        });
+    }
+    assert_eq!(
+        ctrl.target_depth(),
+        6,
+        "controller must resume ramping once throughput recovers and sojourn stops spiking"
+    );
+}
+
+#[test]
+fn high_rtt_slow_and_congested_links_respect_2s_ramp_cap_and_4s_shed_back() {
+    // 1. Slow high-RTT link (150 ms first-byte RTT, 2.2 s sojourn >= MAX_RAMP_TURNAROUND_US)
+    //    must never trigger BDP fast-start and must remain at base_depth=2.
+    let slow_high_rtt = AdaptivePipelineController::new(2, true, 12);
+    for _ in 0..64 {
+        slow_high_rtt.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(2_200),
+            service_time: Some(Duration::from_millis(2_200)),
+            first_byte_rtt: Some(Duration::from_millis(150)),
+            active_workers: 8,
+            queue_has_backlog: true,
+        });
+    }
+    assert_eq!(
+        slow_high_rtt.target_depth(),
+        2,
+        "2 s sojourn ramp cap must hold depth at base=2 even on 150 ms high-RTT link"
+    );
+
+    // 2. High-RTT link that fast-started to depth 12 must shed back 12 -> 6 -> 3 -> 2 once
+    //    congestion pushes turnaround >= 4 s (CONGESTED_TURNAROUND_US).
+    let congested = AdaptivePipelineController::new(2, true, 12);
+    for _ in 0..64 {
+        congested.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(162),
+            service_time: Some(Duration::from_millis(12)),
+            first_byte_rtt: Some(Duration::from_millis(150)),
+            active_workers: 1,
+            queue_has_backlog: true,
+        });
+    }
+    assert_eq!(congested.target_depth(), 12);
+
+    let mut shed_steps = vec![congested.target_depth()];
+    for _ in 0..64 {
+        congested.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 768 * 1024,
+            sojourn: Duration::from_millis(4_500),
+            service_time: Some(Duration::from_millis(4_500)),
+            first_byte_rtt: Some(Duration::from_millis(150)),
+            active_workers: 1,
+            queue_has_backlog: true,
+        });
+        let d = congested.target_depth();
+        if *shed_steps.last().unwrap() != d {
+            shed_steps.push(d);
+        }
+    }
+    assert_eq!(
+        shed_steps,
+        vec![12, 6, 3, 2],
+        "congested 4.5 s turnaround on 150 ms RTT link must shed depth 12 -> 6 -> 3 -> 2"
+    );
+}
