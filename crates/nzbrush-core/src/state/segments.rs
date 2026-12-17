@@ -41,7 +41,9 @@ pub(super) fn compact_segment_table(conn: &Connection) -> Result<()> {
             "INSERT INTO job_segments
              SELECT nzo_id, file_index, seg_number, message_id, declared_bytes,
                     state, offset, decoded_len, crc32, attempts
-             FROM job_segments_with_rowid ORDER BY nzo_id, file_index, seg_number;
+             FROM job_segments_with_rowid s
+             WHERE EXISTS (SELECT 1 FROM jobs j WHERE j.nzo_id = s.nzo_id)
+             ORDER BY nzo_id, file_index, seg_number;
              DROP TABLE job_segments_with_rowid;",
         )?;
         tx.commit()
@@ -190,6 +192,29 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn legacy_orphans_do_not_block_compaction() {
+        let conn = legacy_segments();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+            INSERT INTO job_segments VALUES ('gone',0,1,'z',1,'pending',NULL,NULL,NULL,0);
+            PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
+        compact_segment_table(&conn).unwrap();
+        assert!(is_compact(&conn).unwrap());
+        assert_eq!(
+            conn.execute("DELETE FROM job_segments WHERE nzo_id='gone'", [])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.execute("DELETE FROM job_segments WHERE nzo_id='original'", [])
+                .unwrap(),
+            4
+        );
     }
 
     #[test]
