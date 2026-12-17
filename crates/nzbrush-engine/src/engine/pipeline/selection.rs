@@ -1,0 +1,407 @@
+use super::super::*;
+use nzbrush_nntp::pool::StatCheckResult;
+use nzbrush_nntp::RequiredServerFailure;
+
+/// Clock-skew tolerance for file post timestamps when evaluating propagation delay.
+/// Bogus future timestamps beyond this threshold are ignored so they cannot stall a job forever.
+const FUTURE_CLOCK_SKEW_TOLERANCE_SECS: i64 = 15 * 60;
+
+#[derive(Debug, Clone)]
+pub(in crate::engine) enum PreCheckOutcome {
+    Passed,
+    FailedEarly,
+    RequiredServerFailed(RequiredServerFailure),
+    RequiredDeferred(TemporaryProviderUnavailable),
+    AbortedRemoved,
+    Interrupted,
+}
+
+impl NzbEngine {
+    fn load_propagation_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
+        #[cfg(test)]
+        if self
+            .propagation_post_date_fail_query
+            .load(Ordering::Acquire)
+        {
+            return Err(NzbError::Storage(
+                "injected job_files query failure".to_string(),
+            ));
+        }
+        self.store.get_job_files(nzo_id)
+    }
+
+    fn clear_propagation_post_date_state(&self) {
+        let mut cache = self.propagation_post_date_cache.lock();
+        if !cache.is_empty() {
+            cache.clear();
+        }
+        drop(cache);
+        let mut warned = self.propagation_post_date_warned.lock();
+        if !warned.is_empty() {
+            warned.clear();
+        }
+    }
+
+    fn prune_propagation_post_date_state(&self, jobs: &[JobRecord]) {
+        let needs_cache = !self.propagation_post_date_cache.lock().is_empty();
+        let needs_warned = !self.propagation_post_date_warned.lock().is_empty();
+        if !needs_cache && !needs_warned {
+            return;
+        }
+        let active_ids: HashSet<&str> = jobs.iter().map(|j| j.nzo_id.as_str()).collect();
+        if needs_cache {
+            self.propagation_post_date_cache
+                .lock()
+                .retain(|id, _| active_ids.contains(id.as_str()));
+        }
+        if needs_warned {
+            self.propagation_post_date_warned
+                .lock()
+                .retain(|id| active_ids.contains(id.as_str()));
+        }
+    }
+
+    pub(in crate::engine) fn effective_propagation_post_date(
+        &self,
+        job: &JobRecord,
+        now: i64,
+    ) -> Option<i64> {
+        let max_valid = now.saturating_add(FUTURE_CLOCK_SKEW_TOLERANCE_SECS);
+        let cached_newest = {
+            let cache = self.propagation_post_date_cache.lock();
+            cache
+                .get(&job.nzo_id)
+                .and_then(|(retry_count, bytes_total, dates)| {
+                    (*retry_count == job.retry_count && *bytes_total == job.bytes_total).then(
+                        || {
+                            dates
+                                .iter()
+                                .copied()
+                                .filter(|&d| d > 0 && d <= max_valid)
+                                .max()
+                        },
+                    )
+                })
+        };
+
+        let newest_file_date = match cached_newest {
+            Some(newest) => newest,
+            None => {
+                let epoch = self.propagation_post_date_epoch.load(Ordering::Acquire);
+                let files_res = self.load_propagation_job_files(&job.nzo_id);
+                #[cfg(test)]
+                if let Some(hook) = self.propagation_post_date_post_query_hook.lock().clone() {
+                    hook(&job.nzo_id);
+                }
+                match files_res {
+                    Ok(files) => {
+                        let mut warned = self.propagation_post_date_warned.lock();
+                        if !warned.is_empty() {
+                            warned.remove(&job.nzo_id);
+                        }
+                        drop(warned);
+                        let mut dates: Vec<i64> = files
+                            .into_iter()
+                            .filter(|f| !f.deleted && f.post_date > 0)
+                            .map(|f| f.post_date)
+                            .collect();
+                        dates.sort_unstable();
+                        dates.dedup();
+                        let newest = dates.iter().copied().filter(|&d| d <= max_valid).max();
+                        let mut cache = self.propagation_post_date_cache.lock();
+                        if self.propagation_post_date_epoch.load(Ordering::Acquire) == epoch {
+                            cache.insert(
+                                job.nzo_id.clone(),
+                                (job.retry_count, job.bytes_total, dates),
+                            );
+                        }
+                        newest
+                    }
+                    Err(e) => {
+                        if self
+                            .propagation_post_date_warned
+                            .lock()
+                            .insert(job.nzo_id.clone())
+                        {
+                            tracing::warn!(
+                                component = "pipeline",
+                                nzo_id = %job.nzo_id,
+                                error = %e,
+                                "Failed to query job_files for propagation delay; falling back to job post_date"
+                            );
+                        }
+                        None
+                    }
+                }
+            }
+        };
+
+        newest_file_date.or_else(|| job.post_date.filter(|&d| d > 0 && d <= max_valid))
+    }
+
+    /// Pick the next downloadable job respecting global pause, category pause, item pause,
+    /// `Force` priority bypass, propagation delay, `top_only`, and jobs already in PP/active download.
+    pub(in crate::engine) fn select_next_downloadable_job(&self) -> Result<Option<JobRecord>> {
+        if self.is_quota_paused() || self.is_shutdown_requested() {
+            return Ok(None);
+        }
+        if self.provider_auth_paused.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if self.provider_backoff_active() {
+            return Ok(None);
+        }
+        let jobs = self.store.list_active_jobs()?;
+        if jobs.is_empty() {
+            self.clear_propagation_post_date_state();
+            return Ok(None);
+        }
+
+        let cfg = self.config_snapshot();
+        if cfg.propagation_delay_mins == 0 {
+            self.clear_propagation_post_date_state();
+        } else {
+            self.prune_propagation_post_date_state(&jobs);
+        }
+        let global_paused = self.is_global_paused();
+        let paused_cats = self.paused_categories.lock().clone();
+        let active_dl = self.active_download_ids.lock().clone();
+        let active_pp = self.active_postproc_ids.lock().clone();
+        let now = Timestamp::now().as_second();
+
+        let mut seen_non_pp = 0usize;
+        for job in jobs {
+            // Skip jobs that are still fetching an NZB URL, already downloading,
+            // or finished downloading and in/awaiting post-processing.
+            if matches!(
+                job.status,
+                JobStatus::Fetching
+                    | JobStatus::Downloading
+                    | JobStatus::Verifying
+                    | JobStatus::Repairing
+                    | JobStatus::Unpacking
+                    | JobStatus::RunningScript
+                    | JobStatus::Moving
+            ) {
+                continue;
+            }
+            if active_dl.contains(&job.nzo_id)
+                || active_pp.contains(&job.nzo_id)
+                || self.is_job_provider_deferred(&job.nzo_id)
+            {
+                continue;
+            }
+
+            let is_top = seen_non_pp == 0;
+            seen_non_pp += 1;
+
+            let is_force = job.priority == Priority::Force;
+
+            if job.paused || job.status != JobStatus::Queued || job.priority == Priority::Paused {
+                continue;
+            }
+
+            if !is_force {
+                if global_paused {
+                    continue;
+                }
+                if paused_cats.contains(&job.category.to_ascii_lowercase()) {
+                    if cfg.top_only && is_top {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                // Propagation delay check: Force skips propagation delay!
+                if cfg.propagation_delay_mins > 0 {
+                    if let Some(pdate) = self.effective_propagation_post_date(&job, now) {
+                        let age_secs = now.saturating_sub(pdate);
+                        if age_secs < (cfg.propagation_delay_mins as i64).saturating_mul(60) {
+                            if cfg.top_only && is_top {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            return Ok(Some(job));
+        }
+
+        Ok(None)
+    }
+
+    pub(in crate::engine) async fn run_pre_check(
+        &self,
+        job: &mut JobRecord,
+    ) -> Result<PreCheckOutcome> {
+        let is_removed = || {
+            self.is_job_cancelled(&job.nzo_id)
+                || matches!(self.store.get_job(&job.nzo_id), Ok(None))
+        };
+        if is_removed() {
+            return Ok(PreCheckOutcome::AbortedRemoved);
+        }
+        if self.is_shutdown_requested() || self.should_pause_download(job) {
+            return Ok(PreCheckOutcome::Interrupted);
+        }
+
+        let _ = self
+            .store
+            .reconcile_par2_recovery_flags(Some(&job.nzo_id))?;
+        let files = self.store.get_job_files(&job.nzo_id)?;
+        let mut checked = 0usize;
+        let mut missing = 0usize;
+        for f in files.iter().filter(|f| !f.deleted && !f.is_par2_recovery) {
+            if is_removed() {
+                return Ok(PreCheckOutcome::AbortedRemoved);
+            }
+            if self.is_shutdown_requested() || self.should_pause_download(job) {
+                return Ok(PreCheckOutcome::Interrupted);
+            }
+            let segs = self.store.get_file_segments(&job.nzo_id, f.file_index)?;
+            let group = f.groups.first().map(|s| s.as_str());
+            if let Some(first) = segs.first() {
+                checked += 1;
+                let bid = format!(
+                    "<{}>",
+                    first.message_id.trim_matches(|c| c == '<' || c == '>')
+                );
+                let stat_res = {
+                    let shutdown = self.shutdown_notify.notified();
+                    tokio::pin!(shutdown);
+                    shutdown.as_mut().enable();
+                    if self.is_shutdown_requested() {
+                        return Ok(PreCheckOutcome::Interrupted);
+                    }
+                    tokio::select! {
+                        res = self.pool.stat_article_checked(&bid, group, f.article_date()) => res,
+                        _ = shutdown => return Ok(PreCheckOutcome::Interrupted),
+                    }
+                };
+                if is_removed() {
+                    return Ok(PreCheckOutcome::AbortedRemoved);
+                }
+                if self.is_shutdown_requested() || self.should_pause_download(job) {
+                    return Ok(PreCheckOutcome::Interrupted);
+                }
+                match stat_res {
+                    StatCheckResult::Found => {}
+                    StatCheckResult::NotFound => {
+                        missing += 1;
+                    }
+                    StatCheckResult::RequiredFailure(rf) => {
+                        tracing::warn!(
+                            component = "pipeline",
+                            nzo_id = %job.nzo_id,
+                            server = %rf.server_name,
+                            reason = %rf.reason,
+                            decision = "pause_required",
+                            "Pre-check paused: required server failed"
+                        );
+                        return Ok(PreCheckOutcome::RequiredServerFailed(rf));
+                    }
+                    StatCheckResult::RequiredDeferred(tu) => {
+                        tracing::warn!(
+                            component = "pipeline",
+                            nzo_id = %job.nzo_id,
+                            server = %tu.server_name,
+                            backoff_secs = tu.retry_after_secs,
+                            manual_resume = tu.manual_resume_required,
+                            reason = %tu.reason,
+                            decision = "defer_required_backoff",
+                            "Pre-check deferred: required server in temporary backoff"
+                        );
+                        return Ok(PreCheckOutcome::RequiredDeferred(tu));
+                    }
+                    StatCheckResult::TemporaryError(err) => {
+                        let missing_pct = if checked == 0 {
+                            0.0
+                        } else {
+                            (missing as f64) * 100.0 / (checked as f64)
+                        };
+                        tracing::warn!(
+                            component = "pipeline",
+                            nzo_id = %job.nzo_id,
+                            checked,
+                            missing,
+                            missing_pct,
+                            decision = "defer",
+                            reason = %err,
+                            "Pre-check deferred to main download due to provider/network error"
+                        );
+                        // Any non-required provider, auth, transport, timeout, TLS, or protocol
+                        // error is not a confirmed missing article; defer to main download retries
+                        // and failover.
+                        return Ok(PreCheckOutcome::Passed);
+                    }
+                }
+            }
+        }
+        if is_removed() {
+            return Ok(PreCheckOutcome::AbortedRemoved);
+        }
+        if self.is_shutdown_requested() || self.should_pause_download(job) {
+            return Ok(PreCheckOutcome::Interrupted);
+        }
+        job.pre_check_done = true;
+        self.store.update_job_progress(job)?;
+        let has_par2 = files.iter().any(|f| f.is_par2);
+        let missing_pct = if checked == 0 {
+            0.0
+        } else {
+            (missing as f64) * 100.0 / (checked as f64)
+        };
+        let fail_early = checked > 0 && missing == checked && !has_par2;
+        let decision = if fail_early { "fail" } else { "pass" };
+        if fail_early || missing > 0 {
+            tracing::warn!(
+                component = "pipeline",
+                nzo_id = %job.nzo_id,
+                checked,
+                missing,
+                missing_pct,
+                has_par2,
+                decision,
+                "Pre-check completed"
+            );
+        } else {
+            tracing::info!(
+                component = "pipeline",
+                nzo_id = %job.nzo_id,
+                checked,
+                missing,
+                missing_pct,
+                has_par2,
+                decision,
+                "Pre-check completed"
+            );
+        }
+        // Fail early if all sampled non-recovery files are missing and no recovery can save them
+        if fail_early {
+            Ok(PreCheckOutcome::FailedEarly)
+        } else {
+            Ok(PreCheckOutcome::Passed)
+        }
+    }
+
+    pub(in crate::engine) fn claim_next_downloadable_job(
+        &self,
+    ) -> Result<Option<(JobRecord, ActiveJobGuard<'_>)>> {
+        let _restore_read = self.restore_gate.read();
+        let Some(job) = self.select_next_downloadable_job()? else {
+            return Ok(None);
+        };
+        {
+            let mut active = self.active_download_ids.lock();
+            if !active.insert(job.nzo_id.clone()) {
+                return Ok(None);
+            }
+        }
+        let guard = ActiveJobGuard {
+            set: &self.active_download_ids,
+            nzo_id: job.nzo_id.clone(),
+        };
+        Ok(Some((job, guard)))
+    }
+}
