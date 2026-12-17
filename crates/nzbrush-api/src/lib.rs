@@ -15,7 +15,10 @@ use crate::handlers::{
     UPLOAD_MIN_RATE_WINDOW, UPLOAD_PERMIT_WAIT_TIMEOUT, UPLOAD_TOTAL_TIMEOUT,
 };
 use crate::sse::{ui_events_handler, MAX_CONCURRENT_SSE_SUBSCRIBERS};
-use crate::ui::{normalize_url_base, ui_index_handler, ui_locales_handler, ui_stylesheet_handler};
+use crate::ui::{
+    normalize_url_base, ui_index_handler, ui_locale_handler, ui_script_handler,
+    ui_stylesheet_handler,
+};
 use axum::extract::{DefaultBodyLimit, FromRef, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -30,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 
 /// Active authenticated Web UI session created when optional username/password login is configured.
@@ -170,11 +174,13 @@ pub fn build_router_with_state(state: ApiState) -> Router {
         }
     };
 
-    let mut ui_routes = Router::new();
+    // UI pages and static assets are gzip-compressed. Keep `/api`, SSE and `/metrics` out of
+    // this router: compressing responses that carry secrets invites BREACH-style attacks.
+    let mut ui_pages = Router::new();
     if url_base.is_empty() {
-        ui_routes = ui_routes.route("/", get(ui_index_handler));
+        ui_pages = ui_pages.route("/", get(ui_index_handler));
     } else {
-        ui_routes = ui_routes
+        ui_pages = ui_pages
             .route(&url_base, get(ui_index_handler))
             .route(&format!("{url_base}/"), get(ui_index_handler));
     }
@@ -199,12 +205,15 @@ pub fn build_router_with_state(state: ApiState) -> Router {
         "/config/:section",
         "/config/:section/",
     ] {
-        ui_routes = ui_routes.route(&p(sub), get(ui_index_handler));
+        ui_pages = ui_pages.route(&p(sub), get(ui_index_handler));
     }
 
-    ui_routes = ui_routes
+    ui_pages = ui_pages
         .route(&p("/ui/app.css"), get(ui_stylesheet_handler))
-        .route(&p("/ui/locales.js"), get(ui_locales_handler))
+        .route(&p("/ui/js/:file"), get(ui_script_handler))
+        .route(&p("/ui/locales/:file"), get(ui_locale_handler))
+        .layer(CompressionLayer::new());
+    let mut ui_routes = ui_pages
         .route(&p("/ui/events"), get(ui_events_handler))
         .route(&p("/metrics"), get(metrics::metrics_handler));
     if !url_base.is_empty() {

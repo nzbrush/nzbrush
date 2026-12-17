@@ -218,6 +218,50 @@
     return Object.hasOwn(locales, code) ? code : "en";
   }
 
+  // Catalogs are served per language (window.NZB_LOCALE_URLS maps code -> versioned URL) and
+  // register themselves on window.NZB_LOCALES. English is the source language: no catalog.
+  window.NZB_LOCALES = window.NZB_LOCALES || {};
+  const loaderScript = document.currentScript;
+  const nonce = (loaderScript && loaderScript.nonce) || "";
+  const pending = {};
+  const isLoaded = (lang) => lang === "en" || Boolean(window.NZB_LOCALES[lang]);
+
+  // Resolves true once the catalog for `lang` is available (loads it on demand).
+  function load(lang) {
+    lang = normalize(lang);
+    if (isLoaded(lang)) return Promise.resolve(true);
+    const url = window.NZB_LOCALE_URLS && window.NZB_LOCALE_URLS[lang];
+    if (!url || typeof document.createElement !== "function") return Promise.resolve(false);
+    if (!pending[lang]) {
+      pending[lang] = new Promise((resolve) => {
+        const el = document.createElement("script");
+        el.nonce = nonce;
+        el.src = url;
+        el.onload = () => resolve(isLoaded(lang));
+        el.onerror = () => {
+          delete pending[lang];
+          el.remove();
+          resolve(false);
+        };
+        document.head.appendChild(el);
+      });
+    }
+    return pending[lang];
+  }
+
+  // The server renders its own language's catalog in <head>. When this browser prefers another
+  // language, pull that catalog in synchronously so the first render is already translated.
+  (function preloadPreferredLanguage() {
+    if (!nonce || document.readyState !== "loading" || typeof document.write !== "function") return;
+    let stored = "";
+    try {
+      stored = (JSON.parse(localStorage.getItem("nzbrush_ui_prefs_v2") || "null") || {}).lang || "";
+    } catch (_) {}
+    const lang = normalize(stored || document.documentElement.lang);
+    const url = window.NZB_LOCALE_URLS && window.NZB_LOCALE_URLS[lang];
+    if (!isLoaded(lang) && url) document.write(`<script nonce="${nonce}" src="${url}"><\/script>`);
+  })();
+
   // Only translate UI strings. Keep server values, user data and API tokens intact.
   function translate(source, lang) {
     const catalog = window.NZB_LOCALES?.[lang];
@@ -227,6 +271,8 @@
   window.NZB_I18N = {
     languages,
     normalize,
+    load,
+    isLoaded,
     getLang() {
       return normalize(window.NZB_PREFS?.get().lang || document.documentElement.lang);
     },

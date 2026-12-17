@@ -929,22 +929,6 @@ async fn test_url_base_trailing_slashes_and_ui_security_headers() {
     let addr = api.addr;
 
     api.engine.update_config(|c| c.language = "zh-Hant".into());
-    let js = api
-        .client
-        .get(format!("http://{addr}/nzb/ui/locales.js"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(js.status(), reqwest::StatusCode::OK);
-    assert!(js.headers()["content-type"]
-        .to_str()
-        .unwrap()
-        .starts_with("text/javascript"));
-    assert!(js.headers()["cache-control"]
-        .to_str()
-        .unwrap()
-        .contains("immutable"));
-    assert!(js.text().await.unwrap().contains("window.NZB_LOCALES="));
 
     for path in [
         "/nzb",
@@ -990,9 +974,213 @@ async fn test_url_base_trailing_slashes_and_ui_security_headers() {
         );
         let html = r.text().await.unwrap();
         assert!(html.contains(r#"lang="zh-TW""#));
-        assert!(html.contains(r#"src="/nzb/ui/locales.js?v="#));
-        assert!(!html.contains("__LOCALES_VERSION__"));
+        assert!(html.contains(r#"src="/nzb/ui/locales/zh-TW.js?v="#));
+        assert!(html.contains(r#"src="/nzb/ui/js/core.js?v="#));
+        assert!(!html.contains("__V:") && !html.contains("__LOCALE"));
     }
+}
+
+const ALL_SCRIPTS: [&str; 9] = [
+    "i18n",
+    "core",
+    "views-main",
+    "views-queue",
+    "views-history",
+    "views-search",
+    "views-wizard",
+    "views-config",
+    "views-status",
+];
+
+fn plain_client() -> reqwest::Client {
+    reqwest::Client::builder().no_gzip().build().unwrap()
+}
+
+/// Pulls `src="..."` URLs of the given path prefix out of the served index HTML.
+fn script_srcs(html: &str, prefix: &str) -> Vec<String> {
+    html.split(r#"src=""#)
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|src| src.starts_with(prefix))
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn ui_index_references_versioned_scripts_instead_of_inlining_them() {
+    let api = TestApiHarness::with_url_base("/nzb", false).await;
+    let addr = api.addr;
+    api.engine.update_config(|c| c.language = "de".into());
+    let resp = plain_client()
+        .get(format!("http://{addr}/nzb/queue"))
+        .send()
+        .await
+        .unwrap();
+    let csp = resp.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let nonce = csp
+        .split("'nonce-")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .unwrap()
+        .to_string();
+    let html = resp.text().await.unwrap();
+    assert!(
+        html.len() < 120_000,
+        "index must not inline bundles: {}",
+        html.len()
+    );
+    for name in ALL_SCRIPTS {
+        let tag = format!(r#"<script nonce="{nonce}" src="/nzb/ui/js/{name}.js?v="#);
+        assert!(html.contains(&tag), "missing nonce script tag for {name}");
+    }
+    // Execution order is preserved: classic, non-async scripts in the original order.
+    let order: Vec<_> = script_srcs(&html, "/nzb/ui/js/");
+    let names: Vec<_> = order
+        .iter()
+        .map(|u| u.rsplit('/').next().unwrap().split('?').next().unwrap())
+        .collect();
+    let expected: Vec<String> = ALL_SCRIPTS.iter().map(|n| format!("{n}.js")).collect();
+    assert_eq!(names, expected);
+    assert!(!html.contains("async src") && !html.contains(" defer"));
+    // Only the active language is referenced; the others are lazy-load URLs.
+    assert_eq!(script_srcs(&html, "/nzb/ui/locales/").len(), 1);
+    assert!(html.contains(&format!(
+        r#"<script nonce="{nonce}" src="/nzb/ui/locales/de.js?v="#
+    )));
+    assert!(html.contains(r#"window.NZB_LOCALE_URLS = {"#));
+    assert!(html.contains(r#""ja":"/nzb/ui/locales/ja.js?v="#));
+}
+
+#[tokio::test]
+async fn ui_assets_are_immutable_typed_and_versioned_by_content() {
+    let api = TestApiHarness::with_url_base("/nzb", false).await;
+    let addr = api.addr;
+    let client = plain_client();
+    let html = client
+        .get(format!("http://{addr}/nzb/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let mut urls = script_srcs(&html, "/nzb/ui/js/");
+    urls.push("/nzb/ui/locales/zh-TW.js?v=x".into());
+    urls.push("/nzb/ui/locales/zh.js?v=x".into());
+    let css = html
+        .split(r#"href=""#)
+        .find_map(|r| {
+            r.split('"')
+                .next()
+                .filter(|u| u.starts_with("/nzb/ui/app.css"))
+        })
+        .unwrap();
+    urls.push(css.to_string());
+    let mut bodies = std::collections::HashSet::new();
+    for url in urls {
+        let r = client
+            .get(format!("http://{addr}{url}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK, "{url}");
+        let h = r.headers().clone();
+        let expected = if url.contains("app.css") {
+            "text/css"
+        } else {
+            "text/javascript"
+        };
+        assert!(
+            h["content-type"].to_str().unwrap().starts_with(expected),
+            "{url}"
+        );
+        assert!(
+            h["cache-control"].to_str().unwrap().contains("immutable"),
+            "{url}"
+        );
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert!(
+            bodies.insert(r.text().await.unwrap()),
+            "duplicate body {url}"
+        );
+    }
+    for bad in [
+        "/nzb/ui/js/nope.js",
+        "/nzb/ui/locales/en.js",
+        "/nzb/ui/locales/zh",
+    ] {
+        let r = client
+            .get(format!("http://{addr}{bad}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn ui_assets_are_gzipped_on_request_but_api_and_sse_are_not() {
+    use std::io::Read;
+    let api = TestApiHarness::new(false).await;
+    let addr = api.addr;
+    let client = plain_client();
+    for path in [
+        "/",
+        "/queue",
+        "/ui/app.css",
+        "/ui/js/views-main.js",
+        "/ui/locales/ja.js",
+    ] {
+        let plain = client
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(plain.headers().get("content-encoding").is_none(), "{path}");
+        let plain_len = plain.bytes().await.unwrap().len();
+        let r = client
+            .get(format!("http://{addr}{path}"))
+            .header("accept-encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.headers()["content-encoding"], "gzip", "{path}");
+        assert!(r.headers()["vary"]
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("accept-encoding"));
+        let gz = r.bytes().await.unwrap();
+        assert!(
+            gz.len() * 2 < plain_len,
+            "{path}: {} vs {plain_len}",
+            gz.len()
+        );
+        let mut inflated = Vec::new();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_end(&mut inflated)
+            .unwrap();
+        assert_eq!(inflated.len(), plain_len, "{path}");
+    }
+    for path in ["/api?mode=version&output=json", "/metrics", "/healthz"] {
+        let r = client
+            .get(format!("http://{addr}{path}"))
+            .header("accept-encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert!(r.headers().get("content-encoding").is_none(), "{path}");
+    }
+    let sse = client
+        .get(format!("http://{addr}/ui/events"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert!(sse.headers().get("content-encoding").is_none());
 }
 
 #[tokio::test]

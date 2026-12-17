@@ -49,7 +49,7 @@
     })();
   </script>
   <link rel="stylesheet" href="__BASE__/ui/app.css?v=__CSS_VERSION__">
-  <script nonce="__CSP_NONCE__" src="__BASE__/ui/locales.js?v=__LOCALES_VERSION__"></script>
+  __LOCALE_SCRIPT__
 </head>
 <body hidden>
   <svg class="icon-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
@@ -411,15 +411,15 @@
 
   <div id="toast-container" aria-live="polite"></div>
 
-  <script nonce="__CSP_NONCE__">window.NZB_BASE = __BASE_JSON__; window.NZB_API = "__BASE__/api";</script>
-  <script nonce="__CSP_NONCE__">/*__I18N_JS__*/</script>
-  <script nonce="__CSP_NONCE__">/*__CORE_JS__*/</script>
-  <script nonce="__CSP_NONCE__">/*__MAIN_JS__*/</script>
-  <script nonce="__CSP_NONCE__">/*__QUEUE_JS__*/</script>
-  <script nonce="__CSP_NONCE__">/*__HISTORY_JS__*/</script>
-  <script nonce="__CSP_NONCE__">/*__SEARCH_JS__*/</script>
-  <script nonce="__CSP_NONCE__">/*__WIZARD_JS__*/</script>
-  <script nonce="__CSP_NONCE__">/*__CONFIG_JS__*/</script>
-  <script nonce="__CSP_NONCE__">/*__STATUS_JS__*/</script>
+  <script nonce="__CSP_NONCE__">window.NZB_BASE = __BASE_JSON__; window.NZB_API = "__BASE__/api"; window.NZB_LOCALE_URLS = __LOCALE_URLS_JSON__;</script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/js/i18n.js?v=__V:i18n.js__"></script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/js/core.js?v=__V:core.js__"></script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/js/views-main.js?v=__V:views-main.js__"></script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/js/views-queue.js?v=__V:views-queue.js__"></script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/js/views-history.js?v=__V:views-history.js__"></script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/js/views-search.js?v=__V:views-search.js__"></script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/js/views-wizard.js?v=__V:views-wizard.js__"></script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/js/views-config.js?v=__V:views-config.js__"></script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/js/views-status.js?v=__V:views-status.js__"></script>
 </body>
 </html>

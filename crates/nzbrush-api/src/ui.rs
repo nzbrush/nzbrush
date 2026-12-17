@@ -1,5 +1,5 @@
-use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use nzbrush_engine::engine::NzbEngine;
 use std::sync::{Arc, OnceLock};
@@ -87,50 +87,120 @@ fn asset_version(body: &str) -> String {
     format!("{hash:016x}")
 }
 
-// One cacheable script keeps language changes synchronous, including offline switches.
-const LOCALES: &str = concat!(
-    "window.NZB_LOCALES={zh:",
-    include_str!("../ui/locales/zh.json"),
-    ",'zh-TW':",
-    include_str!("../ui/locales/zh-TW.json"),
-    ",ja:",
-    include_str!("../ui/locales/ja.json"),
-    ",ko:",
-    include_str!("../ui/locales/ko.json"),
-    ",ru:",
-    include_str!("../ui/locales/ru.json"),
-    ",es:",
-    include_str!("../ui/locales/es.json"),
-    ",de:",
-    include_str!("../ui/locales/de.json"),
-    ",fr:",
-    include_str!("../ui/locales/fr.json"),
-    ",nl:",
-    include_str!("../ui/locales/nl.json"),
-    ",pt:",
-    include_str!("../ui/locales/pt.json"),
-    ",it:",
-    include_str!("../ui/locales/it.json"),
-    ",th:",
-    include_str!("../ui/locales/th.json"),
-    "};"
-);
+/// Per-language catalogs. English is the source language and needs no catalog. The key is the
+/// language code used by `i18n.js` (`NZB_I18N.normalize`).
+const LOCALE_JSON: &[(&str, &str)] = &[
+    ("zh", include_str!("../ui/locales/zh.json")),
+    ("zh-TW", include_str!("../ui/locales/zh-TW.json")),
+    ("ja", include_str!("../ui/locales/ja.json")),
+    ("ko", include_str!("../ui/locales/ko.json")),
+    ("ru", include_str!("../ui/locales/ru.json")),
+    ("es", include_str!("../ui/locales/es.json")),
+    ("de", include_str!("../ui/locales/de.json")),
+    ("fr", include_str!("../ui/locales/fr.json")),
+    ("nl", include_str!("../ui/locales/nl.json")),
+    ("pt", include_str!("../ui/locales/pt.json")),
+    ("it", include_str!("../ui/locales/it.json")),
+    ("th", include_str!("../ui/locales/th.json")),
+];
 
-fn locale_version() -> &'static str {
-    static VERSION: OnceLock<String> = OnceLock::new();
-    VERSION.get_or_init(|| asset_version(LOCALES))
+/// Classic scripts of the Web UI in execution order. Each is served from `/ui/js/<name>` with a
+/// content-hash `?v=` and referenced from `index.html` as
+/// `<script nonce="__CSP_NONCE__" src="__BASE__/ui/js/<name>?v=__V:<name>__"></script>`.
+/// Adding a script means adding one line here and one tag in `index.html`.
+const JS_ASSETS: &[(&str, &str)] = &[
+    ("i18n.js", include_str!("../ui/i18n.js")),
+    ("core.js", include_str!("../ui/core.js")),
+    ("views-main.js", include_str!("../ui/views-main.js")),
+    ("views-queue.js", include_str!("../ui/views-queue.js")),
+    ("views-history.js", include_str!("../ui/views-history.js")),
+    ("views-search.js", include_str!("../ui/views-search.js")),
+    ("views-wizard.js", include_str!("../ui/views-wizard.js")),
+    ("views-config.js", include_str!("../ui/views-config.js")),
+    ("views-status.js", include_str!("../ui/views-status.js")),
+];
+
+/// An embedded static asset plus its content hash for `?v=` cache busting.
+struct VersionedAsset {
+    name: &'static str,
+    body: String,
+    version: String,
 }
 
-pub async fn ui_locales_handler() -> Response {
+fn versioned(name: &'static str, body: String) -> VersionedAsset {
+    VersionedAsset {
+        name,
+        version: asset_version(&body),
+        body,
+    }
+}
+
+fn js_assets() -> &'static [VersionedAsset] {
+    static ASSETS: OnceLock<Vec<VersionedAsset>> = OnceLock::new();
+    ASSETS.get_or_init(|| {
+        JS_ASSETS
+            .iter()
+            .map(|(name, body)| versioned(name, (*body).to_string()))
+            .collect()
+    })
+}
+
+/// One script per language registering its catalog on `window.NZB_LOCALES`.
+fn locale_assets() -> &'static [VersionedAsset] {
+    static ASSETS: OnceLock<Vec<VersionedAsset>> = OnceLock::new();
+    ASSETS.get_or_init(|| {
+        LOCALE_JSON
+            .iter()
+            .map(|(lang, json)| {
+                versioned(
+                    lang,
+                    format!("(window.NZB_LOCALES=window.NZB_LOCALES||{{}})[\"{lang}\"]={json};\n"),
+                )
+            })
+            .collect()
+    })
+}
+
+fn immutable_asset_response(content_type: &'static str, body: &'static str) -> Response {
     (
         [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        LOCALES,
+        body,
     )
         .into_response()
+}
+
+/// `/ui/js/<name>`: embedded Web UI scripts. The `?v=` hash is only a cache key.
+pub async fn ui_script_handler(Path(file): Path<String>) -> Response {
+    match js_assets().iter().find(|a| a.name == file) {
+        Some(asset) => {
+            immutable_asset_response("text/javascript; charset=utf-8", asset.body.as_str())
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// `/ui/locales/<lang>.js`: the catalog of a single language.
+pub async fn ui_locale_handler(Path(file): Path<String>) -> Response {
+    let lang = file.strip_suffix(".js").unwrap_or("");
+    match locale_assets().iter().find(|a| a.name == lang) {
+        Some(asset) => {
+            immutable_asset_response("text/javascript; charset=utf-8", asset.body.as_str())
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Language code used by the locale catalogs for an `<html lang>` value from [`html_language`].
+fn catalog_language(html_lang: &str) -> &str {
+    if html_lang == "zh-CN" {
+        "zh"
+    } else {
+        html_lang
+    }
 }
 
 fn html_language(value: &str) -> &'static str {
@@ -174,15 +244,6 @@ pub async fn ui_stylesheet_handler() -> Response {
     );
     (headers, sheet.body.clone()).into_response()
 }
-const I18N_JS: &str = include_str!("../ui/i18n.js");
-const CORE_JS: &str = include_str!("../ui/core.js");
-const MAIN_JS: &str = include_str!("../ui/views-main.js");
-const QUEUE_JS: &str = include_str!("../ui/views-queue.js");
-const HISTORY_JS: &str = include_str!("../ui/views-history.js");
-const SEARCH_JS: &str = include_str!("../ui/views-search.js");
-const WIZARD_JS: &str = include_str!("../ui/views-wizard.js");
-const CONFIG_JS: &str = include_str!("../ui/views-config.js");
-const STATUS_JS: &str = include_str!("../ui/views-status.js");
 
 /// Self-contained embedded Web UI honoring reverse-proxy `url_base` prefix,
 /// served with strict nonce-based CSP and framing/MIME-sniffing protections.
@@ -195,24 +256,49 @@ pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Response 
     let ui_theme = effective_ui_theme(&cfg.ui_theme);
     let ui_mode = effective_color_scheme(&cfg.ui_color_scheme);
 
-    let html = INDEX_HTML
+    let language = html_language(&cfg.language);
+    let catalog = catalog_language(language);
+    let locale_urls: serde_json::Map<String, serde_json::Value> = locale_assets()
+        .iter()
+        .map(|a| {
+            (
+                a.name.to_string(),
+                serde_json::Value::String(format!(
+                    "{base}/ui/locales/{}.js?v={}",
+                    a.name, a.version
+                )),
+            )
+        })
+        .collect();
+    // The server language is rendered in `<head>`, so the first paint is already translated.
+    // A different per-browser language is loaded synchronously by `i18n.js`.
+    let locale_script = locale_assets()
+        .iter()
+        .find(|a| a.name == catalog)
+        .map(|a| {
+            format!(
+                r#"<script nonce="{nonce}" src="{base}/ui/locales/{}.js?v={}"></script>"#,
+                a.name, a.version
+            )
+        })
+        .unwrap_or_default();
+
+    let mut html = INDEX_HTML
         .replace("__CSP_NONCE__", &nonce)
         .replace("__CSS_VERSION__", &ui_stylesheet().version)
         .replace("__UI_THEME__", ui_theme)
-        .replace("__UI_LANGUAGE__", html_language(&cfg.language))
-        .replace("__LOCALES_VERSION__", locale_version())
+        .replace("__UI_LANGUAGE__", language)
+        .replace("__LOCALE_SCRIPT__", &locale_script)
+        .replace(
+            "__LOCALE_URLS_JSON__",
+            &serde_json::Value::Object(locale_urls).to_string(),
+        )
         .replace("__UI_MODE__", ui_mode)
-        .replace("__BASE_JSON__", &base_json)
-        .replace("__BASE__", &base)
-        .replace("/*__I18N_JS__*/", I18N_JS)
-        .replace("/*__CORE_JS__*/", CORE_JS)
-        .replace("/*__MAIN_JS__*/", MAIN_JS)
-        .replace("/*__QUEUE_JS__*/", QUEUE_JS)
-        .replace("/*__HISTORY_JS__*/", HISTORY_JS)
-        .replace("/*__SEARCH_JS__*/", SEARCH_JS)
-        .replace("/*__WIZARD_JS__*/", WIZARD_JS)
-        .replace("/*__CONFIG_JS__*/", CONFIG_JS)
-        .replace("/*__STATUS_JS__*/", STATUS_JS);
+        .replace("__BASE_JSON__", &base_json);
+    for asset in js_assets() {
+        html = html.replace(&format!("__V:{}__", asset.name), &asset.version);
+    }
+    let html = html.replace("__BASE__", &base);
 
     let csp = format!(
         "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
@@ -252,6 +338,32 @@ pub fn normalize_url_base(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn js_source(name: &str) -> &'static str {
+        JS_ASSETS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, body)| *body)
+            .unwrap_or_else(|| panic!("unknown UI script {name}"))
+    }
+
+    #[test]
+    fn asset_version_tracks_content_and_every_asset_is_versioned() {
+        assert_eq!(asset_version("a"), asset_version("a"));
+        assert_ne!(asset_version("a"), asset_version("b"));
+        for asset in js_assets().iter().chain(locale_assets()) {
+            assert_eq!(asset.version, asset_version(&asset.body), "{}", asset.name);
+            assert!(!asset.body.is_empty());
+        }
+        assert!(
+            !INDEX_HTML.contains("/*__"),
+            "unreplaced inline placeholder"
+        );
+        for (name, _) in JS_ASSETS {
+            let tag = format!("/ui/js/{name}?v=__V:{name}__");
+            assert!(INDEX_HTML.contains(&tag), "index.html must load {name}");
+        }
+    }
 
     #[test]
     fn ui_language_is_normalized_before_html_insertion() {
@@ -306,7 +418,11 @@ mod tests {
             ("th", include_str!("../ui/locales/th.json")),
         ] {
             let catalog: Catalog = serde_json::from_str(json).unwrap();
-            assert!(LOCALES.contains(json), "missing bundle for {lang}");
+            let bundle = locale_assets()
+                .iter()
+                .find(|a| a.name == lang)
+                .unwrap_or_else(|| panic!("missing bundle for {lang}"));
+            assert!(bundle.body.contains(json), "stale bundle for {lang}");
             assert!(reference.keys().eq(catalog.keys()), "key mismatch: {lang}");
             // Examples must still work when typed into the UI. Some locales
             // use a narrow non-breaking space before the percent sign.
@@ -329,12 +445,7 @@ mod tests {
             ] {
                 assert!(catalog.contains_key(source), "{lang}: missing {source}");
                 assert!(
-                    MAIN_JS.contains(source)
-                        || QUEUE_JS.contains(source)
-                        || HISTORY_JS.contains(source)
-                        || SEARCH_JS.contains(source)
-                        || WIZARD_JS.contains(source)
-                        || CONFIG_JS.contains(source),
+                    JS_ASSETS.iter().any(|(_, body)| body.contains(source)),
                     "unused UI message: {source}"
                 );
             }
@@ -402,19 +513,21 @@ mod tests {
     #[test]
     fn add_category_dropdown_separates_auto_and_explicit_default_star() {
         assert!(
-            WIZARD_JS.contains(r#"<option value="">${esc(I18N.t("Auto (detect)"))}</option>"#),
+            js_source("views-wizard.js")
+                .contains(r#"<option value="">${esc(I18N.t("Auto (detect)"))}</option>"#),
             "Web UI add dropdown must provide an explicit Auto option that omits cat"
         );
         assert!(
-            WIZARD_JS.contains(r#"<option value="*">${esc(I18N.t("Default (*)"))}</option>"#),
+            js_source("views-wizard.js")
+                .contains(r#"<option value="*">${esc(I18N.t("Default (*)"))}</option>"#),
             "Web UI add dropdown must provide an explicit Default (*) option"
         );
         assert!(
-            WIZARD_JS.contains("if (cat) p.cat = cat;"),
+            js_source("views-wizard.js").contains("if (cat) p.cat = cat;"),
             "collectSharedAddParams must serialize explicit cat=* while omitting empty Auto"
         );
         assert!(
-            !WIZARD_JS.contains(r#"if (cat && cat !== "*") p.cat = cat;"#),
+            !js_source("views-wizard.js").contains(r#"if (cat && cat !== "*") p.cat = cat;"#),
             "collectSharedAddParams must not drop explicit Default (*) selection"
         );
     }

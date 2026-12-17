@@ -119,6 +119,15 @@
     root.dataset.mode = mode;
     root.dataset.density = currentPrefs.density || "default";
     const language = currentPrefs.lang || serverLanguage;
+    if (!window.NZB_I18N.isLoaded(language)) {
+      // The catalog is fetched on demand; re-render once it arrives.
+      window.NZB_I18N.load(language).then((ok) => {
+        if (!ok) return;
+        renderedLanguage = undefined;
+        applyPrefsToDom();
+        if (window.NZB_APP && window.NZB_APP.onPrefsChanged) window.NZB_APP.onPrefsChanged(window.NZB_PREFS.get());
+      });
+    }
     if (language !== renderedLanguage) {
       root.lang = window.NZB_I18N.locale(language);
       translateShell();

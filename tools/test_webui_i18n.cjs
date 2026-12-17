@@ -1952,22 +1952,16 @@ test("split main view modules stay under 1800 lines and expose full NZB_VIEWS_MA
   }
 
   const expectedOrder = [
-    "/*__I18N_JS__*/",
-    "/*__CORE_JS__*/",
-    "/*__MAIN_JS__*/",
-    "/*__QUEUE_JS__*/",
-    "/*__HISTORY_JS__*/",
-    "/*__SEARCH_JS__*/",
-    "/*__WIZARD_JS__*/",
-    "/*__CONFIG_JS__*/",
-    "/*__STATUS_JS__*/",
-  ];
+    "i18n", "core", "views-main", "views-queue", "views-history",
+    "views-search", "views-wizard", "views-config", "views-status",
+  ].map((name) => `/ui/js/${name}.js?v=__V:${name}.js__`);
   let prevIdx = -1;
   for (const token of expectedOrder) {
     const idx = html.indexOf(token);
-    assert.ok(idx > prevIdx, `index.html missing or misordered script placeholder: ${token}`);
+    assert.ok(idx > prevIdx, `index.html missing or misordered script tag: ${token}`);
     prevIdx = idx;
   }
+  assert.ok(!html.includes("/*__"), "index.html must not contain inline script placeholders");
 
   const { window } = createWebUiHarness();
   const views = window.NZB_VIEWS_MAIN;
