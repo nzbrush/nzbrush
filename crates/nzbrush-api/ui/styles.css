@@ -784,6 +784,10 @@ strong {
   overflow-wrap: anywhere;
 }
 
+#toggle-metrics { display: none; }
+.metric-speed .metric-val { font-size: clamp(1.05rem, 1.45vw, 1.35rem); font-weight: 750; }
+.metric-disk:not(.metric-alert) .metric-val { font-size: 0.88rem; font-weight: 500; }
+.metric-alert .metric-val { font-weight: 750; }
 .metric .pill {
   align-self: var(--metric-pill-align, auto);
 }
@@ -2421,34 +2425,47 @@ pre.log-box {
     width: 100%;
   }
 
-  /* Phones: a full-width 2-up board of label-over-value tiles. The header icons take the
-     cell beside Status instead of a column of their own, so a live board reads
-     Status | icons, Speed | ETA, Remaining | Free space, and no tile is narrow
-     enough to break "Downloading" mid-word. */
-  .topbar-main {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--metric-gap, 0.45rem);
-    align-items: stretch;
-  }
-
+  /* Keep warnings and active post-processing visible even in the compact strip. */
+  .topbar { gap: 0.4rem; padding: 0.5rem; }
+  .topbar-main { gap: 0.3rem; align-items: center; }
   .topbar-main > .telemetry-strip {
-    display: contents;
+    display: grid;
+    grid-template-columns: minmax(0, 4fr) minmax(0, 6fr);
+    gap: 0.3rem;
   }
-
-  .topbar-actions {
-    grid-row: 1;
-    grid-column: 2;
-    align-self: center;
-    justify-self: end;
-  }
-
   .telemetry-strip .metric {
     flex-direction: column;
     align-items: flex-start;
+    justify-content: center;
     gap: 0.05rem;
+    padding: 0.28rem 0.36rem;
   }
-
+  .topbar:has(#toggle-metrics[aria-expanded=false]) .metric:is(.metric-eta, .metric-remaining, .metric-disk, .metric-quota):not(.metric-alert) {
+    display: none;
+  }
+  .topbar:has(#toggle-metrics[aria-expanded=true]) .topbar-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .topbar:has(#toggle-metrics[aria-expanded=true]) .telemetry-strip { display: contents; }
+  .topbar:has(#toggle-metrics[aria-expanded=true]) .topbar-actions { grid-area: 1 / 2; }
+  .topbar:has(#toggle-metrics[aria-expanded=true]) .metric:not(.metric-state) {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+  #global-controls #toggle-metrics { display: inline-flex; }
+  #toggle-metrics[aria-expanded=true] svg { transform: rotate(180deg); }
+  #global-controls { gap: 0.25rem; padding-top: 0.38rem; }
+  #global-controls button.sm { padding-inline: 0.45rem; flex: 1 1 auto; }
+  :root[data-ui=phosphor] #global-controls button::before,
+  :root[data-ui=phosphor] #global-controls button::after { display: none; }
+  :root[data-ui=brutal] #app-shell {
+    --topbar-shadow: 2px 2px 0 var(--border);
+    --card-shadow: 2px 2px 0 var(--border);
+    --metric-shadow: none;
+  }
   .sync-state .sync-text {
     display: none;
   }
@@ -3491,7 +3508,7 @@ tr.q-drop-invalid td {
 }
 
 /* Use the same links and route state in the phone dock and desktop navigation. */
-#mobile-nav-more { display: none; }
+#mobile-nav-more { display: none; border: 0; background: transparent; font: inherit; cursor: pointer; }
 @media (max-width: 900px) {
   :root { --dock-height: calc(64px + env(safe-area-inset-bottom)); }
   html { scroll-padding-block: 60px calc(var(--dock-height) + 12px); }

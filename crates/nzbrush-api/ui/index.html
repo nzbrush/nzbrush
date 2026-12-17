@@ -110,7 +110,7 @@
         </div>
 
         <div class="topbar-main">
-          <div class="telemetry-strip" aria-label="Live daemon telemetry" data-i18n-aria-label="Live daemon telemetry">
+          <div id="telemetry" class="telemetry-strip" aria-label="Live daemon telemetry" data-i18n-aria-label="Live daemon telemetry">
             <div class="metric metric-state"><span class="metric-label" data-i18n="metricStatus">Status</span><span class="metric-val" id="stat-state" data-i18n="loading">Loading...</span></div>
             <div class="metric metric-speed" hidden><span class="metric-label" data-i18n="networkSpeed">Speed</span><span class="metric-val" id="stat-speed">—</span></div>
             <div class="metric metric-eta" hidden><span class="metric-label" data-i18n="downloadEta">ETA</span><span class="metric-val" id="stat-eta">—</span></div>
@@ -131,6 +131,7 @@
           <button type="button" class="ok sm" id="btn-global-resume" hidden><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="resumeDownloads">Resume</span></button>
           <button type="button" class="secondary sm" id="btn-pp-resume" hidden data-i18n="resumePp">Resume post-processing</button>
           <button type="button" class="ghost sm" id="btn-more-actions" aria-haspopup="menu" aria-expanded="false"><span data-i18n="more">More</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+          <button type="button" id="toggle-metrics" aria-controls="telemetry" aria-expanded="false" class="ghost sm"><span data-i18n="Details">Details</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
           <span class="control-spacer" aria-hidden="true"></span>
           <button type="button" class="secondary sm" id="btn-speedlimit" aria-haspopup="dialog" data-i18n="Speed limit">Speed limit</button>
         </div>

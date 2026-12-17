@@ -791,6 +791,9 @@
     document.getElementById("btn-pp-resume").addEventListener("click", () => postAndRefresh("resume_pp"));
     document.getElementById("btn-more-actions").addEventListener("click", (ev) => openMoreActionsMenu(ev.currentTarget));
 
+    document.getElementById("toggle-metrics").addEventListener("click", ({ currentTarget }) => {
+      currentTarget.setAttribute("aria-expanded", String(currentTarget.getAttribute("aria-expanded") !== "true"));
+    });
     document.getElementById("btn-speedlimit").addEventListener("click", (ev) => openSpeedLimit(ev.currentTarget));
   }
 
