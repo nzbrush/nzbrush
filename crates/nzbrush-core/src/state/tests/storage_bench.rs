@@ -48,8 +48,14 @@ fn measure(store: &StateStore, phase: &str) {
             |r| r.get(0),
         )
         .unwrap();
+    let path = std::path::Path::new(db.path().unwrap());
+    let wal = path
+        .with_extension("db-wal")
+        .metadata()
+        .map_or(0, |m| m.len());
+    let main = path.metadata().unwrap().len();
     println!(
-        "{phase} segments={segments} live_bytes={} allocated_bytes={} payload_bytes={payload}",
+        "{phase} main_bytes={main} wal_bytes={wal} segments={segments} live_bytes={} allocated_bytes={} payload_bytes={payload}",
         (pages - free) * size,
         pages * size
     );
@@ -112,6 +118,17 @@ fn storage_lifecycle_benchmark() {
     }
     let finish = start.elapsed();
     measure(&store, "completed");
+    store.passive_wal_checkpoint().unwrap();
+    measure(&store, "checkpoint");
+    store
+        .conn
+        .lock()
+        .execute(
+            "INSERT INTO state_meta(key,value) VALUES('bench_recycle',1)",
+            [],
+        )
+        .unwrap();
+    measure(&store, "recycled");
     drop(store);
     let start = Instant::now();
     let store = StateStore::open(&path).unwrap();
@@ -126,4 +143,76 @@ fn storage_lifecycle_benchmark() {
     println!(
         "insert={insert:?} verify={verify:?} read={read:?} finish={finish:?} reopen={reopen:?}"
     );
+}
+
+#[test]
+#[ignore = "manual mixed legacy database migration"]
+fn storage_lifecycle_benchmark_upgrade() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let store = StateStore::open(&path).unwrap();
+    let jobs: Vec<_> = (0..JOBS).map(fixture).collect();
+    let active = 2;
+    {
+        let db = store.conn.lock();
+        db.execute_batch("DROP TRIGGER temp.reclaim_published_segments; DROP TABLE job_segments;
+            DELETE FROM state_meta WHERE key IN ('job_payload_zstd_v1','published_segments_reclaimed_v1','storage_upgrade_vacuum_v1');").unwrap();
+        db.execute_batch(&crate::state::segments::CREATE_TABLE.replace(" WITHOUT ROWID", ""))
+            .unwrap();
+    }
+    for (idx, (job, doc)) in jobs.iter().enumerate() {
+        store.insert_job(job, doc).unwrap();
+        let db = store.conn.lock();
+        db.execute(
+            "UPDATE job_payloads SET nzb_xml=? WHERE nzo_id=?",
+            rusqlite::params![doc.to_xml(), job.nzo_id],
+        )
+        .unwrap();
+        if idx >= active {
+            db.execute(
+                "UPDATE jobs SET status='Completed',published=1 WHERE nzo_id=?",
+                [&job.nzo_id],
+            )
+            .unwrap();
+        } else {
+            drop(db);
+            store
+                .mark_segment_verified(&job.nzo_id, 0, 1, 0, BYTES, 123)
+                .unwrap();
+        }
+    }
+    store.passive_wal_checkpoint().unwrap();
+    measure(&store, "legacy");
+    drop(store);
+    let before = path.metadata().unwrap().len();
+    let start = Instant::now();
+    let store = StateStore::open(&path).unwrap();
+    println!(
+        "migration={:?} closed_legacy_main_bytes={before}",
+        start.elapsed()
+    );
+    measure(&store, "upgraded");
+    for (idx, (job, doc)) in jobs.iter().enumerate() {
+        assert_eq!(
+            store.get_job_nzb_xml(&job.nzo_id).unwrap().unwrap(),
+            doc.to_xml()
+        );
+        assert_eq!(store.get_job_files(&job.nzo_id).unwrap().len(), FILES);
+        for f in 0..FILES {
+            assert_eq!(
+                store.get_file_segments(&job.nzo_id, f).unwrap().len(),
+                if idx < active { PARTS as usize } else { 0 }
+            );
+        }
+        if idx < active {
+            assert_eq!(
+                store
+                    .get_verified_segments_for_file(&job.nzo_id, 0)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+    assert!(path.metadata().unwrap().len() < before / 2);
 }
