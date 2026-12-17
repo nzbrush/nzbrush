@@ -51,7 +51,45 @@ fn legacy_inline_nzb_xml_migrates_to_job_payloads_and_preserves_retry_merge() {
         big_xml.len()
     );
 
-    seed_legacy_sqlite(&db_path, LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL);
+    seed_legacy_sqlite(
+        &db_path,
+        &format!(
+            "{LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL}
+            CREATE TABLE job_files (
+                nzo_id TEXT NOT NULL, file_index INTEGER NOT NULL, file_order INTEGER NOT NULL DEFAULT 0,
+                filename TEXT NOT NULL, subject TEXT NOT NULL, poster TEXT NOT NULL,
+                post_date INTEGER NOT NULL, declared_bytes INTEGER NOT NULL,
+                actual_total_size INTEGER, declared_crc32 INTEGER, groups_json TEXT NOT NULL,
+                is_par2 INTEGER NOT NULL, is_par2_recovery INTEGER NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (nzo_id, file_index)
+            );
+            CREATE TABLE job_segments (
+                nzo_id TEXT NOT NULL, file_index INTEGER NOT NULL, seg_number INTEGER NOT NULL,
+                message_id TEXT NOT NULL, declared_bytes INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending', offset INTEGER, decoded_len INTEGER,
+                crc32 INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (nzo_id, file_index, seg_number)
+            );
+            CREATE TABLE history (
+                nzo_id TEXT PRIMARY KEY, name TEXT NOT NULL, nzb_name TEXT NOT NULL,
+                category TEXT NOT NULL, pp TEXT NOT NULL, script TEXT NOT NULL,
+                status TEXT NOT NULL, fail_message TEXT NOT NULL, bytes INTEGER NOT NULL,
+                storage TEXT NOT NULL, path TEXT NOT NULL, completed INTEGER NOT NULL,
+                download_time INTEGER NOT NULL, postproc_time INTEGER NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0, stage_log_json TEXT NOT NULL DEFAULT '[]',
+                retry_count INTEGER NOT NULL DEFAULT 0, password TEXT, failure_url TEXT,
+                content_hash TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE server_stats (
+                server_name TEXT PRIMARY KEY, bytes_total INTEGER NOT NULL DEFAULT 0,
+                bytes_day INTEGER NOT NULL DEFAULT 0, bytes_week INTEGER NOT NULL DEFAULT 0,
+                bytes_month INTEGER NOT NULL DEFAULT 0, articles_tried INTEGER NOT NULL DEFAULT 0,
+                articles_success INTEGER NOT NULL DEFAULT 0, articles_failed INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            );"
+        ),
+    );
     {
         let raw = Connection::open(&db_path).unwrap();
         let insert_legacy_row = |id: &str, status: &str, xml: Option<&str>| {
@@ -884,4 +922,376 @@ fn history_retention_protects_archives_and_retries() {
         assert_eq!(rec.archived, matches!(id, "archived" | "new"));
         assert!(store.get_job_nzb_xml(id).unwrap().is_some());
     }
+}
+
+#[test]
+fn restore_from_rejects_invalid_and_corrupt_backups_without_mutating_live_db() {
+    let dir = tempdir().unwrap();
+    let live_db = dir.path().join("live.db");
+    let store = StateStore::open(&live_db).unwrap();
+
+    let live_doc = nzb_doc(
+        "hash_live",
+        vec![nzb_file("live.rar", "live-seg", 3, 256, 1_700_000_000)],
+    );
+    let live_xml = live_doc.to_xml();
+    let live_job = JobRecord {
+        name: "LiveJobIntact".into(),
+        ..JobRecord::test_new("nzo_live", dir.path().join("live_work"))
+    };
+    store.insert_job(&live_job, &live_doc).unwrap();
+    store
+        .upsert_history(&HistoryRecord::test_new(
+            "hist_live",
+            "LiveHistoryIntact",
+            "Completed",
+        ))
+        .unwrap();
+
+    let assert_live_intact = |case: &str| {
+        let job = store
+            .get_job("nzo_live")
+            .unwrap()
+            .unwrap_or_else(|| panic!("{case}: live job wiped"));
+        assert_eq!(job.name, "LiveJobIntact", "{case}: live job mutated");
+        assert_eq!(
+            store.get_job_nzb_xml("nzo_live").unwrap().as_deref(),
+            Some(live_xml.as_str()),
+            "{case}: live payload mutated"
+        );
+        let hist = store
+            .get_history_item("hist_live")
+            .unwrap()
+            .unwrap_or_else(|| panic!("{case}: live history wiped"));
+        assert_eq!(
+            hist.name, "LiveHistoryIntact",
+            "{case}: live history mutated"
+        );
+    };
+
+    // 1. Missing file and directory path
+    assert!(store.restore_from(&dir.path().join("missing.db")).is_err());
+    assert_live_intact("missing file");
+    assert!(store.restore_from(dir.path()).is_err());
+    assert_live_intact("directory");
+
+    // 2. 0-byte empty file
+    let empty_file = dir.path().join("empty.db");
+    std::fs::write(&empty_file, []).unwrap();
+    let err = store.restore_from(&empty_file).unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("empty"),
+        "expected empty-file error, got: {err}"
+    );
+    assert_live_intact("0-byte file");
+
+    // 3. Random corrupt non-SQLite bytes
+    let garbage = dir.path().join("corrupt.db");
+    std::fs::write(&garbage, b"not-a-sqlite-database-header-0123456789abcdef").unwrap();
+    assert!(store.restore_from(&garbage).is_err());
+    assert_live_intact("corrupt bytes");
+
+    // 4. Blank valid SQLite DB (0 tables)
+    let blank_sqlite = dir.path().join("blank_sqlite.db");
+    {
+        let raw = Connection::open(&blank_sqlite).unwrap();
+        raw.execute_batch("PRAGMA user_version = 1;").unwrap();
+    }
+    assert!(std::fs::metadata(&blank_sqlite).unwrap().len() > 0);
+    assert!(store.restore_from(&blank_sqlite).is_err());
+    assert_live_intact("blank sqlite db");
+
+    // 5. SQLite DB missing required NZBrush tables (only has `jobs`)
+    let partial_sqlite = dir.path().join("partial_sqlite.db");
+    seed_legacy_sqlite(&partial_sqlite, LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL);
+    assert!(store.restore_from(&partial_sqlite).is_err());
+    assert_live_intact("partial sqlite db");
+
+    // 6. SQLite DB with matching table names but missing required columns
+    let wrong_cols = dir.path().join("wrong_cols.db");
+    seed_legacy_sqlite(
+        &wrong_cols,
+        "CREATE TABLE jobs (nzo_id TEXT PRIMARY KEY);
+         CREATE TABLE job_files (nzo_id TEXT, file_index INT, filename TEXT);
+         CREATE TABLE job_segments (nzo_id TEXT, file_index INT, seg_number INT);
+         CREATE TABLE history (nzo_id TEXT, status TEXT, name TEXT);
+         CREATE TABLE server_stats (server_name TEXT);",
+    );
+    assert!(store.restore_from(&wrong_cols).is_err());
+    assert_live_intact("wrong columns");
+
+    // 7. Backup with corrupt Zstd frame inside `job_payloads.nzb_xml`
+    let corrupt_payload_backup = dir.path().join("corrupt_payload.db");
+    store.backup_to(&corrupt_payload_backup).unwrap();
+    {
+        let raw = Connection::open(&corrupt_payload_backup).unwrap();
+        raw.execute(
+            "UPDATE job_payloads SET nzb_xml = x'1234' WHERE nzo_id = 'nzo_live'",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(store.restore_from(&corrupt_payload_backup).is_err());
+    assert_live_intact("corrupt zstd payload");
+}
+
+#[test]
+fn backup_scrubs_braced_passwords_from_jobs_history_files_and_nzb_xml() {
+    let dir = tempdir().unwrap();
+    let live_db = dir.path().join("scrub_braced.db");
+    let store = StateStore::open(&live_db).unwrap();
+
+    // Build a >512-byte NZB so `job_payloads.nzb_xml` is stored as a compressed Zstd BLOB,
+    // with braced passwords in `<meta type="title">` and `<file subject="...">` plus `<meta type="password">`.
+    let mut files = Vec::with_capacity(12);
+    for idx in 0..12 {
+        let mut f = nzb_file(
+            &format!("Release{{{{ArchiveSecret42}}}}.part{idx:02}.rar"),
+            &format!("scrub-seg-{idx:02}"),
+            4,
+            256,
+            1_700_000_000,
+        );
+        f.subject = format!(
+            "Release{{{{ArchiveSecret42}}}} \"Release{{{{ArchiveSecret42}}}}.part{idx:02}.rar\" yEnc ({}/12)",
+            idx + 1
+        );
+        files.push(f);
+    }
+    let mut doc = nzb_doc_with_pw("hash_scrub", "MetaSecret99", files);
+    doc.meta.title = Some("Release{{ArchiveSecret42}}".into());
+    doc.meta
+        .extra
+        .insert("comment".into(), "token ExtraSecret77".into());
+    let expected_hash = crate::nzb::NzbDocument::compute_content_hash(&doc.files);
+
+    let job = JobRecord {
+        name: "Release{{ArchiveSecret42}}".into(),
+        source: JobSource::test_new(
+            "upload",
+            "https://idx.example/dl/Release{{ArchiveSecret42}}.nzb?apikey=ExtraSecret77",
+            Some("{{movies}}Release{{ArchiveSecret42}}.nzb"),
+        ),
+        fail_message: "Unpack failed for Release{{ArchiveSecret42}}".into(),
+        ..JobRecord::test_new("nzo_braced", dir.path().join("braced_work"))
+    };
+    store.insert_job(&job, &doc).unwrap();
+
+    let mut hist = HistoryRecord::test_new("hist_braced", "Release{{ArchiveSecret42}}", "Failed");
+    hist.nzb_name = "{{tv}}Release{{ArchiveSecret42}}.nzb".into();
+    hist.fail_message = "Wrong password on Release{{ArchiveSecret42}}".into();
+    store.upsert_history(&hist).unwrap();
+
+    // Confirm payload is compressed BLOB on live DB before backup.
+    let live_payload_type: String = store
+        .conn
+        .lock()
+        .query_row(
+            "SELECT typeof(nzb_xml) FROM job_payloads WHERE nzo_id = 'nzo_braced'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(live_payload_type, "blob");
+
+    let backup_path = dir.path().join("scrubbed_backup.db");
+    store
+        .backup_to_with_secrets(&backup_path, &["ExtraSecret77".into()])
+        .unwrap();
+
+    // Raw backup file bytes must not leak any secret.
+    let raw_bytes = std::fs::read(&backup_path).unwrap();
+    let raw_lossy = String::from_utf8_lossy(&raw_bytes);
+    for secret in ["ArchiveSecret42", "MetaSecret99", "ExtraSecret77"] {
+        assert!(
+            !raw_lossy.contains(secret),
+            "raw backup file leaked {secret}"
+        );
+    }
+
+    // Open backup and inspect all scrubbed columns AND decompressed NZB XML.
+    let backup_store = StateStore::open(&backup_path).unwrap();
+    let b_job = backup_store.get_job("nzo_braced").unwrap().unwrap();
+    assert_eq!(b_job.name, "Release{{**********}}");
+    assert_eq!(
+        b_job.source.original_filename.as_deref(),
+        Some("{{movies}}Release{{**********}}.nzb")
+    );
+    assert!(!b_job.source.origin.contains("ArchiveSecret42"));
+    assert!(!b_job.source.origin.contains("ExtraSecret77"));
+    assert!(!b_job.fail_message.contains("ArchiveSecret42"));
+
+    let b_hist = backup_store
+        .get_history_item("hist_braced")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b_hist.name, "Release{{**********}}");
+    assert_eq!(b_hist.nzb_name, "{{tv}}Release{{**********}}.nzb");
+    assert!(!b_hist.fail_message.contains("ArchiveSecret42"));
+
+    let b_files = backup_store.get_job_files("nzo_braced").unwrap();
+    assert!(!b_files.is_empty());
+    for f in &b_files {
+        assert!(!f.filename.contains("ArchiveSecret42"));
+        assert!(!f.subject.contains("ArchiveSecret42"));
+    }
+
+    let b_xml = backup_store.get_job_nzb_xml("nzo_braced").unwrap().unwrap();
+    assert!(!b_xml.contains("ArchiveSecret42"));
+    assert!(!b_xml.contains("MetaSecret99"));
+    assert!(!b_xml.contains("ExtraSecret77"));
+    assert!(b_xml.contains("<meta type=\"title\">Release{{**********}}</meta>"));
+    assert!(b_xml.contains("Release{{**********}}"));
+    let parsed = crate::nzb::parse_nzb(b_xml.as_bytes(), false)
+        .unwrap()
+        .document;
+    assert_eq!(parsed.meta.password, None);
+    assert_eq!(parsed.meta.title.as_deref(), Some("Release{{**********}}"));
+    assert_eq!(parsed.files.len(), 12);
+    assert_eq!(parsed.content_hash, expected_hash);
+
+    // Live DB must remain untouched by backup scrubbing.
+    assert_eq!(
+        store.get_job("nzo_braced").unwrap().unwrap().name,
+        "Release{{ArchiveSecret42}}"
+    );
+    assert_eq!(
+        store
+            .get_history_item("hist_braced")
+            .unwrap()
+            .unwrap()
+            .nzb_name,
+        "{{tv}}Release{{ArchiveSecret42}}.nzb"
+    );
+    assert!(store
+        .get_job_nzb_xml("nzo_braced")
+        .unwrap()
+        .unwrap()
+        .contains("ArchiveSecret42"));
+}
+
+#[test]
+fn restore_from_preserves_live_indexer_api_calls_and_auto_backup_last_run() {
+    let dir = tempdir().unwrap();
+    let live_db = dir.path().join("quota_restore.db");
+    let store = StateStore::open(&live_db).unwrap();
+
+    let sample = nzb_doc(
+        "hash_v1",
+        vec![nzb_file("v1.bin", "v1-seg", 2, 256, 1_700_000_000)],
+    );
+    store
+        .insert_job(
+            &JobRecord::test_new("job_v1", dir.path().join("v1")),
+            &sample,
+        )
+        .unwrap();
+    store.set_auto_backup_last_run(1_775_000_000).unwrap();
+    store
+        .try_reserve_indexer_api_call("idx-1", Some(10), 24, "search", 1_000)
+        .unwrap();
+
+    // 1. Take a standard scrubbed backup (which clears `indexer_api_calls`) AND an unscrubbed
+    // snapshot containing that initial `idx-1` call.
+    let scrubbed_backup = dir.path().join("scrubbed_v1.db");
+    store.backup_to(&scrubbed_backup).unwrap();
+
+    let unscrubbed_backup = dir.path().join("unscrubbed_v1.db");
+    {
+        let conn = store.conn.lock();
+        let mut dst = Connection::open(&unscrubbed_backup).unwrap();
+        super::super::sql::run_sqlite_backup(&conn, &mut dst).unwrap();
+    }
+
+    // 2. Advance live state: add job_v2, newer `auto_backup_last_run`, and two more API calls
+    // (including a same-timestamp duplicate on `idx-1` and a separate `"rss"` call on `idx-2`).
+    store
+        .insert_job(
+            &JobRecord::test_new("job_v2", dir.path().join("v2")),
+            &sample,
+        )
+        .unwrap();
+    store.set_auto_backup_last_run(1_775_086_400).unwrap();
+    store
+        .try_reserve_indexer_api_call("idx-1", Some(10), 24, "search", 1_000)
+        .unwrap();
+    store
+        .try_reserve_indexer_api_call("idx-2", Some(5), 24, "rss", 1_200)
+        .unwrap();
+
+    // 3. Restoring scrubbed backup rolls back jobs to v1 while preserving ALL live API calls and
+    // the newer live `auto_backup_last_run`.
+    store.restore_from(&scrubbed_backup).unwrap();
+    assert!(store.get_job("job_v1").unwrap().is_some());
+    assert!(store.get_job("job_v2").unwrap().is_none());
+    assert_eq!(
+        store.get_auto_backup_last_run().unwrap(),
+        Some(1_775_086_400)
+    );
+    assert_eq!(
+        store
+            .indexer_api_quota_status("idx-1", Some(10), 24, 1_500)
+            .unwrap()
+            .used,
+        2
+    );
+    assert_eq!(
+        store
+            .indexer_api_quota_status("idx-2", Some(5), 24, 1_500)
+            .unwrap()
+            .used,
+        1
+    );
+
+    // Verify `kind` column was preserved accurately.
+    let idx2_kind: String = store
+        .conn
+        .lock()
+        .query_row(
+            "SELECT kind FROM indexer_api_calls WHERE indexer_id = 'idx-2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx2_kind, "rss");
+
+    // 4. Restoring an unscrubbed backup that already has 1 overlapping `(idx-1, 1000, search)` row
+    // must NOT double-count it.
+    store.restore_from(&unscrubbed_backup).unwrap();
+    assert_eq!(
+        store
+            .indexer_api_quota_status("idx-1", Some(10), 24, 1_500)
+            .unwrap()
+            .used,
+        2
+    );
+    assert_eq!(
+        store
+            .indexer_api_quota_status("idx-2", Some(5), 24, 1_500)
+            .unwrap()
+            .used,
+        1
+    );
+    assert_eq!(
+        store.get_auto_backup_last_run().unwrap(),
+        Some(1_775_086_400)
+    );
+
+    // 5. Verify `temp.reclaim_published_segments` trigger was reattached after restore.
+    let mut job_v1 = store.get_job("job_v1").unwrap().unwrap();
+    assert_eq!(store.get_file_segments("job_v1", 0).unwrap().len(), 2);
+    job_v1.status = JobStatus::Completed;
+    job_v1.published = true;
+    store.update_job_progress(&job_v1).unwrap();
+    assert!(store.get_file_segments("job_v1", 0).unwrap().is_empty());
+
+    // 6. Restoring onto a DB with an older (or absent) `auto_backup_last_run` keeps the newer
+    // timestamp from the backup.
+    let fresh_store = StateStore::open(dir.path().join("fresh.db")).unwrap();
+    assert_eq!(fresh_store.get_auto_backup_last_run().unwrap(), None);
+    fresh_store.restore_from(&scrubbed_backup).unwrap();
+    assert_eq!(
+        fresh_store.get_auto_backup_last_run().unwrap(),
+        Some(1_775_000_000)
+    );
 }

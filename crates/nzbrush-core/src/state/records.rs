@@ -1074,26 +1074,30 @@ impl StateStore {
         Ok(())
     }
 
-    /// Restore database from a backup file.
+    /// Validate and migrate `backup_path` in an isolated staging database before atomically
+    /// replacing the live database, preserving live rolling indexer quota history and
+    /// `auto_backup_last_run`.
     pub fn restore_from(&self, backup_path: &Path) -> Result<()> {
-        if !backup_path.exists() {
-            return Err(NzbError::Storage(format!(
-                "Backup file not found: {}",
-                backup_path.display()
-            )));
-        }
+        let staged =
+            super::backup_scrub::prepare_staged_restore(&self.db_path, backup_path, |staging| {
+                Self::init_schema_on_conn(staging, self.secret_store.as_deref())?;
+                Self::reconcile_par2_recovery_flags_on_conn(staging, None)?;
+                Ok(())
+            })?;
         let mut conn = self.conn.lock();
         let read_guards = self.read_pool.as_ref().map(|p| p.lock_all());
-        let src = Connection::open(backup_path).map_err(db_err)?;
-        run_sqlite_backup(&src, &mut conn)?;
+        let preserved = super::backup_scrub::capture_live_state_for_restore(&conn)?;
+        run_sqlite_backup(&staged.conn, &mut conn)?;
         conn.flush_prepared_statement_cache();
         if let Some(ref guards) = read_guards {
             for g in guards {
                 g.flush_prepared_statement_cache();
             }
         }
-        Self::init_schema_on_conn(&conn, self.secret_store.as_deref())?;
-        Self::reconcile_par2_recovery_flags_on_conn(&conn, None)?;
+        conn.execute_batch("DROP TRIGGER IF EXISTS temp.reclaim_published_segments")
+            .map_err(db_err)?;
+        super::segment_cleanup::install(&conn)?;
+        super::backup_scrub::reapply_live_state_after_restore(&mut conn, preserved)?;
         Ok(())
     }
 

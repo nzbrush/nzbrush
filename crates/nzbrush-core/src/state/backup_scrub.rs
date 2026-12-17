@@ -1,16 +1,27 @@
 //! Scrubbing of exported SQLite backup copies (never mutating the live online DB).
 
-use super::sql::db_err;
+use super::sql::{db_err, run_sqlite_backup};
 use super::{JobSource, StageLogEntry};
 use crate::config::{redact_external_download_url, scrub_secrets_in_text};
-use crate::error::Result;
+use crate::error::{NzbError, Result};
 use crate::logging::{redact_braced_passwords, redact_log_message};
 use crate::secret_store::is_secret_ref;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 fn scrub_text(text: &str, extra_secrets: &[String]) -> String {
-    let log_scrubbed = redact_log_message(text);
+    let braced = redact_braced_passwords(text);
+    let log_scrubbed = redact_log_message(&braced);
     scrub_secrets_in_text(&log_scrubbed, extra_secrets)
+}
+
+fn scrub_nzb_text(text: &str, extra_secrets: &[String]) -> String {
+    let mut cleaned = redact_braced_passwords(text);
+    if !extra_secrets.is_empty() && !cleaned.is_empty() {
+        cleaned = scrub_secrets_in_text(&cleaned, extra_secrets);
+    }
+    cleaned
 }
 
 fn scrub_url_field(raw: &str, extra_secrets: &[String]) -> String {
@@ -19,7 +30,7 @@ fn scrub_url_field(raw: &str, extra_secrets: &[String]) -> String {
         return String::new();
     }
     let redacted = if trimmed.contains("://") {
-        redact_external_download_url(trimmed)
+        redact_braced_passwords(&redact_external_download_url(trimmed))
     } else {
         redact_log_message(trimmed)
     };
@@ -97,11 +108,11 @@ fn scrub_warnings_json(raw_json: &str, extra_secrets: &[String]) -> String {
 }
 
 fn scrub_nzb_xml(nzb_xml: &str, extra_secrets: &[String]) -> String {
-    let mut cleaned = crate::nzb::strip_nzb_meta_passwords(nzb_xml);
-    if !extra_secrets.is_empty() && !cleaned.is_empty() {
-        cleaned = scrub_secrets_in_text(&cleaned, extra_secrets);
+    let stripped = crate::nzb::strip_nzb_meta_passwords(nzb_xml);
+    if stripped.is_empty() {
+        return stripped;
     }
-    cleaned
+    scrub_nzb_text(&stripped, extra_secrets)
 }
 
 fn scrub_source_json(raw_json: &str, extra_secrets: &[String]) -> String {
@@ -110,7 +121,7 @@ fn scrub_source_json(raw_json: &str, extra_secrets: &[String]) -> String {
     };
     src.origin = scrub_url_field(&src.origin, extra_secrets);
     if let Some(ref orig_fn) = src.original_filename {
-        src.original_filename = Some(scrub_text(&redact_braced_passwords(orig_fn), extra_secrets));
+        src.original_filename = Some(scrub_text(orig_fn, extra_secrets));
     }
     serde_json::to_string(&src).unwrap_or_else(|_| "{}".into())
 }
@@ -305,11 +316,11 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
             .map_err(db_err)?;
     }
 
-    // Scrub `history`: clear failure_url/password and redact text/stage_log columns.
+    // Scrub `job_files`: redact braced passwords and extra secrets from `filename` and `subject`.
     {
-        let rows: Vec<(String, String, String, String)> = {
+        let rows: Vec<(String, i64, String, String)> = {
             let mut stmt = tx
-                .prepare("SELECT nzo_id, name, fail_message, stage_log_json FROM history")
+                .prepare("SELECT nzo_id, file_index, filename, subject FROM job_files")
                 .map_err(db_err)?;
             let iter = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -322,18 +333,85 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
         };
         let mut upd = tx
             .prepare(
-                "UPDATE history
-                 SET name = ?1,
-                     fail_message = ?2,
-                     stage_log_json = ?3,
-                     failure_url = NULL,
-                     password = NULL
-                 WHERE nzo_id = ?4",
+                "UPDATE job_files
+                 SET filename = ?1, subject = ?2
+                 WHERE nzo_id = ?3 AND file_index = ?4",
             )
             .map_err(db_err)?;
-        for (nzo_id, name, fail_msg, stage_log_json) in rows {
+        for (nzo_id, file_index, filename, subject) in rows {
+            let safe_filename = scrub_nzb_text(&filename, extra_secrets);
+            let safe_subject = scrub_nzb_text(&subject, extra_secrets);
+            if safe_filename != filename || safe_subject != subject {
+                upd.execute(params![safe_filename, safe_subject, nzo_id, file_index])
+                    .map_err(db_err)?;
+            }
+        }
+    }
+
+    // Scrub `clean_restart_files.filename` if it contains braced passwords or extra secrets.
+    {
+        let rows: Vec<(String, i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT nzo_id, file_index, filename FROM clean_restart_files")
+                .map_err(db_err)?;
+            let iter = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in iter {
+                out.push(row.map_err(db_err)?);
+            }
+            out
+        };
+        let mut upd = tx
+            .prepare(
+                "UPDATE clean_restart_files
+                 SET filename = ?1
+                 WHERE nzo_id = ?2 AND file_index = ?3",
+            )
+            .map_err(db_err)?;
+        for (nzo_id, file_index, filename) in rows {
+            let safe_filename = scrub_nzb_text(&filename, extra_secrets);
+            if safe_filename != filename {
+                upd.execute(params![safe_filename, nzo_id, file_index])
+                    .map_err(db_err)?;
+            }
+        }
+    }
+
+    // Scrub `history`: clear failure_url/password and redact text/filename/stage_log columns.
+    {
+        let rows: Vec<(String, String, String, String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT nzo_id, name, nzb_name, fail_message, stage_log_json FROM history")
+                .map_err(db_err)?;
+            let iter = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in iter {
+                out.push(row.map_err(db_err)?);
+            }
+            out
+        };
+        let mut upd = tx
+            .prepare(
+                "UPDATE history
+                 SET name = ?1,
+                     nzb_name = ?2,
+                     fail_message = ?3,
+                     stage_log_json = ?4,
+                     failure_url = NULL,
+                     password = NULL
+                 WHERE nzo_id = ?5",
+            )
+            .map_err(db_err)?;
+        for (nzo_id, name, nzb_name, fail_msg, stage_log_json) in rows {
             upd.execute(params![
                 scrub_text(&name, extra_secrets),
+                scrub_text(&nzb_name, extra_secrets),
                 scrub_text(&fail_msg, extra_secrets),
                 scrub_stage_log_json(&stage_log_json, extra_secrets),
                 nzo_id,
@@ -423,5 +501,346 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
 
     dst.execute_batch("PRAGMA secure_delete = ON; VACUUM;")
         .map_err(db_err)?;
+    Ok(())
+}
+
+/// Core tables and columns present in every NZBrush schema version (older backups may omit
+/// later-added tables like `state_meta` or `job_payloads`, which staged migration creates).
+const REQUIRED_RESTORE_SCHEMA: &[(&str, &[&str])] = &[
+    (
+        "jobs",
+        &["nzo_id", "status", "name", "source_json", "queue_order"],
+    ),
+    ("job_files", &["nzo_id", "file_index", "filename"]),
+    ("job_segments", &["nzo_id", "file_index", "seg_number"]),
+    ("history", &["nzo_id", "status", "name"]),
+    ("server_stats", &["server_name"]),
+];
+
+pub(super) struct StagedRestore {
+    pub(super) conn: Connection,
+    _guard: StagingDbGuard,
+}
+
+struct StagingDbGuard {
+    path: PathBuf,
+}
+
+impl StagingDbGuard {
+    fn create_in(dir: &Path) -> Result<Self> {
+        let name = format!(
+            ".nzbrush-restore-stage-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let path = dir.join(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for StagingDbGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm"] {
+            let mut os = self.path.as_os_str().to_os_string();
+            os.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(os));
+        }
+    }
+}
+
+pub(super) struct PreservedLiveState {
+    indexer_api_calls: Vec<(i64, String, i64, String)>,
+    auto_backup_last_run: Option<i64>,
+}
+
+fn verify_sqlite_quick_check(conn: &Connection, context: &str) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA quick_check").map_err(db_err)?;
+    let iter = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(db_err)?;
+    let mut results = Vec::new();
+    for row in iter {
+        results.push(row.map_err(db_err)?);
+    }
+    if results.is_empty() || results.iter().any(|line| !line.eq_ignore_ascii_case("ok")) {
+        let detail = if results.is_empty() {
+            "empty quick_check output".to_string()
+        } else {
+            results.join("; ")
+        };
+        return Err(NzbError::Database(format!(
+            "{context} failed SQLite integrity check: {detail}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_backup_schema(conn: &Connection) -> Result<()> {
+    let tables: HashSet<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .map_err(db_err)?;
+        let iter = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
+        let mut out = HashSet::new();
+        for row in iter {
+            out.insert(row.map_err(db_err)?);
+        }
+        out
+    };
+    let missing_tables: Vec<&str> = REQUIRED_RESTORE_SCHEMA
+        .iter()
+        .map(|(tbl, _)| *tbl)
+        .filter(|tbl| !tables.contains(*tbl))
+        .collect();
+    if !missing_tables.is_empty() {
+        return Err(NzbError::Database(format!(
+            "Backup is missing required NZBrush table(s): {}",
+            missing_tables.join(", ")
+        )));
+    }
+    for (tbl, req_cols) in REQUIRED_RESTORE_SCHEMA {
+        let sql = format!("PRAGMA table_info({tbl})");
+        let cols: HashSet<String> = {
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let iter = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(db_err)?;
+            let mut out = HashSet::new();
+            for row in iter {
+                out.insert(row.map_err(db_err)?);
+            }
+            out
+        };
+        let missing_cols: Vec<&str> = req_cols
+            .iter()
+            .copied()
+            .filter(|col| !cols.contains(*col))
+            .collect();
+        if !missing_cols.is_empty() {
+            return Err(NzbError::Database(format!(
+                "Backup table `{tbl}` is missing required column(s): {}",
+                missing_cols.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_job_payloads_decodable(conn: &Connection) -> Result<()> {
+    let mut stmt = conn
+        .prepare("SELECT nzo_id, nzb_xml FROM job_payloads")
+        .map_err(db_err)?;
+    let mut rows = stmt.query([]).map_err(db_err)?;
+    while let Some(row) = rows.next().map_err(db_err)? {
+        let nzo_id: String = row.get(0).map_err(db_err)?;
+        let _xml = row.get::<_, super::payload::Xml>(1).map_err(|e| {
+            NzbError::Database(format!(
+                "Backup contains corrupt NZB payload for job {nzo_id}: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Validate `backup_path` read-only, copy it into a temporary staging SQLite database, run full
+/// schema/data migrations, and verify integrity and payload decodability before touching live DB.
+pub(super) fn prepare_staged_restore<F>(
+    db_path: &Path,
+    backup_path: &Path,
+    migrate_staged: F,
+) -> Result<StagedRestore>
+where
+    F: FnOnce(&Connection) -> Result<()>,
+{
+    let meta = match std::fs::metadata(backup_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NzbError::Storage(format!(
+                "Backup file not found: {}",
+                backup_path.display()
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() {
+        return Err(NzbError::Storage(format!(
+            "Backup path is not a regular file: {}",
+            backup_path.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(NzbError::Database("Backup file is empty".into()));
+    }
+
+    let src = Connection::open_with_flags(
+        backup_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(db_err)?;
+    verify_sqlite_quick_check(&src, "Backup")?;
+    validate_backup_schema(&src)?;
+
+    let staging_dir = if !super::batch::is_in_memory_db_path(db_path) {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::temp_dir()
+    };
+    let guard = StagingDbGuard::create_in(&staging_dir)?;
+    let mut staging = Connection::open(&guard.path).map_err(db_err)?;
+    run_sqlite_backup(&src, &mut staging)?;
+    drop(src);
+
+    staging
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;",
+        )
+        .map_err(db_err)?;
+
+    migrate_staged(&staging)?;
+    verify_sqlite_quick_check(&staging, "Staged backup")?;
+    verify_job_payloads_decodable(&staging)?;
+
+    Ok(StagedRestore {
+        conn: staging,
+        _guard: guard,
+    })
+}
+
+/// Snapshot live operational state (`indexer_api_calls` and `auto_backup_last_run`) that must
+/// survive a database restore.
+pub(super) fn capture_live_state_for_restore(conn: &Connection) -> Result<PreservedLiveState> {
+    let indexer_api_calls = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, indexer_id, called_at, kind FROM indexer_api_calls ORDER BY id ASC",
+            )
+            .map_err(db_err)?;
+        let iter = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in iter {
+            out.push(row.map_err(db_err)?);
+        }
+        out
+    };
+    let auto_backup_last_run: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            params![super::AUTO_BACKUP_LAST_RUN_META_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    Ok(PreservedLiveState {
+        indexer_api_calls,
+        auto_backup_last_run,
+    })
+}
+
+/// Merge preserved live `indexer_api_calls` (without duplicating any rows already present in an
+/// unscrubbed backup) and keep the newer `auto_backup_last_run` timestamp in one transaction.
+pub(super) fn reapply_live_state_after_restore(
+    conn: &mut Connection,
+    preserved: PreservedLiveState,
+) -> Result<()> {
+    let tx = conn.transaction().map_err(db_err)?;
+
+    if !preserved.indexer_api_calls.is_empty() {
+        let mut restored_counts: HashMap<(String, i64, String), usize> = HashMap::new();
+        let restored_empty = {
+            let mut stmt = tx
+                .prepare("SELECT indexer_id, called_at, kind FROM indexer_api_calls")
+                .map_err(db_err)?;
+            let iter = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            let mut empty = true;
+            for row in iter {
+                empty = false;
+                *restored_counts.entry(row.map_err(db_err)?).or_insert(0) += 1;
+            }
+            empty
+        };
+        if restored_empty {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO indexer_api_calls (id, indexer_id, called_at, kind)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(db_err)?;
+            for (id, indexer_id, called_at, kind) in preserved.indexer_api_calls {
+                ins.execute(params![id, indexer_id, called_at, kind])
+                    .map_err(db_err)?;
+            }
+        } else {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO indexer_api_calls (indexer_id, called_at, kind)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .map_err(db_err)?;
+            for (_id, indexer_id, called_at, kind) in preserved.indexer_api_calls {
+                let key = (indexer_id, called_at, kind);
+                if let Some(count) = restored_counts.get_mut(&key).filter(|c| **c > 0) {
+                    *count -= 1;
+                } else {
+                    ins.execute(params![key.0, key.1, key.2]).map_err(db_err)?;
+                }
+            }
+        }
+    }
+
+    let restored_last_run: Option<i64> = tx
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            params![super::AUTO_BACKUP_LAST_RUN_META_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    let merged_last_run = match (preserved.auto_backup_last_run, restored_last_run) {
+        (Some(live), Some(restored)) => Some(live.max(restored)),
+        (Some(live), None) => Some(live),
+        (None, Some(restored)) => Some(restored),
+        (None, None) => None,
+    };
+    if merged_last_run != restored_last_run {
+        if let Some(ts) = merged_last_run {
+            tx.execute(
+                "INSERT OR REPLACE INTO state_meta (key, value) VALUES (?1, ?2)",
+                params![super::AUTO_BACKUP_LAST_RUN_META_KEY, ts],
+            )
+            .map_err(db_err)?;
+        }
+    }
+
+    tx.commit().map_err(db_err)?;
     Ok(())
 }
