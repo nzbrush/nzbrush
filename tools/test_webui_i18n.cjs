@@ -2073,3 +2073,19 @@ test("list fields share the localized delimiter hint in every language", () => {
     assert.ok(catalog["Categories (comma-separated, blank for all)"].includes(hint), lang);
   }
 });
+
+test("equivalent form and action labels agree across catalogs", () => {
+  for (const [lang, catalog] of Object.entries(catalogs)) {
+    for (const [a, b] of [
+      ["Job Name", "Job name"], ["Archive Password", "Archive password"],
+      ["Pause Post-Processing", "Pause post-processing"],
+      ["Resume Post-Processing", "Resume post-processing"],
+      ["Add-only NZB key", "Add-Only NZB Key"],
+    ]) {
+      assert.equal(catalog[a], catalog[b], lang + " " + a);
+    }
+    for (const key of ["Admin API Key", "Add-Only NZB Key"]) {
+      assert.equal(catalog[key + ":"].replace(/\s*[:：]$/, ""), catalog[key], lang + " " + key);
+    }
+  }
+});

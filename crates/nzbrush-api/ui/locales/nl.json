@@ -777,7 +777,6 @@
   "Add Schedule": "Planning toevoegen",
   "Hour (0-23)": "Uur (0-23)",
   "Minute (0-59)": "Minuut (0-59)",
-  "Argument (bps / server / category)": "Argument (bps / server / categorie)",
   "Optional depending on action": "Optioneel afhankelijk van actie",
   "Second Argument (priority -2..2)": "Tweede argument (prioriteit -2..2)",
   "Only for set_priority": "Alleen voor set_priority",
@@ -920,7 +919,6 @@
   "Compact": "Compact",
   "Full-Width (Wide)": "Volledige breedte (breed)",
   "Theme": "Thema",
-  "Show extra Queue columns (Age / PP / Script)": "Extra wachtrijkolommen tonen (Leeftijd / Nabew. / Script)",
   "Enable keyboard shortcuts (r, /, p, 1-6; disabled while typing)": "Sneltoetsen inschakelen (r, /, p, 1-6; uitgeschakeld tijdens typen)",
   "Require delete confirmation modal": "Bevestigingsvenster vereisen bij verwijderen",
   "Daemon & Runtime Diagnostics": "Daemon- en runtimediagnostiek",
@@ -1319,5 +1317,7 @@
   "Timeout": "Time-out",
   "Expiry date": "Vervaldatum",
   "Provider “{name}” does not exist.": "Provider ‘{name}’ bestaat niet.",
-  "No retention limit": "Geen retentielimiet"
+  "No retention limit": "Geen retentielimiet",
+  "Show the {column} column in the queue": "Kolom ‘{column}’ in de wachtrij tonen",
+  "Argument (bytes/s, server or category)": "Parameter (bytes/s, server of categorie)"
 }

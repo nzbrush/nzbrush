@@ -457,8 +457,8 @@
   "Tag": "ติดแท็ก",
   "Pause Download": "หยุดดาวน์โหลดชั่วคราว",
   "Resume Download": "ดาวน์โหลดต่อ",
-  "Pause Post-Processing": "หยุดประมวลผลหลังดาวน์โหลดชั่วคราว",
-  "Resume Post-Processing": "ประมวลผลหลังดาวน์โหลดต่อ",
+  "Pause Post-Processing": "หยุดการประมวลผลหลังดาวน์โหลดชั่วคราว",
+  "Resume Post-Processing": "ดำเนินการประมวลผลหลังดาวน์โหลดต่อ",
   "Set Speed Limit (bytes/s)": "ตั้งค่าจำกัดความเร็ว (ไบต์/วินาที)",
   "Enable Server": "เปิดใช้งานเซิร์ฟเวอร์",
   "Disable Server": "ปิดใช้งานเซิร์ฟเวอร์",
@@ -777,7 +777,6 @@
   "Add Schedule": "เพิ่มกำหนดเวลา",
   "Hour (0-23)": "ชั่วโมง (0-23)",
   "Minute (0-59)": "นาที (0-59)",
-  "Argument (bps / server / category)": "อาร์กิวเมนต์ (bps / เซิร์ฟเวอร์ / หมวดหมู่)",
   "Optional depending on action": "ไม่บังคับ ขึ้นอยู่กับการดำเนินการ",
   "Second Argument (priority -2..2)": "อาร์กิวเมนต์ที่สอง (ลำดับความสำคัญ -2..2)",
   "Only for set_priority": "ใช้เฉพาะกับ set_priority เท่านั้น",
@@ -920,7 +919,6 @@
   "Compact": "กะทัดรัด",
   "Full-Width (Wide)": "เต็มความกว้าง (จอกว้าง)",
   "Theme": "ธีม",
-  "Show extra Queue columns (Age / PP / Script)": "แสดงคอลัมน์คิวเพิ่มเติม (อายุโพสต์ / ประมวลผล / สคริปต์)",
   "Enable keyboard shortcuts (r, /, p, 1-6; disabled while typing)": "เปิดใช้งานปุ่มลัดแป้นพิมพ์ (r, /, p, 1-6; ปิดอัตโนมัติขณะพิมพ์)",
   "Require delete confirmation modal": "แสดงหน้าต่างยืนยันก่อนลบ",
   "Daemon & Runtime Diagnostics": "การวินิจฉัยเซอร์วิสและรันไทม์",
@@ -1319,5 +1317,7 @@
   "Timeout": "เวลารอ",
   "Expiry date": "วันหมดอายุ",
   "Provider “{name}” does not exist.": "ไม่มีผู้ให้บริการ “{name}”",
-  "No retention limit": "ไม่จำกัดระยะเวลาเก็บรักษา"
+  "No retention limit": "ไม่จำกัดระยะเวลาเก็บรักษา",
+  "Show the {column} column in the queue": "แสดงคอลัมน์ “{column}” ในคิว",
+  "Argument (bytes/s, server or category)": "พารามิเตอร์ (ไบต์/วินาที เซิร์ฟเวอร์ หรือหมวดหมู่)"
 }

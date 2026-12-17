@@ -777,7 +777,6 @@
   "Add Schedule": "Aggiungi pianificazione",
   "Hour (0-23)": "Ora (0-23)",
   "Minute (0-59)": "Minuto (0-59)",
-  "Argument (bps / server / category)": "Argomento (bps / server / categoria)",
   "Optional depending on action": "Opzionale in base all'azione",
   "Second Argument (priority -2..2)": "Secondo argomento (priorità -2..2)",
   "Only for set_priority": "Solo per set_priority",
@@ -920,7 +919,6 @@
   "Compact": "Compatta",
   "Full-Width (Wide)": "Larghezza intera (Ampia)",
   "Theme": "Tema",
-  "Show extra Queue columns (Age / PP / Script)": "Mostra colonne aggiuntive della Coda (Età / PP / Script)",
   "Enable keyboard shortcuts (r, /, p, 1-6; disabled while typing)": "Abilita scorciatoie da tastiera (r, /, p, 1-6; disattivate durante la digitazione)",
   "Require delete confirmation modal": "Richiedi finestra di conferma per l'eliminazione",
   "Daemon & Runtime Diagnostics": "Diagnostica demone e runtime",
@@ -1319,5 +1317,7 @@
   "Timeout": "Timeout",
   "Expiry date": "Data di scadenza",
   "Provider “{name}” does not exist.": "Il provider «{name}» non esiste.",
-  "No retention limit": "Nessun limite di conservazione"
+  "No retention limit": "Nessun limite di conservazione",
+  "Show the {column} column in the queue": "Mostra la colonna «{column}» nella coda",
+  "Argument (bytes/s, server or category)": "Parametro (byte/s, server o categoria)"
 }

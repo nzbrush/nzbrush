@@ -777,7 +777,6 @@
   "Add Schedule": "Adicionar agendamento",
   "Hour (0-23)": "Hora (0-23)",
   "Minute (0-59)": "Minuto (0-59)",
-  "Argument (bps / server / category)": "Argumento (bps / servidor / categoria)",
   "Optional depending on action": "Opcional, dependendo da ação",
   "Second Argument (priority -2..2)": "Segundo argumento (prioridade -2..2)",
   "Only for set_priority": "Apenas para set_priority",
@@ -920,7 +919,6 @@
   "Compact": "Compacto",
   "Full-Width (Wide)": "Largura total (amplo)",
   "Theme": "Tema",
-  "Show extra Queue columns (Age / PP / Script)": "Mostrar colunas extras da fila (Idade / PP / Script)",
   "Enable keyboard shortcuts (r, /, p, 1-6; disabled while typing)": "Ativar atalhos de teclado (r, /, p, 1-6; desativados ao digitar)",
   "Require delete confirmation modal": "Exigir janela de confirmação ao excluir",
   "Daemon & Runtime Diagnostics": "Diagnóstico do serviço e execução",
@@ -1319,5 +1317,7 @@
   "Timeout": "Tempo limite",
   "Expiry date": "Data de validade",
   "Provider “{name}” does not exist.": "O provedor “{name}” não existe.",
-  "No retention limit": "Sem limite de retenção"
+  "No retention limit": "Sem limite de retenção",
+  "Show the {column} column in the queue": "Mostrar a coluna “{column}” na fila",
+  "Argument (bytes/s, server or category)": "Parâmetro (bytes/s, servidor ou categoria)"
 }

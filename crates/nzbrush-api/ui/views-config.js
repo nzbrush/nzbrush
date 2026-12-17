@@ -1605,7 +1605,7 @@
             ${uiField({ id: "sch-h", param: "hour", type: "number", min: 0, max: 23, label: I18N.t("Hour (0-23)"), value: 2, required: true })}
             ${uiField({ id: "sch-m", param: "minute", type: "number", min: 0, max: 59, label: I18N.t("Minute (0-59)"), value: 0, required: true })}
             ${uiSelect({ id: "sch-act", param: "action", label: I18N.t("Action"), options: actions })}
-            ${uiField({ id: "sch-arg", param: "arg", trim: true, label: I18N.t("Argument (bps / server / category)"), placeholder: I18N.t("Optional depending on action") })}
+            ${uiField({ id: "sch-arg", param: "arg", trim: true, label: I18N.t("Argument (bytes/s, server or category)"), placeholder: I18N.t("Optional depending on action") })}
             ${uiField({ id: "sch-arg2", param: "arg2", trim: true, label: I18N.t("Second Argument (priority -2..2)"), placeholder: I18N.t("Only for set_priority") })}
           </div>
           <div class="row">${dayNames.map((dn, idx) => uiCheck({ className: "sch-day", value: idx + 1, label: dn })).join("")}</div>
@@ -2544,7 +2544,7 @@
     ];
 
     const PREF_CHECKS = [
-      { id: "pref-extra", key: "extraColumns", label: I18N.t("Show extra Queue columns (Age / PP / Script)") },
+      { id: "pref-extra", key: "extraColumns", label: I18N.t("Show the {column} column in the queue", { column: I18N.t("Age / Script") }) },
       { id: "pref-shortcuts", key: "shortcuts", label: I18N.t("Enable keyboard shortcuts (r, /, p, 1-6; disabled while typing)") },
       { id: "pref-confdel", key: "confirmDelete", label: I18N.t("Require delete confirmation modal") },
     ];

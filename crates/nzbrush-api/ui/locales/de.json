@@ -777,7 +777,6 @@
   "Add Schedule": "Zeitplan hinzufügen",
   "Hour (0-23)": "Stunde (0-23)",
   "Minute (0-59)": "Minute (0-59)",
-  "Argument (bps / server / category)": "Argument (bps / Server / Kategorie)",
   "Optional depending on action": "Optional je nach Aktion",
   "Second Argument (priority -2..2)": "Zweites Argument (Priorität -2..2)",
   "Only for set_priority": "Nur für set_priority",
@@ -920,7 +919,6 @@
   "Compact": "Kompakt",
   "Full-Width (Wide)": "Volle Breite (Breit)",
   "Theme": "Design",
-  "Show extra Queue columns (Age / PP / Script)": "Zusätzliche Warteschlangenspalten anzeigen (Alter / Nachbearbeitung / Skript)",
   "Enable keyboard shortcuts (r, /, p, 1-6; disabled while typing)": "Tastaturkürzel aktivieren (r, /, p, 1-6; beim Tippen deaktiviert)",
   "Require delete confirmation modal": "Löschbestätigungsdialog verlangen",
   "Daemon & Runtime Diagnostics": "Daemon- & Laufzeitdiagnose",
@@ -1319,5 +1317,7 @@
   "Timeout": "Zeitüberschreitung",
   "Expiry date": "Ablaufdatum",
   "Provider “{name}” does not exist.": "Anbieter „{name}“ existiert nicht.",
-  "No retention limit": "Keine zeitliche Begrenzung"
+  "No retention limit": "Keine zeitliche Begrenzung",
+  "Show the {column} column in the queue": "Spalte „{column}“ in der Warteschlange anzeigen",
+  "Argument (bytes/s, server or category)": "Argument (Bytes/s, Server oder Kategorie)"
 }

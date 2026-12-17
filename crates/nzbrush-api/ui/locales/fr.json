@@ -777,7 +777,6 @@
   "Add Schedule": "Ajouter une planification",
   "Hour (0-23)": "Heure (0-23)",
   "Minute (0-59)": "Minute (0-59)",
-  "Argument (bps / server / category)": "Argument (octets/s / serveur / catégorie)",
   "Optional depending on action": "Facultatif selon l'action",
   "Second Argument (priority -2..2)": "Second argument (priorité -2..2)",
   "Only for set_priority": "Uniquement pour set_priority",
@@ -920,7 +919,6 @@
   "Compact": "Compact",
   "Full-Width (Wide)": "Pleine largeur (large)",
   "Theme": "Thème",
-  "Show extra Queue columns (Age / PP / Script)": "Afficher les colonnes supplémentaires de la file (Âge / Post-traitement / Script)",
   "Enable keyboard shortcuts (r, /, p, 1-6; disabled while typing)": "Activer les raccourcis clavier (r, /, p, 1-6 ; désactivés pendant la saisie)",
   "Require delete confirmation modal": "Exiger une fenêtre de confirmation avant suppression",
   "Daemon & Runtime Diagnostics": "Diagnostics du démon et de l'exécution",
@@ -1319,5 +1317,7 @@
   "Timeout": "Délai d’attente",
   "Expiry date": "Date d’expiration",
   "Provider “{name}” does not exist.": "Le fournisseur « {name} » n’existe pas.",
-  "No retention limit": "Sans limite de rétention"
+  "No retention limit": "Sans limite de rétention",
+  "Show the {column} column in the queue": "Afficher la colonne « {column} » dans la file d’attente",
+  "Argument (bytes/s, server or category)": "Paramètre (octets/s, serveur ou catégorie)"
 }
