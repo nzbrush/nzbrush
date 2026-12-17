@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod checksum;
 pub mod config;
+pub mod disk_space;
 pub mod error;
 pub mod logging;
 pub mod migrate;

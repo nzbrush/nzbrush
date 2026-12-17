@@ -322,84 +322,8 @@ fn lower_current_thread_priority() {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn available_disk_bytes(path: &Path) -> Option<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is writable `libc::statvfs` storage.
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    #[allow(clippy::unnecessary_cast)]
-    let block_size = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    #[allow(clippy::unnecessary_cast)]
-    let avail_blocks = stat.f_bavail as u64;
-    Some(avail_blocks.saturating_mul(block_size))
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn available_disk_bytes(path: &Path) -> Option<u64> {
-    use std::ffi::{c_char, c_int, c_uint, c_ulong, CString};
-    use std::os::unix::ffi::OsStrExt;
-
-    #[repr(C)]
-    struct DarwinStatvfs {
-        f_bsize: c_ulong,
-        f_frsize: c_ulong,
-        f_blocks: c_uint,
-        f_bfree: c_uint,
-        f_bavail: c_uint,
-        f_files: c_uint,
-        f_ffree: c_uint,
-        f_favail: c_uint,
-        f_fsid: c_ulong,
-        f_flag: c_ulong,
-        f_namemax: c_ulong,
-    }
-
-    extern "C" {
-        fn statvfs(path: *const c_char, buf: *mut DarwinStatvfs) -> c_int;
-    }
-
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat = DarwinStatvfs {
-        f_bsize: 0,
-        f_frsize: 0,
-        f_blocks: 0,
-        f_bfree: 0,
-        f_bavail: 0,
-        f_files: 0,
-        f_ffree: 0,
-        f_favail: 0,
-        f_fsid: 0,
-        f_flag: 0,
-        f_namemax: 0,
-    };
-    // SAFETY: `c_path` is a valid NUL-terminated string and `DarwinStatvfs` matches `<sys/statvfs.h>`.
-    let rc = unsafe { statvfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    #[allow(clippy::unnecessary_cast)]
-    let block_size = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    Some(u64::from(stat.f_bavail).saturating_mul(block_size))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn available_disk_bytes(_path: &Path) -> Option<u64> {
-    None
+    nzbrush_core::disk_space::disk_space_exact(path).map(|space| space.available)
 }
 
 #[cfg(test)]

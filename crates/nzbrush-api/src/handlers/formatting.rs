@@ -366,46 +366,8 @@ fn compute_speedlimit_display(cfg: &Config, effective_limit_bps: u64) -> String 
 
 /// Query filesystem free and total space in bytes for `path` (falling back to nearest existing ancestor).
 pub(crate) fn query_disk_space_bytes(path: &Path) -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        let mut probe = path;
-        while !probe.exists() {
-            match probe.parent() {
-                Some(p) => probe = p,
-                None => return (0, 0),
-            }
-        }
-        let Ok(out) = std::process::Command::new("df")
-            .args(["-Pk"])
-            .arg(probe)
-            .output()
-        else {
-            return (0, 0);
-        };
-        if !out.status.success() {
-            return (0, 0);
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if let Some(pct_idx) = cols.iter().position(|c| c.ends_with('%')) {
-                if pct_idx >= 3 {
-                    let total_kib = cols[pct_idx - 3].parse::<u64>().unwrap_or(0);
-                    let avail_kib = cols[pct_idx - 1].parse::<u64>().unwrap_or(0);
-                    return (
-                        avail_kib.saturating_mul(1024),
-                        total_kib.saturating_mul(1024),
-                    );
-                }
-            }
-        }
-        (0, 0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        (0, 0)
-    }
+    nzbrush_core::disk_space::disk_space(path)
+        .map_or((0, 0), |space| (space.available, space.total))
 }
 
 /// Query filesystem free and total space in GiB for `path` (falling back to nearest existing ancestor).
