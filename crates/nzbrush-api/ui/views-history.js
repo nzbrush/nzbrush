@@ -414,7 +414,7 @@
         { label: I18N.t("cancel"), className: "secondary" },
         {
           label: I18N.t("Retry Now"),
-          className: "ok",
+          className: "primary",
           id: "modal-confirm-retry",
           onClick: async () => {
             const rawPw = document.getElementById("retry-pw-input").value;
@@ -654,7 +654,7 @@
         triggerEl: trigger,
         actions: [
           { label: I18N.t("cancel"), className: "secondary" },
-          { label: I18N.t("Download again"), className: "ok", onClick: () => submitHistoryNzb(item, false, identity) },
+          { label: I18N.t("Download again"), className: "primary", onClick: () => submitHistoryNzb(item, false, identity) },
         ],
       });
     } else if (act === "toggle") {

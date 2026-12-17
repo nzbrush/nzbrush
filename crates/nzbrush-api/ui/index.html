@@ -128,7 +128,7 @@
 
         <div id="global-controls" class="control-strip" hidden>
           <button type="button" class="secondary sm" id="btn-global-pause"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg><span data-i18n="pauseDownloads">Pause</span></button>
-          <button type="button" class="ok sm" id="btn-global-resume" hidden><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="resumeDownloads">Resume</span></button>
+          <button type="button" class="primary sm" id="btn-global-resume" hidden><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="resumeDownloads">Resume</span></button>
           <button type="button" class="secondary sm" id="btn-pp-resume" hidden data-i18n="resumePp">Resume post-processing</button>
           <button type="button" class="ghost sm" id="btn-more-actions" aria-haspopup="menu" aria-expanded="false"><span data-i18n="more">More</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
           <button type="button" id="toggle-metrics" aria-controls="telemetry" aria-expanded="false" class="ghost sm"><span data-i18n="Details">Details</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
@@ -152,7 +152,7 @@
             <h2 data-i18n="Access Restricted (HTTP 403)">Access Restricted (HTTP 403)</h2>
             <p data-i18n="An add-only key cannot access the queue, history, search, status or settings.">An add-only key cannot access the queue, history, search, status or settings.</p>
             <div class="row">
-              <button type="button" class="ok" id="btn-403-go-add" data-i18n="Go to Add NZB">Go to Add NZB</button>
+              <button type="button" class="primary" id="btn-403-go-add" data-i18n="Go to Add NZB">Go to Add NZB</button>
               <button type="button" class="secondary" id="btn-403-switch" data-i18n="Switch to Admin Key">Switch to Admin Key</button>
             </div>
           </section>
@@ -175,7 +175,7 @@
                 <button type="button" class="secondary sm" id="btn-q-clear-sel" data-i18n="Clear">Clear</button>
                 <div class="row" id="queue-batch-actions">
                   <button type="button" class="secondary sm" id="btn-q-batch-pause" data-i18n="Pause Selected">Pause Selected</button>
-                  <button type="button" class="ok sm" id="btn-q-batch-resume" data-i18n="Resume Selected">Resume Selected</button>
+                  <button type="button" class="primary sm" id="btn-q-batch-resume" data-i18n="Resume Selected">Resume Selected</button>
                   <button type="button" class="secondary sm" id="btn-q-batch-top" data-i18n="moveTop">Move to top</button>
                   <button type="button" class="secondary sm" id="btn-q-batch-up" data-i18n="moveUp">Move up</button>
                   <button type="button" class="secondary sm" id="btn-q-batch-down" data-i18n="moveDown">Move down</button>
@@ -258,7 +258,7 @@
                 <button type="button" class="secondary sm batch-more" aria-expanded="false" aria-controls="history-batch-actions" data-i18n="more">More</button>
                 <button type="button" class="secondary sm" id="btn-h-clear-sel" data-i18n="Clear">Clear</button>
                 <div class="row" id="history-batch-actions">
-                  <button type="button" class="ok sm" id="btn-h-batch-retry" data-i18n="Retry Selected">Retry Selected</button>
+                  <button type="button" class="primary sm" id="btn-h-batch-retry" data-i18n="Retry Selected">Retry Selected</button>
                   <button type="button" class="secondary sm" id="btn-h-batch-archive" data-i18n="Archive Selected">Archive Selected</button>
                   <button type="button" class="secondary danger sm" id="btn-h-batch-delete" data-i18n="Delete Selected">Delete Selected</button>
                 </div>
@@ -361,7 +361,7 @@
                 </div>
                 <div class="row search-batch-actions">
                   <span id="search-filter-count" class="muted" hidden></span>
-                  <button type="button" class="ok sm" id="btn-search-add-selected" disabled></button>
+                  <button type="button" class="primary sm" id="btn-search-add-selected" disabled></button>
                 </div>
               </div>
               <div class="table-wrap">

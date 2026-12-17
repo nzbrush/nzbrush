@@ -427,7 +427,7 @@
         { label: I18N.t("cancel"), className: "secondary" },
         {
           label: I18N.t("Save Changes"),
-          className: "ok",
+          className: "primary",
           id: "modal-save-job",
           onClick: async () => {
             const newName = document.getElementById("edit-job-name").value.trim();

@@ -371,7 +371,7 @@
       triggerEl,
       actions: [
         { label: I18N.t("cancel"), className: "secondary" },
-        { label: I18N.t("Apply Key"), className: "ok", id: "modal-apply-key", onClick: async () => { await APP.setApiKey(document.getElementById("switch-key-val").value); } },
+        { label: I18N.t("Apply Key"), className: "primary", id: "modal-apply-key", onClick: async () => { await APP.setApiKey(document.getElementById("switch-key-val").value); } },
       ],
     });
   }
@@ -393,7 +393,7 @@
         { label: I18N.t("Pause Indefinitely"), className: "warn", onClick: () => APP.postAction("pause", {}, { okMsg: I18N.t("Global downloads paused") }) },
         {
           label: I18N.t("Start Timed Pause"),
-          className: "ok",
+          className: "primary",
           id: "modal-confirm-timed-pause",
           onClick: async () => {
             const mins = Number(document.getElementById("custom-pause-mins").value || 0);
@@ -483,7 +483,7 @@
       if (!ed) {
         return `<div class="inline-pw-bar"><button type="button" class="secondary sm inline-pw-open" ${actAttr}="inline-pw" data-id="${esc(id)}">${esc(openLabel)}</button></div>`;
       }
-      return `<div class="inline-pw-form" data-pw-scope="${esc(scope)}" data-id="${esc(id)}"><div class="inline-pw-row"><input type="password" class="inline-pw-input sm" data-pw-input="${esc(pwKey)}" autocomplete="new-password" aria-label="${esc(I18N.t("Archive password"))}" placeholder="${esc(I18N.t("Enter decryption password"))}" value="${esc(ed.draft)}" ${ed.busy ? "disabled" : ""} /><button type="button" class="ok sm" data-pw-act="submit" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(submitLabel)}</button><button type="button" class="secondary sm" data-pw-act="cancel" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(I18N.t("cancel"))}</button></div>${ed.error ? `<div class="field-error" role="alert">${esc(ed.error)}</div>` : ""}</div>`;
+      return `<div class="inline-pw-form" data-pw-scope="${esc(scope)}" data-id="${esc(id)}"><div class="inline-pw-row"><input type="password" class="inline-pw-input sm" data-pw-input="${esc(pwKey)}" autocomplete="new-password" aria-label="${esc(I18N.t("Archive password"))}" placeholder="${esc(I18N.t("Enter decryption password"))}" value="${esc(ed.draft)}" ${ed.busy ? "disabled" : ""} /><button type="button" class="primary sm" data-pw-act="submit" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(submitLabel)}</button><button type="button" class="secondary sm" data-pw-act="cancel" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(I18N.t("cancel"))}</button></div>${ed.error ? `<div class="field-error" role="alert">${esc(ed.error)}</div>` : ""}</div>`;
     }
 
     function captureSelection(tbody) {
@@ -825,7 +825,7 @@
       actions: [
         { label: I18N.t("cancel") },
         {
-          label: I18N.t("setLimit"), className: "ok", id: "btn-set-speedlimit",
+          label: I18N.t("setLimit"), className: "primary", id: "btn-set-speedlimit",
           onClick: async () => {
             const raw = input.value.trim();
             if (!raw) { input.focus(); return true; }

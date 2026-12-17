@@ -3431,6 +3431,24 @@ tr.q-drop-invalid td {
     width: 100%;
     min-height: 42px;
   }
+
+  .form-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: stretch;
+  }
+
+  .form-actions > button {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    min-width: 0;
+    padding-block: 0.5rem;
+  }
+
+  .form-actions > button[type="submit"],
+  .form-actions > button:nth-child(2):last-child {
+    grid-column: 1 / -1;
+  }
 }
 
 @media (max-width: 420px) {

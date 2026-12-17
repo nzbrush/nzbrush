@@ -650,7 +650,9 @@ test("views-config.js renders responsive cards with data-labels across config se
     const html = getEl("config-content").innerHTML;
     const form = html.split(`<form id="${formId}"`)[1]?.split("</form>")[0];
     assert.ok(form, formId);
-    const actions = form.slice(form.lastIndexOf('<div class="row">'));
+    const start = form.lastIndexOf('<div class="row form-actions">');
+    assert.ok(start >= 0, formId);
+    const actions = form.slice(start);
     assert.match(actions, /<button type="submit"/);
     assert.ok(actions.includes(`type="button" class="secondary" id="${cancelId}"`), cancelId);
     assert.ok(actions.indexOf(cancelId) > actions.indexOf('type="submit"'));

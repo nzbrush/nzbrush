@@ -79,9 +79,8 @@
     return true;
   }
 
-  function confirmChange(btn, message, detail = "", action = "") {
+  function confirmChange(btn, message, detail = "", action = "", title = btn.textContent.trim()) {
     const identity = APP.getIdentitySeq();
-    const title = btn.textContent.trim();
     const body = document.createElement("div");
     body.className = "stack";
     body.innerHTML = (detail ? `<p class="mono">${esc(detail)}</p>` : "") + `<p>${esc(message)}</p>`;
@@ -809,7 +808,7 @@
       triggerEl,
       actions: [
         { label: I18N.t("cancel"), className: "secondary" },
-        { label: I18N.t("Select Current Directory"), className: "ok", onClick: () => { if (input && currentPath) input.value = currentPath; } },
+        { label: I18N.t("Select Current Directory"), className: "primary", onClick: () => { if (input && currentPath) input.value = currentPath; } },
       ],
     });
     loadDir(currentPath);
@@ -873,8 +872,8 @@
         <div class="row-between">
           <h2>${esc(I18N.t("NNTP Providers"))} (${servers.length})</h2>
           <div class="row">
-            <button type="button" class="secondary sm" id="btn-srv-new">${esc(I18N.t("Add Provider"))}</button>
-            <button type="button" class="secondary caution sm" id="btn-srv-reset-all">${esc(I18N.t("Reset All Stats"))}</button>
+            <button type="button" class="primary sm" id="btn-srv-new">${esc(I18N.t("Add Provider"))}</button>
+            ${servers.length ? `<button type="button" class="ghost icon-btn sm" id="btn-srv-more" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen("btn-srv-more")}" aria-label="${esc(I18N.t("More actions"))}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>` : ""}
           </div>
         </div>
         ${uiTable({
@@ -960,7 +959,7 @@
             ${editing ? `${uiCheck({ id: "srv-clear-user", label: I18N.t("Clear saved username") })}${uiCheck({ id: "srv-clear-pass", label: I18N.t("Clear saved password") })}` : ""}
           </div>
           <div id="srv-test-banner" aria-live="polite"></div>
-          <div class="row">
+          <div class="row form-actions">
             <button type="submit" id="btn-srv-save">${editing ? I18N.t("Save Provider Changes") : I18N.t("Add Provider")}</button>
             <button type="button" class="secondary" id="btn-srv-test-form">${esc(I18N.t("Test Connection (No Save)"))}</button>
             <button type="button" class="secondary" id="btn-srv-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
@@ -1005,7 +1004,18 @@
           invalidateAndRender();
         },
       },
-      { selector: "#btn-srv-reset-all", confirm: btn => confirmClear(btn), mode: "reset_server_stats", params: { server: "all", scope: "all" }, okMsg: I18N.t("Reset all server statistics.") },
+      {
+        selector: "#btn-srv-more",
+        onClick: btn => APP.openMenu(btn, [{
+          label: I18N.t("Reset All Stats"), tone: "danger",
+          onSelect: async trigger => {
+            const title = I18N.t("Reset All Stats");
+            if (await confirmChange(trigger, I18N.t("This cannot be undone."), "", title, title)) {
+              await APP.postAction("reset_server_stats", { server: "all", scope: "all" }, { okMsg: I18N.t("Reset all server statistics.") });
+            }
+          },
+        }]),
+      },
       {
         selector: "[data-srv-edit]",
         onClick: (btn) => {
@@ -1095,7 +1105,7 @@
       <div class="card">
         <div class="row-between">
           <h2>${esc(I18N.t("Categories"))} (${cats.length})</h2>
-          <button type="button" class="secondary sm" id="btn-cat-new">${esc(I18N.t("Add Category"))}</button>
+          <button type="button" class="primary sm" id="btn-cat-new">${esc(I18N.t("Add Category"))}</button>
         </div>
         <p class="muted">${esc(I18N.t("End the category path with * to extract directly into that folder without creating a job subfolder."))}
           ${esc(I18N.t("Script environment variable prefixes"))}: <code>${esc(prefixes)}</code></p>
@@ -1136,7 +1146,7 @@
           </div>
           ${uiField({ id: "c-groups", param: "groups", label: listLabel(I18N.t("Indexer categories and newsgroups")), value: editCat ? (editCat.groups || []).join(", ") : "", placeholder: "tv, alt.binaries.tv*" })}
           <div class="muted">${esc(I18N.t("Effective path preview:"))} <code class="mono" id="c-dir-preview">${esc(effectiveDirPreview(editCat ? editCat.dir : ""))}</code></div>
-          <div class="row">
+          <div class="row form-actions">
             <button type="submit">${esc(I18N.t("Save Category"))}</button>
             <button type="button" class="secondary" id="c-cancel-edit">${esc(editCat ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
           </div>
@@ -1308,7 +1318,7 @@
       <div class="card">
         <div class="row-between">
           <h2>${esc(I18N.t("Sorting & Renaming Rules"))} (${rules.length})</h2>
-          <button type="button" class="secondary sm" id="btn-sort-new">${esc(I18N.t("Add Sorting Rule"))}</button>
+          <button type="button" class="primary sm" id="btn-sort-new">${esc(I18N.t("Add Sorting Rule"))}</button>
         </div>
         <p class="muted">${esc(I18N.t("The first enabled rule matching the category and media type is used."))}
           <code>%sn</code> (${esc(I18N.t("Show name"))}), <code>%s/%0s</code> (${esc(I18N.t("Season"))}),
@@ -1355,7 +1365,7 @@
           </div>
           ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, anime" })}
           ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
-          <div class="row">
+          <div class="row form-actions">
             <button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button>
             <button type="button" class="secondary" id="btn-sort-cancel">${esc(I18N.t("cancel"))}</button>
           </div>
@@ -1466,7 +1476,7 @@
       <div class="card">
         <div class="row-between">
           <h2>${esc(I18N.t("Notification Channels"))} (${channels.length})</h2>
-          <button type="button" class="secondary sm" id="btn-notify-new">${esc(I18N.t("Add Notification Channel"))}</button>
+          <button type="button" class="primary sm" id="btn-notify-new">${esc(I18N.t("Add Notification Channel"))}</button>
         </div>
         <p class="muted">${esc(I18N.t("Supports Webhook, SMTP Email, Apprise, Notification Script, and OS Desktop notifications (OS permissions apply for local Desktop alerts)."))}</p>
         ${uiTable({
@@ -1510,7 +1520,7 @@
           </div>
           ${uiCheck({ id: "n-enabled", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div id="n-test-out" aria-live="polite"></div>
-          <div class="row">
+          <div class="row form-actions">
             <button type="submit">${esc(I18N.t("Save Channel"))}</button>
             <button type="button" class="secondary" id="btn-n-test-draft">${esc(I18N.t("Test Draft (Unsaved)"))}</button>
             <button type="button" class="secondary" id="btn-notify-cancel">${esc(I18N.t("cancel"))}</button>
@@ -1624,7 +1634,7 @@
       <div class="card">
         <div class="row-between">
           <h2>${esc(I18N.t("Schedules"))} (${list.length})</h2>
-          <button type="button" class="secondary sm" id="btn-sch-new">${esc(I18N.t("Add Schedule"))}</button>
+          <button type="button" class="primary sm" id="btn-sch-new">${esc(I18N.t("Add Schedule"))}</button>
         </div>
         <p class="muted">${esc(I18N.t("Schedules run in the server time zone ({zone}) at the specified minute.", { zone: tz }))}</p>
         ${uiTable({
@@ -1664,7 +1674,7 @@
           </div>
           <div class="row">${dayNames.map((dn, idx) => uiCheck({ className: "sch-day", value: idx + 1, label: dn })).join("")}</div>
           ${uiCheck({ id: "sch-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
-          <div class="row">
+          <div class="row form-actions">
             <button type="submit">${esc(I18N.t("Save Schedule"))}</button>
             <button type="button" class="secondary" id="btn-sch-cancel">${esc(I18N.t("cancel"))}</button>
           </div>
@@ -1745,7 +1755,7 @@
           <h2>${esc(I18N.t("RSS Feeds"))} (${feeds.length})</h2>
           <div class="row">
             <span class="pill">${hasReadRssSchedule ? I18N.t("Check RSS on schedule") : I18N.t("Check every {n} minutes", { n: m.rss_rate || 30 })}</span>
-            <button type="button" class="secondary sm" id="btn-rss-new">${esc(I18N.t("Add RSS Feed"))}</button>
+            <button type="button" class="primary sm" id="btn-rss-new">${esc(I18N.t("Add RSS Feed"))}</button>
           </div>
         </div>
         ${uiTable({
@@ -1767,7 +1777,7 @@
                   <button type="button" class="secondary sm" data-rss-edit="${fn}">${esc(I18N.t("Edit / Rules"))}</button>
                   <button type="button" class="secondary sm" data-rss-preview="${fn}">${esc(I18N.t("Preview"))}</button>
                   <button type="button" class="secondary sm" data-rss-read="${fn}">${esc(I18N.t("Read Now"))}</button>
-                  <button type="button" class="ok sm" data-rss-force="${fn}">${esc(I18N.t("Download matching items"))}</button>
+                  <button type="button" class="primary sm" data-rss-force="${fn}">${esc(I18N.t("Download matching items"))}</button>
                   <button type="button" class="secondary caution sm" data-rss-clear="${fn}">${esc(I18N.t("Clear RSS item history"))}</button>
                   <button type="button" class="secondary danger sm" data-rss-del="${fn}">${esc(I18N.t("delete"))}</button>
                 </div>
@@ -1803,7 +1813,7 @@
             <button type="button" class="secondary" id="btn-rf-add">${esc(I18N.t("Add Rule"))}</button>
           </div>
 
-          <div class="row">
+          <div class="row form-actions">
             <button type="submit">${esc(I18N.t("Save RSS Feed"))}</button>
             <button type="button" class="secondary" id="btn-rss-preview-draft">${esc(I18N.t("Preview Current Rules (No Enqueue)"))}</button>
             <button type="button" class="secondary" id="btn-rss-cancel-edit">${esc(editFeed ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
@@ -2023,7 +2033,7 @@
         <div class="row-between">
           <h2>${esc(I18N.t("Newznab Indexers"))} (${idxs.length})</h2>
           <div class="row">
-            <button type="button" class="secondary sm" id="btn-idx-new">${esc(I18N.t("Add Indexer"))}</button>
+            <button type="button" class="primary sm" id="btn-idx-new">${esc(I18N.t("Add Indexer"))}</button>
             ${uiCheck({ id: "idx-global-en", checked: m.search_enabled !== false, label: I18N.t("Enable Built-In Parallel Indexer Search") })}
           </div>
         </div>
@@ -2134,7 +2144,7 @@
             </label>
           </div>
           <div id="idx-test-out" aria-live="polite"></div>
-          <div class="row">
+          <div class="row form-actions">
             <button type="submit" id="btn-idx-save">${esc(editing ? I18N.t("Save Indexer Changes") : I18N.t("Save Indexer"))}</button>
             <button type="button" class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer (No Save)"))}</button>
             <button type="button" class="secondary" id="btn-idx-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
@@ -2449,7 +2459,7 @@
               <td data-label="${esc(I18N.t("Default"))}" class="mono">${esc(defaultLabel(it.default))}</td>
               <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
-                  <button type="button" class="ok sm" data-spec-save="${esc(it.key)}">${esc(I18N.t("save"))}</button>
+                  <button type="button" class="primary sm" data-spec-save="${esc(it.key)}">${esc(I18N.t("save"))}</button>
                   <button type="button" class="secondary sm" data-spec-reset="${esc(it.key)}" ${it.is_default ? "disabled" : ""}>${esc(I18N.t("Reset"))}</button>
                 </div>
               </td>
@@ -2514,7 +2524,7 @@
               ["disabled", I18N.t("Disabled (direct NNTP unless SOCKS5 is set)")],
             ],
           })}
-          <div class="row">
+          <div class="row form-actions">
             <button type="submit">${esc(I18N.t("save"))}</button>
             <button type="button" class="secondary caution" id="btn-px-clear-socks">${esc(I18N.t("Clear SOCKS5"))}</button>
             <button type="button" class="secondary caution" id="btn-px-clear-http">${esc(I18N.t("Clear HTTP/HTTPS"))}</button>
@@ -2532,7 +2542,7 @@
           </div>
           <div class="row">
             <button type="submit" class="secondary">${esc(I18N.t("Show connection methods"))}</button>
-            <button type="button" class="ok" id="btn-px-live-probe">${esc(I18N.t("Test HTTP connection"))}</button>
+            <button type="button" class="secondary" id="btn-px-live-probe">${esc(I18N.t("Test HTTP connection"))}</button>
           </div>
         </form>
         <div id="px-explain-out" style="margin-top:0.75rem;" aria-live="polite"></div>

@@ -481,7 +481,7 @@
              ${uiCheck({ id: "wiz-mig-overwrite", label: I18N.t("Overwrite existing entries with same name"), checked: wizardMigrateFlags.overwrite_existing, disabled: isApplying })}
            </div>
            <div class="row">
-             <button type="button" class="ok" id="wiz-migrate-apply-btn" ${isBusy || !wizardMigratePendingFile ? "disabled" : ""}>${esc(I18N.t("Apply Migration"))}</button>
+             <button type="button" class="primary" id="wiz-migrate-apply-btn" ${isBusy || !wizardMigratePendingFile ? "disabled" : ""}>${esc(I18N.t("Apply Migration"))}</button>
            </div>
          </div>`
       : "";
@@ -756,10 +756,10 @@
                      <label class="field"><span>${esc(I18N.t("Cert Verification"))}</span><select id="wiz-verify"><option value="2">${esc(I18N.t("Medium (Chain + Hostname)"))}</option><option value="3">${esc(I18N.t("Strict"))}</option><option value="1">${esc(I18N.t("Minimal"))}</option><option value="0">${esc(I18N.t("Disabled"))}</option></select></label>
                    </div>
                    <div id="wiz-test-out">${wizardTestResult ? `<div class="banner ${wizardTestResult.ok ? "ok" : "danger"}"><span>[${esc(wizardTestResult.category)}] ${esc(wizardTestResult.message)}</span></div>` : ""}</div>
-                   <div class="row">
-                     <button type="button" class="secondary" id="wiz-back-2">${esc(I18N.t("Back"))}</button>
+                   <div class="row form-actions">
+                     <button type="submit" class="primary" id="wiz-save-btn">${esc(I18N.t("Save Provider & Finish"))}</button>
                      <button type="button" class="secondary" id="wiz-test-btn">${esc(I18N.t("Test Connection"))}</button>
-                     <button type="submit" class="ok" id="wiz-save-btn">${esc(I18N.t("Save Provider & Finish"))}</button>
+                     <button type="button" class="secondary" id="wiz-back-2">${esc(I18N.t("Back"))}</button>
                    </div>
                  </form>
                  ${renderWizardMigrateCard()}
@@ -776,7 +776,7 @@
                      : I18N.t("Setup complete! Your provider has been saved and verified.")
                  )}</span></div>
                  <div class="row">
-                   <button type="button" class="ok" id="wiz-go-queue">${esc(I18N.t("Open Queue"))}</button>
+                   <button type="button" class="primary" id="wiz-go-queue">${esc(I18N.t("Open Queue"))}</button>
                    <button type="button" class="secondary" id="wiz-go-servers">${esc(I18N.t("Manage Providers"))}</button>
                  </div>
                </div>`
