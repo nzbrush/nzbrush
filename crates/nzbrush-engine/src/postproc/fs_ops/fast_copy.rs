@@ -582,6 +582,7 @@ mod tests {
         std::fs::write(&src, &src_bytes).unwrap();
 
         let target_mtime = UNIX_EPOCH + Duration::from_secs(1_710_123_456);
+        let target_mtime_secs = target_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs();
         {
             let f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
             f.set_permissions(std::fs::Permissions::from_mode(0o750))
@@ -589,30 +590,68 @@ mod tests {
             f.set_modified(target_mtime).unwrap();
         }
 
+        let src_meta = std::fs::metadata(&src).unwrap();
+        let expected_mode = src_meta.permissions().mode() & 0o777;
+        let expected_mtime_secs = src_meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let assert_copied_metadata_and_independence = |dst_path: &Path| {
+            assert_eq!(std::fs::read(dst_path).unwrap(), src_bytes);
+
+            let dst_meta = std::fs::metadata(dst_path).unwrap();
+            assert_eq!(dst_meta.permissions().mode() & 0o777, expected_mode);
+            assert_eq!(
+                dst_meta
+                    .modified()
+                    .unwrap()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                expected_mtime_secs
+            );
+
+            // CoW / copy independence: mutating `dst` must not alter `src`.
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(dst_path)
+                    .unwrap();
+                f.write_all(&[0xAA; 4096]).unwrap();
+            }
+            assert_eq!(std::fs::read(&src).unwrap(), src_bytes);
+            assert_eq!(&std::fs::read(dst_path).unwrap()[..4096], &[0xAA; 4096]);
+        };
+
         let cancel = AtomicBool::new(false);
-        let cloned = try_macos_clonefile(&src, &dst, &cancel).unwrap();
-        assert!(cloned, "APFS tempdir should clonefile cleanly");
-        assert_eq!(std::fs::read(&dst).unwrap(), src_bytes);
-
-        let dst_meta = std::fs::metadata(&dst).unwrap();
-        assert_eq!(dst_meta.permissions().mode() & 0o777, 0o750);
-        assert_eq!(
-            dst_meta
-                .modified()
-                .unwrap()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            target_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs()
-        );
-
-        // CoW independence: mutating `dst` must not alter `src`.
-        {
-            let mut f = std::fs::OpenOptions::new().write(true).open(&dst).unwrap();
-            f.write_all(&[0xAA; 4096]).unwrap();
+        match try_macos_clonefile(&src, &dst, &cancel) {
+            Ok(true) => {
+                // APFS / clonefile-capable volume: confirm POSIX mode + mtime + CoW independence.
+                assert_eq!(expected_mode, 0o750);
+                assert_eq!(expected_mtime_secs, target_mtime_secs);
+                assert_copied_metadata_and_independence(&dst);
+            }
+            Ok(false) => {
+                // Non-clonefile volume (e.g. exFAT or network share): `clonefile` must not leave a
+                // partial destination behind, and the fallback copy must preserve bytes, metadata,
+                // and independent mutation.
+                assert!(
+                    matches!(
+                        std::fs::symlink_metadata(&dst),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                    ),
+                    "unsupported clonefile must not leave destination behind"
+                );
+                copy_file_cancellable(&src, &dst, &cancel).unwrap();
+                assert_copied_metadata_and_independence(&dst);
+            }
+            Err(err) => {
+                panic!("try_macos_clonefile failed with unexpected error: {err}");
+            }
         }
-        assert_eq!(std::fs::read(&src).unwrap(), src_bytes);
-        assert_eq!(&std::fs::read(&dst).unwrap()[..4096], &[0xAA; 4096]);
 
         // Existing `dst` must overwrite cleanly via fallback (since `clonefile` yields `EEXIST`).
         let dst_existing = tmp.path().join("existing_dst.bin");
@@ -625,7 +664,7 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777,
-            0o750
+            expected_mode
         );
 
         // Symlink source must fall back to copying target content rather than cloning the symlink.
