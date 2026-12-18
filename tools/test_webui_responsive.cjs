@@ -844,3 +844,14 @@ test("mobile navigation and selection controls keep a single accessible control 
   assert.match(css, /:has\(\.page-select-label\) thead\s*\{[^}]*clip: auto/);
   assert.match(css, /primary-nav\s*\{[^}]*position: fixed/);
 });
+
+test("ACME keeps DNS help outside the field columns and styles email like other inputs", () => {
+  const fields = readUi("views-config-fields.js");
+  const css = readUi("styles.css");
+  assert.match(fields, /id="tls-dns" class="tls-grid"[\s\S]*?id="tls-credentials"[\s\S]*?id="tls-dns-note"/);
+  assert.match(css, /#tls-dns-note\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+  for (const file of ["styles.css", "themes/phosphor.css"]) {
+    assert.match(readUi(file), /input\[type="text"\],\s*(?:\[data-ui="phosphor"\]\s*)?input\[type="email"\],/);
+  }
+  assert.match(css, /input\[type="email"\]:focus-visible/);
+});

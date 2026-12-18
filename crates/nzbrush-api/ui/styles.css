@@ -1006,6 +1006,7 @@ label.check {
 }
 
 input[type="text"],
+input[type="email"],
 input[type="password"],
 input[type="number"],
 input[type="url"],
@@ -1033,6 +1034,7 @@ textarea::placeholder {
 }
 
 input[type="text"]:focus-visible,
+input[type="email"]:focus-visible,
 input[type="password"]:focus-visible,
 input[type="number"]:focus-visible,
 input[type="url"]:focus-visible,
@@ -2434,6 +2436,7 @@ pre.log-box {
 
   button:not(.plain),
   input[type="text"],
+  input[type="email"],
   input[type="password"],
   input[type="number"],
   input[type="url"],
@@ -3780,4 +3783,26 @@ tr.q-drop-invalid td {
   #panel-queue > .card { gap: 0.45rem; }
 }
 
-#tls-credentials { grid-column: 1 / -1; }
+/* Keep challenge, zone and credentials aligned in the available panel width. */
+#tls-auto {
+  container-type: inline-size;
+  gap: var(--space);
+}
+.tls-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space);
+  align-items: end;
+}
+/* Match the line box of the shared select trigger. */
+.tls-grid label.field > input { line-height: 1.25; }
+#tls-credentials { display: contents; }
+#tls-dns-note {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+@container (min-width: 36rem) {
+  .tls-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* The provider precedes the zone, so an even child ends an odd row. */
+  #tls-credentials > :last-child:nth-child(even) { grid-column: 1 / -1; }
+}

@@ -500,14 +500,14 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
           ${field("key_path", I18N.t("Private key (PEM)"), { placeholder: "/etc/nzbrush/privkey.pem" })}
         </div>
         <div id="tls-auto" class="stack">
-          <div class="grid-2">
+          <div class="tls-grid">
             ${uiSelect({ id: "tls-challenge", label: "ACME", selected: s.challenge, options: [["http-01","HTTP-01"],["dns-01","DNS-01"]] })}
             ${field("email", I18N.t("Contact email"), { type: "email" })}
           </div>
-          <div id="tls-dns" class="grid-2">
+          <div id="tls-dns" class="tls-grid">
             ${uiSelect({ id: "tls-dns_provider", label: I18N.t("DNS provider"), selected: s.dns_provider, options: r.data.dns_profiles.map(([id, label]) => [id, label]) })}
-            <div class="muted">${esc(I18N.t("For CNAME delegation, enter the DNS zone and credentials for the final target."))}</div>
-            <div id="tls-credentials" class="grid-2 tls-credentials"></div>
+            <div id="tls-credentials"></div>
+            <div id="tls-dns-note" class="muted">${esc(I18N.t("For CNAME delegation, enter the DNS zone and credentials for the final target."))}</div>
           </div>
           <div class="muted" id="tls-http-note">${esc(I18N.t("Forward public port 80 to the HTTP listener."))}</div>
           <div class="row">
@@ -539,6 +539,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         placeholder: cf ? "" : provider === "duckdns" ? "home.duckdns.org" : "example.org",
       }) + keys.map((key, i) => field("key-" + i, key.endsWith("?") ? key.slice(0, -1) + " " + I18N.t("(optional)") : key,
         { type: "password", autocomplete: "new-password" })).join("");
+      el("zone_id").setAttribute("aria-describedby", "tls-dns-note");
     };
     const credentials = () => {
       const pairs = keys.map((key, i) => [key.replace(/\?$/, ""), el("key-" + i).value.trim()]);

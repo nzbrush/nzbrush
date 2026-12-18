@@ -385,6 +385,7 @@
 
 /* Inputs: underscored prompt fields. */
 [data-ui="phosphor"] input[type="text"],
+[data-ui="phosphor"] input[type="email"],
 [data-ui="phosphor"] input[type="password"],
 [data-ui="phosphor"] input[type="number"],
 [data-ui="phosphor"] input[type="url"],
