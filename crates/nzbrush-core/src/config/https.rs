@@ -31,6 +31,7 @@ pub struct HttpsConfig {
     pub email: String,
     pub staging: bool,
     pub accept_terms: bool,
+    pub dns_provider: String,
     pub zone_id: String,
     /// Opaque reference into a dedicated HTTPS SecretStore, never a bearer token.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -49,6 +50,7 @@ impl Default for HttpsConfig {
             email: String::new(),
             staging: false,
             accept_terms: false,
+            dns_provider: "cloudflare".into(),
             zone_id: String::new(),
             token_id: String::new(),
         }
@@ -88,12 +90,36 @@ impl HttpsConfig {
         {
             return Err("Invalid ACME contact");
         }
-        if self.challenge == Challenge::Dns
-            && [self.zone_id.as_str(), self.token_id.as_str()]
-                .iter()
-                .any(|v| v.len() != 32 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err("Cloudflare zone ID and token required");
+        if self.challenge == Challenge::Dns {
+            let hex_id = |v: &str| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit());
+            if !hex_id(&self.token_id) {
+                return Err("DNS credentials required");
+            }
+            let z = &self.zone_id;
+            match self.dns_provider.as_str() {
+                "cloudflare" if hex_id(z) => {}
+                "route53" | "alidns" | "dnspod" | "porkbun" | "namecheap" | "ovh" | "hetzner"
+                | "digitalocean" | "godaddy" | "google" | "azure" | "duckdns"
+                    if z.len() <= 253
+                        && z.contains('.')
+                        && z.split('.').all(|l| {
+                            !l.is_empty()
+                                && l.len() <= 63
+                                && !l.starts_with('-')
+                                && !l.ends_with('-')
+                                && l.bytes().all(|b| {
+                                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
+                                })
+                        }) =>
+                {
+                    if self.dns_provider == "duckdns"
+                        && (!z.ends_with(".duckdns.org") || z.split('.').count() != 3)
+                    {
+                        return Err("Use your DuckDNS subdomain");
+                    }
+                }
+                _ => return Err("Invalid DNS provider or zone"),
+            }
         }
         Ok(())
     }

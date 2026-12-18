@@ -1,7 +1,9 @@
 //! Provider-independent DNS-01 lifecycle. The persisted handle belongs to the
-//! provider that created it. Never remove records by name or TXT value.
+//! provider that created it. Never remove sibling TXT values.
 mod cloudflare;
+mod providers;
 mod resolver;
+pub(super) use providers::{profiles, valid_credentials};
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -16,10 +18,13 @@ trait DnsProvider: Send + Sync {
 }
 
 fn provider<'a>(storage: &'a SecretStore, c: &'a HttpsConfig) -> impl DnsProvider + 'a {
-    Cloudflare::new(storage, c)
+    providers::Selected(storage, c)
 }
 
 fn pending(c: &HttpsConfig) -> String {
+    if c.dns_provider != "cloudflare" {
+        return format!("sec:pending-{}-{}-{}", c.dns_provider, c.token_id, c.domain);
+    }
     format!("sec:pending-{}-{}", c.zone_id, c.domain)
 }
 fn client() -> Result<reqwest::Client> {

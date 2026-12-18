@@ -284,3 +284,45 @@ fn invalid_listener_and_acme_settings_fail_closed() {
     c.challenge = nzbrush_core::config::Challenge::Dns;
     assert!(c.validate(80).is_err());
 }
+
+#[tokio::test]
+async fn dns_credentials_are_write_only_and_bound_to_zone_and_provider() {
+    let tmp = TempDir::new().unwrap();
+    let state = api(&tmp, config(&tmp));
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let save = |provider: &str, zone: &str, token: &str| {
+        let settings = json!({"port":port,"mode":"automatic","domain":"test.invalid","challenge":"dns-01","zone_id":zone,"dns_provider":provider,"accept_terms":true});
+        handle(
+            state.clone(),
+            "set_https",
+            [
+                ("settings".into(), settings.to_string()),
+                ("token".into(), token.into()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    };
+    let token = r#"{"Token":"mock-dns-secret"}"#;
+    assert_eq!(save("hetzner", "Example.ORG.", token).await.0, 200);
+    let cfg = state.engine.config_snapshot().https;
+    assert_eq!(cfg.zone_id, "example.org");
+    assert_eq!(save("hetzner", "example.org", "").await.0, 200);
+    assert_eq!(save("digitalocean", "example.org", "").await.0, 400);
+    assert_eq!(save("hetzner", "other.org", "").await.0, 400);
+    assert_eq!(save("route53", "other.org", token).await.0, 400);
+    let (_, data) = handle(state.clone(), "https_status", Default::default()).await;
+    assert_eq!(data["dns_profiles"].as_array().unwrap().len(), 13);
+    assert_eq!(data["token_set"], true);
+    assert_eq!(data["settings"]["dns_provider"], "hetzner");
+    assert!(!data.to_string().contains("mock-dns-secret"));
+    assert!(!data.to_string().contains(&cfg.token_id));
+    assert!(!std::fs::read_to_string(tmp.path().join("test.toml"))
+        .unwrap()
+        .contains("mock-dns-secret"));
+}

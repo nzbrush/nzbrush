@@ -19,7 +19,7 @@ pub(crate) async fn handle(
         let active = rt.active.lock();
         return (
             StatusCode::OK,
-            json!({"status":true,"settings":c,"token_set":token_set,
+            json!({"status":true,"settings":c,"dns_profiles":dns::profiles(),"token_set":token_set,
             "active_mode":engine.startup_https.mode,"pending":engine.pending_restart_fields().contains(&"https"),
             "certificate":active.as_ref().map(|a|json!({"issuer":a.issuer,"expires":a.expires,"renew_at":a.renew_at})),
             "last_error":*rt.error.lock(),"retry_at":*rt.retry_at.lock()}),
@@ -48,23 +48,26 @@ pub(crate) async fn handle(
         return bad("Invalid HTTPS settings");
     };
     next.domain = next.domain.trim().to_ascii_lowercase();
+    next.zone_id = next
+        .zone_id
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let token = p.get("token").map(|s| s.trim()).unwrap_or_default();
     let clear = p.get("clear_token").is_some_and(|v| v == "1");
     if !token.is_empty()
         && (next.challenge != Challenge::Dns
             || next.mode != HttpsMode::Automatic
-            || !token.is_ascii()
-            || token.len() > 1024
-            || token.contains(char::is_whitespace))
+            || !dns::valid_credentials(&next, token))
     {
-        return bad("Invalid Cloudflare token");
+        return bad("Invalid DNS credentials");
     }
     if clear && !token.is_empty() {
         return bad("Choose either replace or clear");
     }
     next.token_id = if !token.is_empty() {
         uuid::Uuid::new_v4().simple().to_string()
-    } else if clear || c.zone_id != next.zone_id {
+    } else if clear || c.dns_provider != next.dns_provider || c.zone_id != next.zone_id {
         String::new()
     } else {
         c.token_id.clone()
@@ -98,7 +101,12 @@ pub(crate) async fn handle(
         let key = format!("sec:token-{}", next.token_id);
         if let Some(s) = &storage {
             if !token.is_empty() {
-                s.put_secret_at(&key, &token)?
+                let stored = if next.dns_provider == "cloudflare" {
+                    token.clone()
+                } else {
+                    json!([next.dns_provider, next.zone_id, token]).to_string()
+                };
+                s.put_secret_at(&key, &stored)?
             } else if next.challenge == Challenge::Dns && next.mode == HttpsMode::Automatic {
                 ensure!(s.get_secret(&key)?.is_some(), "Missing token")
             }

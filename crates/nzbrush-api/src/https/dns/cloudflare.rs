@@ -33,6 +33,7 @@ impl<'a> Cloudflare<'a> {
     fn token(&self) -> Result<String> {
         self.storage
             .get_secret(&format!("sec:token-{}", self.config.token_id))?
+            .filter(|v| super::valid_credentials(self.config, v))
             .context("Missing Cloudflare token")
     }
 }

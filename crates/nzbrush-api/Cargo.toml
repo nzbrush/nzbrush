@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+hex.workspace = true
+quick-xml.workspace = true
+ring.workspace = true
 anyhow.workspace = true
 hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "service", "tokio"] }
 instant-acme = { version = "0.8.6", features = ["rcgen"] }
