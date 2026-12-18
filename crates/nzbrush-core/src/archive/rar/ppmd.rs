@@ -769,6 +769,13 @@ impl ModelPpm {
 
     /// Initialize PPMd-H decoding from the header byte (`max_order_byte`, bit 7 already confirmed 1)
     /// and subsequent stream bytes.
+    /// A symbol can escape through every suffix context, normalizing once per
+    /// context (including the root). Each normalization shifts a nonzero u32
+    /// interval by whole bytes, at most four times before it fills or fails.
+    pub(crate) fn symbol_lookahead(&self) -> usize {
+        (self.max_order as usize + 1) * 4
+    }
+
     pub(crate) fn decode_init<B: BitSource>(
         &mut self,
         br: &mut B,
@@ -786,10 +793,17 @@ impl ModelPpm {
             }
             0
         };
-        if (max_order_byte & 0x40) != 0 {
-            *esc_char = br.read_bits(8)? as u8;
-        }
-        self.coder.init_decoder(br)?;
+        // A split header can suspend on any of the four range seed bytes.
+        // Commit neither the escape character nor the coder until all arrive.
+        let escape = if (max_order_byte & 0x40) != 0 {
+            br.read_bits(8)? as u8
+        } else {
+            *esc_char
+        };
+        let mut coder = RangeCoder::default();
+        coder.init_decoder(br)?;
+        self.coder = coder;
+        *esc_char = escape;
         if reset {
             let mut order = ((max_order_byte & 0x1F) as i32) + 1;
             if order > 16 {

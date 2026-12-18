@@ -728,7 +728,7 @@ fn test_rar4_compressed_aes128_cbc_encrypted_p_and_hp_incremental_direct_unpack(
 }
 
 #[test]
-fn test_rar4_encrypted_long_password_rar350_fallback_and_ppmd_fallback_safety_net() {
+fn test_rar4_encrypted_long_password_rar350_fallback_and_ppmd_streaming() {
     let dir = tempdir().unwrap();
 
     // 1. Ambiguous RAR 3.50 key-derivation fallback (`>= 28` UTF-16 chars, `rar350_mode = false`
@@ -774,8 +774,8 @@ fn test_rar4_encrypted_long_password_rar350_fallback_and_ppmd_fallback_safety_ne
         plain_long
     );
 
-    // 2. PPMd-H (`is_ppmd == true`) 4-volume RAR4 archive -> triggers `FallbackPpmd` seamlessly!
-    let plain_ppm: Vec<u8> = (0..1_200u32)
+    // 2. PPMd-H four-volume RAR4 archive makes progress before the last volume.
+    let plain_ppm: Vec<u8> = (0..4_800u32)
         .flat_map(|i| {
             format!("PPMd-H multi-volume DirectUnpack fallback row {i:04}!\n").into_bytes()
         })
@@ -808,15 +808,20 @@ fn test_rar4_encrypted_long_password_rar350_fallback_and_ppmd_fallback_safety_ne
         None,
     );
 
-    let rep_ppm = feed_all_direct_unpack(&ppm_vols, &dir.path().join("_UNPACK_ppmd"), false, &[]);
+    let rep_ppm = assert_direct_unpack_incremental(
+        &ppm_vols,
+        &dir.path().join("_UNPACK_ppmd"),
+        "ppmd_doc.txt",
+        &plain_ppm,
+        Vec::new(),
+    );
     assert_eq!(
         std::fs::read(&rep_ppm.extracted_files[0]).unwrap(),
         plain_ppm
     );
 
     // 3. Mid-file LZ -> PPMd-H mode switch (`sym == 256, bit0 = 1, is_ppmd = 1`) after Volume 1
-    //    has already incrementally written LZ bytes to disk: verifies partial output is reset
-    //    and final output is reconstructed bit-exactly via `decode_rar_file_to_file`!
+    //    has already written bytes to disk. Partial output must not be truncated.
     let mut hybrid_lz = Vec::new();
     {
         let mut cur = 0u8;
@@ -959,8 +964,9 @@ fn test_rar4_encrypted_long_password_rar350_fallback_and_ppmd_fallback_safety_ne
     );
     assert_eq!(&after_v1[..], &hybrid_expected[..after_v1.len()]);
     assert!(du_hybrid.feed_volume(&hybrid_vols[1]).unwrap());
-    // After mid-file FallbackPpmd on Volume 2, partial file is truncated back to 0 awaiting Volume 3 fallback
-    assert_eq!(std::fs::metadata(&target_hybrid).unwrap().len(), 0);
+    let after_v2 = std::fs::read(&target_hybrid).unwrap();
+    assert!(after_v2.len() >= after_v1.len());
+    assert_eq!(after_v2, hybrid_expected[..after_v2.len()]);
     assert!(du_hybrid.feed_volume(&hybrid_vols[2]).unwrap());
     let rep_hybrid = du_hybrid.finish().unwrap();
     assert_eq!(
@@ -1641,4 +1647,80 @@ fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
 
     let _rar4_timings = measure_format(false);
     let _rar5_timings = measure_format(true);
+}
+
+#[test]
+fn ppmd_single_byte_feed_matches_bulk_across_commands_and_table_switch() {
+    let mut enc = PpmTestEncoder::new();
+    let esc = 0xfa;
+    enc.start_block(true, 6, 1, Some(esc));
+    let mut expected = Vec::new();
+    for i in 0..1600u32 {
+        for b in i.wrapping_mul(2654435761).to_le_bytes() {
+            expected.push(b);
+            enc.encode_char(b);
+            if b == esc {
+                enc.encode_char(1);
+            }
+        }
+        if i % 113 == 0 {
+            for b in [esc, 5, 2, esc, 4, 0, 0, 0, 0] {
+                enc.encode_char(b);
+            }
+            expected.extend(std::iter::repeat_n(*expected.last().unwrap(), 38));
+        }
+    }
+    enc.encode_char(esc);
+    enc.encode_char(0);
+    enc.flush_range_coder();
+    let mut packed = enc.take_bytes();
+    let tail: Vec<_> = (0..2000u32).flat_map(|i| i.to_le_bytes()).collect();
+    expected.extend_from_slice(&tail);
+    packed.extend_from_slice(&compress_rar29_stream(&tail));
+    let bulk = Rar29Decoder::new()
+        .decode_file(&packed, expected.len(), false)
+        .unwrap();
+    assert_eq!(bulk, expected);
+    let mut dec = Rar4StreamDecoder::new(expected.len() as u64, 29).unwrap();
+    let mut out = Vec::new();
+    for chunk in packed.chunks(1) {
+        dec.feed(chunk);
+        let (status, piece) = dec.decode_available().unwrap();
+        assert_eq!(status, Rar4StreamStatus::Ok);
+        out.extend(piece);
+    }
+    assert!(out.len() >= 6400);
+    let (status, piece) = dec.finish().unwrap();
+    assert_eq!(status, Rar4StreamStatus::Ok);
+    out.extend(piece);
+    assert_eq!(out, bulk);
+
+    let mut dec = Rar4StreamDecoder::new(expected.len() as u64, 29).unwrap();
+    dec.feed(&packed[..packed.len() / 3]);
+    assert!(dec
+        .decode_available_with(None, |_| Err(NzbError::Cancelled))
+        .is_err());
+    assert!(dec.finish().is_err());
+}
+
+#[test]
+fn ppmd_vm_before_eof_requires_fallback_without_resuming_mid_instruction() {
+    let mut enc = PpmTestEncoder::new();
+    enc.start_block(true, 5, 0, None);
+    enc.encode_char(2);
+    enc.encode_char(3);
+    enc.flush_range_coder();
+    let mut input = enc.take_bytes();
+    input.resize(512, 0);
+    let mut dec = Rar4StreamDecoder::new(1024, 29).unwrap();
+    dec.feed(&input);
+    assert_eq!(
+        dec.decode_available().unwrap(),
+        (Rar4StreamStatus::FallbackPpmd, vec![])
+    );
+    dec.feed(&input);
+    assert_eq!(
+        dec.finish().unwrap(),
+        (Rar4StreamStatus::FallbackPpmd, vec![])
+    );
 }

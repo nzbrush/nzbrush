@@ -35,13 +35,6 @@ const fn build_rar29_dist_tables() -> ([usize; 60], [usize; 60]) {
 pub(super) const RAR29_DIST_TABLES: ([usize; 60], [usize; 60]) = build_rar29_dist_tables();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Rar29TableOutcome {
-    LzReady,
-    PpmdReady,
-    PpmdUnsupportedInStream,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rar29StepOutcome {
     Continue,
     EndOfFileBlock,
@@ -64,7 +57,7 @@ pub struct Rar29Decoder {
     last_length: usize,
     low_dist_rep_count: usize,
     prev_low_dist: usize,
-    ppm_mode: bool,
+    pub(super) ppm_mode: bool,
     ppm_esc_char: u8,
     ppm: ModelPpm,
     pub(super) vm: RarVmEngine,
@@ -267,6 +260,91 @@ impl Rar29Decoder {
         Ok((max_bytes, flush_thresh))
     }
 
+    /// Esc 4 is the longest fixed command: escape, opcode, three distance
+    /// symbols and a length. Never start one with only a partial input budget.
+    pub(super) fn ppm_step_lookahead(&self) -> usize {
+        6 * self.ppm.symbol_lookahead()
+    }
+
+    pub(super) fn decode_ppm_step<B: BitSource, W: Write>(
+        &mut self,
+        br: &mut B,
+        unpacked_size: u64,
+        decoded_in_file: &mut u64,
+        out: &mut W,
+    ) -> Result<Rar29StepOutcome> {
+        let ch = self.ppm.decode_char(br)?;
+        if ch < 0 {
+            self.ppm.cleanup();
+            self.ppm_mode = false;
+            return Err(NzbError::Archive("Invalid RAR 2.9 PPMd symbol".into()));
+        }
+        let ch_u8 = ch as u8;
+        if ch_u8 == self.ppm_esc_char {
+            let next_ch = self.ppm.decode_char(br)?;
+            match next_ch {
+                0 => {
+                    // The escape is committed. Read the new table separately so
+                    // a split header never requires rolling back the PPMd model.
+                    self.ppm_mode = false;
+                    self.tables_ready = false;
+                    return Ok(Rar29StepOutcome::Continue);
+                }
+                2 => return Ok(Rar29StepOutcome::EndOfFileBlock),
+                -1 => {
+                    self.ppm.cleanup();
+                    self.ppm_mode = false;
+                    return Err(NzbError::Archive(
+                        "Truncated RAR 2.9 PPMd escape sequence".into(),
+                    ));
+                }
+                3 => {
+                    // VM programs can consume up to 65535 decoded symbols.
+                    // Replay from disk for this rare unbounded streaming step.
+                    if br.is_streaming_incomplete() {
+                        return Ok(Rar29StepOutcome::PpmdUnsupportedInStream);
+                    }
+                    self.read_vm_code_ppm(br)?;
+                    return Ok(Rar29StepOutcome::Continue);
+                }
+                4 => {
+                    let mut dist = 0usize;
+                    for _ in 0..3 {
+                        let b = self.ppm.decode_char(br)?;
+                        if b < 0 {
+                            return Err(NzbError::Archive(
+                                "Truncated RAR 2.9 PPMd LZ distance".into(),
+                            ));
+                        }
+                        dist = (dist << 8) | (b as usize);
+                    }
+                    let len_b = self.ppm.decode_char(br)?;
+                    if len_b < 0 {
+                        return Err(NzbError::Archive("Truncated RAR 2.9 PPMd LZ length".into()));
+                    }
+                    let length = self.clamp_match_len((len_b as usize) + 32, unpacked_size)?;
+                    *decoded_in_file += self.copy_match_29(dist + 2, length, out)?;
+                    return Ok(Rar29StepOutcome::Continue);
+                }
+                5 => {
+                    let len_b = self.ppm.decode_char(br)?;
+                    if len_b < 0 {
+                        return Err(NzbError::Archive(
+                            "Truncated RAR 2.9 PPMd RLE length".into(),
+                        ));
+                    }
+                    let length = self.clamp_match_len((len_b as usize) + 4, unpacked_size)?;
+                    *decoded_in_file += self.copy_match_29(1, length, out)?;
+                    return Ok(Rar29StepOutcome::Continue);
+                }
+                _ => {}
+            }
+        }
+        self.push_byte_29(ch_u8, out)?;
+        *decoded_in_file += 1;
+        Ok(Rar29StepOutcome::Continue)
+    }
+
     /// Execute one atomic suspendable RAR 2.9 LZ step over `ChunkedBitReader`.
     /// Never mutates decoder state until all bits required by the step have been read.
     pub(super) fn decode_lz29_streaming_step<W: Write>(
@@ -298,7 +376,7 @@ impl Rar29Decoder {
             }
             return Ok(Rar29StepOutcome::Continue);
         }
-        self.decode_non_literal_lz29_sym(sym, br, unpacked_size, false, decoded_in_file, out)
+        self.decode_non_literal_lz29_sym(sym, br, unpacked_size, decoded_in_file, out)
     }
 
     fn decode_non_literal_lz29_sym<B: BitSource, W: Write>(
@@ -306,7 +384,6 @@ impl Rar29Decoder {
         sym: usize,
         br: &mut B,
         unpacked_size: u64,
-        allow_ppmd: bool,
         decoded_in_file: &mut u64,
         out: &mut W,
     ) -> Result<Rar29StepOutcome> {
@@ -315,14 +392,8 @@ impl Rar29Decoder {
             // End-of-block / table switch (ReadEndOfBlock)
             let bit0 = br.read_bits(1)?;
             if bit0 == 1 {
-                return match self.read_tables29_inner(br, allow_ppmd)? {
-                    Rar29TableOutcome::LzReady | Rar29TableOutcome::PpmdReady => {
-                        Ok(Rar29StepOutcome::Continue)
-                    }
-                    Rar29TableOutcome::PpmdUnsupportedInStream => {
-                        Ok(Rar29StepOutcome::PpmdUnsupportedInStream)
-                    }
-                };
+                self.read_tables29(br)?;
+                return Ok(Rar29StepOutcome::Continue);
             }
             let bit1 = br.read_bits(1)?;
             self.tables_ready = bit1 == 0;
@@ -471,71 +542,14 @@ impl Rar29Decoder {
                     }
                     break;
                 }
-                let ch = self.ppm.decode_char(br)?;
-                if ch < 0 {
-                    self.ppm.cleanup();
-                    self.ppm_mode = false;
-                    return Err(NzbError::Archive("Invalid RAR 2.9 PPMd symbol".into()));
+                if self.decode_ppm_step(br, unpacked_size, &mut decoded_in_file, out)?
+                    == Rar29StepOutcome::EndOfFileBlock
+                {
+                    break;
                 }
-                let ch_u8 = ch as u8;
-                if ch_u8 == self.ppm_esc_char {
-                    let next_ch = self.ppm.decode_char(br)?;
-                    match next_ch {
-                        0 => {
-                            self.read_tables29(br)?;
-                            continue;
-                        }
-                        2 => break,
-                        -1 => {
-                            self.ppm.cleanup();
-                            self.ppm_mode = false;
-                            return Err(NzbError::Archive(
-                                "Truncated RAR 2.9 PPMd escape sequence".into(),
-                            ));
-                        }
-                        3 => {
-                            self.read_vm_code_ppm(br)?;
-                            continue;
-                        }
-                        4 => {
-                            let mut dist = 0usize;
-                            for _ in 0..3 {
-                                let b = self.ppm.decode_char(br)?;
-                                if b < 0 {
-                                    return Err(NzbError::Archive(
-                                        "Truncated RAR 2.9 PPMd LZ distance".into(),
-                                    ));
-                                }
-                                dist = (dist << 8) | (b as usize);
-                            }
-                            let len_b = self.ppm.decode_char(br)?;
-                            if len_b < 0 {
-                                return Err(NzbError::Archive(
-                                    "Truncated RAR 2.9 PPMd LZ length".into(),
-                                ));
-                            }
-                            let length =
-                                self.clamp_match_len((len_b as usize) + 32, unpacked_size)?;
-                            decoded_in_file += self.copy_match_29(dist + 2, length, out)?;
-                            continue;
-                        }
-                        5 => {
-                            let len_b = self.ppm.decode_char(br)?;
-                            if len_b < 0 {
-                                return Err(NzbError::Archive(
-                                    "Truncated RAR 2.9 PPMd RLE length".into(),
-                                ));
-                            }
-                            let length =
-                                self.clamp_match_len((len_b as usize) + 4, unpacked_size)?;
-                            decoded_in_file += self.copy_match_29(1, length, out)?;
-                            continue;
-                        }
-                        _ => {}
-                    }
+                if !self.ppm_mode {
+                    self.read_tables29(br)?;
                 }
-                self.push_byte_29(ch_u8, out)?;
-                decoded_in_file += 1;
                 continue;
             }
 
@@ -584,7 +598,6 @@ impl Rar29Decoder {
                     sym,
                     br,
                     unpacked_size,
-                    true,
                     &mut decoded_in_file,
                     out,
                 )?,
@@ -628,17 +641,9 @@ impl Rar29Decoder {
         self.old_dist[0] = dist;
     }
 
-    fn read_tables29<B: BitSource>(&mut self, br: &mut B) -> Result<()> {
-        self.read_tables29_inner(br, true).map(|_| ())
-    }
-
     /// Decode a RAR 2.9 table block without mutating `self` until all bits have been read and
     /// validated (enabling exact checkpoint/rollback across arbitrary volume boundaries).
-    pub(super) fn read_tables29_inner<B: BitSource>(
-        &mut self,
-        br: &mut B,
-        allow_ppmd: bool,
-    ) -> Result<Rar29TableOutcome> {
+    pub(super) fn read_tables29<B: BitSource>(&mut self, br: &mut B) -> Result<()> {
         const NC: usize = 299;
         const DC: usize = 60;
         const LDC: usize = 17;
@@ -649,9 +654,6 @@ impl Rar29Decoder {
         br.align_byte()?;
         let is_ppmd = br.read_bits(1)? != 0;
         if is_ppmd {
-            if !allow_ppmd {
-                return Ok(Rar29TableOutcome::PpmdUnsupportedInStream);
-            }
             let lo7 = br.read_bits(7)? as u8;
             let max_order_byte = 0x80 | lo7;
             self.ppm
@@ -660,7 +662,7 @@ impl Rar29Decoder {
             // Leave tables_ready = false so the next solid file calls read_tables29 to
             // re-initialize the PPMd range coder (or switch back to LZ).
             self.tables_ready = false;
-            return Ok(Rar29TableOutcome::PpmdReady);
+            return Ok(());
         }
 
         let keep_old = br.read_bits(1)? != 0;
@@ -743,7 +745,7 @@ impl Rar29Decoder {
         self.low_dist_tbl = low_dist_tbl;
         self.rep_len_tbl = rep_len_tbl;
         self.tables_ready = true;
-        Ok(Rar29TableOutcome::LzReady)
+        Ok(())
     }
 }
 

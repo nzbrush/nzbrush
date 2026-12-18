@@ -1,15 +1,15 @@
 //! Suspendable push-based RAR4 (`UnpVer == 29` and `UnpVer == 20 / 26`) incremental stream
 //! decompressor for cross-volume `DirectUnpacker` extraction.
 //!
-//! Wraps [`Rar29Decoder`] (LZ77 + Canonical Huffman + RarVM filters) and [`Rar20Decoder`]
+//! Wraps [`Rar29Decoder`] (LZ77 + Canonical Huffman + PPMd-H + RarVM filters) and [`Rar20Decoder`]
 //! (LZ77 + 1..=4-channel Audio + Canonical Huffman) over [`ChunkedBitReader`] with atomic
-//! per-step `checkpoint()` / `restore()` across arbitrary multi-volume split boundaries.
+//! LZ checkpoints and bounded PPMd lookahead across volume split boundaries.
 
 use super::super::bitstream::{BitSource, ChunkedBitReader};
 use super::super::crypto::is_cancelled;
 use super::super::vm::VM_MEMSIZE;
 use super::rar20::Rar20Decoder;
-use super::rar29::{Rar29Decoder, Rar29StepOutcome, Rar29TableOutcome};
+use super::rar29::{Rar29Decoder, Rar29StepOutcome};
 use crate::error::{NzbError, Result};
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 pub enum Rar4StreamStatus {
     /// All currently buffered compressed input was processed cleanly.
     Ok,
-    /// The RAR 2.9 stream uses PPMd-H (`is_ppmd == true`); caller should fall back to
+    /// A PPMd VM command needs the complete stream. The caller must discard partial output and use
     /// disk-slice `decode_rar_file_to_file` once all volume chunks have arrived.
     FallbackPpmd,
 }
@@ -99,6 +99,7 @@ pub struct Rar4StreamDecoder {
     engine: Rar4StreamEngine,
     finished: bool,
     output_failed: bool,
+    fallback_ppmd: bool,
 }
 
 impl Rar4StreamDecoder {
@@ -132,6 +133,7 @@ impl Rar4StreamDecoder {
             engine,
             finished: unpacked_size == 0,
             output_failed: false,
+            fallback_ppmd: false,
         })
     }
 
@@ -164,7 +166,9 @@ impl Rar4StreamDecoder {
 
     /// Append newly arrived (and, if encrypted, already AES-128-CBC decrypted) compressed bytes.
     pub fn feed(&mut self, compressed_chunk: &[u8]) {
-        self.br.feed(compressed_chunk);
+        if !self.fallback_ppmd && !self.output_failed {
+            self.br.feed(compressed_chunk);
+        }
     }
 
     /// Decode all complete atomic symbols/blocks currently buffered and collect newly ready
@@ -188,6 +192,9 @@ impl Rar4StreamDecoder {
     where
         F: FnMut(&[u8]) -> Result<()>,
     {
+        if self.fallback_ppmd {
+            return Ok(Rar4StreamStatus::FallbackPpmd);
+        }
         if self.output_failed {
             return Err(NzbError::Archive(
                 "RAR4 decoder output previously failed".into(),
@@ -206,24 +213,6 @@ impl Rar4StreamDecoder {
                 stream_ended,
             } => {
                 dec.window.ensure_allocated();
-                if !dec.tables_ready && !*stream_ended {
-                    let mark = self.br.checkpoint();
-                    match dec.read_tables29_inner(&mut self.br, false) {
-                        Ok(Rar29TableOutcome::LzReady) => {}
-                        Ok(Rar29TableOutcome::PpmdReady) => unreachable!(),
-                        Ok(Rar29TableOutcome::PpmdUnsupportedInStream) => {
-                            return Ok(Rar4StreamStatus::FallbackPpmd);
-                        }
-                        Err(e) => {
-                            if self.br.needs_more_input() {
-                                self.br.restore(mark);
-                                return Ok(Rar4StreamStatus::Ok);
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-
                 let mut cancel_tick = 0u32;
                 while !*stream_ended {
                     if (cancel_tick & 0x3FFF) == 0 && is_cancelled(cancel) {
@@ -231,6 +220,16 @@ impl Rar4StreamDecoder {
                     }
                     cancel_tick = cancel_tick.wrapping_add(1);
 
+                    if !dec.tables_ready && !dec.ppm_mode {
+                        let mark = self.br.checkpoint();
+                        if let Err(err) = dec.read_tables29(&mut self.br) {
+                            if self.br.needs_more_input() {
+                                self.br.restore(mark);
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    }
                     if dec.vm.has_pending_filters()
                         && dec.written_file_size + (dec.window.pending_bytes() as u64)
                             >= self.unpacked_size
@@ -255,7 +254,8 @@ impl Rar4StreamDecoder {
                             >= self.unpacked_size;
                     if at_expected_no_filters {
                         if self.br.is_eof() {
-                            if let Ok(256) = dec.main_tbl.decode(&mut self.br) {
+                            if !dec.ppm_mode && matches!(dec.main_tbl.decode(&mut self.br), Ok(256))
+                            {
                                 if let Ok(0) = self.br.read_bits(1) {
                                     if let Ok(bit1) = self.br.read_bits(1) {
                                         dec.tables_ready = bit1 == 0;
@@ -267,21 +267,45 @@ impl Rar4StreamDecoder {
                         break;
                     }
 
+                    if dec.ppm_mode
+                        && !self.br.is_eof()
+                        && self.br.remaining_bits() / 8 < dec.ppm_step_lookahead()
+                    {
+                        break;
+                    }
                     let mark = self.br.checkpoint();
-                    match dec.decode_lz29_streaming_step(
-                        &mut self.br,
-                        self.unpacked_size,
-                        *max_decoded_guard,
-                        decoded_in_file,
-                        &mut writer,
-                    ) {
+                    let ppm_step = dec.ppm_mode;
+                    let step = if ppm_step {
+                        dec.decode_ppm_step(
+                            &mut self.br,
+                            self.unpacked_size,
+                            decoded_in_file,
+                            &mut writer,
+                        )
+                    } else {
+                        dec.decode_lz29_streaming_step(
+                            &mut self.br,
+                            self.unpacked_size,
+                            *max_decoded_guard,
+                            decoded_in_file,
+                            &mut writer,
+                        )
+                    };
+                    match step {
                         Ok(Rar29StepOutcome::Continue) => {}
                         Ok(Rar29StepOutcome::EndOfFileBlock) => {
                             *stream_ended = true;
                             break;
                         }
                         Ok(Rar29StepOutcome::PpmdUnsupportedInStream) => {
+                            self.fallback_ppmd = true;
                             return Ok(Rar4StreamStatus::FallbackPpmd);
+                        }
+                        Err(e) if ppm_step => {
+                            // PPMd state cannot be rewound. A failed step must never
+                            // resume from the old bit offset with a changed model.
+                            self.output_failed = true;
+                            return Err(writer.take_err(e));
                         }
                         Err(e) => {
                             writer.handle_step_err(
@@ -399,6 +423,9 @@ impl Rar4StreamDecoder {
     where
         F: FnMut(&[u8]) -> Result<()>,
     {
+        if self.fallback_ppmd {
+            return Ok(Rar4StreamStatus::FallbackPpmd);
+        }
         if self.output_failed {
             return Err(NzbError::Archive(
                 "RAR4 decoder output previously failed".into(),
