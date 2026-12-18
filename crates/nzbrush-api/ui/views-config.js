@@ -14,12 +14,6 @@
   void CFG_MODES;
 
   let creatingSection = null;
-  let editingServerName = null;
-  let editingCatName = null;
-  let editingRssName = null;
-  let editingRssFilters = [];
-  let editingIndexer = null;
-  let rssPreviewData = null;
   let lastRenderedSection = null;
   let lastConfigHash = null;
 
@@ -41,52 +35,20 @@
   // Reuse form labels for saved values. Unknown values from newer daemons stay visible.
   const optionLabel = (options, value) => options.find(([key]) => key === value)?.[1] ?? value;
   const dupOptions = () => [[0, I18N.t("Off")], [1, I18N.t("Ignore")], [2, I18N.t("pauseDownloads")], [3, I18N.t("Fail")], [4, I18N.t("Tag")]];
-  const scheduleActions = () => [
-    ["pause_download", I18N.t("Pause Download")],
-    ["resume_download", I18N.t("Resume Download")],
-    ["pause_post_proc", I18N.t("Pause Post-Processing")],
-    ["resume_post_proc", I18N.t("Resume Post-Processing")],
-    ["speed_limit", I18N.t("Set Speed Limit (bytes/s)")],
-    ["enable_server", I18N.t("Enable Server")],
-    ["disable_server", I18N.t("Disable Server")],
-    ["pause_category", I18N.t("Pause Category")],
-    ["resume_category", I18N.t("Resume Category")],
-    ["set_priority", I18N.t("Set Category Priority")],
-    ["scan_watch_dir", I18N.t("Scan Watch Dir")],
-    ["read_rss", I18N.t("Read RSS")],
-    ["backup", I18N.t("Backup State DB")],
-    ["purge_history", I18N.t("Purge History")],
-    ["reset_quota", I18N.t("Reset Quota")],
-  ];
-  const rssRuleActions = () => [
-    ["accept", I18N.t("Accept")],
-    ["reject", I18N.t("Reject")],
-    ["requires", I18N.t("Requires")],
-    ["requires_cat", I18N.t("Requires Category")],
-    ["min_size", I18N.t("Min Size")],
-    ["max_size", I18N.t("Max Size")],
-    ["max_age", I18N.t("Max Age (days)")],
-    ["from_season_episode", I18N.t("From Season/Episode")],
-  ];
 
   function resetEditors() {
-    creatingSection = editingServerName = editingCatName = editingRssName = editingIndexer = null;
-    lastRenderedSection = lastConfigHash = rssPreviewData = null;
-    editingRssFilters = [];
+    creatingSection = lastRenderedSection = lastConfigHash = null;
+    for (const reset of Object.values(SECTION_RESET)) reset();
+  }
+
+  function invalidateHash() {
+    lastConfigHash = null;
   }
 
   function invalidateAndRender() {
     APP.state.dirtyForms?.clear();
     lastConfigHash = null;
     renderConfig();
-  }
-
-  function moveInArray(arr, idx, dir) {
-    const target = dir === "up" ? idx - 1 : idx + 1;
-    if (target < 0 || target >= arr.length) return false;
-    const [item] = arr.splice(idx, 1);
-    arr.splice(target, 0, item);
-    return true;
   }
 
   function confirmChange(btn, message, detail = "", action = "", title = btn.textContent.trim()) {
@@ -111,8 +73,6 @@
   }
 
   const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
-  const confirmProxyRemoval = btn => confirmChange(btn,
-    I18N.t("This removes the saved proxy settings. New connections may go directly to the destination."));
 
   // Use the browser's constraints, but keep all feedback visible after focus moves.
   const fieldErrors = new WeakMap();
@@ -707,6 +667,63 @@
       `;
     };
 
+    const renderRestorePreviewHtml = (p) => {
+      const live = p?.live || {};
+      const snap = p?.snapshot || {};
+      const fmtTs = (ts) => (ts ? I18N.formatTimestamp(ts) : "—");
+      const rows = [
+        [I18N.t("Active Jobs"), live.active_jobs ?? 0, snap.active_jobs ?? 0],
+        [I18N.t("Queued"), live.queued_jobs ?? 0, snap.queued_jobs ?? 0],
+        [I18N.t("Paused"), live.paused_jobs ?? 0, snap.paused_jobs ?? 0],
+        [I18N.t("Fetching"), live.fetching_jobs ?? 0, snap.fetching_jobs ?? 0],
+        [I18N.t("History"), live.history_count ?? 0, snap.history_count ?? 0],
+        [I18N.t("Archived History"), live.archived_history_count ?? 0, snap.archived_history_count ?? 0],
+        [I18N.t("Newest History"), fmtTs(live.newest_history_at), fmtTs(snap.newest_history_at)],
+        [I18N.t("Warnings"), live.warnings_count ?? 0, snap.warnings_count ?? 0],
+        [I18N.t("RSS Items"), live.rss_items_count ?? 0, snap.rss_items_count ?? 0],
+        [I18N.t("Server Stats"), live.server_stats_count ?? 0, snap.server_stats_count ?? 0],
+      ].map(([label, curVal, snapVal]) => `<tr><td data-label="${esc(I18N.t("Metric"))}">${esc(label)}</td><td class="mono" data-label="${esc(I18N.t("Current Live DB"))}">${esc(String(curVal))}</td><td class="mono" data-label="${esc(I18N.t("Backup Snapshot"))}">${esc(String(snapVal))}</td></tr>`);
+      const notices = [];
+      if (p?.active_work_conflict) {
+        notices.push(`<div class="banner danger"><span>${esc(I18N.t("Active downloads, post-processing, or URL fetches are currently running. Pause or wait for them to finish before restoring."))}</span></div>`);
+      }
+      if ((p?.redacted_fetching_jobs || 0) > 0) {
+        notices.push(`<div class="banner warn"><span>${esc(I18N.t("{count} pending URL fetch job(s) in this snapshot had credentials removed and will be marked Failed on restore.", { count: p.redacted_fetching_jobs }))}</span></div>`);
+      }
+      if (p?.schema_migration_needed) {
+        notices.push(`<div class="banner ok"><span>${esc(I18N.t("Older snapshot schema detected; staged migration verified successfully."))}</span></div>`);
+      }
+      if ((p?.preserved_live_quota_calls || 0) > 0) {
+        notices.push(`<p class="muted">${esc(I18N.t("{count} live indexer API quota record(s) will be preserved.", { count: p.preserved_live_quota_calls }))}</p>`);
+      }
+      return `${notices.join("")}${uiTable({
+        headers: [I18N.t("Metric"), I18N.t("Current Live DB"), I18N.t("Backup Snapshot")],
+        emptyText: "",
+        rows,
+      })}`;
+    };
+
+    const loadRestorePreviewInto = async (previewHost, confirmBtnId, startIdentity, fetchPreview) => {
+      const setConfirmDisabled = (disabled) => {
+        const btn = document.getElementById(confirmBtnId);
+        if (btn && btn.isConnected) btn.disabled = disabled;
+      };
+      setConfirmDisabled(true);
+      previewHost.innerHTML = `<p class="muted">${esc(I18N.t("Inspecting backup snapshot..."))}</p>`;
+      const r = await fetchPreview();
+      if (r.stale || r.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity || !previewHost.isConnected) {
+        return;
+      }
+      if (!r.ok || !r.data?.preview) {
+        previewHost.innerHTML = `<div class="banner danger"><span>${esc(I18N.t("Backup preview failed"))}: ${esc(r.error || I18N.t("Invalid backup snapshot"))}</span></div>`;
+        setConfirmDisabled(true);
+        return;
+      }
+      const preview = r.data.preview;
+      previewHost.innerHTML = renderRestorePreviewHtml(preview);
+      setConfirmDisabled(Boolean(preview.active_work_conflict) || !getBackupWritePerm().canWriteConfig);
+    };
+
     const confirmRestoreAutoBackup = (filename, triggerEl) => {
       const startIdentity = APP.getIdentitySeq();
       const bodyEl = document.createElement("div");
@@ -714,7 +731,10 @@
       bodyEl.innerHTML = `
         <p>${esc(I18N.t("Restore live queue and history from automatic backup “{name}”?", { name: filename }))}</p>
         <p class="muted">${esc(I18N.t("This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed."))}</p>
+        <div class="stack" data-restore-preview aria-live="polite"></div>
       `;
+      const previewHost = bodyEl.querySelector("[data-restore-preview]");
+      const confirmBtnId = "btn-confirm-restore-auto-db";
       APP.openModal({
         title: I18N.t("Restore State DB Backup"),
         bodyEl,
@@ -722,6 +742,7 @@
         actions: [
           { label: I18N.t("Cancel"), className: "secondary" },
           {
+            id: confirmBtnId,
             label: I18N.t("Restore"),
             className: "warn",
             onClick: async () => {
@@ -746,6 +767,9 @@
           },
         ],
       });
+      loadRestorePreviewInto(previewHost, confirmBtnId, startIdentity, () =>
+        APP.apiRequest("preview_backup_restore", { value: filename }, { method: "POST", allowErrorStatus: true }),
+      );
     };
 
     abStatusEl?.addEventListener("click", (ev) => {
@@ -835,7 +859,10 @@
       bodyEl.innerHTML = `
         <p>${esc(I18N.t("Restore live queue and history from uploaded backup “{name}” ({size})?", { name: file.name, size: I18N.formatBytes(file.size || 0) }))}</p>
         <p class="muted">${esc(I18N.t("This replaces the live SQLite state database (queue, history, server statistics, warnings, and RSS seen items). Active downloads and post-processing must be paused or finished first. Live TOML configuration and credentials are not changed."))}</p>
+        <div class="stack" data-restore-preview aria-live="polite"></div>
       `;
+      const previewHost = bodyEl.querySelector("[data-restore-preview]");
+      const confirmBtnId = "btn-confirm-restore-uploaded-db";
       APP.openModal({
         title: I18N.t("Restore State DB Backup"),
         bodyEl,
@@ -843,6 +870,7 @@
         actions: [
           { label: I18N.t("Cancel"), className: "secondary" },
           {
+            id: confirmBtnId,
             label: I18N.t("Restore"),
             className: "warn",
             onClick: async () => {
@@ -884,6 +912,11 @@
             },
           },
         ],
+      });
+      loadRestorePreviewInto(previewHost, confirmBtnId, startIdentity, () => {
+        const previewFd = new FormData();
+        previewFd.append("backup_file", file, file.name);
+        return APP.apiRequest("preview_backup_restore", {}, { method: "POST", body: previewFd, allowErrorStatus: true });
       });
     });
 
@@ -975,365 +1008,6 @@
     `;
     APP.bindActionButtons(host, [{ selector: "[data-browse-for]", onClick: (btn) => openDirBrowserModal(btn.dataset.browseFor, btn) }]);
     bindMiscForm("cfg-folders-form", { okMsg: "Folder settings saved.", reloadMeta: true });
-  }
-
-  /* ==================== 3. SERVERS ==================== */
-  function renderServers(host, cfg, lockBanner) {
-    // Listed in the order the downloader tries them: priority 0 first; equal
-    // priorities keep their configured order (Array.prototype.sort is stable).
-    const servers = APP.byServerPriority(cfg.servers || [], (sv) => sv.priority, (sv) => sv.enabled);
-    const sStats = (APP.state.serverStats && APP.state.serverStats.servers) || {};
-    const liveByName = Object.fromEntries(((APP.state.status && APP.state.status.servers) || []).map((ls) => [ls.servername, ls]));
-    const days = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "day" });
-    const seconds = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "second" });
-    const editing = editingServerName ? servers.find((s) => s.name === editingServerName) || null : null;
-    const serverLabel = id => servers.find(s => s.name === id)?.displayname || id;
-    const showServerForm = creatingSection === "server" || Boolean(editing);
-
-    host.innerHTML = `
-      ${lockBanner}
-      <div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.configLabel("server"))} (${servers.length})</h2>
-          <div class="row">
-            <button type="button" class="primary sm" id="btn-srv-new">${esc(I18N.t("Add Server"))}</button>
-            ${servers.length ? `<button type="button" class="ghost icon-btn sm" id="btn-srv-more" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen("btn-srv-more")}" aria-label="${esc(I18N.t("More actions"))}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>` : ""}
-          </div>
-        </div>
-        <p class="muted">${esc(I18N.t("Connection settings apply to new connections. Active transfers may continue on existing connections."))}</p>
-        ${uiTable({
-          headers: [I18N.t("Server"), I18N.t("Host"), I18N.t("Status / Live Conns"), I18N.t("Priority / Policy"), I18N.t("Usage & Articles"), I18N.t("Actions")],
-          emptyText: I18N.t("No servers configured."),
-          rows: servers.map((sv) => {
-            const st = sStats[sv.name] || {};
-            const live = liveByName[sv.name] || {};
-            const triedSum = Object.values(st.articles_tried || {}).reduce((a, b) => a + Number(b || 0), 0);
-            const failedSum = Object.values(st.articles_failed || {}).reduce((a, b) => a + Number(b || 0), 0);
-            const availText =
-              triedSum === 0
-                ? I18N.t("Unknown (0 tried)")
-                : `${Number(st.availability ?? 100).toFixed(1)}% (${triedSum - failedSum}/${triedSum}, ${I18N.t("Failed")} ${failedSum})`;
-            const policyTags = [
-              sv.enabled ? `<span class="pill ok">${esc(I18N.t("Enabled"))}</span>` : `<span class="pill">${esc(I18N.t("Disabled"))}</span>`,
-              sv.required ? `<span class="pill">${esc(I18N.t("Required server"))}</span>` : "",
-              sv.optional ? `<span class="pill">${esc(I18N.t("Optional"))}</span>` : "",
-              sv.ssl ? `<span class="pill info">TLS(${sv.ssl_verify})</span>` : `<span class="pill">${esc(I18N.t("Plain"))}</span>`,
-            ]
-              .filter(Boolean)
-              .join(" ");
-            const sn = esc(sv.name);
-            return `
-              <tr>
-                <td data-label="${esc(I18N.t("Server"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div>${sv.expire_date ? `<div class="muted mono">${esc(I18N.t("Expiry date"))} ${esc(sv.expire_date)}</div>` : ""}</td>
-                <td data-label="${esc(I18N.t("Host"))}" class="mono server-host"><span>${esc(sv.host)}<span class="server-port">:${esc(sv.port)}</span></span></td>
-                <td data-label="${esc(I18N.t("Live Conns"))}">
-                  <div>${policyTags}</div>
-                  <div class="muted">${esc(I18N.t("Active"))}: ${Number(live.serveractiveconn || 0)}/${sv.connections} (${esc(I18N.t("Idle"))} ${Number(live.serveridleconn || 0)}) · ${esc(I18N.formatSpeed(live.serverbps || 0))}</div>
-                  ${live.servererror ? `<div class="field-error">${esc(live.servererror)}</div>` : ""}
-                </td>
-                <td data-label="${esc(I18N.t("Priority / Policy"))}" class="server-policy">
-                  <div>${esc(I18N.t("Priority"))} ${esc(sv.priority)}</div>
-                  <div>${esc(I18N.t("Retention"))} ${esc(sv.retention ? days.format(sv.retention) : I18N.t("No retention limit"))}</div>
-                  <div>${esc(I18N.t("Timeout"))} ${esc(seconds.format(sv.timeout ?? 30))}</div>
-                </td>
-                <td data-label="${esc(I18N.t("Usage"))}"><div>${esc(I18N.t("Total"))} ${esc(I18N.formatBytes(st.total || 0))} (${esc(I18N.t("Today"))} ${esc(I18N.formatBytes(st.day || 0))})</div><div class="muted">${esc(availText)}</div></td>
-                <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
-                  <div class="action-group">
-                    <button type="button" class="secondary sm" data-srv-edit="${sn}">${esc(I18N.t("editJob"))}</button>
-                    <button type="button" class="secondary sm" data-srv-toggle="${sn}" data-enabled="${sv.enabled ? "1" : "0"}">${sv.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
-                    <button type="button" class="secondary sm" data-srv-test="${sn}">${esc(I18N.t("Test"))}</button>
-                    <button type="button" class="secondary caution sm" data-srv-reset="${sn}">${esc(I18N.t("Clear Stats"))}</button>
-                    <button type="button" class="secondary danger sm" data-srv-del="${sn}">${esc(I18N.t("delete"))}</button>
-                  </div>
-                </td>
-              </tr>`;
-          }),
-        })}
-      </div>
-
-      ${
-        showServerForm
-          ? `<div class="card">
-        <h2>${editing ? esc(I18N.t("Edit server: {name}", { name: serverLabel(editing.name) })) : esc(I18N.t("Add Server"))}</h2>
-        <p class="muted">${
-          editing
-            ? I18N.t("Leave credentials blank to keep them. Select Clear to remove them.")
-            : I18N.t("Configure a new NNTP server. Use Test Connection to verify host, TLS, and credentials without saving.")
-        }</p>
-        <form id="cfg-server-form" class="stack">
-          <div class="grid-3">
-            ${uiField({ id: "srv-display", param: "display_name", trim: true, label: I18N.t("Name"), value: editing ? editing.displayname || editing.name : "" })}
-            ${uiField({ id: "srv-host", param: "host", trim: true, label: I18N.t("Host (domain or IP)"), value: editing ? editing.host : "", required: true })}
-            ${uiField({ id: "srv-port", param: "port", type: "number", min: 1, max: 65535, label: I18N.t("Port"), value: editing ? editing.port : 563, required: true })}
-            ${uiField({ id: "srv-conns", param: "connections", type: "number", min: 1, max: 200, label: I18N.t("Connections"), value: editing ? editing.connections : 8, required: true })}
-            ${uiField({ id: "srv-prio", param: "priority", type: "number", min: 0, max: 99, label: I18N.t("Priority (0 = highest)"), value: editing ? editing.priority : 0 })}
-            ${uiField({ id: "srv-user", label: I18N.t("Username"), value: editing ? editing.username || "" : "", placeholder: editing && editing.username ? I18N.t("Saved") : I18N.t("Optional username") })}
-            ${uiField({ id: "srv-pass", type: "password", label: I18N.t("Password"), value: "", placeholder: editing && editing.has_password ? I18N.t("Saved — leave blank to keep") : I18N.t("Optional password") })}
-            ${uiSelect({ id: "srv-ssl", param: "ssl", label: "TLS", options: [[1, I18N.t("TLS Enabled")], [0, I18N.t("Plain TCP")]], selected: !editing || editing.ssl ? 1 : 0 })}
-            ${uiSelect({ id: "srv-verify", param: "ssl_verify", label: I18N.t("Certificate Verification"), optionsHtml: APP.tlsVerifyOptions(editing && editing.ssl_verify != null ? editing.ssl_verify : 2) })}
-            ${uiField({ id: "srv-ciphers", param: "ssl_ciphers", trim: true, label: I18N.t("TLS Ciphers (optional)"), value: editing ? editing.ssl_ciphers || "" : "" })}
-            ${uiSelect({ id: "srv-ipver", param: "ip_version", label: I18N.t("IP Version"), options: [["auto", I18N.t("Automatic")], ["v4_only", I18N.t("IPv4 Only")], ["v6_only", I18N.t("IPv6 Only")]], selected: editing && editing.ip_version ? editing.ip_version : "auto" })}
-            ${uiField({ id: "srv-timeout", param: "timeout_secs", type: "number", min: 1, label: I18N.t("Timeout (seconds)"), value: editing ? editing.timeout || 30 : 30 })}
-            ${uiField({ id: "srv-retention", param: "retention_days", type: "number", min: 0, label: I18N.t("Retention (days, 0=unlimited)"), value: editing ? editing.retention || 0 : 0 })}
-            ${uiField({ id: "srv-expire", param: "expire_date", trim: true, label: I18N.t("Expiry Date (YYYY-MM-DD)"), value: editing ? editing.expire_date || "" : "", placeholder: "YYYY-MM-DD" })}
-            ${uiField({ id: "srv-quota", param: "quota", trim: true, label: I18N.t("Quota (e.g. 500G or blank)"), value: editing ? editing.quota || "" : "" })}
-            ${uiField({ id: "srv-pipe", param: "articles_per_request", trim: true, type: "number", min: 1, label: I18N.t("Pipelining Override (blank=default)"), value: editing && editing.articles_per_request != null ? editing.articles_per_request : "" })}
-            ${uiField({ id: "srv-notes", param: "notes", label: I18N.t("Notes"), value: editing ? editing.notes || "" : "" })}
-          </div>
-          <div class="row">
-            ${uiCheck({ id: "srv-enabled", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
-            ${uiCheck({ id: "srv-required", param: "required", checked: !!(editing && editing.required), label: I18N.t("Pause the queue if this server fails") })}
-            ${uiCheck({ id: "srv-optional", param: "optional", checked: !!(editing && editing.optional), label: I18N.t("Temporarily skip this server on failure") })}
-            ${uiCheck({ id: "srv-sendgroup", param: "send_group", checked: !!(editing && editing.send_group), label: I18N.t("Send GROUP") })}
-            ${editing ? `${uiCheck({ id: "srv-clear-user", label: I18N.t("Clear saved username") })}${uiCheck({ id: "srv-clear-pass", label: I18N.t("Clear saved password") })}` : ""}
-          </div>
-          <div id="srv-test-banner" aria-live="polite"></div>
-          <div class="row form-actions">
-            <button type="submit" id="btn-srv-save">${editing ? I18N.t("save") : I18N.t("Add Server")}</button>
-            <button type="button" class="secondary" id="btn-srv-test-form">${esc(I18N.t("Test Connection (No Save)"))}</button>
-            <button type="button" class="secondary" id="btn-srv-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
-          </div>
-        </form>
-      </div>`
-          : ""
-      }
-    `;
-
-    const srvForm = document.getElementById("cfg-server-form");
-    let serverId = editing?.name;
-    const buildServerParams = () => {
-      const p = APP.collectFormParams(srvForm);
-      serverId ??= APP.newServerId();
-      p.name = serverId;
-      p.display_name ||= p.host;
-      const uVal = document.getElementById("srv-user").value;
-      const pVal = document.getElementById("srv-pass").value;
-      if (document.getElementById("srv-clear-user")?.checked) p.clear_username = "1";
-      else if (uVal !== "" || !editing) p.username = uVal;
-      if (document.getElementById("srv-clear-pass")?.checked) p.clear_password = "1";
-      else if (pVal !== "") p.password = pVal;
-      return p;
-    };
-
-    APP.bindActionButtons(host, [
-      {
-        selector: "#btn-srv-new",
-        onClick: () => {
-          editingServerName = null;
-          creatingSection = "server";
-          invalidateAndRender();
-          focusSoon("srv-display");
-        },
-      },
-      {
-        selector: "#btn-srv-cancel-edit",
-        onClick: () => {
-          editingServerName = null;
-          creatingSection = null;
-          invalidateAndRender();
-        },
-      },
-      {
-        selector: "#btn-srv-more",
-        onClick: btn => APP.openMenu(btn, [{
-          label: I18N.t("Reset All Stats"), tone: "danger",
-          onSelect: async trigger => {
-            const title = I18N.t("Reset All Stats");
-            if (await confirmChange(trigger, I18N.t("This cannot be undone."), "", title, title)) {
-              await APP.postAction("reset_server_stats", { server: "all", scope: "all" }, { okMsg: I18N.t("Reset all server statistics.") });
-            }
-          },
-        }]),
-      },
-      {
-        selector: "[data-srv-edit]",
-        onClick: (btn) => {
-          creatingSection = null;
-          editingServerName = btn.dataset.srvEdit;
-          invalidateAndRender();
-        },
-      },
-      {
-        selector: "[data-srv-toggle]",
-        mode: "set_server",
-        params: (btn) => ({ name: btn.dataset.srvToggle, enabled: btn.dataset.enabled === "1" ? "0" : "1" }),
-        okMsg: (_r, btn) => `${serverLabel(btn.dataset.srvToggle)} · ${I18N.t(btn.dataset.enabled === "1" ? "Disabled" : "Enabled")}`,
-      },
-      {
-        selector: "[data-srv-test]",
-        onClick: async (btn) => {
-          btn.disabled = true;
-          const r = await APP.apiRequest("test_server", { name: btn.dataset.srvTest }, { method: "POST" });
-          const tr = (r.data && r.data.result) || { ok: false, category: "error", message: r.error };
-          APP.showToast(`${I18N.t("Test")} ${serverLabel(btn.dataset.srvTest)} [${tr.category}]: ${tr.message}`, tr.ok ? "ok" : "danger", !tr.ok);
-          btn.disabled = false;
-        },
-      },
-      {
-        selector: "[data-srv-reset]",
-        confirm: btn => confirmClear(btn, serverLabel(btn.dataset.srvReset)),
-        mode: "reset_server_stats",
-        params: (btn) => ({ server: btn.dataset.srvReset, scope: "all" }),
-        okMsg: (_r, btn) => I18N.t("Statistics cleared for {name}.", { name: serverLabel(btn.dataset.srvReset) }),
-      },
-      delBinding("[data-srv-del]", "srvDel", I18N.t("Server"), "del_server", {
-        labelFor: serverLabel,
-        onDeleted: (name) => { if (editingServerName === name) editingServerName = null; },
-      }),
-      {
-        selector: "#btn-srv-test-form",
-        onClick: async (btn) => {
-          btn.disabled = true;
-          const banner = document.getElementById("srv-test-banner");
-          banner.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing NNTP connection (configuration will NOT be modified)..."))}</span></div>`;
-          const r = await APP.apiRequest("test_server", buildServerParams(), { method: "POST" });
-          const tr = (r.data && r.data.result) || { ok: false, category: "error", message: r.error };
-          banner.innerHTML = `<div class="banner ${tr.ok ? "ok" : "danger"}" role="${tr.ok ? "status" : "alert"}"><span><strong>[${esc(tr.category)}]</strong> ${esc(tr.message)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
-          btn.disabled = false;
-        },
-      },
-    ]);
-
-    if (srvForm) {
-      bindPostForm(srvForm, "set_server", {
-        params: buildServerParams,
-        errMsg: (r) => r.error || I18N.t("Failed to save server"),
-        refreshOnError: false,
-        onSuccess: () => {
-          creatingSection = null;
-          editingServerName = null;
-          lastConfigHash = null;
-        },
-        okMsg: (_r, p) => I18N.t("Saved server “{name}”.", { name: p.display_name }),
-      });
-    }
-  }
-
-  /* ==================== 4. CATEGORIES ==================== */
-  function renderCategories(host, cfg, lockBanner) {
-    const cats = cfg.categories || [];
-    const m = cfg.misc || {};
-    const scripts = APP.state.scripts || ["None"];
-    const prefixes = (m.script_env_prefixes || ["NZBRUSH_"]).join(", ");
-    const editCat = editingCatName ? cats.find((c) => c.name === editingCatName) || null : null;
-
-    function effectiveDirPreview(dirStr) {
-      const base = m.complete_dir || "/complete";
-      if (!dirStr) return `${base}/<job_name>/`;
-      const omitSubdir = dirStr.endsWith("*");
-      const cleaned = dirStr.replace(/\*+$/, "");
-      const root = cleaned.startsWith("/") ? cleaned : `${base}/${cleaned}`;
-      return omitSubdir ? `${root}/ (no job subdir — trailing *)` : `${root}/<job_name>/`;
-    }
-
-    const scriptOpts = [["inherit", I18N.t("Inherit global default")], ...scripts.map((s) => [s, s === "None" ? I18N.t("None (explicitly disable script)") : s])];
-    const showCatForm = creatingSection === "categories" || Boolean(editCat);
-
-    host.innerHTML = `
-      ${lockBanner}
-      <div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.t("Categories"))} (${cats.length})</h2>
-          <button type="button" class="primary sm" id="btn-cat-new">${esc(I18N.t("Add Category"))}</button>
-        </div>
-        ${timingBadge("next_use")}
-        <p class="muted">${esc(I18N.t("End the category path with * to extract directly into that folder without creating a job subfolder."))}
-          ${esc(I18N.t("Script environment variable prefixes"))}: <code>${esc(prefixes)}</code></p>
-        ${uiTable({
-          headers: [I18N.t("Name"), I18N.t("Priority"), I18N.t("postProcessing"), I18N.t("Script"), I18N.t("Effective Target Path"), I18N.t("Groups / Tags"), I18N.t("Actions")],
-          rows: cats.map(
-            (c) => `
-            <tr>
-              <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${esc(c.name)}</td>
-              <td data-label="${esc(I18N.t("Priority"))}">${c.priority == null ? `<span class="pill">${esc(I18N.t("Inherit default"))}</span>` : `<span class="pill info">${esc(c.priority)}</span>`}</td>
-              <td data-label="${esc(I18N.t("postProcessing"))}">${c.pp == null ? `<span class="pill">${esc(I18N.t("Inherit"))} (${esc(m.default_pp ?? 3)})</span>` : `<span class="pill info">${esc(I18N.t(optionLabel(APP.PP_LEVELS, c.pp)))}</span>`}</td>
-              <td data-label="${esc(I18N.t("Script"))}">${c.script == null ? `<span class="pill">${esc(I18N.t("Inherit"))}</span>` : c.script === "None" ? `<span class="pill">${esc(I18N.t("Explicitly Disabled (None)"))}</span>` : `<span class="pill">${esc(c.script)}</span>`}</td>
-              <td data-label="${esc(I18N.t("Target Path"))}" class="mono">${esc(effectiveDirPreview(c.dir))}</td>
-              <td data-label="${esc(I18N.t("Groups"))}">${esc((c.groups || []).join(", ") || "—")}</td>
-              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
-                <div class="action-group">
-                  <button type="button" class="secondary sm" data-cat-edit="${esc(c.name)}">${esc(I18N.t("editJob"))}</button>
-                  ${c.name === "*" ? "" : `<button type="button" class="secondary danger sm" data-cat-del="${esc(c.name)}">${esc(I18N.t("delete"))}</button>`}
-                </div>
-              </td>
-            </tr>`
-          ),
-        })}
-      </div>
-
-      ${
-        showCatForm
-          ? `<div class="card">
-        <h2>${editCat ? esc(I18N.t("Edit category: {name}", { name: editCat.name })) : esc(I18N.t("Add Category"))}</h2>
-        <form id="cfg-cat-form" class="stack">
-          <div class="grid-3">
-            ${uiField({ id: "c-name", param: "name", trim: true, label: I18N.t("Category Name"), value: editCat ? editCat.name : "", required: true })}
-            ${uiField({ id: "c-dir", param: "dir", label: I18N.t("Folder / Path (append * to omit job subdir)"), value: editCat ? editCat.dir || "" : "", placeholder: I18N.t("e.g. tv or /media/tv*") })}
-            ${uiField({ id: "c-order", param: "order", type: "number", label: I18N.t("Order"), value: editCat ? editCat.order || 0 : 10 })}
-            ${uiSelect({ id: "c-prio", param: "priority", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: editCat && editCat.priority != null ? editCat.priority : "inherit", prefix: ["inherit", I18N.t("Inherit global default")] }) })}
-            ${uiSelect({ id: "c-pp", param: "pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: editCat && editCat.pp != null ? editCat.pp : "inherit", prefix: ["inherit", `${I18N.t("Inherit global default")} (${m.default_pp ?? 3})`] }) })}
-            ${uiSelect({ id: "c-script", param: "script", label: I18N.t("Script"), options: scriptOpts, selected: editCat && editCat.script != null ? editCat.script : "inherit" })}
-          </div>
-          ${uiField({ id: "c-groups", param: "groups", label: listLabel(I18N.t("Indexer categories and newsgroups")), value: editCat ? (editCat.groups || []).join(", ") : "", placeholder: "tv, alt.binaries.tv*" })}
-          <div class="muted">${esc(I18N.t("Effective path preview:"))} <code class="mono" id="c-dir-preview">${esc(effectiveDirPreview(editCat ? editCat.dir : ""))}</code></div>
-          <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save Category"))}</button>
-            <button type="button" class="secondary" id="c-cancel-edit">${esc(editCat ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
-          </div>
-        </form>
-      </div>`
-          : ""
-      }
-    `;
-
-    document.getElementById("c-dir")?.addEventListener("input", (ev) => {
-      document.getElementById("c-dir-preview").textContent = effectiveDirPreview(ev.target.value);
-    });
-    APP.bindActionButtons(host, [
-      {
-        selector: "#btn-cat-new",
-        onClick: () => {
-          editingCatName = null;
-          creatingSection = "categories";
-          invalidateAndRender();
-          focusSoon("c-name");
-        },
-      },
-      {
-        selector: "#c-cancel-edit",
-        onClick: () => {
-          creatingSection = null;
-          editingCatName = null;
-          invalidateAndRender();
-        },
-      },
-      {
-        selector: "[data-cat-edit]",
-        onClick: (b) => {
-          creatingSection = null;
-          editingCatName = b.dataset.catEdit;
-          invalidateAndRender();
-        },
-      },
-      delBinding("[data-cat-del]", "catDel", I18N.t("category"), "del_category", {
-        onDeleted: async (name) => {
-          if (editingCatName === name) editingCatName = null;
-          await APP.loadSharedMetadata();
-        },
-      }),
-    ]);
-
-    if (document.getElementById("cfg-cat-form")) {
-      bindPostForm("cfg-cat-form", "set_category", {
-        refreshOnError: false,
-        onSuccess: async () => {
-          creatingSection = null;
-          editingCatName = null;
-          await APP.loadSharedMetadata();
-        },
-        okMsg: (_r, p) => I18N.t("Saved category “{name}”.", { name: p.name }),
-      });
-    }
   }
 
   /* ==================== 5. SWITCHES ==================== */
@@ -1442,1113 +1116,6 @@
     bindMiscForm("cfg-switches-form", { okMsg: "Switches saved." });
   }
 
-  /* ==================== 6. SORTING ==================== */
-  function renderSorting(host, cfg, lockBanner) {
-    const mediaTypes = [["tv", I18N.t("TV")], ["movie", I18N.t("Movie")], ["date", I18N.t("Date")], ["generic", I18N.t("Generic")]];
-    const rules = cfg.sorting || [];
-    host.innerHTML = `
-      ${lockBanner}
-      <div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.t("Sorting & Renaming Rules"))} (${rules.length})</h2>
-          <button type="button" class="primary sm" id="btn-sort-new">${esc(I18N.t("Add Sorting Rule"))}</button>
-        </div>
-        ${timingBadge("next_use")}
-        <p class="muted">${esc(I18N.t("The first enabled rule matching the category and media type is used."))}
-          <code>%sn</code> (${esc(I18N.t("Show name"))}), <code>%s/%0s</code> (${esc(I18N.t("Season"))}),
-          <code>%e/%0e</code> (${esc(I18N.t("Episode"))}), <code>%en</code> (${esc(I18N.t("Episode title"))}),
-          <code>%title</code>, <code>%y</code> (${esc(I18N.t("Year"))}), <code>%ext</code>.</p>
-        ${uiTable({
-          headers: ["#", I18N.t("Name"), I18N.t("Type"), I18N.t("Categories"), I18N.t("Template"), I18N.t("metricStatus"), I18N.t("Actions")],
-          emptyText: I18N.t("No sorting rules configured."),
-          rows: rules.map(
-            (r, i) => `
-            <tr>
-              <td data-label="#">${i + 1}</td>
-              <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${esc(r.name)}</td>
-              <td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(optionLabel(mediaTypes, r.sort_type))}</span></td>
-              <td data-label="${esc(I18N.t("Categories"))}">${esc((r.categories || []).join(", ") || I18N.t("All (*)"))}</td>
-              <td data-label="${esc(I18N.t("Template"))}" class="mono">${esc(r.template)}</td>
-              <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${r.enabled ? "ok" : ""}">${r.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
-              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
-                <div class="action-group">
-                  <button type="button" class="secondary sm" data-sort-move="up" data-idx="${i}" ${i === 0 ? "disabled" : ""}>↑</button>
-                  <button type="button" class="secondary sm" data-sort-move="down" data-idx="${i}" ${i === rules.length - 1 ? "disabled" : ""}>↓</button>
-                  <button type="button" class="secondary danger sm" data-sort-del="${esc(r.name)}">${esc(I18N.t("delete"))}</button>
-                </div>
-              </td>
-            </tr>`
-          ),
-        })}
-      </div>
-
-      ${
-        creatingSection === "sorting"
-          ? `<div class="card">
-        <h2>${esc(I18N.t("Add Sorting Rule"))}</h2>
-        <form id="cfg-sort-form" class="stack">
-          <div class="grid-2">
-            ${uiField({ id: "so-name", param: "name", trim: true, label: I18N.t("Rule Name"), placeholder: I18N.t("e.g. TV Standard"), required: true })}
-            ${uiSelect({ id: "so-type", param: "sort_type", label: I18N.t("Media Type"), options: mediaTypes })}
-          </div>
-          ${uiField({ id: "so-tpl", param: "template", trim: true, label: I18N.t("Template"), value: "%sn/Season %0s/%sn - S%0sE%0e.%ext", required: true })}
-          <div class="row">
-            <button type="button" class="secondary sm" data-preset="%sn/Season %0s/%sn - S%0sE%0e.%ext" data-ptype="tv">${esc(I18N.t("Preset: TV"))}</button>
-            <button type="button" class="secondary sm" data-preset="%title (%y)/%title (%y).%ext" data-ptype="movie">${esc(I18N.t("Preset: Movie"))}</button>
-            <button type="button" class="secondary sm" data-preset="%sn/%y/%sn - %y-%m-%d.%ext" data-ptype="date">${esc(I18N.t("Preset: Date"))}</button>
-          </div>
-          ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, anime" })}
-          ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
-          <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button>
-            <button type="button" class="secondary" id="btn-sort-cancel">${esc(I18N.t("cancel"))}</button>
-          </div>
-        </form>
-      </div>`
-          : ""
-      }
-
-      <div class="card">
-        <h2>${esc(I18N.t("Live Sorting Preview"))}</h2>
-        <p class="muted">${esc(I18N.t("Evaluates the current ordered saved rules against a sample release name."))}</p>
-        <form id="cfg-sort-preview-form" class="stack">
-          ${uiField({ id: "sp-sample", param: "sample", trim: true, label: I18N.t("Sample Release Name"), value: "Example.Show.S02E05.Pilot.1080p", required: true })}
-          <div class="grid-2">
-            ${uiField({ id: "sp-cat", param: "category", trim: true, label: I18N.t("Category"), value: "tv" })}
-            ${uiField({ id: "sp-ext", param: "ext", trim: true, label: I18N.t("Extension"), value: "mkv" })}
-          </div>
-          <div class="row"><button type="submit" class="secondary">${esc(I18N.t("Run Preview"))}</button></div>
-        </form>
-        <div id="sp-result" style="margin-top:0.75rem;" aria-live="polite"></div>
-      </div>
-    `;
-
-    APP.bindActionButtons(host, [
-      {
-        selector: "#btn-sort-new",
-        onClick: () => {
-          creatingSection = "sorting";
-          invalidateAndRender();
-          focusSoon("so-name");
-        },
-      },
-      {
-        selector: "#btn-sort-cancel",
-        onClick: () => {
-          creatingSection = null;
-          invalidateAndRender();
-        },
-      },
-      {
-        selector: "[data-preset]",
-        onClick: (b) => {
-          document.getElementById("so-tpl").value = b.dataset.preset;
-          document.getElementById("so-type").value = b.dataset.ptype;
-        },
-      },
-      {
-        selector: "[data-sort-move]",
-        mode: "reorder_sorting",
-        params: (b) => {
-          const names = rules.map((r) => r.name);
-          return moveInArray(names, Number(b.dataset.idx), b.dataset.sortMove) ? { order: names.join(",") } : null;
-        },
-      },
-      delBinding("[data-sort-del]", "sortDel", I18N.t("sorting rule"), "del_sorting"),
-    ]);
-
-    if (document.getElementById("cfg-sort-form")) {
-      bindPostForm("cfg-sort-form", "set_sorting", {
-        onSuccess: () => { creatingSection = null; },
-        okMsg: I18N.t("Sorting rule saved."),
-      });
-    }
-
-    document.getElementById("cfg-sort-preview-form").addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const r = await APP.apiRequest("preview_sorting", APP.collectFormParams(ev.currentTarget));
-      const out = document.getElementById("sp-result");
-      if (!r.ok) {
-        out.innerHTML = `<div class="banner danger"><span>${esc(r.error)}</span></div>`;
-        return;
-      }
-      const d = r.data;
-      out.innerHTML = d.matched
-        ? `<div class="banner ok"><span>${esc(I18N.t("Matched rule"))} <strong>${esc(d.matched_rule)}</strong> → <code class="mono">${esc(d.preview_path)}</code></span></div>`
-        : `<div class="banner warn"><span>${esc(I18N.t("No rule matched"))}: ${esc(d.reason)} (fallback: <code class="mono">${esc(d.preview_path || "")}</code>)</span></div>`;
-    });
-  }
-
-  /* ==================== 7. NOTIFICATIONS ==================== */
-  function renderNotifications(host, cfg, lockBanner) {
-    const channels = cfg.notifications || [];
-    const recs = APP.state.notificationsLog || [];
-    const events = new Map([
-      ["startup", I18N.t("Service started")], ["shutdown", I18N.t("Service stopped")],
-      ["pause_resume", I18N.t("Paused or resumed")], ["download", I18N.t("NZB added")],
-      ["pp", I18N.t("Post-processing started")], ["complete", I18N.t("Completed")],
-      ["failed", I18N.t("Failed")], ["queue_done", I18N.t("Queue finished")],
-      ["warning", I18N.t("Warnings")], ["error", I18N.t("Error")],
-      ["disk_full", I18N.t("Disk full")], ["quota", I18N.t("Quota reached")],
-    ]);
-    // Saved channels use serialized enum names while delivery records use API tokens.
-    const aliases = new Map([["nzb_added", "download"], ["post_process_start", "pp"], ["quota_reached", "quota"]]);
-    const eventLabel = (value) => {
-      if (value === "login_failed" || value === "new_login") return I18N.t("Login failed");
-      return events.get(aliases.get(value) || value) ?? value;
-    };
-    const kindOptions = [
-      ["webhook", I18N.t("Webhook (HTTP POST)")],
-      ["smtp", I18N.t("SMTP Email")],
-      ["apprise", I18N.t("Apprise URLs")],
-      ["script", I18N.t("Notification Script")],
-      ["desktop", I18N.t("OS Desktop Notification")],
-    ];
-
-    host.innerHTML = `
-      ${lockBanner}
-      <div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.t("Notification Channels"))} (${channels.length})</h2>
-          <button type="button" class="primary sm" id="btn-notify-new">${esc(I18N.t("Add Notification Channel"))}</button>
-        </div>
-        ${timingBadge("notification")}
-        <p class="muted">${esc(I18N.t("Supports Webhook, SMTP Email, Apprise, Notification Script, and OS Desktop notifications (OS permissions apply for local Desktop alerts)."))}</p>
-        ${uiTable({
-          headers: [I18N.t("Name"), I18N.t("Type"), I18N.t("Events"), I18N.t("Categories"), I18N.t("metricStatus"), I18N.t("Actions")],
-          emptyText: I18N.t("No notification channels configured."),
-          rows: channels.map(
-            (c) => `
-            <tr>
-              <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${esc(c.name)}</td>
-              <td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(optionLabel(kindOptions, c.kind?.type) || "—")}</span></td>
-              <td data-label="${esc(I18N.t("Events"))}">${esc((c.events || []).map(eventLabel).join(", ") || I18N.t("All events"))}</td>
-              <td data-label="${esc(I18N.t("Categories"))}">${esc((c.categories || []).join(", ") || I18N.t("All (*)"))}</td>
-              <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${c.enabled ? "ok" : ""}">${c.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
-              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
-                <div class="action-group">
-                  <button type="button" class="secondary sm" data-n-test="${esc(c.name)}">${esc(I18N.t("Test saved channel"))}</button>
-                  <button type="button" class="secondary danger sm" data-n-del="${esc(c.name)}">${esc(I18N.t("delete"))}</button>
-                </div>
-              </td>
-            </tr>`
-          ),
-        })}
-      </div>
-
-      ${
-        creatingSection === "notify"
-          ? `<div class="card">
-        <h2>${esc(I18N.t("Add Notification Channel"))}</h2>
-        <form id="cfg-notify-form" class="stack">
-          <div class="grid-3">
-            ${uiField({ id: "n-name", param: "name", trim: true, label: I18N.t("Channel Name"), placeholder: I18N.t("e.g. local-webhook"), required: true })}
-            ${uiSelect({ id: "n-kind", param: "kind", label: I18N.t("Type"), options: kindOptions })}
-            ${uiField({ id: "n-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, movies" })}
-          </div>
-          <div id="n-kind-fields" class="grid-2">
-            ${uiField({ id: "n-url", param: "url", type: "url", label: I18N.t("Webhook URL"), placeholder: "http://127.0.0.1:9999/hook" })}
-          </div>
-          <div>
-            <div class="muted" style="margin-bottom:0.35rem;">${esc(I18N.t("Trigger Events (leave all unchecked for ALL events):"))}</div>
-            <div class="row">${Array.from(events, ([value, label]) => uiCheck({ className: "n-ev-chk", value, label })).join("")}</div>
-          </div>
-          ${uiCheck({ id: "n-enabled", param: "enabled", checked: true, label: I18N.t("Enabled") })}
-          <div id="n-test-out" aria-live="polite"></div>
-          <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save Channel"))}</button>
-            <button type="button" class="secondary" id="btn-n-test-draft">${esc(I18N.t("Test Draft (Unsaved)"))}</button>
-            <button type="button" class="secondary" id="btn-notify-cancel">${esc(I18N.t("cancel"))}</button>
-          </div>
-        </form>
-      </div>`
-          : ""
-      }
-
-      <div class="card">
-        <h2>${esc(I18N.t("Recent Notification Deliveries"))} (${recs.length})</h2>
-        ${uiTable({
-          headers: [I18N.t("Time"), I18N.t("Channel"), I18N.t("Event"), I18N.t("Result"), I18N.t("Details")],
-          emptyText: I18N.t("No notifications dispatched in this session yet."),
-          rows: recs
-            .slice(-20)
-            .reverse()
-            .map(
-              (r) => `<tr><td data-label="${esc(I18N.t("Time"))}" class="mono">${esc(I18N.formatTimestamp(r.timestamp))}</td><td data-label="${esc(I18N.t("Channel"))}">${esc(r.channel)}</td><td data-label="${esc(I18N.t("Event"))}">${esc(eventLabel(r.event))}</td><td data-label="${esc(I18N.t("Result"))}"><span class="pill ${r.success ? "ok" : "danger"}">${r.success ? I18N.t("Delivered") : I18N.t("Failed")}</span></td><td data-label="${esc(I18N.t("Details"))}">${esc(r.error || r.title)}</td></tr>`
-            ),
-        })}
-      </div>
-    `;
-
-    document.getElementById("n-kind")?.addEventListener("change", (ev) => {
-      const k = ev.target.value;
-      const box = document.getElementById("n-kind-fields");
-      box.innerHTML =
-        k === "smtp"
-          ? [
-              uiField({ id: "n-smtp-host", param: "host", trim: true, label: I18N.t("SMTP Host"), placeholder: "127.0.0.1" }),
-              uiField({ id: "n-smtp-port", param: "port", type: "number", label: I18N.t("SMTP Port"), value: 25 }),
-              uiField({ id: "n-smtp-from", param: "from", trim: true, label: I18N.t("From"), value: "nzbrush@localhost" }),
-              uiField({ id: "n-smtp-to", param: "to", trim: true, label: listLabel(I18N.t("Recipients")), placeholder: "admin@example.test" }),
-              uiField({ id: "n-smtp-user", param: "username", label: I18N.t("Username (optional)") }),
-              uiField({ id: "n-smtp-pass", param: "password", type: "password", label: I18N.t("Password (optional)") }),
-            ].join("")
-          : k === "apprise"
-          ? uiField({ id: "n-apprise-urls", param: "urls", type: "textarea", label: I18N.t("Apprise URLs (one per line)"), placeholder: "json://127.0.0.1:9999/apprise", style: "grid-column:1/-1;" })
-          : k === "script"
-          ? uiSelect({ id: "n-script-name", param: "script_name", label: I18N.t("Script"), options: I18N.scriptOptions(APP.state.scripts) })
-          : k === "desktop"
-          ? `<div class="muted">${esc(I18N.t("Uses native OS desktop notification mechanism when available on the daemon host."))}</div>`
-          : uiField({ id: "n-url", param: "url", type: "url", label: I18N.t("Webhook URL"), placeholder: "http://127.0.0.1:9999/hook", style: "grid-column:1/-1;" });
-    });
-
-    const notifyForm = document.getElementById("cfg-notify-form");
-    const collectNotifyParams = () =>
-      Object.assign(APP.collectFormParams(notifyForm), {
-        events: Array.from(host.querySelectorAll(".n-ev-chk:checked")).map((c) => c.value).join(","),
-      });
-
-    if (notifyForm) {
-      bindPostForm(notifyForm, "set_notification", {
-        params: collectNotifyParams,
-        onSuccess: () => { creatingSection = null; },
-        okMsg: I18N.t("Notification channel saved."),
-      });
-    }
-
-    APP.bindActionButtons(host, [
-      {
-        selector: "#btn-notify-new",
-        onClick: () => {
-          creatingSection = "notify";
-          invalidateAndRender();
-          focusSoon("n-name");
-        },
-      },
-      {
-        selector: "#btn-notify-cancel",
-        onClick: () => {
-          creatingSection = null;
-          invalidateAndRender();
-        },
-      },
-      {
-        selector: "#btn-n-test-draft",
-        onClick: async () => {
-          const out = document.getElementById("n-test-out");
-          out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing unsaved draft configuration..."))}</span></div>`;
-          const r = await APP.apiRequest("test_notification", collectNotifyParams(), { method: "POST" });
-          const rec = r.data && r.data.record;
-          out.innerHTML = r.ok
-            ? `<div class="banner ok"><span>${esc(I18N.t("Test notification sent to “{name}”", { name: rec.channel }))} · ${esc(I18N.t("Configuration unchanged"))}</span></div>`
-            : `<div class="banner danger"><span>${esc(I18N.t("Test (draft) failed"))}: ${esc((rec && rec.error) || r.error)}</span></div>`;
-        },
-      },
-      {
-        selector: "[data-n-test]",
-        mode: "test_notification",
-        params: (b) => ({ name: b.dataset.nTest, use_saved: "1" }),
-        okMsg: (_r, b) => I18N.t("Test notification sent to “{name}”", { name: b.dataset.nTest }),
-        errMsg: (r) => `${I18N.t("Test failed")}: ${(r.data && r.data.record && r.data.record.error) || r.error}`,
-      },
-      delBinding("[data-n-del]", "nDel", I18N.t("notification channel"), "del_notification"),
-    ]);
-  }
-
-  /* ==================== 8. SCHEDULING ==================== */
-  function renderScheduling(host, cfg, lockBanner) {
-    const list = cfg.scheduling || [];
-    const actions = scheduleActions();
-    const serverNames = new Map((cfg.servers || []).map(s => [s.name, s.displayname || s.name]));
-    const tz = (APP.state.status && APP.state.status.timezone) || Intl.DateTimeFormat().resolvedOptions().timeZone || "Local";
-    const weekday = new Intl.DateTimeFormat(I18N.locale(), { weekday: "short", timeZone: "UTC" });
-    const dayNames = Array.from({ length: 7 }, (_, i) => weekday.format(Date.UTC(2024, 0, i + 1)));
-
-    host.innerHTML = `
-      ${lockBanner}
-      <div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.configLabel("scheduling"))} (${list.length})</h2>
-          <button type="button" class="primary sm" id="btn-sch-new">${esc(I18N.t("Add Schedule"))}</button>
-        </div>
-        ${timingBadge("next_cycle")}
-        <p class="muted">${esc(I18N.t("Schedules use the server time zone ({zone}).", { zone: tz }))}</p>
-        ${uiTable({
-          headers: [I18N.t("Time"), I18N.t("Days of the week"), I18N.t("Action"), I18N.t("metricStatus"), I18N.t("Actions")],
-          emptyText: I18N.t("No schedules configured."),
-          rows: list.map((s) => {
-            const act = s.action || {};
-            const targetSrv = act.server;
-            const missingSrv = targetSrv && !serverNames.has(targetSrv);
-            const daysTxt = !s.days || !s.days.length ? I18N.t("Every day") : s.days.map((d) => dayNames[d - 1] || d).join(", ");
-            return `
-              <tr>
-                <td data-label="${esc(I18N.t("Time"))}" class="mono">${String(s.hour).padStart(2, "0")}:${String(s.minute).padStart(2, "0")}</td>
-                <td data-label="${esc(I18N.t("Days of the week"))}">${esc(daysTxt)}</td>
-                <td data-label="${esc(I18N.t("Action"))}">
-                  <code>${esc(optionLabel(actions, act.action) || JSON.stringify(act))}</code>
-                  ${act.bps != null ? ` (${esc(I18N.formatSpeed(act.bps))})` : ""}${act.server ? ` [${esc(serverNames.get(act.server) || act.server)}]` : ""}${act.category ? ` [${esc(act.category)}]` : ""}
-                  ${missingSrv ? `<div class="field-error">${esc(I18N.t("Server “{name}” does not exist.", { name: targetSrv }))}</div>` : ""}
-                </td>
-                <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${s.enabled ? "ok" : ""}">${s.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
-                <td data-label="${esc(I18N.t("Actions"))}" class="col-actions"><button type="button" class="secondary danger sm" data-sch-del="${esc(s.id)}">${esc(I18N.t("delete"))}</button></td>
-              </tr>`;
-          }),
-        })}
-      </div>
-
-      ${
-        creatingSection === "scheduling"
-          ? `<div class="card">
-        <h2>${esc(I18N.t("Add Schedule"))}</h2>
-        <form id="cfg-sch-form" class="stack">
-          <div class="grid-3">
-            ${uiField({ id: "sch-h", param: "hour", type: "number", min: 0, max: 23, label: I18N.t("Hour (0-23)"), value: 2, required: true })}
-            ${uiField({ id: "sch-m", param: "minute", type: "number", min: 0, max: 59, label: I18N.t("Minute (0-59)"), value: 0, required: true })}
-            ${uiSelect({ id: "sch-act", param: "action", label: I18N.t("Action"), options: actions })}
-            <div id="sch-args" style="display:contents"></div>
-          </div>
-          <div class="row">${dayNames.map((dn, idx) => uiCheck({ className: "sch-day", value: idx + 1, label: dn })).join("")}</div>
-          ${uiCheck({ id: "sch-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
-          <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save Schedule"))}</button>
-            <button type="button" class="secondary" id="btn-sch-cancel">${esc(I18N.t("cancel"))}</button>
-          </div>
-        </form>
-      </div>`
-          : ""
-      }
-    `;
-
-    APP.bindActionButtons(host, [
-      {
-        selector: "#btn-sch-new",
-        onClick: () => {
-          creatingSection = "scheduling";
-          invalidateAndRender();
-          focusSoon("sch-h");
-        },
-      },
-      {
-        selector: "#btn-sch-cancel",
-        onClick: () => {
-          creatingSection = null;
-          invalidateAndRender();
-        },
-      },
-      delBinding("[data-sch-del]", "schDel", I18N.t("schedule"), "del_schedule", { paramKey: "id" }),
-    ]);
-    if (document.getElementById("cfg-sch-form")) {
-      const action = document.getElementById("sch-act");
-      const args = document.getElementById("sch-args");
-      const renderScheduleArgs = () => {
-        const kind = action.value;
-        const field = { id: "sch-arg", param: "arg", trim: true, required: true };
-        if (kind === "speed_limit") {
-          args.innerHTML = uiField({ ...field, label: I18N.t("Set Speed Limit (bytes/s)"), type: "number", min: 0, placeholder: "10485760" });
-        } else if (kind === "enable_server" || kind === "disable_server") {
-          if (!serverNames.size) {
-            args.innerHTML = `<span class="field-error">${esc(I18N.t("No servers configured."))}</span>`;
-          } else {
-            const options = (cfg.servers || []).map(s => [s.name, (s.displayname || s.name) + " · " + s.host + ":" + s.port]);
-            args.innerHTML = uiSelect({ ...field, label: I18N.t("Server"), options });
-          }
-        } else if (["pause_category", "resume_category", "set_priority"].includes(kind)) {
-          args.innerHTML = uiField({ ...field, label: I18N.t("Category Name") }) +
-            (kind === "set_priority" ? uiSelect({ id: "sch-arg2", param: "arg2", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0 }) }) : "");
-        } else {
-          args.innerHTML = "";
-        }
-      };
-      action.addEventListener("change", renderScheduleArgs);
-      renderScheduleArgs();
-      bindPostForm("cfg-sch-form", "set_schedule", {
-        params: (form) => {
-          if (["enable_server", "disable_server"].includes(action.value) && !serverNames.size) {
-            APP.showToast(I18N.t("No servers configured."), "warn");
-            return null;
-          }
-          return { ...APP.collectFormParams(form), days: Array.from(host.querySelectorAll(".sch-day:checked")).map(c => c.value).join(",") };
-        },
-        onSuccess: () => { creatingSection = null; },
-        okMsg: I18N.t("Schedule saved."),
-      });
-    }
-  }
-
-  /* ==================== 9. RSS ==================== */
-  function renderRss(host, cfg, lockBanner) {
-    const feeds = cfg.rss || [];
-    const m = cfg.misc || {};
-    const hasReadRssSchedule = (cfg.scheduling || []).some((s) => s.enabled && s.action && s.action.action === "read_rss");
-    const editFeed = editingRssName ? feeds.find((f) => f.name === editingRssName) || null : null;
-    const showRssForm = creatingSection === "rss" || Boolean(editFeed);
-
-    host.innerHTML = `
-      ${lockBanner}
-      <div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.t("RSS Feeds"))} (${feeds.length})</h2>
-          <div class="row">
-            <span class="pill">${hasReadRssSchedule ? I18N.t("Check RSS on schedule") : I18N.t("Check every {n} minutes", { n: m.rss_rate || 30 })}</span>
-            <button type="button" class="primary sm" id="btn-rss-new">${esc(I18N.t("Add RSS Feed"))}</button>
-          </div>
-        </div>
-        ${timingBadge("next_cycle")}
-        ${uiTable({
-          headers: [I18N.t("Feed"), I18N.t("URLs"), I18N.t("Rules"), I18N.t("Options"), I18N.t("Actions")],
-          emptyText: I18N.t("No RSS feeds configured."),
-          rows: feeds.map((f) => {
-            const fn = esc(f.name);
-            return `
-            <tr>
-              <td data-label="${esc(I18N.t("Feed"))}" class="col-job job-title">${fn}</td>
-              <td data-label="${esc(I18N.t("URLs"))}" class="mono">${(f.uri || []).map(esc).join("<br>")}</td>
-              <td data-label="${esc(I18N.t("Rules"))}">${(f.filters || []).length}</td>
-              <td data-label="${esc(I18N.t("Options"))}">
-                <span class="pill ${f.enabled ? "ok" : ""}">${f.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span>
-                ${f.is_cart ? `<span class="pill info">${esc(I18N.t("Cart"))}</span>` : ""}${f.allow_duplicates ? `<span class="pill">${esc(I18N.t("Allow Dupes"))}</span>` : ""}
-              </td>
-              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
-                <div class="action-group">
-                  <button type="button" class="secondary sm" data-rss-edit="${fn}">${esc(I18N.t("Edit / Rules"))}</button>
-                  <button type="button" class="secondary sm" data-rss-preview="${fn}">${esc(I18N.t("Preview"))}</button>
-                  <button type="button" class="secondary sm" data-rss-read="${fn}">${esc(I18N.t("Read Now"))}</button>
-                  <button type="button" class="primary sm" data-rss-force="${fn}">${esc(I18N.t("Download matching items"))}</button>
-                  <button type="button" class="secondary caution sm" data-rss-clear="${fn}">${esc(I18N.t("Clear RSS item history"))}</button>
-                  <button type="button" class="secondary danger sm" data-rss-del="${fn}">${esc(I18N.t("delete"))}</button>
-                </div>
-              </td>
-            </tr>`;
-          }),
-        })}
-      </div>
-
-      ${
-        showRssForm
-          ? `<div class="card">
-        <h2>${editFeed ? esc(I18N.t("Edit feed and rules: {name}", { name: editFeed.name })) : esc(I18N.t("Add RSS Feed"))}</h2>
-        <form id="cfg-rss-form" class="stack">
-          <div class="grid-3">
-            ${uiField({ id: "rss-name", param: "name", trim: true, label: I18N.t("Feed Name"), value: editFeed ? editFeed.name : "", required: true })}
-            ${uiField({ id: "rss-cat", param: "category", trim: true, label: I18N.t("Default Category"), value: editFeed ? editFeed.cat || "" : "", placeholder: I18N.t("Optional") })}
-            ${uiField({ id: "rss-prio", param: "priority", trim: true, type: "number", label: I18N.t("Default Priority"), value: editFeed && editFeed.priority !== -100 ? editFeed.priority : "", placeholder: I18N.t("Inherit default") })}
-          </div>
-          ${uiField({ id: "rss-uris", param: "uris", type: "textarea", label: I18N.t("Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"), value: editFeed ? (editFeed.uri || []).join("\n") : "", placeholder: "https://indexer.example/rss?t=5000&apikey=..." })}
-          <div class="row">
-            ${uiCheck({ id: "rss-en", param: "enabled", checked: !editFeed || editFeed.enabled, label: I18N.t("Enabled") })}
-            ${uiCheck({ id: "rss-cart", param: "is_cart", checked: !!(editFeed && editFeed.is_cart), label: I18N.t("Indexer Cart Feed") })}
-            ${uiCheck({ id: "rss-dupes", param: "allow_duplicates", checked: !!(editFeed && editFeed.allow_duplicates), label: I18N.t("Allow Duplicate / Re-fetch Cart Entries") })}
-          </div>
-
-          <h3>${esc(I18N.t("Ordered Filter Rules ("))}<span id="rss-rules-count">${editingRssFilters.length}</span>)</h3>
-          <div id="rss-rules-list" class="stack"></div>
-          <div class="row">
-            <select id="rf-action">${uiOptions(rssRuleActions())}</select>
-            <input id="rf-pattern" type="text" placeholder="${esc(I18N.t("Pattern (e.g. *1080p* or re:S02E)"))}" style="flex:1;min-width:180px;" />
-            <input id="rf-cat" type="text" placeholder="${esc(I18N.t("Map cat (opt)"))}" style="width:120px;" />
-            <button type="button" class="secondary" id="btn-rf-add">${esc(I18N.t("Add Rule"))}</button>
-          </div>
-
-          <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save RSS Feed"))}</button>
-            <button type="button" class="secondary" id="btn-rss-preview-draft">${esc(I18N.t("Preview Current Rules (No Enqueue)"))}</button>
-            <button type="button" class="secondary" id="btn-rss-cancel-edit">${esc(editFeed ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
-          </div>
-        </form>
-      </div>`
-          : ""
-      }
-
-      <div id="rss-preview-host">${renderRssPreviewHtml(rssPreviewData)}</div>
-    `;
-
-    function renderRssRulesList() {
-      rssForm?.dispatchEvent?.(new Event("ruleschanged"));
-      const listEl = document.getElementById("rss-rules-list");
-      const cntEl = document.getElementById("rss-rules-count");
-      if (cntEl) cntEl.textContent = String(editingRssFilters.length);
-      if (!listEl) return;
-      listEl.innerHTML = editingRssFilters.length
-        ? editingRssFilters
-            .map(
-              (rl, idx) => `
-          <div class="row detail-box" style="justify-content:space-between;">
-            <span><strong>#${idx + 1}</strong> <span class="pill">${esc(optionLabel(rssRuleActions(), rl.action))}</span> <code>${esc(rl.pattern)}</code> ${rl.category ? `→ ${esc(I18N.t("Category"))} · ${esc(rl.category)}` : ""}</span>
-            <div class="action-group">
-              <button type="button" class="secondary sm" data-rf-move="up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
-              <button type="button" class="secondary sm" data-rf-move="down" data-idx="${idx}" ${idx === editingRssFilters.length - 1 ? "disabled" : ""}>↓</button>
-              <button type="button" class="secondary danger sm" data-rf-del="${idx}">${esc(I18N.t("Remove"))}</button>
-            </div>
-          </div>`
-            )
-            .join("")
-        : `<div class="muted">${esc(I18N.t("No filter rules added yet."))}</div>`;
-      APP.bindActionButtons(listEl, [
-        { selector: "[data-rf-move]", onClick: (b) => { if (moveInArray(editingRssFilters, Number(b.dataset.idx), b.dataset.rfMove)) renderRssRulesList(); } },
-        { selector: "[data-rf-del]", onClick: (b) => { editingRssFilters.splice(Number(b.dataset.rfDel), 1); renderRssRulesList(); } },
-      ]);
-    }
-    const rssForm = document.getElementById("cfg-rss-form");
-    if (showRssForm) renderRssRulesList();
-    const collectRssParams = () => Object.assign(APP.collectFormParams(rssForm), { filters_json: JSON.stringify(editingRssFilters) });
-
-    const runRssPreview = async (params) => {
-      const r = await APP.apiRequest("rss_preview", params, { method: "POST" });
-      if (!r.ok) APP.showToast(r.error, "danger", true);
-      else {
-        rssPreviewData = r.data.preview;
-        const ph = document.getElementById("rss-preview-host");
-        if (ph) ph.innerHTML = renderRssPreviewHtml(rssPreviewData);
-      }
-    };
-
-    if (rssForm) {
-      bindPostForm(rssForm, "set_rss", {
-        params: collectRssParams,
-        refreshOnError: false,
-        onSuccess: () => {
-          creatingSection = null;
-          editingRssName = null;
-          editingRssFilters = [];
-        },
-        okMsg: (_r, p) => I18N.t("Saved RSS feed “{name}”.", { name: p.name }),
-      });
-    }
-
-    APP.bindActionButtons(host, [
-      {
-        selector: "#btn-rss-new",
-        onClick: () => {
-          editingRssName = null;
-          editingRssFilters = [];
-          rssPreviewData = null;
-          creatingSection = "rss";
-          invalidateAndRender();
-          focusSoon("rss-name");
-        },
-      },
-      {
-        selector: "#btn-rss-cancel-edit",
-        onClick: () => {
-          creatingSection = null;
-          editingRssName = null;
-          editingRssFilters = [];
-          invalidateAndRender();
-        },
-      },
-      {
-        selector: "#btn-rf-add",
-        onClick: () => {
-          const patEl = document.getElementById("rf-pattern");
-          const pattern = patEl.value.trim();
-          if (!pattern) return;
-          editingRssFilters.push({ action: document.getElementById("rf-action").value, pattern, category: document.getElementById("rf-cat").value.trim() || null, enabled: true });
-          patEl.value = "";
-          renderRssRulesList();
-        },
-      },
-      { selector: "#btn-rss-preview-draft", onClick: () => runRssPreview(collectRssParams()) },
-      {
-        selector: "[data-rss-edit]",
-        onClick: (b) => {
-          const f = feeds.find((x) => x.name === b.dataset.rssEdit);
-          creatingSection = null;
-          editingRssName = b.dataset.rssEdit;
-          editingRssFilters = f ? JSON.parse(JSON.stringify(f.filters || [])) : [];
-          invalidateAndRender();
-        },
-      },
-      { selector: "[data-rss-preview]", onClick: (b) => runRssPreview({ name: b.dataset.rssPreview }) },
-      { selector: "[data-rss-read]", mode: "rss_read", params: (b) => ({ name: b.dataset.rssRead }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — RSS items seen: {seen}, queued: {queued}", { name: b.dataset.rssRead, seen: r.data.report.items_seen, queued: (r.data.report.items_enqueued || []).length }) },
-      { selector: "[data-rss-force]", mode: "rss_force_download", params: (b) => ({ name: b.dataset.rssForce }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — matching items queued: {n}", { name: b.dataset.rssForce, n: (r.data.report.items_enqueued || []).length }) },
-      { selector: "[data-rss-clear]", confirm: btn => confirmClear(btn, btn.dataset.rssClear), mode: "rss_clear_downloaded", params: (b) => ({ name: b.dataset.rssClear }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — RSS history entries cleared: {n}", { name: b.dataset.rssClear, n: r.data.cleared }) },
-      delBinding("[data-rss-del]", "rssDel", I18N.t("RSS feed"), "del_rss", {
-        onDeleted: (name) => { if (editingRssName === name) editingRssName = null; },
-      }),
-    ]);
-  }
-
-  function renderRssPreviewHtml(data) {
-    if (!data) return "";
-    const decisions = new Map([
-      ["downloaded", I18N.t("Already downloaded")],
-      ["seen", I18N.t("Previously seen")],
-      ["matched", I18N.t("Matches filters")],
-      ["rejected", I18N.t("Filtered out")],
-      ["initial_skip_matched", I18N.t("Matches, skipped on first check")],
-      ["initial_skip_rejected", I18N.t("Filtered out on first check")],
-    ]);
-    return `<div class="card">
-      <div class="row-between">
-        <h2>${esc(I18N.t("RSS Rule Preview"))}: ${esc(data.feed_name)} (${data.items.length})</h2>
-        <span class="pill">${data.is_first_poll ? I18N.t("First check") : I18N.t("Subsequent check")}</span>
-      </div>
-      ${(data.url_errors || []).length ? `<div class="banner warn"><span>${esc(I18N.t("URL error(s)"))}: ${data.url_errors.map(([u, e]) => `${esc(u)}: ${esc(e)}`).join(" | ")}</span></div>` : ""}
-      ${uiTable({
-        headers: [I18N.t("Title"), I18N.t("Decision"), I18N.t("Rule #"), I18N.t("Size"), I18N.t("Effective Cat")],
-        rows: data.items.map(
-          (it) => `<tr><td data-label="${esc(I18N.t("Title"))}" class="col-job job-title">${esc(it.title)}</td><td data-label="${esc(I18N.t("Decision"))}"><span class="pill ${it.decision === "matched" ? "ok" : it.decision === "initial_skip_matched" ? "info" : ""}">${esc(decisions.get(it.decision) ?? it.decision)}</span></td><td data-label="${esc(I18N.t("Rule #"))}">${it.matched_rule_index != null ? "#" + (it.matched_rule_index + 1) : "—"}</td><td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(it.size_bytes))}</td><td data-label="${esc(I18N.t("Effective Cat"))}">${esc(it.effective_category || I18N.t("Auto (*)"))}</td></tr>`
-        ),
-      })}
-    </div>`;
-  }
-
-  /* ==================== 10. INDEXERS ==================== */
-  function clearIndexerSecretInput() {
-    const el = document.getElementById("idx-key");
-    if (el) {
-      el.value = "";
-      el.disabled = false;
-    }
-    const chk = document.getElementById("idx-clear-key");
-    if (chk) chk.checked = false;
-  }
-
-  function indexerTestSummary(data) {
-    if (data && data.caps) {
-      const maxLimit = data.caps.max_limit;
-      const catCount = Array.isArray(data.caps.categories) ? data.caps.categories.length : 0;
-      if (maxLimit != null && catCount > 0) {
-        return I18N.t("Indexer reachable. Max limit: {max}, {cats} categories ({ms} ms)", {
-          max: maxLimit,
-          cats: catCount,
-          ms: data.latency_ms,
-        });
-      }
-      if (maxLimit != null) {
-        return I18N.t("Indexer reachable. Max limit: {max} ({ms} ms)", {
-          max: maxLimit,
-          ms: data.latency_ms,
-        });
-      }
-      if (catCount > 0) {
-        return I18N.t("Indexer reachable. {cats} categories detected ({ms} ms)", {
-          cats: catCount,
-          ms: data.latency_ms,
-        });
-      }
-      return I18N.t("Indexer reachable ({ms} ms)", { ms: data.latency_ms });
-    }
-    return I18N.t("Indexer reachable. Sample results: {count} ({ms} ms)", {
-      count: data.items_found,
-      ms: data.latency_ms,
-    });
-  }
-
-  function renderIndexers(host, cfg, lockBanner) {
-    const idxs = cfg.indexers || [];
-    const m = cfg.misc || {};
-    const editingRecord = editingIndexer ? idxs.find((i) => i.name === editingIndexer.name) || null : null;
-    if (editingRecord) {
-      editingIndexer = {
-        name: editingRecord.name,
-        originalUrl: String(editingRecord.url || "").trim(),
-        credentialVersion: editingRecord.credential_version,
-        revision: editingRecord.revision,
-        apiKeyConfigured: Boolean(editingRecord.api_key_configured),
-      };
-    } else if (editingIndexer) {
-      editingIndexer = null;
-    }
-    const editing = editingRecord;
-    const editingKeyConfigured = Boolean(editing && editing.api_key_configured);
-    const showIndexerForm = creatingSection === "nzbsearch" || Boolean(editing);
-    const WINDOW_PRESETS = ["1", "6", "12", "24", "168"];
-    const useProxyChecked = editing ? editing.use_proxy !== false : true;
-    const limitEnabled = Boolean(editing && editing.api_limit_count != null);
-    const limitWindowHours =
-      editing && editing.api_limit_window_hours != null ? Number(editing.api_limit_window_hours) : 24;
-    const limitCountVal = editing && editing.api_limit_count != null ? String(editing.api_limit_count) : "";
-    const selectedWindowPreset = WINDOW_PRESETS.includes(String(limitWindowHours))
-      ? String(limitWindowHours)
-      : "custom";
-
-    host.innerHTML = `
-      ${lockBanner}
-      <div class="card">
-        <div class="row-between">
-          <h2>${esc(I18N.t("Newznab Indexers"))} (${idxs.length})</h2>
-          <div class="row">
-            <button type="button" class="primary sm" id="btn-idx-new">${esc(I18N.t("Add Indexer"))}</button>
-            ${uiCheck({ id: "idx-global-en", checked: m.search_enabled !== false, label: I18N.t("Enable Built-In Parallel Indexer Search") })}
-          </div>
-        </div>
-        ${timingBadge("http")}
-        <p class="muted">${esc(I18N.t("Enabled indexers are queried in parallel so a slow or failing indexer never blocks results from fast indexers. API keys are redacted on display and never exposed in browser download links."))}</p>
-        ${uiTable({
-          headers: [I18N.t("Name"), "URL", I18N.t("API Key"), I18N.t("API Quota"), I18N.t("metricStatus"), I18N.t("Actions")],
-          emptyText: I18N.t("No indexers configured."),
-          rows: idxs.map((i) => {
-            const configured = Boolean(i.api_key_configured);
-            const iname = esc(i.name);
-            const ver = i.credential_version != null ? String(i.credential_version) : "";
-            const rev = i.revision != null ? String(i.revision) : "";
-            const quotaHtml =
-              i.api_limit_count != null
-                ? (() => {
-                    const used = Number(i.api_calls_used || 0);
-                    const limit = Number(i.api_limit_count);
-                    const winHours = Number(i.api_limit_window_hours || 24);
-                    const cls = i.api_limit_exceeded
-                      ? "danger"
-                      : limit > 0 && used / limit >= 0.8
-                      ? "warn"
-                      : "ok";
-                    const retryHint =
-                      i.api_limit_exceeded && i.api_limit_retry_after_secs != null
-                        ? I18N.t("Next request in {wait}", { wait: I18N.formatQuotaWait(i.api_limit_retry_after_secs) })
-                        : "";
-                    return `<span class="pill ${cls}"${retryHint ? ` title="${esc(retryHint)}"` : ""}>${esc(`${used}/${limit} (${winHours}h)`)}</span>${retryHint ? ` <span class="muted">${esc(retryHint)}</span>` : ""}`;
-                  })()
-                : `<span class="muted">${esc(I18N.t("{used} / 24h (Unlimited)", { used: i.api_calls_used || 0 }))}</span>`;
-            return `
-            <tr>
-              <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${iname}</td>
-              <td data-label="URL" class="mono">${esc(i.url)}</td>
-              <td data-label="${esc(I18N.t("API Key"))}"><span class="pill ${configured ? "ok" : ""}">${esc(configured ? I18N.t("Configured") : I18N.t("Not set"))}</span></td>
-              <td data-label="${esc(I18N.t("API Quota"))}">${quotaHtml}</td>
-              <td data-label="${esc(I18N.t("metricStatus"))}">
-                <div class="row">
-                  <span class="pill ${i.enabled ? "ok" : ""}">${esc(i.enabled ? I18N.t("Enabled") : I18N.t("Disabled"))}</span>
-                  <span class="pill">${esc(i.use_proxy === false ? I18N.t("Direct") : I18N.t("Proxy"))}</span>
-                </div>
-              </td>
-              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
-                <div class="action-group">
-                  <button type="button" class="secondary sm" data-idx-edit="${iname}">${esc(I18N.t("editJob"))}</button>
-                  <button type="button" class="secondary sm" data-idx-test="${iname}">${esc(I18N.t("Test"))}</button>
-                  <button type="button" class="secondary sm" data-idx-toggle="${iname}" data-en="${i.enabled ? "1" : "0"}" data-ver="${esc(ver)}" data-rev="${esc(rev)}">${i.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
-                  <button type="button" class="secondary danger sm" data-idx-del="${iname}" data-ver="${esc(ver)}" data-rev="${esc(rev)}">${esc(I18N.t("delete"))}</button>
-                </div>
-              </td>
-            </tr>`;
-          }),
-        })}
-      </div>
-
-      ${
-        showIndexerForm
-          ? `<div class="card">
-        <h2>${editing ? esc(I18N.t("Edit indexer: {name}", { name: editing.name })) : esc(I18N.t("Add Indexer"))}</h2>
-        ${
-          editing
-            ? `<span class="pill ${editingKeyConfigured ? "ok" : ""}">${esc(editingKeyConfigured ? I18N.t("Configured") : I18N.t("Not set"))}</span>`
-            : ""
-        }
-        <p class="muted">${esc(
-          editing
-            ? I18N.t("Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.")
-            : I18N.t("Configure a new generic Newznab indexer. Use Test Indexer to verify connectivity without saving.")
-        )}</p>
-        <form id="cfg-idx-form" class="stack">
-          <div class="grid-3">
-            ${uiField({ id: "idx-name", param: "name", trim: true, label: I18N.t("Name"), value: editing ? editing.name : "", readonly: !!editing, placeholder: I18N.t("e.g. my-indexer"), required: true })}
-            ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), value: editing ? editing.url : "", placeholder: "https://indexer.example/api", required: true })}
-            ${uiField({ id: "idx-key", type: "password", autocomplete: "new-password", label: editingKeyConfigured ? I18N.t("Replace API key") : I18N.t("API Key"), value: "", placeholder: editingKeyConfigured ? I18N.t("Configured — leave blank to keep") : I18N.t("Optional API key") })}
-          </div>
-          <div id="idx-url-change-banner" aria-live="polite" hidden></div>
-          <div class="row">
-            ${uiCheck({ id: "idx-en", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
-            ${uiCheck({ id: "idx-use-proxy", checked: useProxyChecked, label: I18N.t("Use proxy for API calls") })}
-            ${uiCheck({ id: "idx-limit-en", checked: limitEnabled, label: I18N.t("Limit API calls per rolling window") })}
-            ${
-              editingKeyConfigured
-                ? `${uiCheck({ id: "idx-clear-key", label: I18N.t("Clear API key") })}<button type="button" class="secondary sm" id="btn-idx-replace-key">${esc(I18N.t("Replace API key"))}</button>`
-                : ""
-            }
-          </div>
-          <div id="idx-quota-fields" class="grid-3 idx-quota-fields"${limitEnabled ? "" : " hidden"}>
-            ${uiSelect({
-              id: "idx-limit-window-preset",
-              label: I18N.t("Window preset"),
-              selected: selectedWindowPreset,
-              options: [
-                ["1", "1h"],
-                ["6", "6h"],
-                ["12", "12h"],
-                ["24", "24h"],
-                ["168", I18N.t("7d (168h)")],
-                ["custom", I18N.t("Custom")],
-              ],
-            })}
-            <label class="field">
-              <span>${esc(I18N.t("Window (hours)"))}</span>
-              <input id="idx-limit-window" type="number" min="1" max="720" step="1" value="${esc(String(limitWindowHours))}"${limitEnabled ? " required" : " disabled"} />
-            </label>
-            <label class="field">
-              <span>${esc(I18N.t("Max API calls"))}</span>
-              <input id="idx-limit-count" type="number" min="1" step="1" placeholder="${esc(I18N.t("e.g. 1000"))}" value="${esc(limitCountVal)}"${limitEnabled ? " required" : " disabled"} />
-            </label>
-          </div>
-          <div id="idx-test-out" aria-live="polite"></div>
-          <div class="row form-actions">
-            <button type="submit" id="btn-idx-save">${esc(editing ? I18N.t("Save Indexer Changes") : I18N.t("Save Indexer"))}</button>
-            <button type="button" class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer (No Save)"))}</button>
-            <button type="button" class="secondary" id="btn-idx-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
-          </div>
-        </form>
-      </div>`
-          : ""
-      }
-    `;
-
-    const idxForm = document.getElementById("cfg-idx-form");
-    const urlInput = document.getElementById("idx-url");
-    const keyInput = document.getElementById("idx-key");
-    const clearChk = document.getElementById("idx-clear-key");
-    const urlBanner = document.getElementById("idx-url-change-banner");
-    const useProxyChk = document.getElementById("idx-use-proxy");
-    const limitEnChk = document.getElementById("idx-limit-en");
-    const quotaFields = document.getElementById("idx-quota-fields");
-    const limitWindowPreset = document.getElementById("idx-limit-window-preset");
-    const limitWindowInput = document.getElementById("idx-limit-window");
-    const limitCountInput = document.getElementById("idx-limit-count");
-
-    const syncQuotaFields = () => {
-      const enabled = Boolean(limitEnChk && limitEnChk.checked);
-      if (quotaFields) quotaFields.hidden = !enabled;
-      if (limitWindowPreset) limitWindowPreset.disabled = !enabled;
-      if (limitWindowInput) {
-        limitWindowInput.disabled = !enabled;
-        limitWindowInput.required = enabled;
-      }
-      if (limitCountInput) {
-        limitCountInput.disabled = !enabled;
-        limitCountInput.required = enabled;
-      }
-    };
-    if (limitEnChk) {
-      limitEnChk.addEventListener("change", syncQuotaFields);
-    }
-    if (limitWindowPreset && limitWindowInput) {
-      limitWindowPreset.addEventListener("change", () => {
-        if (limitWindowPreset.value !== "custom") {
-          limitWindowInput.value = limitWindowPreset.value;
-        }
-      });
-      const syncPresetFromWindow = () => {
-        const val = String(limitWindowInput.value || "").trim();
-        limitWindowPreset.value = WINDOW_PRESETS.includes(val) ? val : "custom";
-      };
-      limitWindowInput.addEventListener("input", syncPresetFromWindow);
-      limitWindowInput.addEventListener("change", syncPresetFromWindow);
-    }
-    syncQuotaFields();
-
-    let lastObservedUrl = editingIndexer ? editingIndexer.originalUrl : "";
-    const syncUrlChangeNotice = () => {
-      if (!urlInput) return;
-      const currentUrl = String(urlInput.value || "").trim();
-      if (currentUrl !== lastObservedUrl) {
-        clearIndexerSecretInput();
-        lastObservedUrl = currentUrl;
-      }
-      if (editingIndexer && urlBanner) {
-        const changed = currentUrl !== editingIndexer.originalUrl;
-        if (changed) {
-          urlBanner.hidden = false;
-          urlBanner.innerHTML = `<div class="banner warn" role="status"><span>${esc(
-            editingIndexer.apiKeyConfigured
-              ? I18N.t("URL changed: saving will clear the previously stored API key. Enter a new API key below if the new endpoint requires one.")
-              : I18N.t("URL changed: enter an API key below if the new endpoint requires one.")
-          )}</span></div>`;
-        } else {
-          urlBanner.hidden = true;
-          urlBanner.innerHTML = "";
-        }
-      }
-    };
-    if (urlInput) {
-      urlInput.addEventListener("input", syncUrlChangeNotice);
-      urlInput.addEventListener("change", syncUrlChangeNotice);
-    }
-    if (clearChk && keyInput) {
-      clearChk.addEventListener("change", () => {
-        if (clearChk.checked) {
-          keyInput.value = "";
-          keyInput.disabled = true;
-        } else {
-          keyInput.disabled = false;
-        }
-      });
-    }
-
-    const buildIndexerParams = () => {
-      const p = APP.collectFormParams(idxForm);
-      if (editingIndexer && editingIndexer.credentialVersion != null) {
-        p.expected_version = String(editingIndexer.credentialVersion);
-      }
-      if (editingIndexer && editingIndexer.revision != null) {
-        p.expected_revision = String(editingIndexer.revision);
-      }
-      const kVal = keyInput ? keyInput.value : "";
-      const clearChecked = Boolean(clearChk && clearChk.checked);
-      if (clearChecked) {
-        p.clear_api_key = "1";
-      } else if (kVal !== "") {
-        p.api_key = kVal;
-      }
-      p.use_proxy = useProxyChk && useProxyChk.checked ? "1" : "0";
-      if (limitEnChk && limitEnChk.checked) {
-        p.api_limit_enabled = "1";
-        p.api_limit_count = String((limitCountInput && limitCountInput.value) || "").trim();
-        p.api_limit_window_hours = String((limitWindowInput && limitWindowInput.value) || "24").trim();
-      } else {
-        p.api_limit_enabled = "0";
-      }
-      return p;
-    };
-
-    document.getElementById("idx-global-en").addEventListener("change", async (ev) => {
-      await saveMiscPair("search_enabled", ev.target.checked ? "1" : "0");
-      APP.showToast(ev.target.checked ? I18N.t("Indexer search enabled.") : I18N.t("Indexer search disabled."), "ok");
-      await APP.refreshActiveView(true);
-    });
-
-    if (idxForm) {
-      bindSave(idxForm, async (submitted) => {
-        const r = await APP.apiRequest("set_indexer", buildIndexerParams(), { method: "POST" });
-        if (!r.ok) {
-          if (r.httpStatus === 409) {
-            clearIndexerSecretInput();
-            APP.showToast(I18N.t("Indexer was modified elsewhere. Refresh and try again."), "danger", true);
-            await APP.refreshActiveView(true);
-          } else {
-            idxForm.showSaveError(r);
-            APP.showToast(r.error || I18N.t("Failed to save indexer"), "danger", true);
-          }
-          return;
-        }
-        APP.formSaved(submitted);
-        clearIndexerSecretInput();
-        creatingSection = null;
-        editingIndexer = null;
-        lastConfigHash = null;
-        APP.showToast(r.data && r.data.notice ? r.data.notice : I18N.t("Indexer saved."), "ok");
-        await APP.refreshActiveView(true);
-      });
-    }
-
-    APP.bindActionButtons(host, [
-      {
-        selector: "#btn-idx-new",
-        onClick: () => {
-          clearIndexerSecretInput();
-          editingIndexer = null;
-          creatingSection = "nzbsearch";
-          invalidateAndRender();
-          focusSoon("idx-name");
-        },
-      },
-      {
-        selector: "#btn-idx-cancel-edit",
-        onClick: () => {
-          clearIndexerSecretInput();
-          creatingSection = null;
-          editingIndexer = null;
-          invalidateAndRender();
-        },
-      },
-      {
-        selector: "#btn-idx-replace-key",
-        onClick: () => {
-          if (clearChk) clearChk.checked = false;
-          if (keyInput) {
-            keyInput.value = "";
-            keyInput.disabled = false;
-            keyInput.focus();
-          }
-        },
-      },
-      {
-        selector: "[data-idx-edit]",
-        onClick: (b) => {
-          const rec = idxs.find((i) => i.name === b.dataset.idxEdit);
-          if (!rec) return;
-          clearIndexerSecretInput();
-          creatingSection = null;
-          editingIndexer = {
-            name: rec.name,
-            originalUrl: String(rec.url || "").trim(),
-            credentialVersion: rec.credential_version,
-            revision: rec.revision,
-            apiKeyConfigured: Boolean(rec.api_key_configured),
-          };
-          invalidateAndRender();
-        },
-      },
-      {
-        selector: "#btn-idx-test-draft",
-        onClick: async (btn) => {
-          btn.disabled = true;
-          const out = document.getElementById("idx-test-out");
-          out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing indexer draft (configuration will NOT be modified)..."))}</span></div>`;
-          const r = await APP.apiRequest("test_indexer", buildIndexerParams(), { method: "POST" });
-          if (!r.ok && r.httpStatus === 409) {
-            const msg = I18N.t("Indexer was modified elsewhere. Refresh and try again.");
-            out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(msg)}</span></div>`;
-            APP.showToast(msg, "danger", true);
-            await APP.refreshActiveView(true);
-          } else {
-            out.innerHTML = r.ok
-              ? `<div class="banner ok" role="status"><span>${esc(indexerTestSummary(r.data))} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
-              : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(r.error)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
-          }
-          btn.disabled = false;
-        },
-      },
-      {
-        selector: "[data-idx-test]",
-        mode: "test_indexer",
-        params: (b) => ({ name: b.dataset.idxTest }),
-        refresh: false,
-        okMsg: (r, b) => `${b.dataset.idxTest} · ${indexerTestSummary(r.data)}`,
-        errMsg: (r) => `${I18N.t("Test failed")}: ${r.error}`,
-      },
-      {
-        selector: "[data-idx-toggle]",
-        onClick: async (b) => {
-          const p = { name: b.dataset.idxToggle, enabled: b.dataset.en === "1" ? "0" : "1" };
-          if (b.dataset.ver) p.expected_version = b.dataset.ver;
-          if (b.dataset.rev) p.expected_revision = b.dataset.rev;
-          const r = await APP.apiRequest("set_indexer", p, { method: "POST" });
-          if (!r.ok) {
-            APP.showToast(
-              r.httpStatus === 409 ? I18N.t("Indexer was modified elsewhere. Refresh and try again.") : r.error,
-              "danger",
-              true
-            );
-          }
-          await APP.refreshActiveView(true);
-        },
-      },
-      {
-        selector: "[data-idx-del]",
-        onClick: (btn) => {
-          const val = btn.dataset.idxDel;
-          const params = { name: val };
-          if (btn.dataset.ver) params.expected_version = btn.dataset.ver;
-          if (btn.dataset.rev) params.expected_revision = btn.dataset.rev;
-          confirmConfigDelete({
-            entityLabel: I18N.t("indexer"),
-            displayName: val,
-            mode: "del_indexer",
-            params,
-            triggerEl: btn,
-            conflictMsg: I18N.t("Indexer was modified elsewhere. Refresh and try again."),
-            onDeleted: () => {
-              if (editingIndexer && editingIndexer.name === val) {
-                clearIndexerSecretInput();
-                editingIndexer = null;
-              }
-            },
-          });
-        },
-      },
-    ]);
-  }
-
   /* ==================== 11. SPECIAL ==================== */
   function timingBadge(effect, scope = "") {
     return `<span class="pill setting-timing">${scope ? esc(scope) + " · " : ""}${esc(settingTiming(effect))}</span>`;
@@ -2649,130 +1216,6 @@
     ]);
   }
 
-  /* ==================== 12. PROXY (NZBrush Extension) ==================== */
-  function renderProxy(host, cfg, lockBanner) {
-    const px = cfg.proxy || {};
-    const nntpConnectMode =
-      px.nntp_over_http_connect === true ? "enabled"
-      : px.nntp_over_http_connect === false ? "disabled"
-      : (px.nntp_over_http_connect || "auto");
-    host.innerHTML = `
-      ${lockBanner}
-      <div class="card">
-        <h2>${esc(I18N.t("HTTP(S) & SOCKS5 Proxy Configuration"))}</h2>
-        <div class="row">${timingBadge("connection", "NNTP")}${timingBadge("http")}</div>
-        <p class="muted">${esc(I18N.t("SOCKS5 takes precedence over HTTP and HTTPS proxies."))}
-          ${esc(I18N.t("In Auto mode NNTP uses HTTP CONNECT with an http:// proxy. If only an https:// proxy is configured, NNTP connects directly."))}
-          ${esc(I18N.t("Targets matching no_proxy connect directly. Saved credentials stay masked until you replace or clear them."))}</p>
-        <form id="cfg-proxy-form" class="stack">
-          <div class="grid-2">
-            ${uiField({ id: "px-socks5", param: "socks5_url", trim: true, labelHtml: `${esc(I18N.t("SOCKS5 Proxy URL"))} (<code>socks5://</code> ${esc(I18N.t("or"))} <code>socks5h://</code>)`, value: px.socks5_url || "", placeholder: "socks5://user:pass@127.0.0.1:1080" })}
-            ${uiField({ id: "px-http", param: "http_proxy", trim: true, label: I18N.t("HTTP Proxy URL"), value: px.http_proxy || "", placeholder: "http://127.0.0.1:8888" })}
-            ${uiField({ id: "px-https", param: "https_proxy", trim: true, label: I18N.t("HTTPS Proxy URL"), value: px.https_proxy || "", placeholder: "http://127.0.0.1:8888" })}
-            ${uiField({ id: "px-noproxy", param: "no_proxy", trim: true, label: listLabel(`${I18N.t("Bypass Rules")} · no_proxy`), value: (px.no_proxy || []).join(", "), placeholder: "localhost, 127.0.0.1, .internal" })}
-          </div>
-          ${uiSelect({
-            id: "px-nntp-connect",
-            param: "nntp_over_http_connect",
-            label: I18N.t("NNTP over HTTP CONNECT"),
-            selected: nntpConnectMode,
-            options: [
-              ["auto", I18N.t("Auto (default: use configured http:// proxy)")],
-              ["enabled", I18N.t("Enabled (require HTTP CONNECT when an HTTP/HTTPS proxy is configured)")],
-              ["disabled", I18N.t("Disabled (direct NNTP unless SOCKS5 is set)")],
-            ],
-          })}
-          <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("save"))}</button>
-            <button type="button" class="secondary caution" id="btn-px-clear-socks">${esc(I18N.t("Clear SOCKS5"))}</button>
-            <button type="button" class="secondary caution" id="btn-px-clear-http">${esc(I18N.t("Clear HTTP/HTTPS"))}</button>
-          </div>
-        </form>
-      </div>
-
-      <div class="card">
-        <h2>${esc(I18N.t("Proxy diagnostics"))}</h2>
-        <form id="cfg-proxy-explain-form" class="stack">
-          <div class="grid-3">
-            ${uiField({ id: "px-test-url", param: "target_url", trim: true, type: "url", label: I18N.t("Target HTTP(S) URL (NZB / RSS / Indexer)"), value: "https://indexer.example.test/api", required: true })}
-            ${uiField({ id: "px-test-nntp", param: "nntp_host", trim: true, label: I18N.t("Target NNTP Host"), value: "news.example.test" })}
-            ${uiField({ id: "px-test-port", param: "nntp_port", type: "number", label: I18N.t("Target NNTP Port"), value: 563 })}
-          </div>
-          <div class="row">
-            <button type="submit" class="secondary">${esc(I18N.t("Show connection methods"))}</button>
-            <button type="button" class="secondary" id="btn-px-live-probe">${esc(I18N.t("Test HTTP connection"))}</button>
-          </div>
-        </form>
-        <div id="px-explain-out" style="margin-top:0.75rem;" aria-live="polite"></div>
-      </div>
-    `;
-
-    bindPostForm("cfg-proxy-form", "set_proxy", { okMsg: I18N.t("Proxy configuration saved.") });
-
-    const explainForm = document.getElementById("cfg-proxy-explain-form");
-    const modes = new Map([
-      ["direct", I18N.t("Direct")], ["error", I18N.t("Error")],
-      ["http_connect", "HTTP CONNECT"], ["socks5", "SOCKS5"],
-      ["http_proxy", "HTTP"], ["https_proxy", "HTTPS"], ["env_proxy", I18N.t("System proxy")],
-    ]);
-
-    async function runExplain() {
-      const r = await APP.apiRequest("proxy_explain", APP.collectFormParams(explainForm));
-      const out = document.getElementById("px-explain-out");
-      if (!r.ok) {
-        out.innerHTML = `<div class="banner danger"><span>${esc(r.error)}</span></div>`;
-        return;
-      }
-      const rt = r.data.proxy.routes;
-      out.innerHTML = uiTable({
-        headers: [I18N.t("Subsystem"), I18N.t("Effective Mode"), I18N.t("Proxy"), I18N.t("Reason")],
-        rows: [
-          ["NNTP", rt.nntp],
-          [I18N.t("NZB URL Fetch"), rt.nzb_fetch],
-          [I18N.t("RSS Feeds"), rt.rss],
-          [I18N.t("Indexers"), rt.indexers],
-        ].map(
-          ([label, info]) =>
-            `<tr><td data-label="${esc(I18N.t("Subsystem"))}" class="col-job"><strong>${esc(label)}</strong></td><td data-label="${esc(I18N.t("Effective Mode"))}"><span class="pill ${info.mode === "error" ? "danger" : info.mode === "direct" ? "" : "info"}">${esc(modes.get(info.mode) || info.mode)}</span></td><td data-label="${esc(I18N.t("Proxy"))}" class="mono">${esc(info.proxy_url || "—")}</td><td data-label="${esc(I18N.t("Reason"))}">${esc(I18N.message(info.reason))}</td></tr>`
-        ),
-      });
-    }
-
-    explainForm.addEventListener("submit", (ev) => {
-      ev.preventDefault();
-      runExplain();
-    });
-
-    APP.bindActionButtons(host, [
-      { selector: "#btn-px-clear-socks", confirm: confirmProxyRemoval, mode: "set_proxy", params: { clear_socks5: "1" }, refreshOnError: false, okMsg: I18N.t("SOCKS5 proxy cleared.") },
-      {
-        selector: "#btn-px-clear-http", confirm: confirmProxyRemoval,
-        mode: "set_proxy",
-        params: { clear_http_proxy: "1", clear_https_proxy: "1" },
-        refreshOnError: false,
-        okMsg: (r) =>
-          r.data && r.data.proxy && r.data.proxy.socks5_url
-            ? I18N.t("HTTP/HTTPS proxies cleared. NNTP uses SOCKS5 unless bypassed by no_proxy.")
-            : I18N.t("HTTP/HTTPS proxies cleared. NNTP now connects direct."),
-      },
-      {
-        selector: "#btn-px-live-probe",
-        onClick: async () => {
-          const out = document.getElementById("px-explain-out");
-          out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Probing target URL through effective route..."))}</span></div>`;
-          const r = await APP.apiRequest("proxy_test", { target_url: document.getElementById("px-test-url").value.trim() }, { method: "POST" });
-          const rt = r.data && r.data.route;
-          const mode = modes.get(rt?.mode) || rt?.mode || I18N.t("Unknown");
-          const route = `<strong>${esc(mode)}</strong>${rt?.proxy_url ? ` (${esc(rt.proxy_url)})` : ""}`;
-          out.innerHTML = r.ok
-            ? `<div class="banner ok"><span>HTTP ${esc(r.data.http_status)} · ${esc(r.data.latency_ms)} ms · ${route}</span></div>`
-            : `<div class="banner danger"><span>${esc(I18N.t("Probe failed"))} (${esc(r.error)}) · ${route}</span></div>`;
-        },
-      },
-    ]);
-    runExplain();
-  }
-
   function renderPreferences(host, cfg, banners) {
     const locked = APP.state.authInfo?.config_lock || cfg.misc?.config_lock;
     const prefs = window.NZB_PREFS.get();
@@ -2864,17 +1307,25 @@
     general: renderGeneral,
     preferences: renderPreferences,
     folders: renderFolders,
-    server: renderServers,
-    categories: renderCategories,
     switches: renderSwitches,
-    sorting: renderSorting,
-    notify: renderNotifications,
-    scheduling: renderScheduling,
-    rss: renderRss,
-    nzbsearch: renderIndexers,
     special: renderSpecial,
-    proxy: renderProxy,
   };
+  const SECTION_EXTRA = {
+    special: (st) => JSON.stringify(st.specialMeta || []),
+    preferences: () => JSON.stringify(window.NZB_PREFS.get()),
+    general: (st) => String((st.sessions || []).length),
+  };
+  const SECTION_ON_LEAVE = {};
+  const SECTION_RESET = {};
+  const SECTION_DRAFT_STATE = {};
+
+  function registerSection(name, render, { extraHash, onLeave, onReset, getDraftState } = {}) {
+    SECTION_RENDERERS[name] = render;
+    if (typeof extraHash === "function") SECTION_EXTRA[name] = extraHash;
+    if (typeof onLeave === "function") SECTION_ON_LEAVE[name] = onLeave;
+    if (typeof onReset === "function") SECTION_RESET[name] = onReset;
+    if (typeof getDraftState === "function") SECTION_DRAFT_STATE[name] = getDraftState;
+  }
 
   function renderConfig() {
     const st = APP.state;
@@ -2918,33 +1369,11 @@
 
     if (lastRenderedSection && lastRenderedSection !== sec) {
       creatingSection = null;
-      if (lastRenderedSection === "nzbsearch") editingIndexer = null;
+      SECTION_ON_LEAVE[lastRenderedSection]?.();
     }
 
-    const editingIdxSig = editingIndexer
-      ? `${editingIndexer.name}|${editingIndexer.credentialVersion}|${editingIndexer.revision}`
-      : "";
     const creatingFlag = creatingSection === sec ? "1" : "0";
-    const secExtra =
-      sec === "server"
-        ? `${creatingFlag}|${editingServerName}|${st.serverStats ? JSON.stringify(st.serverStats) : ""}|${st.status ? JSON.stringify(st.status.servers || []) : ""}`
-        : sec === "categories"
-        ? `${creatingFlag}|${editingCatName}`
-        : sec === "sorting" || sec === "scheduling"
-        ? creatingFlag
-        : sec === "rss"
-        ? `${creatingFlag}|${editingRssName}|${JSON.stringify(editingRssFilters)}|${rssPreviewData ? JSON.stringify(rssPreviewData) : ""}`
-        : sec === "nzbsearch"
-        ? `${creatingFlag}|${editingIdxSig}`
-        : sec === "special"
-        ? JSON.stringify(st.specialMeta || [])
-        : sec === "notify"
-        ? `${creatingFlag}|${String((st.notificationsLog || []).length)}`
-        : sec === "preferences"
-        ? JSON.stringify(window.NZB_PREFS.get())
-        : sec === "general"
-        ? String((st.sessions || []).length)
-        : "";
+    const secExtra = SECTION_EXTRA[sec] ? SECTION_EXTRA[sec](st, creatingFlag) : "";
     const curHash = `${I18N.renderKey()}|${sec}|${lockBanner ? 1 : 0}|${pendingRestart ? 1 : 0}|${pendingRestartFields.join(",")}|${configLocked ? 1 : 0}|${canWriteConfig ? 1 : 0}|${JSON.stringify(cfg)}|${secExtra}`;
     if (lastRenderedSection === sec && (APP.state.dirtyForms?.size || lastConfigHash === curHash)) return;
     APP.state.dirtyForms?.clear();
@@ -2953,7 +1382,7 @@
 
     (SECTION_RENDERERS[sec] || renderGeneral)(host, cfg, topBanners);
 
-    APP.trackConfigForms?.(host, () => editingRssFilters);
+    APP.trackConfigForms?.(host, () => SECTION_DRAFT_STATE[sec]?.() ?? []);
     bindConfigValidation(host);
     const restartBtn = document.getElementById("btn-cfg-pending-restart");
     if (restartBtn) {
@@ -2991,6 +1420,27 @@
       });
     }
   }
+
+  window.NZB_VIEWS_CONFIG_SHARED = {
+    listLabel,
+    optionLabel,
+    focusSoon,
+    invalidateHash,
+    invalidateAndRender,
+    getCreatingSection: () => creatingSection,
+    setCreatingSection: (sec) => {
+      creatingSection = sec;
+    },
+    confirmChange,
+    confirmClear,
+    confirmConfigDelete,
+    delBinding,
+    saveMiscPair,
+    bindSave,
+    timingBadge,
+    registerSection,
+    registeredSections: () => Object.keys(SECTION_RENDERERS),
+  };
 
   window.NZB_VIEWS_CONFIG = {
     renderConfig,

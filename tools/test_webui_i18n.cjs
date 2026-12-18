@@ -26,6 +26,8 @@ test("every static UI label has a translation in each selectable language", () =
   for (const file of [
     "core.js",
     "views-config.js",
+    "views-config-providers.js",
+    "views-config-automation.js",
     "views-main.js",
     "views-queue.js",
     "views-history.js",
@@ -133,6 +135,8 @@ test("switches validate retention and save all fields in one request", async () 
     document: { getElementById: (id) => elements[id], querySelectorAll: () => [] },
   };
   vm.runInNewContext(read("views-config.js"), scope);
+  vm.runInNewContext(read("views-config-providers.js"), scope);
+  vm.runInNewContext(read("views-config-automation.js"), scope);
   scope.window.NZB_VIEWS_CONFIG.renderConfig();
   for (const value of ["keep:0", "days:4294967296", "days:-1", "other"]) {
     input.value = value;
@@ -306,6 +310,8 @@ function createWebUiHarness(options = {}) {
   vm.runInContext(read("views-search.js"), context);
   vm.runInContext(read("views-wizard.js"), context);
   vm.runInContext(read("views-config.js"), context);
+  vm.runInContext(read("views-config-providers.js"), context);
+  vm.runInContext(read("views-config-automation.js"), context);
   return {
     window,
     document,
@@ -1988,7 +1994,8 @@ test("split main view modules stay under 1800 lines and expose full NZB_VIEWS_MA
 
   const expectedOrder = [
     "i18n", "core", "views-main", "views-queue", "views-history",
-    "views-search", "views-wizard", "views-config", "views-status",
+    "views-search", "views-wizard", "views-config", "views-config-providers",
+    "views-config-automation", "views-status",
   ].map((name) => `/ui/js/${name}.js?v=__V:${name}.js__`);
   let prevIdx = -1;
   for (const token of expectedOrder) {
@@ -2012,6 +2019,52 @@ test("split main view modules stay under 1800 lines and expose full NZB_VIEWS_MA
     "resetSensitiveViewState",
   ]) {
     assert.equal(typeof views[method], "function", `NZB_VIEWS_MAIN.${method} must be a function`);
+  }
+});
+
+test("split config view modules stay under 1500 lines and expose full NZB_VIEWS_CONFIG API", () => {
+  const splitConfigModules = [
+    "views-config.js",
+    "views-config-providers.js",
+    "views-config-automation.js",
+  ];
+  for (const file of splitConfigModules) {
+    const lines = read(file).split("\n").length;
+    assert.ok(lines < 1500, `${file} has ${lines} lines (must stay < 1500)`);
+  }
+
+  const configOrder = splitConfigModules.map((name) => `/ui/js/${name}?v=__V:${name}__`);
+  let prevIdx = -1;
+  for (const token of configOrder) {
+    const idx = html.indexOf(token);
+    assert.ok(idx > prevIdx, `index.html missing or misordered config script tag: ${token}`);
+    prevIdx = idx;
+  }
+
+  const { window } = createWebUiHarness();
+  const cfgViews = window.NZB_VIEWS_CONFIG;
+  const cfgShared = window.NZB_VIEWS_CONFIG_SHARED;
+  assert.ok(cfgViews && typeof cfgViews === "object");
+  assert.equal(typeof cfgViews.renderConfig, "function");
+  assert.equal(typeof cfgViews.resetEditors, "function");
+  assert.ok(cfgShared && typeof cfgShared.registerSection === "function");
+  const sections = new Set(cfgShared.registeredSections());
+  for (const section of [
+    "general",
+    "preferences",
+    "folders",
+    "server",
+    "categories",
+    "switches",
+    "sorting",
+    "notify",
+    "scheduling",
+    "rss",
+    "nzbsearch",
+    "special",
+    "proxy",
+  ]) {
+    assert.ok(sections.has(section), `missing registered config section: ${section}`);
   }
 });
 
@@ -2060,7 +2113,11 @@ test("queue onboarding is only offered when truly empty", () => {
 });
 
 test("list fields share the localized delimiter hint in every language", () => {
-  const config = read("views-config.js");
+  const config = [
+    "views-config.js",
+    "views-config-providers.js",
+    "views-config-automation.js",
+  ].map(read).join("\n");
   assert.doesNotMatch(config, /\bCSV\b/);
   for (const field of ["g-xff", "g-prefixes", "f-roots", "c-groups", "sw-unwext", "sw-cleanup", "sw-qcignore", "n-smtp-to", "px-noproxy"]) {
     const line = config.split("\n").find(l => l.includes('id: "' + field + '"'));

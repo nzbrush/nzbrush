@@ -11,6 +11,7 @@
 
   let lastStatusShellKey = null;
   let lastTelemetryHtml = null;
+  let lastQualityHtml = null;
   let lastDiagHtml = null;
   let lastSqliteHtml = null;
   let lastServersHtml = null;
@@ -93,6 +94,74 @@
     if (p.auth_locked) parts.push(I18N.t("Authentication blocked"));
     if (p.backoff_secs > 0) parts.push(I18N.t("Retry in {secs} s", { secs: p.backoff_secs }));
     return '<div class="muted">' + esc(parts.join(" · ")) + '</div>';
+  }
+
+  function buildProviderQualityHtml(servers) {
+    const enabledPrios = servers.filter((sv) => sv.serveractive).map((sv) => Number(sv.serverpriority || 0));
+    const allPrios = servers.map((sv) => Number(sv.serverpriority || 0));
+    const minPriority = enabledPrios.length ? Math.min(...enabledPrios) : (allPrios.length ? Math.min(...allPrios) : 0);
+    const totalBytes = servers.reduce((acc, sv) => acc + Math.max(0, Number(sv.bytes_total || 0)), 0);
+    const headers = [
+      I18N.t("Server"),
+      I18N.t("Completion"),
+      I18N.t("430 Missing"),
+      I18N.t("Transport Errors"),
+      I18N.t("Traffic Share"),
+      I18N.t("First-byte RTT"),
+    ];
+    return uiTable({
+      headers,
+      emptyText: I18N.t("No servers configured."),
+      rows: servers.map((sv) => {
+        const isBackup = Boolean(sv.serveroptional) || Number(sv.serverpriority || 0) > minPriority;
+        const roleLabel = I18N.t(isBackup ? "Backup" : "Primary");
+        const tried = Number(sv.articles_tried || 0);
+        const success = Number(sv.articles_success || 0);
+        const missing = Number(sv.articles_missing || 0);
+        const transportErrs = sv.articles_transport_errors != null
+          ? Number(sv.articles_transport_errors)
+          : Math.max(0, Number(sv.articles_failed || 0) - missing);
+        const compPct = sv.completion_rate_pct != null
+          ? Number(sv.completion_rate_pct)
+          : (tried > 0 ? (success / tried) * 100 : null);
+        const missingPct = sv.missing_rate_pct != null
+          ? Number(sv.missing_rate_pct)
+          : (tried > 0 ? (missing / tried) * 100 : null);
+        const errPct = sv.error_rate_pct != null
+          ? Number(sv.error_rate_pct)
+          : (tried > 0 ? (transportErrs / tried) * 100 : null);
+        const bytesTotal = Math.max(0, Number(sv.bytes_total || 0));
+        const sharePct = sv.traffic_share_pct != null
+          ? Number(sv.traffic_share_pct)
+          : (totalBytes > 0 ? (bytesTotal / totalBytes) * 100 : null);
+        const rttMs = sv.pipeline?.first_byte_rtt_ms != null
+          ? Number(sv.pipeline.first_byte_rtt_ms)
+          : (sv.pipeline?.first_byte_ewma_us > 0 ? Math.round((sv.pipeline.first_byte_ewma_us / 1000) * 10) / 10 : null);
+
+        const compCell = compPct == null
+          ? '<span class="muted">—</span>'
+          : `<span class="pill ${compPct >= 99 ? "ok" : compPct >= 90 ? "warn" : "danger"}">${esc(compPct.toFixed(1))}%</span> <span class="muted mono">(${esc(success)}/${esc(tried)})</span>`;
+        const missingCell = missingPct == null
+          ? '<span class="muted">—</span>'
+          : `${esc(missingPct.toFixed(1))}% <span class="muted">(${esc(missing)})</span>`;
+        const errCell = errPct == null
+          ? '<span class="muted">—</span>'
+          : `${esc(errPct.toFixed(1))}% <span class="muted">(${esc(transportErrs)})</span>`;
+        const shareCell = sharePct == null
+          ? `— <span class="muted">(${esc(I18N.formatBytes(bytesTotal))})</span>`
+          : `${esc(sharePct.toFixed(1))}% <span class="muted">(${esc(I18N.formatBytes(bytesTotal))})</span>`;
+        const rttCell = rttMs != null && rttMs > 0 ? esc(`${rttMs.toFixed(1)} ms`) : "—";
+
+        return `<tr>
+          <td data-label="${esc(headers[0])}" class="col-job"><span class="job-title">${esc(sv.displayname || sv.servername)}</span> <span class="pill${isBackup ? "" : " ok"}">${esc(roleLabel)}</span>${sv.serveractive ? "" : ` <span class="pill">${esc(I18N.t("Disabled"))}</span>`}</td>
+          <td data-label="${esc(headers[1])}">${compCell}</td>
+          <td data-label="${esc(headers[2])}" class="mono">${missingCell}</td>
+          <td data-label="${esc(headers[3])}" class="mono${transportErrs > 0 ? " field-error" : ""}">${errCell}</td>
+          <td data-label="${esc(headers[4])}" class="mono">${shareCell}</td>
+          <td data-label="${esc(headers[5])}" class="mono">${rttCell}</td>
+        </tr>`;
+      }),
+    });
   }
 
   function buildTelemetryHtml(telemetry) {
@@ -249,6 +318,7 @@
     if (shellKey !== lastStatusShellKey || !document.getElementById("st-diag-tbody")) {
       lastStatusShellKey = shellKey;
       lastTelemetryHtml = null;
+      lastQualityHtml = null;
       lastDiagHtml = null;
       lastSqliteHtml = null;
       lastServersHtml = null;
@@ -264,6 +334,13 @@
           </div>
           <div id="st-pressure-host" class="stack" hidden></div>
           <div id="st-telemetry-host" class="stack"></div>
+        </div>
+
+        <div class="card stack">
+          <div class="row-between">
+            <h2>${esc(I18N.t("Provider Quality & Completion"))}</h2>
+          </div>
+          <div id="st-quality-host"></div>
         </div>
 
         <div class="grid-2">
@@ -626,6 +703,13 @@
     if (serversHost && serversHtml !== lastServersHtml) {
       lastServersHtml = serversHtml;
       serversHost.innerHTML = serversHtml;
+    }
+
+    const qualityHtml = buildProviderQualityHtml(servers);
+    const qualityHost = document.getElementById("st-quality-host");
+    if (qualityHost && qualityHtml !== lastQualityHtml) {
+      lastQualityHtml = qualityHtml;
+      qualityHost.innerHTML = qualityHtml;
     }
 
     const orphansCountEl = document.getElementById("st-orphans-count");

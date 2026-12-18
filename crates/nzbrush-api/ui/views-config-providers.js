@@ -1,0 +1,863 @@
+(function () {
+  const APP = window.NZB_APP;
+  const I18N = window.NZB_I18N;
+  const CFG = window.NZB_VIEWS_CONFIG_SHARED;
+  const { esc, uiField, uiSelect, uiCheck, uiTable, bindPostForm } = APP;
+  const {
+    listLabel,
+    focusSoon,
+    invalidateHash,
+    invalidateAndRender,
+    getCreatingSection,
+    setCreatingSection,
+    confirmChange,
+    confirmClear,
+    confirmConfigDelete,
+    delBinding,
+    saveMiscPair,
+    bindSave,
+    timingBadge,
+  } = CFG;
+
+  const confirmProxyRemoval = btn => confirmChange(btn,
+    I18N.t("This removes the saved proxy settings. New connections may go directly to the destination."));
+
+  let editingServerName = null;
+  let editingIndexer = null;
+
+  /* ==================== 3. SERVERS ==================== */
+  function renderServers(host, cfg, lockBanner) {
+    // Listed in the order the downloader tries them: priority 0 first; equal
+    // priorities keep their configured order (Array.prototype.sort is stable).
+    const servers = APP.byServerPriority(cfg.servers || [], (sv) => sv.priority, (sv) => sv.enabled);
+    const sStats = (APP.state.serverStats && APP.state.serverStats.servers) || {};
+    const liveByName = Object.fromEntries(((APP.state.status && APP.state.status.servers) || []).map((ls) => [ls.servername, ls]));
+    const days = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "day" });
+    const seconds = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "second" });
+    const editing = editingServerName ? servers.find((s) => s.name === editingServerName) || null : null;
+    const serverLabel = id => servers.find(s => s.name === id)?.displayname || id;
+    const showServerForm = getCreatingSection() === "server" || Boolean(editing);
+
+    host.innerHTML = `
+      ${lockBanner}
+      <div class="card">
+        <div class="row-between">
+          <h2>${esc(I18N.configLabel("server"))} (${servers.length})</h2>
+          <div class="row">
+            <button type="button" class="primary sm" id="btn-srv-new">${esc(I18N.t("Add Server"))}</button>
+            ${servers.length ? `<button type="button" class="ghost icon-btn sm" id="btn-srv-more" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen("btn-srv-more")}" aria-label="${esc(I18N.t("More actions"))}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>` : ""}
+          </div>
+        </div>
+        <p class="muted">${esc(I18N.t("Connection settings apply to new connections. Active transfers may continue on existing connections."))}</p>
+        ${uiTable({
+          headers: [I18N.t("Server"), I18N.t("Host"), I18N.t("Status / Live Conns"), I18N.t("Priority / Policy"), I18N.t("Usage & Articles"), I18N.t("Actions")],
+          emptyText: I18N.t("No servers configured."),
+          rows: servers.map((sv) => {
+            const st = sStats[sv.name] || {};
+            const live = liveByName[sv.name] || {};
+            const triedSum = Object.values(st.articles_tried || {}).reduce((a, b) => a + Number(b || 0), 0);
+            const failedSum = Object.values(st.articles_failed || {}).reduce((a, b) => a + Number(b || 0), 0);
+            const availText =
+              triedSum === 0
+                ? I18N.t("Unknown (0 tried)")
+                : `${Number(st.availability ?? 100).toFixed(1)}% (${triedSum - failedSum}/${triedSum}, ${I18N.t("Failed")} ${failedSum})`;
+            const policyTags = [
+              sv.enabled ? `<span class="pill ok">${esc(I18N.t("Enabled"))}</span>` : `<span class="pill">${esc(I18N.t("Disabled"))}</span>`,
+              sv.required ? `<span class="pill">${esc(I18N.t("Required server"))}</span>` : "",
+              sv.optional ? `<span class="pill">${esc(I18N.t("Optional"))}</span>` : "",
+              sv.ssl ? `<span class="pill info">TLS(${sv.ssl_verify})</span>` : `<span class="pill">${esc(I18N.t("Plain"))}</span>`,
+            ]
+              .filter(Boolean)
+              .join(" ");
+            const sn = esc(sv.name);
+            return `
+              <tr>
+                <td data-label="${esc(I18N.t("Server"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div>${sv.expire_date ? `<div class="muted mono">${esc(I18N.t("Expiry date"))} ${esc(sv.expire_date)}</div>` : ""}</td>
+                <td data-label="${esc(I18N.t("Host"))}" class="mono server-host"><span>${esc(sv.host)}<span class="server-port">:${esc(sv.port)}</span></span></td>
+                <td data-label="${esc(I18N.t("Live Conns"))}">
+                  <div>${policyTags}</div>
+                  <div class="muted">${esc(I18N.t("Active"))}: ${Number(live.serveractiveconn || 0)}/${sv.connections} (${esc(I18N.t("Idle"))} ${Number(live.serveridleconn || 0)}) · ${esc(I18N.formatSpeed(live.serverbps || 0))}</div>
+                  ${live.servererror ? `<div class="field-error">${esc(live.servererror)}</div>` : ""}
+                </td>
+                <td data-label="${esc(I18N.t("Priority / Policy"))}" class="server-policy">
+                  <div>${esc(I18N.t("Priority"))} ${esc(sv.priority)}</div>
+                  <div>${esc(I18N.t("Retention"))} ${esc(sv.retention ? days.format(sv.retention) : I18N.t("No retention limit"))}</div>
+                  <div>${esc(I18N.t("Timeout"))} ${esc(seconds.format(sv.timeout ?? 30))}</div>
+                </td>
+                <td data-label="${esc(I18N.t("Usage"))}"><div>${esc(I18N.t("Total"))} ${esc(I18N.formatBytes(st.total || 0))} (${esc(I18N.t("Today"))} ${esc(I18N.formatBytes(st.day || 0))})</div><div class="muted">${esc(availText)}</div></td>
+                <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
+                  <div class="action-group">
+                    <button type="button" class="secondary sm" data-srv-edit="${sn}">${esc(I18N.t("editJob"))}</button>
+                    <button type="button" class="secondary sm" data-srv-toggle="${sn}" data-enabled="${sv.enabled ? "1" : "0"}">${sv.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
+                    <button type="button" class="secondary sm" data-srv-test="${sn}">${esc(I18N.t("Test"))}</button>
+                    <button type="button" class="secondary caution sm" data-srv-reset="${sn}">${esc(I18N.t("Clear Stats"))}</button>
+                    <button type="button" class="secondary danger sm" data-srv-del="${sn}">${esc(I18N.t("delete"))}</button>
+                  </div>
+                </td>
+              </tr>`;
+          }),
+        })}
+      </div>
+
+      ${
+        showServerForm
+          ? `<div class="card">
+        <h2>${editing ? esc(I18N.t("Edit server: {name}", { name: serverLabel(editing.name) })) : esc(I18N.t("Add Server"))}</h2>
+        <p class="muted">${
+          editing
+            ? I18N.t("Leave credentials blank to keep them. Select Clear to remove them.")
+            : I18N.t("Configure a new NNTP server. Use Test Connection to verify host, TLS, and credentials without saving.")
+        }</p>
+        <form id="cfg-server-form" class="stack">
+          <div class="grid-3">
+            ${uiField({ id: "srv-display", param: "display_name", trim: true, label: I18N.t("Name"), value: editing ? editing.displayname || editing.name : "" })}
+            ${uiField({ id: "srv-host", param: "host", trim: true, label: I18N.t("Host (domain or IP)"), value: editing ? editing.host : "", required: true })}
+            ${uiField({ id: "srv-port", param: "port", type: "number", min: 1, max: 65535, label: I18N.t("Port"), value: editing ? editing.port : 563, required: true })}
+            ${uiField({ id: "srv-conns", param: "connections", type: "number", min: 1, max: 200, label: I18N.t("Connections"), value: editing ? editing.connections : 8, required: true })}
+            ${uiField({ id: "srv-prio", param: "priority", type: "number", min: 0, max: 99, label: I18N.t("Priority (0 = highest)"), value: editing ? editing.priority : 0 })}
+            ${uiField({ id: "srv-user", label: I18N.t("Username"), value: editing ? editing.username || "" : "", placeholder: editing && editing.username ? I18N.t("Saved") : I18N.t("Optional username") })}
+            ${uiField({ id: "srv-pass", type: "password", label: I18N.t("Password"), value: "", placeholder: editing && editing.has_password ? I18N.t("Saved — leave blank to keep") : I18N.t("Optional password") })}
+            ${uiSelect({ id: "srv-ssl", param: "ssl", label: "TLS", options: [[1, I18N.t("TLS Enabled")], [0, I18N.t("Plain TCP")]], selected: !editing || editing.ssl ? 1 : 0 })}
+            ${uiSelect({ id: "srv-verify", param: "ssl_verify", label: I18N.t("Certificate Verification"), optionsHtml: APP.tlsVerifyOptions(editing && editing.ssl_verify != null ? editing.ssl_verify : 2) })}
+            ${uiField({ id: "srv-ciphers", param: "ssl_ciphers", trim: true, label: I18N.t("TLS Ciphers (optional)"), value: editing ? editing.ssl_ciphers || "" : "" })}
+            ${uiSelect({ id: "srv-ipver", param: "ip_version", label: I18N.t("IP Version"), options: [["auto", I18N.t("Automatic")], ["v4_only", I18N.t("IPv4 Only")], ["v6_only", I18N.t("IPv6 Only")]], selected: editing && editing.ip_version ? editing.ip_version : "auto" })}
+            ${uiField({ id: "srv-timeout", param: "timeout_secs", type: "number", min: 1, label: I18N.t("Timeout (seconds)"), value: editing ? editing.timeout || 30 : 30 })}
+            ${uiField({ id: "srv-retention", param: "retention_days", type: "number", min: 0, label: I18N.t("Retention (days, 0=unlimited)"), value: editing ? editing.retention || 0 : 0 })}
+            ${uiField({ id: "srv-expire", param: "expire_date", trim: true, label: I18N.t("Expiry Date (YYYY-MM-DD)"), value: editing ? editing.expire_date || "" : "", placeholder: "YYYY-MM-DD" })}
+            ${uiField({ id: "srv-quota", param: "quota", trim: true, label: I18N.t("Quota (e.g. 500G or blank)"), value: editing ? editing.quota || "" : "" })}
+            ${uiField({ id: "srv-pipe", param: "articles_per_request", trim: true, type: "number", min: 1, label: I18N.t("Pipelining Override (blank=default)"), value: editing && editing.articles_per_request != null ? editing.articles_per_request : "" })}
+            ${uiField({ id: "srv-notes", param: "notes", label: I18N.t("Notes"), value: editing ? editing.notes || "" : "" })}
+          </div>
+          <div class="row">
+            ${uiCheck({ id: "srv-enabled", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
+            ${uiCheck({ id: "srv-required", param: "required", checked: !!(editing && editing.required), label: I18N.t("Pause the queue if this server fails") })}
+            ${uiCheck({ id: "srv-optional", param: "optional", checked: !!(editing && editing.optional), label: I18N.t("Temporarily skip this server on failure") })}
+            ${uiCheck({ id: "srv-sendgroup", param: "send_group", checked: !!(editing && editing.send_group), label: I18N.t("Send GROUP") })}
+            ${editing ? `${uiCheck({ id: "srv-clear-user", label: I18N.t("Clear saved username") })}${uiCheck({ id: "srv-clear-pass", label: I18N.t("Clear saved password") })}` : ""}
+          </div>
+          <div id="srv-test-banner" aria-live="polite"></div>
+          <div class="row form-actions">
+            <button type="submit" id="btn-srv-save">${editing ? I18N.t("save") : I18N.t("Add Server")}</button>
+            <button type="button" class="secondary" id="btn-srv-test-form">${esc(I18N.t("Test Connection (No Save)"))}</button>
+            <button type="button" class="secondary" id="btn-srv-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
+          </div>
+        </form>
+      </div>`
+          : ""
+      }
+    `;
+
+    const srvForm = document.getElementById("cfg-server-form");
+    let serverId = editing?.name;
+    const buildServerParams = () => {
+      const p = APP.collectFormParams(srvForm);
+      serverId ??= APP.newServerId();
+      p.name = serverId;
+      p.display_name ||= p.host;
+      const uVal = document.getElementById("srv-user").value;
+      const pVal = document.getElementById("srv-pass").value;
+      if (document.getElementById("srv-clear-user")?.checked) p.clear_username = "1";
+      else if (uVal !== "" || !editing) p.username = uVal;
+      if (document.getElementById("srv-clear-pass")?.checked) p.clear_password = "1";
+      else if (pVal !== "") p.password = pVal;
+      return p;
+    };
+
+    APP.bindActionButtons(host, [
+      {
+        selector: "#btn-srv-new",
+        onClick: () => {
+          editingServerName = null;
+          setCreatingSection("server");
+          invalidateAndRender();
+          focusSoon("srv-display");
+        },
+      },
+      {
+        selector: "#btn-srv-cancel-edit",
+        onClick: () => {
+          editingServerName = null;
+          setCreatingSection(null);
+          invalidateAndRender();
+        },
+      },
+      {
+        selector: "#btn-srv-more",
+        onClick: btn => APP.openMenu(btn, [{
+          label: I18N.t("Reset All Stats"), tone: "danger",
+          onSelect: async trigger => {
+            const title = I18N.t("Reset All Stats");
+            if (await confirmChange(trigger, I18N.t("This cannot be undone."), "", title, title)) {
+              await APP.postAction("reset_server_stats", { server: "all", scope: "all" }, { okMsg: I18N.t("Reset all server statistics.") });
+            }
+          },
+        }]),
+      },
+      {
+        selector: "[data-srv-edit]",
+        onClick: (btn) => {
+          setCreatingSection(null);
+          editingServerName = btn.dataset.srvEdit;
+          invalidateAndRender();
+        },
+      },
+      {
+        selector: "[data-srv-toggle]",
+        mode: "set_server",
+        params: (btn) => ({ name: btn.dataset.srvToggle, enabled: btn.dataset.enabled === "1" ? "0" : "1" }),
+        okMsg: (_r, btn) => `${serverLabel(btn.dataset.srvToggle)} · ${I18N.t(btn.dataset.enabled === "1" ? "Disabled" : "Enabled")}`,
+      },
+      {
+        selector: "[data-srv-test]",
+        onClick: async (btn) => {
+          btn.disabled = true;
+          const r = await APP.apiRequest("test_server", { name: btn.dataset.srvTest }, { method: "POST" });
+          const tr = (r.data && r.data.result) || { ok: false, category: "error", message: r.error };
+          APP.showToast(`${I18N.t("Test")} ${serverLabel(btn.dataset.srvTest)} [${tr.category}]: ${tr.message}`, tr.ok ? "ok" : "danger", !tr.ok);
+          btn.disabled = false;
+        },
+      },
+      {
+        selector: "[data-srv-reset]",
+        confirm: btn => confirmClear(btn, serverLabel(btn.dataset.srvReset)),
+        mode: "reset_server_stats",
+        params: (btn) => ({ server: btn.dataset.srvReset, scope: "all" }),
+        okMsg: (_r, btn) => I18N.t("Statistics cleared for {name}.", { name: serverLabel(btn.dataset.srvReset) }),
+      },
+      delBinding("[data-srv-del]", "srvDel", I18N.t("Server"), "del_server", {
+        labelFor: serverLabel,
+        onDeleted: (name) => { if (editingServerName === name) editingServerName = null; },
+      }),
+      {
+        selector: "#btn-srv-test-form",
+        onClick: async (btn) => {
+          btn.disabled = true;
+          const banner = document.getElementById("srv-test-banner");
+          banner.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing NNTP connection (configuration will NOT be modified)..."))}</span></div>`;
+          const r = await APP.apiRequest("test_server", buildServerParams(), { method: "POST" });
+          const tr = (r.data && r.data.result) || { ok: false, category: "error", message: r.error };
+          banner.innerHTML = `<div class="banner ${tr.ok ? "ok" : "danger"}" role="${tr.ok ? "status" : "alert"}"><span><strong>[${esc(tr.category)}]</strong> ${esc(tr.message)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
+          btn.disabled = false;
+        },
+      },
+    ]);
+
+    if (srvForm) {
+      bindPostForm(srvForm, "set_server", {
+        params: buildServerParams,
+        errMsg: (r) => r.error || I18N.t("Failed to save server"),
+        refreshOnError: false,
+        onSuccess: () => {
+          setCreatingSection(null);
+          editingServerName = null;
+          invalidateHash();
+        },
+        okMsg: (_r, p) => I18N.t("Saved server “{name}”.", { name: p.display_name }),
+      });
+    }
+  }
+
+  /* ==================== 10. INDEXERS ==================== */
+  function clearIndexerSecretInput() {
+    const el = document.getElementById("idx-key");
+    if (el) {
+      el.value = "";
+      el.disabled = false;
+    }
+    const chk = document.getElementById("idx-clear-key");
+    if (chk) chk.checked = false;
+  }
+
+  function indexerTestSummary(data) {
+    if (data && data.caps) {
+      const maxLimit = data.caps.max_limit;
+      const catCount = Array.isArray(data.caps.categories) ? data.caps.categories.length : 0;
+      if (maxLimit != null && catCount > 0) {
+        return I18N.t("Indexer reachable. Max limit: {max}, {cats} categories ({ms} ms)", {
+          max: maxLimit,
+          cats: catCount,
+          ms: data.latency_ms,
+        });
+      }
+      if (maxLimit != null) {
+        return I18N.t("Indexer reachable. Max limit: {max} ({ms} ms)", {
+          max: maxLimit,
+          ms: data.latency_ms,
+        });
+      }
+      if (catCount > 0) {
+        return I18N.t("Indexer reachable. {cats} categories detected ({ms} ms)", {
+          cats: catCount,
+          ms: data.latency_ms,
+        });
+      }
+      return I18N.t("Indexer reachable ({ms} ms)", { ms: data.latency_ms });
+    }
+    return I18N.t("Indexer reachable. Sample results: {count} ({ms} ms)", {
+      count: data.items_found,
+      ms: data.latency_ms,
+    });
+  }
+
+  function renderIndexers(host, cfg, lockBanner) {
+    const idxs = cfg.indexers || [];
+    const m = cfg.misc || {};
+    const editingRecord = editingIndexer ? idxs.find((i) => i.name === editingIndexer.name) || null : null;
+    if (editingRecord) {
+      editingIndexer = {
+        name: editingRecord.name,
+        originalUrl: String(editingRecord.url || "").trim(),
+        credentialVersion: editingRecord.credential_version,
+        revision: editingRecord.revision,
+        apiKeyConfigured: Boolean(editingRecord.api_key_configured),
+      };
+    } else if (editingIndexer) {
+      editingIndexer = null;
+    }
+    const editing = editingRecord;
+    const editingKeyConfigured = Boolean(editing && editing.api_key_configured);
+    const showIndexerForm = getCreatingSection() === "nzbsearch" || Boolean(editing);
+    const WINDOW_PRESETS = ["1", "6", "12", "24", "168"];
+    const useProxyChecked = editing ? editing.use_proxy !== false : true;
+    const limitEnabled = Boolean(editing && editing.api_limit_count != null);
+    const limitWindowHours =
+      editing && editing.api_limit_window_hours != null ? Number(editing.api_limit_window_hours) : 24;
+    const limitCountVal = editing && editing.api_limit_count != null ? String(editing.api_limit_count) : "";
+    const selectedWindowPreset = WINDOW_PRESETS.includes(String(limitWindowHours))
+      ? String(limitWindowHours)
+      : "custom";
+
+    host.innerHTML = `
+      ${lockBanner}
+      <div class="card">
+        <div class="row-between">
+          <h2>${esc(I18N.t("Newznab Indexers"))} (${idxs.length})</h2>
+          <div class="row">
+            <button type="button" class="primary sm" id="btn-idx-new">${esc(I18N.t("Add Indexer"))}</button>
+            ${uiCheck({ id: "idx-global-en", checked: m.search_enabled !== false, label: I18N.t("Enable Built-In Parallel Indexer Search") })}
+          </div>
+        </div>
+        ${timingBadge("http")}
+        <p class="muted">${esc(I18N.t("Enabled indexers are queried in parallel so a slow or failing indexer never blocks results from fast indexers. API keys are redacted on display and never exposed in browser download links."))}</p>
+        ${uiTable({
+          headers: [I18N.t("Name"), "URL", I18N.t("API Key"), I18N.t("API Quota"), I18N.t("metricStatus"), I18N.t("Actions")],
+          emptyText: I18N.t("No indexers configured."),
+          rows: idxs.map((i) => {
+            const configured = Boolean(i.api_key_configured);
+            const iname = esc(i.name);
+            const ver = i.credential_version != null ? String(i.credential_version) : "";
+            const rev = i.revision != null ? String(i.revision) : "";
+            const quotaHtml =
+              i.api_limit_count != null
+                ? (() => {
+                    const used = Number(i.api_calls_used || 0);
+                    const limit = Number(i.api_limit_count);
+                    const winHours = Number(i.api_limit_window_hours || 24);
+                    const cls = i.api_limit_exceeded
+                      ? "danger"
+                      : limit > 0 && used / limit >= 0.8
+                      ? "warn"
+                      : "ok";
+                    const retryHint =
+                      i.api_limit_exceeded && i.api_limit_retry_after_secs != null
+                        ? I18N.t("Next request in {wait}", { wait: I18N.formatQuotaWait(i.api_limit_retry_after_secs) })
+                        : "";
+                    return `<span class="pill ${cls}"${retryHint ? ` title="${esc(retryHint)}"` : ""}>${esc(`${used}/${limit} (${winHours}h)`)}</span>${retryHint ? ` <span class="muted">${esc(retryHint)}</span>` : ""}`;
+                  })()
+                : `<span class="muted">${esc(I18N.t("{used} / 24h (Unlimited)", { used: i.api_calls_used || 0 }))}</span>`;
+            return `
+            <tr>
+              <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${iname}</td>
+              <td data-label="URL" class="mono">${esc(i.url)}</td>
+              <td data-label="${esc(I18N.t("API Key"))}"><span class="pill ${configured ? "ok" : ""}">${esc(configured ? I18N.t("Configured") : I18N.t("Not set"))}</span></td>
+              <td data-label="${esc(I18N.t("API Quota"))}">${quotaHtml}</td>
+              <td data-label="${esc(I18N.t("metricStatus"))}">
+                <div class="row">
+                  <span class="pill ${i.enabled ? "ok" : ""}">${esc(i.enabled ? I18N.t("Enabled") : I18N.t("Disabled"))}</span>
+                  <span class="pill">${esc(i.use_proxy === false ? I18N.t("Direct") : I18N.t("Proxy"))}</span>
+                </div>
+              </td>
+              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
+                <div class="action-group">
+                  <button type="button" class="secondary sm" data-idx-edit="${iname}">${esc(I18N.t("editJob"))}</button>
+                  <button type="button" class="secondary sm" data-idx-test="${iname}">${esc(I18N.t("Test"))}</button>
+                  <button type="button" class="secondary sm" data-idx-toggle="${iname}" data-en="${i.enabled ? "1" : "0"}" data-ver="${esc(ver)}" data-rev="${esc(rev)}">${i.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
+                  <button type="button" class="secondary danger sm" data-idx-del="${iname}" data-ver="${esc(ver)}" data-rev="${esc(rev)}">${esc(I18N.t("delete"))}</button>
+                </div>
+              </td>
+            </tr>`;
+          }),
+        })}
+      </div>
+
+      ${
+        showIndexerForm
+          ? `<div class="card">
+        <h2>${editing ? esc(I18N.t("Edit indexer: {name}", { name: editing.name })) : esc(I18N.t("Add Indexer"))}</h2>
+        ${
+          editing
+            ? `<span class="pill ${editingKeyConfigured ? "ok" : ""}">${esc(editingKeyConfigured ? I18N.t("Configured") : I18N.t("Not set"))}</span>`
+            : ""
+        }
+        <p class="muted">${esc(
+          editing
+            ? I18N.t("Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.")
+            : I18N.t("Configure a new generic Newznab indexer. Use Test Indexer to verify connectivity without saving.")
+        )}</p>
+        <form id="cfg-idx-form" class="stack">
+          <div class="grid-3">
+            ${uiField({ id: "idx-name", param: "name", trim: true, label: I18N.t("Name"), value: editing ? editing.name : "", readonly: !!editing, placeholder: I18N.t("e.g. my-indexer"), required: true })}
+            ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), value: editing ? editing.url : "", placeholder: "https://indexer.example/api", required: true })}
+            ${uiField({ id: "idx-key", type: "password", autocomplete: "new-password", label: editingKeyConfigured ? I18N.t("Replace API key") : I18N.t("API Key"), value: "", placeholder: editingKeyConfigured ? I18N.t("Configured — leave blank to keep") : I18N.t("Optional API key") })}
+          </div>
+          <div id="idx-url-change-banner" aria-live="polite" hidden></div>
+          <div class="row">
+            ${uiCheck({ id: "idx-en", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
+            ${uiCheck({ id: "idx-use-proxy", checked: useProxyChecked, label: I18N.t("Use proxy for API calls") })}
+            ${uiCheck({ id: "idx-limit-en", checked: limitEnabled, label: I18N.t("Limit API calls per rolling window") })}
+            ${
+              editingKeyConfigured
+                ? `${uiCheck({ id: "idx-clear-key", label: I18N.t("Clear API key") })}<button type="button" class="secondary sm" id="btn-idx-replace-key">${esc(I18N.t("Replace API key"))}</button>`
+                : ""
+            }
+          </div>
+          <div id="idx-quota-fields" class="grid-3 idx-quota-fields"${limitEnabled ? "" : " hidden"}>
+            ${uiSelect({
+              id: "idx-limit-window-preset",
+              label: I18N.t("Window preset"),
+              selected: selectedWindowPreset,
+              options: [
+                ["1", "1h"],
+                ["6", "6h"],
+                ["12", "12h"],
+                ["24", "24h"],
+                ["168", I18N.t("7d (168h)")],
+                ["custom", I18N.t("Custom")],
+              ],
+            })}
+            <label class="field">
+              <span>${esc(I18N.t("Window (hours)"))}</span>
+              <input id="idx-limit-window" type="number" min="1" max="720" step="1" value="${esc(String(limitWindowHours))}"${limitEnabled ? " required" : " disabled"} />
+            </label>
+            <label class="field">
+              <span>${esc(I18N.t("Max API calls"))}</span>
+              <input id="idx-limit-count" type="number" min="1" step="1" placeholder="${esc(I18N.t("e.g. 1000"))}" value="${esc(limitCountVal)}"${limitEnabled ? " required" : " disabled"} />
+            </label>
+          </div>
+          <div id="idx-test-out" aria-live="polite"></div>
+          <div class="row form-actions">
+            <button type="submit" id="btn-idx-save">${esc(editing ? I18N.t("Save Indexer Changes") : I18N.t("Save Indexer"))}</button>
+            <button type="button" class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer (No Save)"))}</button>
+            <button type="button" class="secondary" id="btn-idx-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
+          </div>
+        </form>
+      </div>`
+          : ""
+      }
+    `;
+
+    const idxForm = document.getElementById("cfg-idx-form");
+    const urlInput = document.getElementById("idx-url");
+    const keyInput = document.getElementById("idx-key");
+    const clearChk = document.getElementById("idx-clear-key");
+    const urlBanner = document.getElementById("idx-url-change-banner");
+    const useProxyChk = document.getElementById("idx-use-proxy");
+    const limitEnChk = document.getElementById("idx-limit-en");
+    const quotaFields = document.getElementById("idx-quota-fields");
+    const limitWindowPreset = document.getElementById("idx-limit-window-preset");
+    const limitWindowInput = document.getElementById("idx-limit-window");
+    const limitCountInput = document.getElementById("idx-limit-count");
+
+    const syncQuotaFields = () => {
+      const enabled = Boolean(limitEnChk && limitEnChk.checked);
+      if (quotaFields) quotaFields.hidden = !enabled;
+      if (limitWindowPreset) limitWindowPreset.disabled = !enabled;
+      if (limitWindowInput) {
+        limitWindowInput.disabled = !enabled;
+        limitWindowInput.required = enabled;
+      }
+      if (limitCountInput) {
+        limitCountInput.disabled = !enabled;
+        limitCountInput.required = enabled;
+      }
+    };
+    if (limitEnChk) {
+      limitEnChk.addEventListener("change", syncQuotaFields);
+    }
+    if (limitWindowPreset && limitWindowInput) {
+      limitWindowPreset.addEventListener("change", () => {
+        if (limitWindowPreset.value !== "custom") {
+          limitWindowInput.value = limitWindowPreset.value;
+        }
+      });
+      const syncPresetFromWindow = () => {
+        const val = String(limitWindowInput.value || "").trim();
+        limitWindowPreset.value = WINDOW_PRESETS.includes(val) ? val : "custom";
+      };
+      limitWindowInput.addEventListener("input", syncPresetFromWindow);
+      limitWindowInput.addEventListener("change", syncPresetFromWindow);
+    }
+    syncQuotaFields();
+
+    let lastObservedUrl = editingIndexer ? editingIndexer.originalUrl : "";
+    const syncUrlChangeNotice = () => {
+      if (!urlInput) return;
+      const currentUrl = String(urlInput.value || "").trim();
+      if (currentUrl !== lastObservedUrl) {
+        clearIndexerSecretInput();
+        lastObservedUrl = currentUrl;
+      }
+      if (editingIndexer && urlBanner) {
+        const changed = currentUrl !== editingIndexer.originalUrl;
+        if (changed) {
+          urlBanner.hidden = false;
+          urlBanner.innerHTML = `<div class="banner warn" role="status"><span>${esc(
+            editingIndexer.apiKeyConfigured
+              ? I18N.t("URL changed: saving will clear the previously stored API key. Enter a new API key below if the new endpoint requires one.")
+              : I18N.t("URL changed: enter an API key below if the new endpoint requires one.")
+          )}</span></div>`;
+        } else {
+          urlBanner.hidden = true;
+          urlBanner.innerHTML = "";
+        }
+      }
+    };
+    if (urlInput) {
+      urlInput.addEventListener("input", syncUrlChangeNotice);
+      urlInput.addEventListener("change", syncUrlChangeNotice);
+    }
+    if (clearChk && keyInput) {
+      clearChk.addEventListener("change", () => {
+        if (clearChk.checked) {
+          keyInput.value = "";
+          keyInput.disabled = true;
+        } else {
+          keyInput.disabled = false;
+        }
+      });
+    }
+
+    const buildIndexerParams = () => {
+      const p = APP.collectFormParams(idxForm);
+      if (editingIndexer && editingIndexer.credentialVersion != null) {
+        p.expected_version = String(editingIndexer.credentialVersion);
+      }
+      if (editingIndexer && editingIndexer.revision != null) {
+        p.expected_revision = String(editingIndexer.revision);
+      }
+      const kVal = keyInput ? keyInput.value : "";
+      const clearChecked = Boolean(clearChk && clearChk.checked);
+      if (clearChecked) {
+        p.clear_api_key = "1";
+      } else if (kVal !== "") {
+        p.api_key = kVal;
+      }
+      p.use_proxy = useProxyChk && useProxyChk.checked ? "1" : "0";
+      if (limitEnChk && limitEnChk.checked) {
+        p.api_limit_enabled = "1";
+        p.api_limit_count = String((limitCountInput && limitCountInput.value) || "").trim();
+        p.api_limit_window_hours = String((limitWindowInput && limitWindowInput.value) || "24").trim();
+      } else {
+        p.api_limit_enabled = "0";
+      }
+      return p;
+    };
+
+    document.getElementById("idx-global-en").addEventListener("change", async (ev) => {
+      await saveMiscPair("search_enabled", ev.target.checked ? "1" : "0");
+      APP.showToast(ev.target.checked ? I18N.t("Indexer search enabled.") : I18N.t("Indexer search disabled."), "ok");
+      await APP.refreshActiveView(true);
+    });
+
+    if (idxForm) {
+      bindSave(idxForm, async (submitted) => {
+        const r = await APP.apiRequest("set_indexer", buildIndexerParams(), { method: "POST" });
+        if (!r.ok) {
+          if (r.httpStatus === 409) {
+            clearIndexerSecretInput();
+            APP.showToast(I18N.t("Indexer was modified elsewhere. Refresh and try again."), "danger", true);
+            await APP.refreshActiveView(true);
+          } else {
+            idxForm.showSaveError(r);
+            APP.showToast(r.error || I18N.t("Failed to save indexer"), "danger", true);
+          }
+          return;
+        }
+        APP.formSaved(submitted);
+        clearIndexerSecretInput();
+        setCreatingSection(null);
+        editingIndexer = null;
+        invalidateHash();
+        APP.showToast(r.data && r.data.notice ? r.data.notice : I18N.t("Indexer saved."), "ok");
+        await APP.refreshActiveView(true);
+      });
+    }
+
+    APP.bindActionButtons(host, [
+      {
+        selector: "#btn-idx-new",
+        onClick: () => {
+          clearIndexerSecretInput();
+          editingIndexer = null;
+          setCreatingSection("nzbsearch");
+          invalidateAndRender();
+          focusSoon("idx-name");
+        },
+      },
+      {
+        selector: "#btn-idx-cancel-edit",
+        onClick: () => {
+          clearIndexerSecretInput();
+          setCreatingSection(null);
+          editingIndexer = null;
+          invalidateAndRender();
+        },
+      },
+      {
+        selector: "#btn-idx-replace-key",
+        onClick: () => {
+          if (clearChk) clearChk.checked = false;
+          if (keyInput) {
+            keyInput.value = "";
+            keyInput.disabled = false;
+            keyInput.focus();
+          }
+        },
+      },
+      {
+        selector: "[data-idx-edit]",
+        onClick: (b) => {
+          const rec = idxs.find((i) => i.name === b.dataset.idxEdit);
+          if (!rec) return;
+          clearIndexerSecretInput();
+          setCreatingSection(null);
+          editingIndexer = {
+            name: rec.name,
+            originalUrl: String(rec.url || "").trim(),
+            credentialVersion: rec.credential_version,
+            revision: rec.revision,
+            apiKeyConfigured: Boolean(rec.api_key_configured),
+          };
+          invalidateAndRender();
+        },
+      },
+      {
+        selector: "#btn-idx-test-draft",
+        onClick: async (btn) => {
+          btn.disabled = true;
+          const out = document.getElementById("idx-test-out");
+          out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing indexer draft (configuration will NOT be modified)..."))}</span></div>`;
+          const r = await APP.apiRequest("test_indexer", buildIndexerParams(), { method: "POST" });
+          if (!r.ok && r.httpStatus === 409) {
+            const msg = I18N.t("Indexer was modified elsewhere. Refresh and try again.");
+            out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(msg)}</span></div>`;
+            APP.showToast(msg, "danger", true);
+            await APP.refreshActiveView(true);
+          } else {
+            out.innerHTML = r.ok
+              ? `<div class="banner ok" role="status"><span>${esc(indexerTestSummary(r.data))} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
+              : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(r.error)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
+          }
+          btn.disabled = false;
+        },
+      },
+      {
+        selector: "[data-idx-test]",
+        mode: "test_indexer",
+        params: (b) => ({ name: b.dataset.idxTest }),
+        refresh: false,
+        okMsg: (r, b) => `${b.dataset.idxTest} · ${indexerTestSummary(r.data)}`,
+        errMsg: (r) => `${I18N.t("Test failed")}: ${r.error}`,
+      },
+      {
+        selector: "[data-idx-toggle]",
+        onClick: async (b) => {
+          const p = { name: b.dataset.idxToggle, enabled: b.dataset.en === "1" ? "0" : "1" };
+          if (b.dataset.ver) p.expected_version = b.dataset.ver;
+          if (b.dataset.rev) p.expected_revision = b.dataset.rev;
+          const r = await APP.apiRequest("set_indexer", p, { method: "POST" });
+          if (!r.ok) {
+            APP.showToast(
+              r.httpStatus === 409 ? I18N.t("Indexer was modified elsewhere. Refresh and try again.") : r.error,
+              "danger",
+              true
+            );
+          }
+          await APP.refreshActiveView(true);
+        },
+      },
+      {
+        selector: "[data-idx-del]",
+        onClick: (btn) => {
+          const val = btn.dataset.idxDel;
+          const params = { name: val };
+          if (btn.dataset.ver) params.expected_version = btn.dataset.ver;
+          if (btn.dataset.rev) params.expected_revision = btn.dataset.rev;
+          confirmConfigDelete({
+            entityLabel: I18N.t("indexer"),
+            displayName: val,
+            mode: "del_indexer",
+            params,
+            triggerEl: btn,
+            conflictMsg: I18N.t("Indexer was modified elsewhere. Refresh and try again."),
+            onDeleted: () => {
+              if (editingIndexer && editingIndexer.name === val) {
+                clearIndexerSecretInput();
+                editingIndexer = null;
+              }
+            },
+          });
+        },
+      },
+    ]);
+  }
+
+  /* ==================== 12. PROXY (NZBrush Extension) ==================== */
+  function renderProxy(host, cfg, lockBanner) {
+    const px = cfg.proxy || {};
+    const nntpConnectMode =
+      px.nntp_over_http_connect === true ? "enabled"
+      : px.nntp_over_http_connect === false ? "disabled"
+      : (px.nntp_over_http_connect || "auto");
+    host.innerHTML = `
+      ${lockBanner}
+      <div class="card">
+        <h2>${esc(I18N.t("HTTP(S) & SOCKS5 Proxy Configuration"))}</h2>
+        <div class="row">${timingBadge("connection", "NNTP")}${timingBadge("http")}</div>
+        <p class="muted">${esc(I18N.t("SOCKS5 takes precedence over HTTP and HTTPS proxies."))}
+          ${esc(I18N.t("In Auto mode NNTP uses HTTP CONNECT with an http:// proxy. If only an https:// proxy is configured, NNTP connects directly."))}
+          ${esc(I18N.t("Targets matching no_proxy connect directly. Saved credentials stay masked until you replace or clear them."))}</p>
+        <form id="cfg-proxy-form" class="stack">
+          <div class="grid-2">
+            ${uiField({ id: "px-socks5", param: "socks5_url", trim: true, labelHtml: `${esc(I18N.t("SOCKS5 Proxy URL"))} (<code>socks5://</code> ${esc(I18N.t("or"))} <code>socks5h://</code>)`, value: px.socks5_url || "", placeholder: "socks5://user:pass@127.0.0.1:1080" })}
+            ${uiField({ id: "px-http", param: "http_proxy", trim: true, label: I18N.t("HTTP Proxy URL"), value: px.http_proxy || "", placeholder: "http://127.0.0.1:8888" })}
+            ${uiField({ id: "px-https", param: "https_proxy", trim: true, label: I18N.t("HTTPS Proxy URL"), value: px.https_proxy || "", placeholder: "http://127.0.0.1:8888" })}
+            ${uiField({ id: "px-noproxy", param: "no_proxy", trim: true, label: listLabel(`${I18N.t("Bypass Rules")} · no_proxy`), value: (px.no_proxy || []).join(", "), placeholder: "localhost, 127.0.0.1, .internal" })}
+          </div>
+          ${uiSelect({
+            id: "px-nntp-connect",
+            param: "nntp_over_http_connect",
+            label: I18N.t("NNTP over HTTP CONNECT"),
+            selected: nntpConnectMode,
+            options: [
+              ["auto", I18N.t("Auto (default: use configured http:// proxy)")],
+              ["enabled", I18N.t("Enabled (require HTTP CONNECT when an HTTP/HTTPS proxy is configured)")],
+              ["disabled", I18N.t("Disabled (direct NNTP unless SOCKS5 is set)")],
+            ],
+          })}
+          <div class="row form-actions">
+            <button type="submit">${esc(I18N.t("save"))}</button>
+            <button type="button" class="secondary caution" id="btn-px-clear-socks">${esc(I18N.t("Clear SOCKS5"))}</button>
+            <button type="button" class="secondary caution" id="btn-px-clear-http">${esc(I18N.t("Clear HTTP/HTTPS"))}</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>${esc(I18N.t("Proxy diagnostics"))}</h2>
+        <form id="cfg-proxy-explain-form" class="stack">
+          <div class="grid-3">
+            ${uiField({ id: "px-test-url", param: "target_url", trim: true, type: "url", label: I18N.t("Target HTTP(S) URL (NZB / RSS / Indexer)"), value: "https://indexer.example.test/api", required: true })}
+            ${uiField({ id: "px-test-nntp", param: "nntp_host", trim: true, label: I18N.t("Target NNTP Host"), value: "news.example.test" })}
+            ${uiField({ id: "px-test-port", param: "nntp_port", type: "number", label: I18N.t("Target NNTP Port"), value: 563 })}
+          </div>
+          <div class="row">
+            <button type="submit" class="secondary">${esc(I18N.t("Show connection methods"))}</button>
+            <button type="button" class="secondary" id="btn-px-live-probe">${esc(I18N.t("Test HTTP connection"))}</button>
+          </div>
+        </form>
+        <div id="px-explain-out" style="margin-top:0.75rem;" aria-live="polite"></div>
+      </div>
+    `;
+
+    bindPostForm("cfg-proxy-form", "set_proxy", { okMsg: I18N.t("Proxy configuration saved.") });
+
+    const explainForm = document.getElementById("cfg-proxy-explain-form");
+    const modes = new Map([
+      ["direct", I18N.t("Direct")], ["error", I18N.t("Error")],
+      ["http_connect", "HTTP CONNECT"], ["socks5", "SOCKS5"],
+      ["http_proxy", "HTTP"], ["https_proxy", "HTTPS"], ["env_proxy", I18N.t("System proxy")],
+    ]);
+
+    async function runExplain() {
+      const r = await APP.apiRequest("proxy_explain", APP.collectFormParams(explainForm));
+      const out = document.getElementById("px-explain-out");
+      if (!r.ok) {
+        out.innerHTML = `<div class="banner danger"><span>${esc(r.error)}</span></div>`;
+        return;
+      }
+      const rt = r.data.proxy.routes;
+      out.innerHTML = uiTable({
+        headers: [I18N.t("Subsystem"), I18N.t("Effective Mode"), I18N.t("Proxy"), I18N.t("Reason")],
+        rows: [
+          ["NNTP", rt.nntp],
+          [I18N.t("NZB URL Fetch"), rt.nzb_fetch],
+          [I18N.t("RSS Feeds"), rt.rss],
+          [I18N.t("Indexers"), rt.indexers],
+        ].map(
+          ([label, info]) =>
+            `<tr><td data-label="${esc(I18N.t("Subsystem"))}" class="col-job"><strong>${esc(label)}</strong></td><td data-label="${esc(I18N.t("Effective Mode"))}"><span class="pill ${info.mode === "error" ? "danger" : info.mode === "direct" ? "" : "info"}">${esc(modes.get(info.mode) || info.mode)}</span></td><td data-label="${esc(I18N.t("Proxy"))}" class="mono">${esc(info.proxy_url || "—")}</td><td data-label="${esc(I18N.t("Reason"))}">${esc(I18N.message(info.reason))}</td></tr>`
+        ),
+      });
+    }
+
+    explainForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      runExplain();
+    });
+
+    APP.bindActionButtons(host, [
+      { selector: "#btn-px-clear-socks", confirm: confirmProxyRemoval, mode: "set_proxy", params: { clear_socks5: "1" }, refreshOnError: false, okMsg: I18N.t("SOCKS5 proxy cleared.") },
+      {
+        selector: "#btn-px-clear-http", confirm: confirmProxyRemoval,
+        mode: "set_proxy",
+        params: { clear_http_proxy: "1", clear_https_proxy: "1" },
+        refreshOnError: false,
+        okMsg: (r) =>
+          r.data && r.data.proxy && r.data.proxy.socks5_url
+            ? I18N.t("HTTP/HTTPS proxies cleared. NNTP uses SOCKS5 unless bypassed by no_proxy.")
+            : I18N.t("HTTP/HTTPS proxies cleared. NNTP now connects direct."),
+      },
+      {
+        selector: "#btn-px-live-probe",
+        onClick: async () => {
+          const out = document.getElementById("px-explain-out");
+          out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Probing target URL through effective route..."))}</span></div>`;
+          const r = await APP.apiRequest("proxy_test", { target_url: document.getElementById("px-test-url").value.trim() }, { method: "POST" });
+          const rt = r.data && r.data.route;
+          const mode = modes.get(rt?.mode) || rt?.mode || I18N.t("Unknown");
+          const route = `<strong>${esc(mode)}</strong>${rt?.proxy_url ? ` (${esc(rt.proxy_url)})` : ""}`;
+          out.innerHTML = r.ok
+            ? `<div class="banner ok"><span>HTTP ${esc(r.data.http_status)} · ${esc(r.data.latency_ms)} ms · ${route}</span></div>`
+            : `<div class="banner danger"><span>${esc(I18N.t("Probe failed"))} (${esc(r.error)}) · ${route}</span></div>`;
+        },
+      },
+    ]);
+    runExplain();
+  }
+
+  CFG.registerSection("server", renderServers, {
+    extraHash: (st, creatingFlag) =>
+      `${creatingFlag}|${editingServerName}|${st.serverStats ? JSON.stringify(st.serverStats) : ""}|${st.status ? JSON.stringify(st.status.servers || []) : ""}`,
+    onReset: () => {
+      editingServerName = null;
+    },
+  });
+
+  CFG.registerSection("nzbsearch", renderIndexers, {
+    extraHash: (_st, creatingFlag) => {
+      const sig = editingIndexer
+        ? `${editingIndexer.name}|${editingIndexer.credentialVersion}|${editingIndexer.revision}`
+        : "";
+      return `${creatingFlag}|${sig}`;
+    },
+    onLeave: () => {
+      editingIndexer = null;
+    },
+    onReset: () => {
+      editingIndexer = null;
+    },
+  });
+
+  CFG.registerSection("proxy", renderProxy);
+})();

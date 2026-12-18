@@ -761,7 +761,7 @@ async fn test_search_tokens_invalidated_on_key_url_disable_delete_recreate_and_s
 
 #[test]
 fn test_ui_indexer_and_auth_hardening_invariants() {
-    let config_js = include_str!("../../../ui/views-config.js");
+    let config_js = include_str!("../../../ui/views-config-providers.js");
     let core_js = include_str!("../../../ui/core.js");
     let main_js = include_str!("../../../ui/views-main.js");
 

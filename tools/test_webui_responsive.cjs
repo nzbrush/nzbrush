@@ -172,6 +172,8 @@ test("edited WebUI JavaScript files parse cleanly without syntax errors", () => 
     "views-wizard.js",
     "views-status.js",
     "views-config.js",
+    "views-config-providers.js",
+    "views-config-automation.js",
   ]) {
     assert.doesNotThrow(() => new vm.Script(readUi(rel), { filename: rel }), `${rel} syntax error`);
   }
@@ -237,11 +239,34 @@ test("all split WebUI view scripts load cleanly in exact index.html order", () =
     "views-search.js",
     "views-wizard.js",
     "views-config.js",
+    "views-config-providers.js",
+    "views-config-automation.js",
     "views-status.js",
   ]) {
     vm.runInContext(readUi(rel), ctx);
   }
   assert.ok(win.NZB_VIEWS_SHARED && typeof win.NZB_VIEWS_SHARED.registerView === "function");
+  assert.ok(win.NZB_VIEWS_CONFIG_SHARED && typeof win.NZB_VIEWS_CONFIG_SHARED.registerSection === "function");
+  assert.equal(typeof win.NZB_VIEWS_CONFIG.renderConfig, "function");
+  assert.equal(typeof win.NZB_VIEWS_CONFIG.resetEditors, "function");
+  const configSections = new Set(win.NZB_VIEWS_CONFIG_SHARED.registeredSections());
+  for (const section of [
+    "general",
+    "preferences",
+    "folders",
+    "server",
+    "categories",
+    "switches",
+    "sorting",
+    "notify",
+    "scheduling",
+    "rss",
+    "nzbsearch",
+    "special",
+    "proxy",
+  ]) {
+    assert.ok(configSections.has(section), `missing registered config section: ${section}`);
+  }
   for (const method of [
     "renderHeaderAndAuth",
     "renderQueue",
@@ -256,8 +281,13 @@ test("all split WebUI view scripts load cleanly in exact index.html order", () =
   }
 });
 
-test("views-status.js and views-config.js do not disable responsive cards on tables", () => {
-  for (const rel of ["views-status.js", "views-config.js"]) {
+test("views-status.js and views-config modules do not disable responsive cards on tables", () => {
+  for (const rel of [
+    "views-status.js",
+    "views-config.js",
+    "views-config-providers.js",
+    "views-config-automation.js",
+  ]) {
     const src = readUi(rel);
     assert.doesNotMatch(src, /responsive\s*:\s*false/, `${rel} should not pass responsive: false to uiTable`);
   }
@@ -498,6 +528,8 @@ test("views-config.js renders responsive cards with data-labels across config se
   vm.runInContext(readUi("i18n.js"), ctx);
   vm.runInContext(readUi("core.js"), ctx);
   vm.runInContext(readUi("views-config.js"), ctx);
+  vm.runInContext(readUi("views-config-providers.js"), ctx);
+  vm.runInContext(readUi("views-config-automation.js"), ctx);
 
   const app = win.NZB_APP;
   app.apiRequest = async (mode) => {
