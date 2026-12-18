@@ -1028,6 +1028,7 @@ fn parse_rar4_from_source<S: RarHeaderSource>(
     let mut saw_decrypted_file_or_endarc = false;
     let mut saw_any_decrypted_block = false;
     let mut decrypt_headers = false;
+    let mut legacy_solid = false;
     let mut main_encrypt_ver: u8 = 29;
     let mut confirmed_rar350_mode: Option<bool> = None;
     let mut chunks = Vec::new();
@@ -1162,7 +1163,7 @@ fn parse_rar4_from_source<S: RarHeaderSource>(
         let head_size = u16::from_le_bytes([hdr_buf[5], hdr_buf[6]]) as usize;
 
         let calc_crc = (crc32fast::hash(&hdr_buf[2..head_size]) & 0xFFFF) as u16;
-        if calc_crc != head_crc {
+        if calc_crc != head_crc && !legacy_comment_crc_matches(&hdr_buf[..head_size], head_crc) {
             if decrypt_headers {
                 if saw_decrypted_file_or_endarc || !chunks.is_empty() {
                     break;
@@ -1193,6 +1194,7 @@ fn parse_rar4_from_source<S: RarHeaderSource>(
 
         let mut pending_file_chunk: Option<(String, bool, bool, RarMemberSpec, u64)> = None;
         if head_type == RAR4_HEAD_MAIN {
+            legacy_solid = head_flags & 8 != 0;
             is_multivolume = (head_flags & RAR4_MHD_VOLUME) != 0;
             is_first_volume = (head_flags & RAR4_MHD_FIRSTVOLUME) != 0;
             header_encrypted = (head_flags & RAR4_MHD_PASSWORD) != 0;
@@ -1268,7 +1270,8 @@ fn parse_rar4_from_source<S: RarHeaderSource>(
                     blake2sp: None,
                     method,
                     unp_ver,
-                    is_solid: (head_flags & RAR4_LHD_SOLID) != 0,
+                    is_solid: (head_flags & RAR4_LHD_SOLID) != 0
+                        || (unp_ver == 15 && legacy_solid && !chunks.is_empty()),
                     use_large_dc: false,
                     dict_size: RAR4_DICT_SIZE,
                     encrypted: (head_flags & RAR4_LHD_PASSWORD) != 0,
@@ -1561,4 +1564,23 @@ pub(crate) fn parse_rar_volume_headers_from_file_cached(
             .map(ParsedRarHeaders::into_header_info);
     }
     Err(NzbError::Archive("Unrecognized RAR signature".into()))
+}
+
+/// In early archives the embedded comment is a separate header. The parent
+/// CRC still covers every filename byte, but excludes the comment itself.
+fn legacy_comment_crc_matches(h: &[u8], expected: u16) -> bool {
+    let prefix = match h[2] {
+        RAR4_HEAD_MAIN if h[3] & 2 != 0 => 13,
+        RAR4_HEAD_FILE if h[3] & 8 != 0 && h.len() >= 32 && h[4] & 0x15 == 0 => {
+            32 + usize::from(u16::from_le_bytes([h[26], h[27]]))
+        }
+        _ => return false,
+    };
+    let Some(comment) = h.get(prefix..) else {
+        return false;
+    };
+    comment.len() >= 13
+        && comment[2] == 0x75
+        && usize::from(u16::from_le_bytes([comment[5], comment[6]])) == comment.len()
+        && crc32fast::hash(&h[2..prefix]) as u16 == expected
 }

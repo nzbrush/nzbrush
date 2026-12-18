@@ -45,6 +45,8 @@ pub(super) enum Rar29StepOutcome {
 /// PPMd-H, and RarVM filter decoder with a fixed 4 MiB circular sliding window supporting solid
 /// archives across consecutive files.
 pub struct Rar29Decoder {
+    // The public RAR4 slice API carries its solid context here. Allocate only for v15.
+    legacy15: Option<Box<super::rar15::Decoder>>,
     pub(super) window: SlidingWindow,
     old_table: [u8; 404],
     pub(super) main_tbl: CanonHuff,
@@ -71,6 +73,18 @@ impl Default for Rar29Decoder {
 }
 
 impl Rar29Decoder {
+    pub(crate) fn decode_legacy15<R: Read, W: Write>(
+        &mut self,
+        reader: R,
+        size: u64,
+        solid: bool,
+        out: &mut W,
+    ) -> Result<u64> {
+        self.legacy15
+            .get_or_insert_with(Default::default)
+            .decode(reader, size, solid, out)
+    }
+
     pub fn new() -> Self {
         Self::with_window_size(RAR29_WINDOW_SIZE)
     }
@@ -81,6 +95,7 @@ impl Rar29Decoder {
             .next_power_of_two()
             .clamp(512 * 1024, RAR29_WINDOW_SIZE);
         Self {
+            legacy15: None,
             window: SlidingWindow::new(size),
             old_table: [0u8; 404],
             main_tbl: CanonHuff::default(),

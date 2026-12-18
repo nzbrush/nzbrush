@@ -1144,6 +1144,7 @@ fn compress_rar5_single_block(data: &[u8], table_present: bool, is_last: bool) -
 }
 
 /// Pure-Rust RAR4 compressed stream decoder dispatching by `unp_ver`:
+/// - `unp_ver == 15`: adaptive Huffman + LZ
 /// - `unp_ver >= 29` (RAR 2.9 / 3.x / 4.x): genuine `Rar29Decoder` LZ77 + Canonical Huffman
 /// - `unp_ver == 20 | 26` (RAR 2.0 / 2.6): genuine `decompress_rar20_stream` LZ77 + Canonical Huffman
 pub fn decompress_rar4_stream_with_state(
@@ -1153,6 +1154,11 @@ pub fn decompress_rar4_stream_with_state(
     solid: bool,
     rar29_state: &mut Rar29Decoder,
 ) -> Result<Vec<u8>> {
+    if unp_ver == 15 {
+        let mut out = Vec::new();
+        rar29_state.decode_legacy15(compressed, unpacked_size as u64, solid, &mut out)?;
+        return Ok(out);
+    }
     if unp_ver == 20 || unp_ver == 26 {
         return decompress_rar20_stream(compressed, unpacked_size);
     }
@@ -1174,6 +1180,11 @@ pub fn decompress_rar4_stream_to_writer<R: Read, W: Write>(
     state: &mut RarArchiveDecoderState,
     out: &mut W,
 ) -> Result<u64> {
+    if unp_ver == 15 {
+        return state
+            .rar29
+            .decode_legacy15(reader, unpacked_size, solid, out);
+    }
     if unp_ver == 20 || unp_ver == 26 {
         return state
             .rar20

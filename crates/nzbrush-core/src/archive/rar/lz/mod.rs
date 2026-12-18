@@ -2,6 +2,7 @@
 //! streaming LZ77 + Canonical Huffman decompressors, RAR4 `LHD_UNICODE` filename decoder, and RAR 2.9 encoder.
 
 mod huffman;
+mod rar15;
 mod rar20;
 mod rar29;
 mod stream_rar4;

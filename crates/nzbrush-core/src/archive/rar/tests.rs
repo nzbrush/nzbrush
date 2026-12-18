@@ -641,3 +641,38 @@ fn test_rar4_subblock_large_add_size_u64_max_rejected_without_wrap() {
         }
     }
 }
+
+#[test]
+fn rar15_embedded_comments_exclude_only_comment_from_header_crc() {
+    fn header(kind: u8, flags: u16, body: &[u8]) -> Vec<u8> {
+        let mut h = vec![0, 0, kind];
+        h.extend(flags.to_le_bytes());
+        h.extend(((7 + body.len() + 13) as u16).to_le_bytes());
+        h.extend(body);
+        let crc = crc32fast::hash(&h[2..]) as u16;
+        h[..2].copy_from_slice(&crc.to_le_bytes());
+        h.extend([0, 0, 0x75, 0, 0, 13, 0, 0, 0, 15, 0x30, 0, 0]);
+        h
+    }
+    let mut vol = RAR4_SIGNATURE.to_vec();
+    vol.extend(header(0x73, 10, &[0; 6]));
+    let mut body = vec![0; 26];
+    body[..8].copy_from_slice(&[3, 0, 0, 0, 3, 0, 0, 0]);
+    body[9..13].copy_from_slice(&crc32fast::hash(b"AAA").to_le_bytes());
+    body[17..20].copy_from_slice(&[15, 0x33, 1]);
+    let name_offset = vol.len() + 32;
+    for name in b"AB" {
+        body[25] = *name;
+        vol.extend(header(0x74, 0x8008, &body));
+        vol.extend([0xc5, 0xf2, 0x80]);
+    }
+    let v = super::headers::parse_rar4_unified(&vol).unwrap();
+    assert!(!v.chunks[0].is_solid && v.chunks[1].is_solid);
+    let mut state = lz::Rar29Decoder::new();
+    assert_eq!(
+        decompress_rar4_stream_with_state(&v.chunks[0].data, 3, 15, false, &mut state).unwrap(),
+        b"AAA"
+    );
+    vol[name_offset] ^= 1;
+    assert!(super::headers::parse_rar4_unified(&vol).is_err());
+}

@@ -624,10 +624,10 @@ fn test_rar4_encrypted_hp_corrupt_returns_corrupt_not_wrong_password() {
         "expected Corrupt after verified -hp header, got {err:?}"
     );
 
-    // 2. Verified `-hp` with unsupported compression version (`unp_ver = 15`): preserves Corrupt(reason).
+    // 2. Verified `-hp` with unsupported compression version (`unp_ver = 14`): preserves Corrupt(reason).
     let err_ver = decode_rar_file_to_file_with_options(
         std::slice::from_ref(&slice),
-        &make_spec(Some(true), 0x33, 15, crc32fast::hash(&plain)),
+        &make_spec(Some(true), 0x33, 14, crc32fast::hash(&plain)),
         Some(pw),
         &dir.path().join("out2.bin"),
         &mut state,
@@ -638,7 +638,7 @@ fn test_rar4_encrypted_hp_corrupt_returns_corrupt_not_wrong_password() {
     match err_ver {
         RarDecodeFailure::Corrupt(msg) => {
             assert!(
-                msg.contains("Unsupported legacy RAR compression version 15"),
+                msg.contains("Unsupported legacy RAR compression version 14"),
                 "unexpected Corrupt message: {msg}"
             );
         }
