@@ -1,6 +1,20 @@
+//! Provider-independent DNS-01 lifecycle. The persisted handle belongs to the
+//! provider that created it. Never remove records by name or TXT value.
+mod cloudflare;
 use super::*;
-use serde_json::{json, Value};
-const API: &str = "https://api.cloudflare.com/client/v4";
+use cloudflare::Cloudflare;
+use serde_json::Value;
+use std::future::Future;
+
+trait DnsProvider: Send + Sync {
+    fn create_txt(&self, name: &str, value: &str) -> impl Future<Output = Result<String>> + Send;
+    fn delete_txt(&self, handle: &str) -> impl Future<Output = Result<()>> + Send;
+}
+
+fn provider<'a>(storage: &'a SecretStore, c: &'a HttpsConfig) -> impl DnsProvider + 'a {
+    Cloudflare::new(storage, c)
+}
+
 fn pending(c: &HttpsConfig) -> String {
     format!("sec:pending-{}-{}", c.zone_id, c.domain)
 }
@@ -11,76 +25,41 @@ fn client() -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(15))
         .build()?)
 }
-fn token(storage: &SecretStore, c: &HttpsConfig) -> Result<String> {
-    storage
-        .get_secret(&format!("sec:token-{}", c.token_id))?
-        .context("Missing Cloudflare token")
-}
-pub(super) async fn cleanup(storage: &SecretStore, c: &HttpsConfig) -> Result<()> {
-    remove(storage, c, API).await
-}
-pub(super) async fn remove(storage: &SecretStore, c: &HttpsConfig, api: &str) -> Result<()> {
+
+async fn remove(storage: &SecretStore, c: &HttpsConfig, provider: &impl DnsProvider) -> Result<()> {
     let key = pending(c);
-    let Some(id) = storage.get_secret(&key)? else {
-        return Ok(());
-    };
-    ensure!(
-        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid record ID"
-    );
-    let r = client()?
-        .delete(format!("{api}/zones/{}/dns_records/{id}", c.zone_id))
-        .bearer_auth(token(storage, c)?)
-        .send()
-        .await?;
-    if r.status() != reqwest::StatusCode::NOT_FOUND {
-        ensure!(
-            r.error_for_status()?.json::<Value>().await?["success"] == true,
-            "TXT deletion failed"
-        )
+    if let Some(handle) = storage.get_secret(&key)? {
+        provider.delete_txt(&handle).await?;
+        storage.remove_secret(&key)?;
     }
-    storage.remove_secret(&key)?;
     Ok(())
 }
-pub(super) async fn create(
+
+async fn create(
     storage: &SecretStore,
     c: &HttpsConfig,
+    provider: &impl DnsProvider,
+    name: &str,
     value: &str,
-    api: &str,
 ) -> Result<()> {
-    remove(storage, c, api).await?;
-    let response = client()?
-        .post(format!("{api}/zones/{}/dns_records",c.zone_id))
-        .bearer_auth(token(storage,c)?)
-        .json(&json!({"type":"TXT","name":format!("_acme-challenge.{}",c.domain),"content":value,"ttl":60}))
-        .send().await?.error_for_status()?.json::<Value>().await?;
-    ensure!(
-        response["success"] == true,
-        "Cloudflare rejected TXT record"
-    );
-    let id = response["result"]["id"]
-        .as_str()
-        .context("Missing record ID")?;
-    ensure!(
-        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid record ID"
-    );
-    if let Err(error) = storage.put_secret_at(&pending(c), id) {
-        // We own only this TXT ID. Never enumerate/delete matching names.
-        let _ = client()?
-            .delete(format!("{api}/zones/{}/dns_records/{id}", c.zone_id))
-            .bearer_auth(token(storage, c)?)
-            .send()
-            .await;
+    remove(storage, c, provider).await?;
+    let handle = provider.create_txt(name, value).await?;
+    if let Err(error) = storage.put_secret_at(&pending(c), &handle) {
+        let _ = provider.delete_txt(&handle).await;
         return Err(error.into());
     }
     Ok(())
 }
+
+pub(super) async fn cleanup(storage: &SecretStore, c: &HttpsConfig) -> Result<()> {
+    remove(storage, c, &provider(storage, c)).await
+}
+
 pub(super) async fn present(storage: &SecretStore, c: &HttpsConfig, value: &str) -> Result<()> {
-    create(storage, c, value, API).await?;
+    let name = format!("_acme-challenge.{}", c.domain);
+    create(storage, c, &provider(storage, c), &name, value).await?;
     // Wait until a public resolver returns this specific proof, not a stale TXT.
     let client = client()?;
-    let name = format!("_acme-challenge.{}", c.domain);
     for _ in 0..24 {
         sleep(Duration::from_secs(5)).await;
         let Ok(response) = client
@@ -106,4 +85,22 @@ pub(super) async fn present(storage: &SecretStore, c: &HttpsConfig, value: &str)
         }
     }
     anyhow::bail!("DNS propagation timeout")
+}
+
+#[cfg(test)]
+pub(super) async fn exercise_cloudflare(
+    storage: &SecretStore,
+    c: &HttpsConfig,
+    api: &str,
+) -> Result<()> {
+    let provider = Cloudflare::new(storage, c).with_endpoint(api);
+    create(
+        storage,
+        c,
+        &provider,
+        "_acme-challenge.test.invalid",
+        "proof",
+    )
+    .await?;
+    remove(storage, c, &provider).await
 }

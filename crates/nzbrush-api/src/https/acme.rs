@@ -106,7 +106,7 @@ pub(super) async fn provision(
             Challenge::Dns => {
                 dns::present(storage, c, &ch.key_authorization().dns_value())
                     .await
-                    .context(Stage("Cloudflare DNS challenge failed"))?;
+                    .context(Stage("DNS-01 challenge failed"))?;
             }
         }
         ch.set_ready().await?;

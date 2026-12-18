@@ -200,8 +200,9 @@ async fn dns_token_is_private_and_only_created_record_is_deleted() {
         axum::Json(json!({"success":true,"result":{"id":id}}))
     });
     let server = tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
-    dns::create(&storage, &cfg, "proof", &base).await.unwrap();
-    dns::remove(&storage, &cfg, &base).await.unwrap();
+    dns::exercise_cloudflare(&storage, &cfg, &base)
+        .await
+        .unwrap();
     server.abort();
 }
 
