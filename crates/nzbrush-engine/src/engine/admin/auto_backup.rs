@@ -1,5 +1,6 @@
 use super::*;
 use nzbrush_core::config::AutoBackupInterval;
+pub use nzbrush_core::state::backup_scrub::BackupDbSummary;
 pub use nzbrush_core::state::SqliteMaintenanceReport;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -103,6 +104,21 @@ pub struct AutoBackupRestoreReport {
     pub reset_jobs: usize,
     pub finalized_published_jobs: usize,
     pub restart_required: bool,
+}
+
+/// Read-only preview comparing the live state database against a retained or uploaded snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoBackupRestorePreview {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub modified_at: Option<i64>,
+    pub schema_migration_needed: bool,
+    pub live: BackupDbSummary,
+    pub snapshot: BackupDbSummary,
+    pub recoverable_fetching_jobs: u64,
+    pub redacted_fetching_jobs: u64,
+    pub preserved_live_quota_calls: u64,
+    pub active_work_conflict: bool,
 }
 
 /// Current automatic backup configuration, schedule timestamps, and retained backup list.
@@ -565,15 +581,12 @@ fn has_redaction_marker(raw: &str) -> bool {
         || raw.contains("%2A%2A%2A")
 }
 
-fn is_restored_fetch_recoverable(
-    pending: Option<&nzbrush_core::state::PendingFetch>,
+fn is_restored_fetch_url_recoverable(
+    raw_url: &str,
     cfg: &Config,
     secret_store: &SecretStore,
 ) -> bool {
-    let Some(pf) = pending else {
-        return false;
-    };
-    let raw = pf.raw_url.trim();
+    let raw = raw_url.trim();
     if raw.is_empty() || has_redaction_marker(raw) || is_secret_ref(raw) {
         return false;
     }
@@ -588,6 +601,14 @@ fn is_restored_fetch_recoverable(
         return false;
     };
     matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+}
+
+fn is_restored_fetch_recoverable(
+    pending: Option<&nzbrush_core::state::PendingFetch>,
+    cfg: &Config,
+    secret_store: &SecretStore,
+) -> bool {
+    pending.is_some_and(|pf| is_restored_fetch_url_recoverable(&pf.raw_url, cfg, secret_store))
 }
 
 fn sanitize_restore_error(err: NzbError) -> NzbError {
@@ -1406,6 +1427,116 @@ impl NzbEngine {
             finalized_published_jobs: repair.finalized_published_jobs,
             restart_required: false,
         })
+    }
+
+    fn inspect_backup_for_preview(
+        &self,
+        backup_path: &Path,
+        cfg: &Config,
+        filename: String,
+        size_bytes: u64,
+        modified_at: Option<i64>,
+    ) -> Result<AutoBackupRestorePreview> {
+        let inspection = self
+            .store
+            .inspect_restore_from(backup_path)
+            .map_err(|err| {
+                tracing::warn!(
+                    component = "auto_backup",
+                    filename = %filename,
+                    path = %backup_path.display(),
+                    error = %err,
+                    "Failed to inspect SQLite backup snapshot for restore preview"
+                );
+                sanitize_restore_error(err)
+            })?;
+
+        let mut recoverable_fetching_jobs = 0u64;
+        let mut redacted_fetching_jobs = 0u64;
+        for (_nzo_id, raw_url) in &inspection.snapshot_fetching_urls {
+            if raw_url
+                .as_deref()
+                .is_some_and(|raw| is_restored_fetch_url_recoverable(raw, cfg, &self.secret_store))
+            {
+                recoverable_fetching_jobs += 1;
+            } else {
+                redacted_fetching_jobs += 1;
+            }
+        }
+
+        let active_work_conflict = self.has_active_maintenance_or_restore_work();
+        Ok(AutoBackupRestorePreview {
+            filename,
+            size_bytes,
+            modified_at,
+            schema_migration_needed: inspection.schema_migration_needed,
+            live: inspection.live,
+            snapshot: inspection.snapshot,
+            recoverable_fetching_jobs,
+            redacted_fetching_jobs,
+            preserved_live_quota_calls: inspection.preserved_live_quota_calls,
+            active_work_conflict,
+        })
+    }
+
+    /// Read-only preview of restoring a retained automatic `.db` snapshot without mutating live
+    /// state or acquiring `restore_gate`.
+    pub fn preview_auto_backup_db(&self, filename: &str) -> Result<AutoBackupRestorePreview> {
+        let cfg = self.config_snapshot();
+        let backup_dir = auto_backup_dir(&cfg);
+        let _guard = self.auto_backup_lock.lock();
+        let entry = resolve_auto_backup_file(&backup_dir, filename)?;
+
+        if entry.kind != AutoBackupKind::StateDb {
+            return Err(NzbError::Config(
+                "Redacted config TOML snapshots are download-only and cannot be restored directly so live credentials are never overwritten"
+                    .into(),
+            ));
+        }
+
+        self.inspect_backup_for_preview(
+            &entry.path,
+            &cfg,
+            entry.filename,
+            entry.size_bytes,
+            Some(entry.modified_at),
+        )
+    }
+
+    /// Read-only preview of restoring an already-staged uploaded `.db`/`.sqlite`/`.sqlite3`
+    /// snapshot file without mutating live state or acquiring `restore_gate`.
+    pub fn preview_uploaded_backup_file(
+        &self,
+        original_filename: &str,
+        staged_path: &Path,
+    ) -> Result<AutoBackupRestorePreview> {
+        let display_name = sanitize_uploaded_backup_name(original_filename)?;
+        let meta = std::fs::symlink_metadata(staged_path).map_err(|err| {
+            tracing::warn!(
+                component = "auto_backup",
+                filename = %display_name,
+                error = %err,
+                "Failed to inspect staged uploaded SQLite backup snapshot for preview"
+            );
+            sanitize_restore_error(err.into())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(NzbError::Database(
+                "Uploaded backup path is not a regular file".into(),
+            ));
+        }
+        let size_bytes = meta.len();
+        if size_bytes == 0 {
+            return Err(NzbError::Database("Uploaded backup file is empty".into()));
+        }
+        if size_bytes > MAX_UPLOADED_BACKUP_RESTORE_BYTES as u64 {
+            return Err(NzbError::Storage(format!(
+                "Uploaded backup exceeds maximum restore size ({MAX_UPLOADED_BACKUP_RESTORE_BYTES} bytes)"
+            )));
+        }
+
+        let cfg = self.config_snapshot();
+        self.inspect_backup_for_preview(staged_path, &cfg, display_name, size_bytes, None)
     }
 
     /// Maximum accepted byte length for an uploaded SQLite state snapshot restore.

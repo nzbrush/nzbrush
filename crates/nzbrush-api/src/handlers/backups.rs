@@ -236,7 +236,7 @@ pub(super) async fn download_auto_backup(
     }
 }
 
-fn check_backup_write_access(
+fn check_backup_external_access(
     cfg: &Config,
     client: &ClientAccess,
 ) -> Result<(), (StatusCode, Value)> {
@@ -255,6 +255,14 @@ fn check_backup_write_access(
             }),
         ));
     }
+    Ok(())
+}
+
+fn check_backup_write_access(
+    cfg: &Config,
+    client: &ClientAccess,
+) -> Result<(), (StatusCode, Value)> {
+    check_backup_external_access(cfg, client)?;
     if cfg.config_lock {
         return Err((
             StatusCode::FORBIDDEN,
@@ -266,6 +274,96 @@ fn check_backup_write_access(
         ));
     }
     Ok(())
+}
+
+/// Read-only preview of restoring a retained automatic `.db` snapshot.
+pub(super) async fn preview_auto_backup(
+    engine: Arc<NzbEngine>,
+    cfg: &Config,
+    client: &ClientAccess,
+    filename: String,
+) -> (StatusCode, Value) {
+    if let Err(resp) = check_backup_external_access(cfg, client) {
+        return resp;
+    }
+
+    match tokio::task::spawn_blocking(move || engine.preview_auto_backup_db(&filename)).await {
+        Ok(Ok(preview)) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "preview": preview,
+            }),
+        ),
+        Ok(Err(err)) => map_auto_backup_error(err, true),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                error = %err,
+                "Auto-backup restore preview task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "code": "backup_io_error",
+                    "error": "Auto-backup restore preview failed"
+                }),
+            )
+        }
+    }
+}
+
+/// Read-only preview of restoring an already-staged uploaded `.db`/`.sqlite`/`.sqlite3` snapshot.
+pub(super) async fn preview_uploaded_backup_file(
+    engine: Arc<NzbEngine>,
+    cfg: &Config,
+    client: &ClientAccess,
+    uploaded: Option<(String, super::upload::AsyncStagedUploadFile)>,
+) -> (StatusCode, Value) {
+    if let Err(resp) = check_backup_write_access(cfg, client) {
+        return resp;
+    }
+    let Some((filename, staged)) = uploaded else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "status": false,
+                "code": "missing_backup_file",
+                "error": "No SQLite backup file was uploaded"
+            }),
+        );
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        engine.preview_uploaded_backup_file(&filename, staged.path())
+    })
+    .await
+    {
+        Ok(Ok(preview)) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "preview": preview,
+            }),
+        ),
+        Ok(Err(err)) => map_auto_backup_error(err, true),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                error = %err,
+                "Uploaded backup restore preview task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "code": "backup_io_error",
+                    "error": "Uploaded backup restore preview failed"
+                }),
+            )
+        }
+    }
 }
 
 /// Restore the live SQLite state database from a retained automatic `.db` snapshot.

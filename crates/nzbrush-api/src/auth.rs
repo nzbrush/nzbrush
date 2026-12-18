@@ -592,6 +592,8 @@ pub fn authorize_file_upload(
         .unwrap_or_default();
     let effective_mode = if mode.is_empty() || matches!(mode.as_str(), "version" | "auth") {
         "addfile"
+    } else if mode == "preview_backup_restore" {
+        "restore_uploaded_backup"
     } else {
         mode.as_str()
     };
@@ -646,7 +648,7 @@ pub(crate) fn authorize_api_action(
                 // RC3 allows the queue timer at these exposure levels but still
                 // subjects it to config_lock below.
                 if (is_config_write_mode(mode) && !is_config_pause(mode, name))
-                    || mode == "revoke_session"
+                    || matches!(mode, "revoke_session" | "preview_backup_restore")
                 {
                     return Err("External configuration modification denied");
                 }

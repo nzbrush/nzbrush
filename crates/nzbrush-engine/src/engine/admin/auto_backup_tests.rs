@@ -1427,3 +1427,177 @@ async fn restore_uploaded_backup_file_validates_and_restores_staged_path_directl
         .unwrap_or(0);
     assert_eq!(leftover_temps, 0);
 }
+
+#[tokio::test]
+async fn preview_auto_backup_and_uploaded_backup_classify_fetching_conflict_and_preserve_live_db() {
+    let tmp = TempDir::new().unwrap();
+    let (engine, _) = test_engine_with_secrets(&tmp);
+    let admin_dir = engine.config_snapshot().admin_dir;
+
+    let nzb_v1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.test" date="1700000000" subject="PreviewV1.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="64" number="1">prev-v1@example.invalid</segment></segments>
+  </file>
+</nzb>"#;
+    let nzb_v2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.test" date="1700000000" subject="PreviewV2.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="64" number="1">prev-v2@example.invalid</segment></segments>
+  </file>
+</nzb>"#;
+
+    let queued_id = engine
+        .add_nzb_bytes("v1.nzb", nzb_v1.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let template_job = engine.store.get_job(&queued_id).unwrap().unwrap();
+
+    let mut fetch_ok = template_job.clone();
+    fetch_ok.nzo_id = "nzo_prev_fetch_ok".into();
+    fetch_ok.name = "FetchOk".into();
+    fetch_ok.work_dir = tmp.path().join("fetch_ok");
+    fetch_ok.status = JobStatus::Fetching;
+    engine
+        .store
+        .insert_placeholder_job_with_fetch(&fetch_ok, "https://public.example.test/ok.nzb", "{}")
+        .unwrap();
+
+    let mut fetch_redacted = template_job;
+    fetch_redacted.nzo_id = "nzo_prev_fetch_secret".into();
+    fetch_redacted.name = "FetchSecret".into();
+    fetch_redacted.work_dir = tmp.path().join("fetch_sec");
+    fetch_redacted.status = JobStatus::Fetching;
+    engine
+        .store
+        .insert_placeholder_job_with_fetch(
+            &fetch_redacted,
+            "https://indexer.example.test/getnzb?id=42&apikey=SUPER_SECRET_TOKEN",
+            "{}",
+        )
+        .unwrap();
+
+    let report = engine
+        .run_auto_backup_now_at(Timestamp::from_second(1_776_000_000).unwrap())
+        .unwrap();
+    let db_info = report.state_db_backup.unwrap();
+    let cfg_info = report.config_backup.unwrap();
+
+    // Mutate live state after snapshot: add another queued job + record live indexer quota call.
+    let live_only_id = engine
+        .add_nzb_bytes("v2.nzb", nzb_v2.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    engine
+        .store
+        .try_reserve_indexer_api_call("idx-preview", Some(20), 24, "search", 1_776_000_100)
+        .unwrap();
+
+    // 1. Retained DB preview reports exact counts, Fetching classification, and zero conflict.
+    let preview = engine.preview_auto_backup_db(&db_info.filename).unwrap();
+    assert_eq!(preview.filename, db_info.filename);
+    assert_eq!(preview.size_bytes, db_info.size_bytes);
+    assert_eq!(preview.modified_at, Some(db_info.modified_at));
+    assert!(!preview.schema_migration_needed);
+    assert_eq!(preview.snapshot.active_jobs, 3);
+    assert_eq!(preview.snapshot.queued_jobs, 1);
+    assert_eq!(preview.snapshot.fetching_jobs, 2);
+    assert_eq!(preview.live.active_jobs, 4);
+    assert_eq!(preview.live.queued_jobs, 2);
+    assert_eq!(preview.recoverable_fetching_jobs, 1);
+    assert_eq!(preview.redacted_fetching_jobs, 1);
+    assert_eq!(preview.preserved_live_quota_calls, 1);
+    assert!(!preview.active_work_conflict);
+
+    // 2. Each of the 4 active work sets triggers active_work_conflict=true without failing preview.
+    engine.active_download_ids.lock().insert("dl_1".into());
+    assert!(
+        engine
+            .preview_auto_backup_db(&db_info.filename)
+            .unwrap()
+            .active_work_conflict
+    );
+    engine.active_download_ids.lock().remove("dl_1");
+
+    engine.active_postproc_ids.lock().insert("pp_1".into());
+    assert!(
+        engine
+            .preview_auto_backup_db(&db_info.filename)
+            .unwrap()
+            .active_work_conflict
+    );
+    engine.active_postproc_ids.lock().remove("pp_1");
+
+    engine.local_unpack_ids.lock().insert("unpack_1".into());
+    assert!(
+        engine
+            .preview_auto_backup_db(&db_info.filename)
+            .unwrap()
+            .active_work_conflict
+    );
+    engine.local_unpack_ids.lock().remove("unpack_1");
+
+    engine.active_url_fetch_ids.lock().insert("fetch_1".into());
+    assert!(
+        engine
+            .preview_auto_backup_db(&db_info.filename)
+            .unwrap()
+            .active_work_conflict
+    );
+    engine.active_url_fetch_ids.lock().remove("fetch_1");
+
+    // 3. Config TOML retained backup is rejected with download-only error.
+    let toml_err = engine
+        .preview_auto_backup_db(&cfg_info.filename)
+        .unwrap_err();
+    assert!(
+        matches!(toml_err, NzbError::Config(ref m) if m.contains("download-only")),
+        "unexpected .toml preview error: {toml_err:?}"
+    );
+
+    // 4. Uploaded staged file preview sanitizes filename, sets modified_at=None, and rejects corrupt bytes cleanly.
+    let staged_copy = tmp.path().join("staged_preview_copy.db");
+    std::fs::copy(
+        PathBuf::from(&report.backup_dir).join(&db_info.filename),
+        &staged_copy,
+    )
+    .unwrap();
+    let up_preview = engine
+        .preview_uploaded_backup_file("../../exports/my_backup.sqlite3", &staged_copy)
+        .unwrap();
+    assert_eq!(up_preview.filename, "my_backup.sqlite3");
+    assert_eq!(up_preview.size_bytes, db_info.size_bytes);
+    assert_eq!(up_preview.modified_at, None);
+    assert_eq!(up_preview.snapshot, preview.snapshot);
+    assert_eq!(up_preview.live, preview.live);
+    assert_eq!(up_preview.recoverable_fetching_jobs, 1);
+    assert_eq!(up_preview.redacted_fetching_jobs, 1);
+
+    let corrupt_staged = tmp.path().join("corrupt_staged.db");
+    std::fs::write(&corrupt_staged, b"corrupt-sqlite-bytes-0123456789").unwrap();
+    let corrupt_err = engine
+        .preview_uploaded_backup_file("corrupt.db", &corrupt_staged)
+        .unwrap_err();
+    assert!(matches!(corrupt_err, NzbError::Database(_)));
+    assert!(
+        !corrupt_err
+            .to_string()
+            .contains(&admin_dir.to_string_lossy().to_string()),
+        "corrupt preview error must not leak admin_dir: {corrupt_err}"
+    );
+    assert!(
+        !corrupt_err
+            .to_string()
+            .contains(&tmp.path().to_string_lossy().to_string()),
+        "corrupt preview error must not leak staged path: {corrupt_err}"
+    );
+
+    // 5. Live DB remains completely untouched by all preview calls.
+    assert!(engine.store.get_job(&live_only_id).unwrap().is_some());
+}

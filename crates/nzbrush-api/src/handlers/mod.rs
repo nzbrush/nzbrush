@@ -260,9 +260,22 @@ fn is_migrate_mode(params: &HashMap<String, String>) -> bool {
 }
 
 fn is_backup_upload_mode(params: &HashMap<String, String>) -> bool {
-    params
-        .get("mode")
-        .is_some_and(|m| m.eq_ignore_ascii_case("restore_uploaded_backup"))
+    params.get("mode").is_some_and(|m| {
+        m.eq_ignore_ascii_case("restore_uploaded_backup")
+            || m.eq_ignore_ascii_case("preview_backup_restore")
+    })
+}
+
+fn is_multipart_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.trim()
+                .to_ascii_lowercase()
+                .starts_with("multipart/form-data")
+        })
+        .unwrap_or(false)
 }
 
 fn backup_upload_error_response(
@@ -527,9 +540,11 @@ pub async fn api_post_handler(
         }
         let mut authenticated = if session_authed {
             if is_backup_upload_mode(&params) {
-                if let Err(msg) =
-                    authorize_api_call(&cfg, "restore_uploaded_backup", KeyScope::ApiKey, &client)
-                {
+                let mode_l = params
+                    .get("mode")
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if let Err(msg) = authorize_api_call(&cfg, &mode_l, KeyScope::ApiKey, &client) {
                     return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
                 }
             }
@@ -603,6 +618,8 @@ pub async fn api_post_handler(
                         .unwrap_or_else(|| "addfile".into());
                     let eff_mode = if mode_l.is_empty() {
                         "addfile"
+                    } else if mode_l == "preview_backup_restore" {
+                        "restore_uploaded_backup"
                     } else {
                         mode_l.as_str()
                     };
@@ -848,13 +865,19 @@ pub async fn api_post_handler(
                 }
             }
             if is_backup_upload_mode(&params) {
+                let mode_label = params
+                    .get("mode")
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "restore_uploaded_backup".to_string());
                 drop(streamed);
                 drop(_stream_permit);
                 return backup_upload_error_response(
                     &params,
                     StatusCode::BAD_REQUEST,
                     "invalid_upload_order",
-                    "mode=restore_uploaded_backup must be specified in the query string or before the uploaded file field",
+                    &format!(
+                        "mode={mode_label} must be specified in the query string or before the uploaded file field"
+                    ),
                 );
             } else {
                 let bytes = match streamed.into_bytes(&fname) {
@@ -1271,6 +1294,7 @@ async fn dispatch_api(
             | "download_auto_backup"
             | "restore_auto_backup"
             | "restore_uploaded_backup"
+            | "preview_backup_restore"
             | "sqlite_maintenance"
     ) {
         if !is_post {
@@ -1810,6 +1834,21 @@ async fn route_api_mode_inner(
                 backups::restore_uploaded_backup(engine, &cfg, &client, uploaded).await
             } else {
                 backups::restore_uploaded_backup_file(engine, &cfg, &client, None).await
+            }
+        }
+        "preview_backup_restore" => {
+            if staged_backup.is_some() {
+                backups::preview_uploaded_backup_file(engine, &cfg, &client, staged_backup).await
+            } else if let Some(filename) = params
+                .get("value")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                backups::preview_auto_backup(engine, &cfg, &client, filename.to_string()).await
+            } else if is_multipart_content_type(&headers) {
+                backups::preview_uploaded_backup_file(engine, &cfg, &client, None).await
+            } else {
+                backups::preview_auto_backup(engine, &cfg, &client, String::new()).await
             }
         }
         "sqlite_maintenance" => {

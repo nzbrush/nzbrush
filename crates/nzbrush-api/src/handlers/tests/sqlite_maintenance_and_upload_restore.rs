@@ -846,3 +846,298 @@ async fn restore_uploaded_backup_rejects_late_mode_field_after_file_part() {
     assert_eq!(body["status"], false);
     assert_eq!(body["code"], "invalid_upload_order");
 }
+
+#[tokio::test]
+async fn preview_backup_restore_covers_retained_and_uploaded_auth_exposure_lock_and_diff_accuracy()
+{
+    let api = TestApiHarness::with_custom_state(|st| {
+        st.engine.update_config(|cfg| {
+            cfg.auto_backup.enabled = true;
+            cfg.auto_backup.include_config = true;
+            cfg.auto_backup.include_state_db = true;
+            cfg.web_username = "admin".into();
+            cfg.web_password = "secret-pw".into();
+            cfg.inet_exposure = InetExposure::FullWeb;
+            cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
+        });
+    })
+    .await;
+
+    let admin_str = api.engine.config_snapshot().admin_dir.display().to_string();
+
+    // Seed snapshot state: 1 queued job + 1 history record, then run auto-backup.
+    let job_v1 = api
+        .engine
+        .add_nzb_bytes(
+            "preview_v1.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions {
+                name: Some("PreviewSnapJob".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    api.engine
+        .upsert_history_record(&test_history_record(
+            "hist_prev_v1",
+            "PreviewSnapHist",
+            "Completed",
+            1_700_050_000,
+        ))
+        .unwrap();
+
+    let run_body = api.post_json("mode=run_auto_backup").await;
+    assert_eq!(run_body["status"], true);
+    let db_filename = run_body["report"]["state_db_backup"]["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cfg_filename = run_body["report"]["config_backup"]["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let snap_bytes = std::fs::read(
+        api.engine
+            .config_snapshot()
+            .admin_dir
+            .join("backups")
+            .join(&db_filename),
+    )
+    .unwrap();
+
+    // Mutate live DB after snapshot: add job_v2, add live history, add live indexer API call.
+    let job_v2 = api
+        .engine
+        .add_nzb_bytes(
+            "preview_v2.nzb",
+            sample_nzb()
+                .replace("seg1@example.invalid", "prev-v2-seg1@example.invalid")
+                .as_bytes(),
+            AddJobOptions {
+                name: Some("PreviewLiveOnlyJob".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    api.engine
+        .upsert_history_record(&test_history_record(
+            "hist_prev_live",
+            "PreviewLiveHist",
+            "Completed",
+            1_700_060_000,
+        ))
+        .unwrap();
+    api.engine
+        .state_store()
+        .try_reserve_indexer_api_call("idx-prev-live", Some(20), 24, "search", 1_775_500_000)
+        .unwrap();
+
+    let build_upload = |filename: &str, bytes: &[u8]| {
+        let part = multipart::Part::bytes(bytes.to_vec()).file_name(filename.to_string());
+        multipart::Form::new().part("backup_file", part)
+    };
+
+    // 1. Auth & method guards: anonymous -> 401, nzb_key -> 403, GET -> 405.
+    assert_eq!(
+        api.raw_post(&format!("mode=preview_backup_restore&value={db_filename}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        api.raw_post(&format!(
+            "mode=preview_backup_restore&apikey=test-nzb-key&value={db_filename}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.raw_get(&format!(
+            "mode=preview_backup_restore&apikey=test-api-key&value={db_filename}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    // 2. Cookie session requires CSRF token on POST (missing CSRF -> 403, valid CSRF -> 200).
+    let (cookie, csrf) = login_web_session(&api, "admin", "secret-pw").await;
+    assert_eq!(
+        api.raw_post(&format!("mode=preview_backup_restore&value={db_filename}"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let sess_resp = api
+        .raw_post(&format!("mode=preview_backup_restore&value={db_filename}"))
+        .header(axum::http::header::COOKIE, &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sess_resp.status(), StatusCode::OK);
+    let sess_body: serde_json::Value = sess_resp.json().await.unwrap();
+    assert_eq!(sess_body["status"], true);
+    assert_eq!(sess_body["preview"]["filename"], db_filename);
+
+    // 3. External restricted exposure (ApiOnly / FullApi / FullWebNoConfig) -> 403 forbidden
+    //    for both retained and multipart upload preview.
+    for exposure in [
+        InetExposure::ApiOnly,
+        InetExposure::FullApi,
+        InetExposure::FullWebNoConfig,
+    ] {
+        api.engine.update_config(|c| c.inet_exposure = exposure);
+        let ext_ret = api
+            .raw_post(&format!(
+                "mode=preview_backup_restore&apikey=test-api-key&value={db_filename}"
+            ))
+            .header("X-Forwarded-For", "198.51.100.42")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ext_ret.status(), StatusCode::FORBIDDEN);
+        let ext_ret_body: serde_json::Value = ext_ret.json().await.unwrap();
+        assert_eq!(ext_ret_body["code"], "forbidden");
+
+        let ext_up = api
+            .raw_post("mode=preview_backup_restore&apikey=test-api-key")
+            .header("X-Forwarded-For", "198.51.100.42")
+            .multipart(build_upload("snap.db", &snap_bytes))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ext_up.status(), StatusCode::FORBIDDEN);
+        let ext_up_body: serde_json::Value = ext_up.json().await.unwrap();
+        assert_eq!(ext_up_body["code"], "forbidden");
+    }
+    api.engine
+        .update_config(|c| c.inet_exposure = InetExposure::FullWeb);
+
+    // 4. config_lock allows retained preview (read-only) but blocks multipart upload preview
+    //    BEFORE streaming file bytes.
+    api.engine.update_config(|c| c.config_lock = true);
+    let locked_retained = api
+        .post_json(&format!("mode=preview_backup_restore&value={db_filename}"))
+        .await;
+    assert_eq!(locked_retained["status"], true);
+    assert_eq!(locked_retained["preview"]["snapshot"]["active_jobs"], 1);
+    assert_eq!(locked_retained["preview"]["live"]["active_jobs"], 2);
+
+    let slow_locked = SlowMultipartConn::start_file_upload(
+        &api.host_port(),
+        "/api?mode=preview_backup_restore&apikey=test-api-key",
+        "prevlockbound",
+        100 * 1024 * 1024,
+        "huge.db",
+        b"SQLite format 3\0",
+    )
+    .await;
+    let (slow_status, slow_body) = slow_locked
+        .read_status_and_json(Duration::from_secs(2))
+        .await;
+    assert_eq!(slow_status, 403);
+    assert_eq!(slow_body["code"], "config_locked");
+    api.engine.update_config(|c| c.config_lock = false);
+
+    // 5. Retained validation errors: .toml -> unsupported_restore_target, missing -> backup_not_found,
+    //    traversal -> invalid_backup_name.
+    let toml_resp = api
+        .raw_post(&format!(
+            "mode=preview_backup_restore&apikey=test-api-key&value={cfg_filename}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toml_resp.status(), StatusCode::BAD_REQUEST);
+    let toml_body: serde_json::Value = toml_resp.json().await.unwrap();
+    assert_eq!(toml_body["code"], "unsupported_restore_target");
+
+    let missing_resp = api
+        .raw_post(
+            "mode=preview_backup_restore&apikey=test-api-key&value=auto_state_20200101_000000.db",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    let missing_body: serde_json::Value = missing_resp.json().await.unwrap();
+    assert_eq!(missing_body["code"], "backup_not_found");
+
+    // 6. Late mode field after file part -> 400 invalid_upload_order.
+    let late_form = multipart::Form::new()
+        .part(
+            "backup_file",
+            multipart::Part::bytes(b"not-a-db".to_vec()).file_name("late_prev.db"),
+        )
+        .text("mode", "preview_backup_restore");
+    let late_resp = api
+        .client
+        .post(format!("{}?apikey={}", api.base, api.api_key))
+        .multipart(late_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late_resp.status(), StatusCode::BAD_REQUEST);
+    let late_body: serde_json::Value = late_resp.json().await.unwrap();
+    assert_eq!(late_body["code"], "invalid_upload_order");
+
+    // 7. Corrupt upload -> 400 invalid_backup_snapshot with zero server paths leaked.
+    let corrupt_resp = api
+        .post_multipart_resp(
+            "mode=preview_backup_restore",
+            build_upload("corrupt.db", b"definitely-not-a-sqlite-file"),
+        )
+        .await;
+    assert_eq!(corrupt_resp.status(), StatusCode::BAD_REQUEST);
+    let corrupt_text = corrupt_resp.text().await.unwrap();
+    let corrupt_body: serde_json::Value = serde_json::from_str(&corrupt_text).unwrap();
+    assert_eq!(corrupt_body["status"], false);
+    assert_eq!(corrupt_body["code"], "invalid_backup_snapshot");
+    assert!(
+        !corrupt_text.contains(&admin_str),
+        "corrupt preview response must not leak admin_dir: {corrupt_text}"
+    );
+
+    // 8. Valid multipart upload preview returns accurate diff and leaves live DB untouched.
+    let up_body = api
+        .post_multipart_json(
+            "mode=preview_backup_restore",
+            build_upload("uploaded_check.sqlite", &snap_bytes),
+        )
+        .await;
+    assert_eq!(up_body["status"], true);
+    let prev = &up_body["preview"];
+    assert_eq!(prev["filename"], "uploaded_check.sqlite");
+    assert_eq!(prev["size_bytes"], snap_bytes.len() as u64);
+    assert!(prev["modified_at"].is_null());
+    assert_eq!(prev["schema_migration_needed"], false);
+    assert_eq!(prev["snapshot"]["active_jobs"], 1);
+    assert_eq!(prev["snapshot"]["history_count"], 1);
+    assert_eq!(prev["snapshot"]["newest_history_at"], 1_700_050_000);
+    assert_eq!(prev["live"]["active_jobs"], 2);
+    assert_eq!(prev["live"]["history_count"], 2);
+    assert_eq!(prev["live"]["newest_history_at"], 1_700_060_000);
+    assert_eq!(prev["preserved_live_quota_calls"], 1);
+    assert_eq!(prev["active_work_conflict"], false);
+
+    // Live DB must still contain both jobs and both history entries!
+    assert!(api.engine.get_job(&job_v1).unwrap().is_some());
+    assert!(api.engine.get_job(&job_v2).unwrap().is_some());
+}
