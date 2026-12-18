@@ -57,23 +57,19 @@ jobs:
             rustflags: '--cfg aes_armv8 -C target-feature=+crt-static'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    container:
-      image: rust:alpine
     steps:
       - uses: actions/checkout@v4
-      - name: Install musl build toolchain
-        run: apk add --no-cache musl-dev gcc g++ make perl tar
-      - name: Identify Rust toolchain
+      - name: Pull rust:alpine and identify Rust toolchain
         id: rust
         run: |
-          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
-          echo "cargo_home=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
+          docker pull rust:alpine
+          echo "version=$(docker run --rm rust:alpine rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
           path: |
-            ${{ steps.rust.outputs.cargo_home }}/registry/index
-            ${{ steps.rust.outputs.cargo_home }}/registry/cache
-            ${{ steps.rust.outputs.cargo_home }}/git/db
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
           key: ci-musl-${{ matrix.target }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
@@ -82,7 +78,25 @@ jobs:
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
           NZBRUSH_BUILD_COMMIT: ${{ github.sha }}
-        run: cargo check --locked --target ${{ matrix.target }} --workspace --bins --lib
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p "$HOME/.cargo" target
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$HOME/.cargo:/cargo" \
+            -w /work \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TERM_COLOR=always \
+            -e RUSTFLAGS \
+            -e NZBRUSH_BUILD_COMMIT \
+            -e TARGET \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:alpine sh -euxc '
+              apk add --no-cache musl-dev gcc g++ make perl su-exec
+              exec su-exec "$HOST_UID:$HOST_GID" cargo check --locked --target "$TARGET" --workspace --bins --lib
+            '
 
   webui:
     name: WebUI tests

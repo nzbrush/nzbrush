@@ -26,23 +26,36 @@ jobs:
             target: aarch64-unknown-linux-musl
             rustflags: '--cfg aes_armv8 -C target-feature=+crt-static'
     runs-on: ${{ matrix.runner }}
-    container:
-      image: rust:alpine
     steps:
       - uses: actions/checkout@v4
-      - name: Install musl build toolchain
-        run: apk add --no-cache musl-dev gcc g++ make perl file tar
       - name: Build static Linux musl binary (with jemalloc)
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
           NZBRUSH_BUILD_COMMIT: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p nzbrush-cli --bin nzbrush
-          BIN="target/${{ matrix.target }}/release/nzbrush"
-          file "$BIN" | grep -Eq 'statically linked|static-pie linked'
-          strip "$BIN"
-          "$BIN" --version
-          "$BIN" version
+          mkdir -p "$HOME/.cargo" target
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$HOME/.cargo:/cargo" \
+            -w /work \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TERM_COLOR=always \
+            -e RUSTFLAGS \
+            -e NZBRUSH_BUILD_COMMIT \
+            -e TARGET \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:alpine sh -euxc '
+              apk add --no-cache musl-dev gcc g++ make perl file su-exec
+              su-exec "$HOST_UID:$HOST_GID" cargo build --release --locked --target "$TARGET" -p nzbrush-cli --bin nzbrush
+              BIN="target/$TARGET/release/nzbrush"
+              file "$BIN" | grep -Eq "statically linked|static-pie linked"
+              su-exec "$HOST_UID:$HOST_GID" strip "$BIN"
+              su-exec "$HOST_UID:$HOST_GID" "$BIN" --version
+              su-exec "$HOST_UID:$HOST_GID" "$BIN" version
+            '
       - name: Package release tarball
         run: |
           VERSION="${GITHUB_REF_NAME}"
