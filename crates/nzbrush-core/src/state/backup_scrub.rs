@@ -653,18 +653,29 @@ const REQUIRED_RESTORE_SCHEMA: &[(&str, &[&str])] = &[
     ("server_stats", &["server_name"]),
 ];
 
-/// Modern tables added in newer NZBrush schema revisions; if any is absent in a read-only
-/// snapshot before staging migration, `schema_migration_needed` is reported as `true`.
-const MODERN_SCHEMA_TABLES: &[&str] = &[
-    "job_payloads",
-    "job_payload_secret_refs",
-    "state_meta",
-    "pending_fetches",
-    "retry_sources",
-    "indexer_api_calls",
-    "app_warnings",
-    "rss_items",
-];
+fn capture_sqlite_schema_fingerprint(conn: &Connection) -> Result<Vec<(String, String, String)>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+             ORDER BY type, name",
+        )
+        .map_err(db_err)?;
+    let iter = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in iter {
+        out.push(row.map_err(db_err)?);
+    }
+    Ok(out)
+}
 
 /// Read-only summary of row counts and timestamps inside an NZBrush SQLite state database.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -867,14 +878,6 @@ where
     verify_sqlite_quick_check(&src, "Backup")?;
     validate_backup_schema(&src)?;
 
-    let mut schema_migration_needed = false;
-    for table in MODERN_SCHEMA_TABLES {
-        if !table_exists(&src, table)? {
-            schema_migration_needed = true;
-            break;
-        }
-    }
-
     let staging_dir = staging_dir_for(db_path);
     let guard = StagingDbGuard::create_in(&staging_dir)?;
     let mut staging = Connection::open(&guard.path).map_err(db_err)?;
@@ -892,7 +895,10 @@ where
         )
         .map_err(db_err)?;
 
+    let schema_before = capture_sqlite_schema_fingerprint(&staging)?;
     migrate_staged(&staging)?;
+    let schema_after = capture_sqlite_schema_fingerprint(&staging)?;
+    let schema_migration_needed = schema_before != schema_after;
     verify_sqlite_quick_check(&staging, "Staged backup")?;
     verify_job_payloads_decodable(&staging)?;
 

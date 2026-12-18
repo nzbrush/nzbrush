@@ -89,7 +89,7 @@ impl StateStore {
 
     /// Perform a read-only restore preview by validating and migrating `backup_path` inside an
     /// isolated staging database, then briefly querying the live database via a read connection.
-    /// Never mutates `backup_path` or the live database.
+    /// Never mutates `backup_path`, the live database, or the live `SecretStore`.
     pub fn inspect_restore_from(
         &self,
         backup_path: &Path,
@@ -98,7 +98,7 @@ impl StateStore {
             &self.db_path,
             backup_path,
             |staging| {
-                Self::init_schema_on_conn(staging, self.secret_store.as_deref())?;
+                Self::init_schema_on_conn(staging, None)?;
                 Self::reconcile_par2_recovery_flags_on_conn(staging, None)?;
                 Ok(())
             },
