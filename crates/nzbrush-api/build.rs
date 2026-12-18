@@ -49,14 +49,21 @@ fn git_rev_parse_path(manifest_dir: &Path, args: &[&str]) -> Option<PathBuf> {
     abs_args.extend_from_slice(args);
 
     if let Some(raw) = git(manifest_dir, &abs_args) {
-        return Some(normalize_path(Path::new(&raw)));
+        // Older Git (< 2.31) may echo unknown `--path-format=absolute` to stdout and
+        // still exit 0; only accept a single-line absolute path before falling back.
+        if !raw.contains(['\n', '\r']) {
+            let path = Path::new(&raw);
+            if path.is_absolute() {
+                return Some(normalize_path(path));
+            }
+        }
     }
 
     // Fallback for Git < 2.31 where `--path-format=absolute` is unavailable.
     let mut rel_args = Vec::with_capacity(args.len() + 1);
     rel_args.push("rev-parse");
     rel_args.extend_from_slice(args);
-    let raw = git(manifest_dir, &rel_args)?;
+    let raw = git(manifest_dir, &rel_args).filter(|s| !s.contains(['\n', '\r']))?;
     let path = PathBuf::from(raw);
     let abs = if path.is_absolute() {
         path
