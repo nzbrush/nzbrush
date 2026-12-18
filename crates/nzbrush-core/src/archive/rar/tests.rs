@@ -23,6 +23,40 @@ fn rar5_dict_size_decodes_exponent_and_rar7_fraction() {
 }
 
 #[test]
+fn rar7_distance_alphabet_is_independent_of_dictionary_size() {
+    use super::headers::{write_vint, RAR5_HEAD_FILE};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("version.rar");
+    for (version, exponent, fraction, extended, size) in [
+        (0, 5, 0, false, 4 << 20),
+        (1, 5, 16, true, 6 << 20),
+        (1, 15, 0, true, 4u64 << 30),
+        (1, 15, 8, true, 5u64 << 30),
+        (0x10_0001, 15, 8, false, 5u64 << 30),
+        (2, 5, 0, false, 0),
+    ] {
+        let info = version | (3 << 7) | (exponent << 10) | (fraction << 15);
+        let mut body = Vec::new();
+        for field in [RAR5_HEAD_FILE, 0, 0, 0, 0, info, 1, 1] {
+            write_vint(field, &mut body);
+        }
+        body.push(b'x');
+        let vol = build_rar5_test_volume_with_file_body(&body);
+        if version == 2 {
+            assert_rar5_malformed_volume_rejected(&vol, &path, "compression version");
+            continue;
+        }
+        std::fs::write(&path, &vol).unwrap();
+        let parsed = parse_rar5_volume(&vol).unwrap();
+        let streamed = parse_rar_volume_headers_from_file(&path, None).unwrap();
+        for spec in [&parsed.chunks[0].spec, &streamed.chunks[0].spec] {
+            assert_eq!(spec.use_large_dc, extended);
+            assert_eq!(spec.dict_size, size);
+        }
+    }
+}
+
+#[test]
 fn rar4_key_schedule_matches_legacy_at_block_boundaries() {
     // Reference values from the original scalar implementation using UTF-16 "x".
     for (length, legacy, key, iv) in [

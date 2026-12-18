@@ -859,10 +859,18 @@ fn parse_rar5_from_source<S: RarHeaderSource>(
                 let unp_ver = (comp_info & 0x3F) as u8;
                 let is_solid = (comp_info & 0x0040) != 0;
                 let method = ((comp_info >> 7) & 0x07) as u8;
-                let dict_bits = ((comp_info >> 10) & 0x1F) as u32;
                 let dict_size = rar5_dict_size(comp_info);
-                // RAR 7.0 (unp_ver >= 1) uses DC=80 when dict > 4 GiB
-                let use_large_dc = unp_ver >= 1 && dict_bits >= 15;
+                // RAR 7 can describe a fractional dictionary while retaining the
+                // RAR 5 bitstream (bit 20). Only the bitstream selects DC=80.
+                let use_large_dc = match unp_ver {
+                    0 => false,
+                    1 => comp_info & 0x10_0000 == 0,
+                    _ => {
+                        return Err(NzbError::Archive(format!(
+                            "Unsupported RAR5 compression version {unp_ver}"
+                        )));
+                    }
+                };
                 let _host_os = read_vint(hdr_slice, &mut cur)?;
                 let name_len = usize::try_from(read_vint(hdr_slice, &mut cur)?)
                     .map_err(|_| NzbError::Archive("RAR5 filename exceeds header".into()))?;
