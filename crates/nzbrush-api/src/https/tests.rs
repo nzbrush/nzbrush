@@ -326,3 +326,18 @@ async fn dns_credentials_are_write_only_and_bound_to_zone_and_provider() {
         .unwrap()
         .contains("mock-dns-secret"));
 }
+
+#[tokio::test]
+async fn preflight_checks_port_without_saving() {
+    let tmp = TempDir::new().unwrap();
+    let state = api(&tmp, config(&tmp));
+    let before = std::fs::read(tmp.path().join("test.toml")).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let input = json!({"port":port,"mode":"automatic","domain":"localhost.localdomain","challenge":"http-01","accept_terms":true});
+    let params = std::collections::HashMap::from([("settings".into(), input.to_string())]);
+    let (status, body) = handle(state.clone(), "preflight_https", params).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "HTTPS port unavailable");
+    assert_eq!(before, std::fs::read(tmp.path().join("test.toml")).unwrap());
+}

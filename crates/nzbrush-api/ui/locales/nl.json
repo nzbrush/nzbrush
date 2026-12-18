@@ -1399,5 +1399,10 @@
   "Test the connection before retrying.": "Test eerst de verbinding.",
   "Check the script log and published files.": "Controleer het scriptlogboek en de uitvoerbestanden.",
   "Check backup servers and PAR2 availability.": "Controleer reserveservers en beschikbare PAR2-bestanden.",
-  "Check archive volumes and PAR2 files.": "Controleer archiefdelen en PAR2-bestanden."
+  "Check archive volumes and PAR2 files.": "Controleer archiefdelen en PAR2-bestanden.",
+  "Check HTTPS": "HTTPS controleren",
+  "DNS resolved. Check public access to port 80.": "DNS gevonden. Controleer de publieke toegang tot poort 80.",
+  "Only the zone and credential format were checked.": "Alleen zone en formaat van inloggegevens gecontroleerd.",
+  "DNS read access verified. Write access was not tested.": "DNS-leestoegang bevestigd. Schrijftoegang niet getest.",
+  "Check DNS delegation, zone and read permissions": "Controleer DNS-delegatie, zone en leesrechten"
 }

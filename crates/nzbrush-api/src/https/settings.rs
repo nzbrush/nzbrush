@@ -86,6 +86,55 @@ pub(crate) async fn handle(
     {
         return bad("HTTPS port unavailable");
     }
+    if mode == "preflight_https" {
+        if next.mode == HttpsMode::Off {
+            return bad("HTTPS disabled");
+        }
+        if next.mode == HttpsMode::Manual {
+            return (StatusCode::OK, json!({"status":true,"checked":"manual"}));
+        }
+        if next.challenge != Challenge::Dns {
+            let lookup = tokio::net::lookup_host((next.domain.as_str(), 80));
+            if !timeout(Duration::from_secs(8), lookup)
+                .await
+                .is_ok_and(|result| result.is_ok_and(|mut addrs| addrs.next().is_some()))
+            {
+                return bad("HTTP-01 DNS lookup failed");
+            }
+            return (StatusCode::OK, json!({"status":true,"checked":"http"}));
+        }
+        let credential = if token.is_empty() {
+            let current = next.clone();
+            let saved = tokio::task::spawn_blocking(move || -> Result<String> {
+                let raw = store(&state)?
+                    .get_secret(&format!("sec:token-{}", current.token_id))?
+                    .context("Missing credentials")?;
+                if current.dns_provider == "cloudflare" {
+                    return Ok(raw);
+                }
+                let (provider, zone, value): (String, String, String) = serde_json::from_str(&raw)?;
+                ensure!(
+                    provider == current.dns_provider && zone == current.zone_id,
+                    "Credential binding mismatch"
+                );
+                Ok(value)
+            })
+            .await;
+            let Ok(Ok(value)) = saved else {
+                return bad("Invalid DNS credentials");
+            };
+            value
+        } else {
+            token.to_owned()
+        };
+        return match timeout(Duration::from_secs(25), dns::probe(&next, &credential)).await {
+            Ok(Ok((owner, checked))) => (
+                StatusCode::OK,
+                json!({"status":true,"owner":owner,"checked":if checked{"dns"}else{"format"}}),
+            ),
+            _ => bad("Check DNS delegation, zone and read permissions"),
+        };
+    }
     let token = token.to_owned();
     let engine = engine.clone();
     let replaced = next.token_id != c.token_id && !c.token_id.is_empty();

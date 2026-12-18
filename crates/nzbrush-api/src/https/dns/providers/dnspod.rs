@@ -1,16 +1,5 @@
 use super::*;
-pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> {
-    let (action, body) = if add {
-        (
-            "CreateRecord",
-            json!({"Domain":a.zone,"SubDomain":a.label(p)?,"RecordType":"TXT","RecordLine":"默认","Value":p.value}),
-        )
-    } else {
-        (
-            "DeleteRecord",
-            json!({"Domain":a.zone,"RecordId":p.id.parse::<u64>()?}),
-        )
-    };
+pub(super) async fn signed(a: &Api<'_>, action: &str, body: Value) -> Result<Value> {
     let body = body.to_string();
     let ts = jiff::Timestamp::now();
     let date = ts.strftime("%Y-%m-%d").to_string();
@@ -39,6 +28,22 @@ pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> 
             .body(body),
     )
     .await?;
+    Ok(r)
+}
+
+pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> {
+    let (action, body) = if add {
+        (
+            "CreateRecord",
+            json!({"Domain":a.zone,"SubDomain":a.label(p)?,"RecordType":"TXT","RecordLine":"默认","Value":p.value}),
+        )
+    } else {
+        (
+            "DeleteRecord",
+            json!({"Domain":a.zone,"RecordId":p.id.parse::<u64>()?}),
+        )
+    };
+    let r = signed(a, action, body).await?;
     let res = &r["Response"];
     if !add && res["Error"]["Code"] == "ResourceNotFound.NoDataOfRecord" {
         return Ok(());

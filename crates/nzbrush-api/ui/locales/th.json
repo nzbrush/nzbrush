@@ -1399,5 +1399,10 @@
   "Test the connection before retrying.": "ทดสอบการเชื่อมต่อก่อนลองอีกครั้ง",
   "Check the script log and published files.": "ตรวจสอบบันทึกสคริปต์และไฟล์ที่เผยแพร่",
   "Check backup servers and PAR2 availability.": "ตรวจสอบเซิร์ฟเวอร์สำรองและไฟล์ PAR2",
-  "Check archive volumes and PAR2 files.": "ตรวจสอบไฟล์บีบอัดแต่ละส่วนและไฟล์ PAR2"
+  "Check archive volumes and PAR2 files.": "ตรวจสอบไฟล์บีบอัดแต่ละส่วนและไฟล์ PAR2",
+  "Check HTTPS": "ตรวจสอบ HTTPS",
+  "DNS resolved. Check public access to port 80.": "แก้ไขชื่อ DNS สำเร็จ โปรดตรวจสอบการเข้าถึงพอร์ต 80 จากภายนอก",
+  "Only the zone and credential format were checked.": "ตรวจเฉพาะโซนและรูปแบบข้อมูลเข้าสู่ระบบ",
+  "DNS read access verified. Write access was not tested.": "ยืนยันสิทธิ์อ่าน DNS แล้ว ยังไม่ได้ทดสอบการเขียน",
+  "Check DNS delegation, zone and read permissions": "ตรวจสอบการมอบหมาย DNS โซน และสิทธิ์อ่าน"
 }

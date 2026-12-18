@@ -1399,5 +1399,10 @@
   "Test the connection before retrying.": "請先測試伺服器連線再重試。",
   "Check the script log and published files.": "請檢查指令碼記錄與已發佈檔案。",
   "Check backup servers and PAR2 availability.": "請檢查備用伺服器和 PAR2 修復檔是否可用。",
-  "Check archive volumes and PAR2 files.": "請檢查壓縮分卷與 PAR2 檔案是否齊全。"
+  "Check archive volumes and PAR2 files.": "請檢查壓縮分卷與 PAR2 檔案是否齊全。",
+  "Check HTTPS": "檢查 HTTPS",
+  "DNS resolved. Check public access to port 80.": "網域解析成功。請確認外網可存取連接埠 80。",
+  "Only the zone and credential format were checked.": "僅檢查區域與憑證格式，未驗證存取權限。",
+  "DNS read access verified. Write access was not tested.": "DNS 讀取成功。未測試寫入權限。",
+  "Check DNS delegation, zone and read permissions": "請檢查 CNAME 委派、DNS 區域與讀取權限"
 }

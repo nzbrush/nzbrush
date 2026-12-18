@@ -180,7 +180,7 @@ pub(super) async fn dispatch_api(
     if !is_post
         && matches!(
             mode.as_str(),
-            "migrate_preview" | "migrate_apply" | "set_https" | "reload_https"
+            "migrate_preview" | "migrate_apply" | "preflight_https" | "set_https" | "reload_https"
         )
     {
         emit_api_audit_log(
@@ -777,7 +777,7 @@ async fn route_api_mode_inner(
                 json!({ "status": false, "error": e.to_string() }),
             ),
         },
-        "https_status" | "set_https" | "reload_https" => {
+        "https_status" | "preflight_https" | "set_https" | "reload_https" => {
             crate::https::handle(state, &mode, params).await
         }
         "auto_backup_status" => backups::auto_backup_status(engine, &cfg, &client).await,

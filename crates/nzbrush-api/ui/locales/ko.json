@@ -1399,5 +1399,10 @@
   "Test the connection before retrying.": "다시 시도하기 전에 연결을 테스트하세요.",
   "Check the script log and published files.": "스크립트 로그와 게시된 파일을 확인하세요.",
   "Check backup servers and PAR2 availability.": "보조 서버와 PAR2 사용 가능 여부를 확인하세요.",
-  "Check archive volumes and PAR2 files.": "분할 압축 파일과 PAR2 파일을 확인하세요."
+  "Check archive volumes and PAR2 files.": "분할 압축 파일과 PAR2 파일을 확인하세요.",
+  "Check HTTPS": "HTTPS 확인",
+  "DNS resolved. Check public access to port 80.": "DNS 확인 완료. 외부에서 포트 80에 연결할 수 있는지 확인하세요.",
+  "Only the zone and credential format were checked.": "영역 및 인증 정보 형식만 확인했습니다.",
+  "DNS read access verified. Write access was not tested.": "DNS 읽기 확인 완료. 쓰기 권한은 테스트하지 않았습니다.",
+  "Check DNS delegation, zone and read permissions": "CNAME 위임, 영역 및 읽기 권한을 확인하세요"
 }

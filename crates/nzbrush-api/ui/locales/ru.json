@@ -1399,5 +1399,10 @@
   "Test the connection before retrying.": "Сначала проверьте подключение.",
   "Check the script log and published files.": "Проверьте журнал скрипта и опубликованные файлы.",
   "Check backup servers and PAR2 availability.": "Проверьте резервные серверы и наличие PAR2.",
-  "Check archive volumes and PAR2 files.": "Проверьте тома архива и файлы PAR2."
+  "Check archive volumes and PAR2 files.": "Проверьте тома архива и файлы PAR2.",
+  "Check HTTPS": "Проверить HTTPS",
+  "DNS resolved. Check public access to port 80.": "Имя разрешено. Проверьте доступность порта 80 извне.",
+  "Only the zone and credential format were checked.": "Проверены только зона и формат учётных данных.",
+  "DNS read access verified. Write access was not tested.": "Чтение DNS проверено. Запись не проверялась.",
+  "Check DNS delegation, zone and read permissions": "Проверьте делегирование DNS, зону и права чтения"
 }

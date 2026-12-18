@@ -24,7 +24,7 @@ pub(super) fn account(s: &str) -> Result<(String, RsaKeyPair)> {
         RsaKeyPair::from_pkcs8(&der).map_err(|_| anyhow::anyhow!("Invalid RSA key"))?,
     ))
 }
-async fn oauth(a: &Api<'_>) -> Result<String> {
+pub(super) async fn oauth(a: &Api<'_>) -> Result<String> {
     let (email, key) = account(&a.keys["ServiceAccountJSON"])?;
     let url = "https://oauth2.googleapis.com/token";
     let ts = now();

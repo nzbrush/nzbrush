@@ -306,6 +306,7 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "test_indexer"
             | "set_proxy"
             | "set_https"
+            | "preflight_https"
             | "reload_https"
             | "proxy_test"
             | "set_special"

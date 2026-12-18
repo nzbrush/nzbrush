@@ -1,5 +1,5 @@
 use super::*;
-fn request(a: &Api<'_>, m: Method, path: &str, body: &str) -> RequestBuilder {
+pub(super) fn request(a: &Api<'_>, m: Method, path: &str, body: &str) -> RequestBuilder {
     let host = match a.keys["Region (eu/ca/us)"].as_str() {
         "ca" => "ca.api.ovh.com",
         "us" => "api.us.ovhcloud.com",

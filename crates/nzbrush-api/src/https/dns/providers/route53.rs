@@ -1,6 +1,12 @@
 use super::*;
 const HOST: &str = "route53.amazonaws.com";
-fn signed(a: &Api<'_>, method: Method, path: &str, q: &str, body: &str) -> RequestBuilder {
+pub(super) fn signed(
+    a: &Api<'_>,
+    method: Method,
+    path: &str,
+    q: &str,
+    body: &str,
+) -> RequestBuilder {
     let ts = jiff::Timestamp::now()
         .strftime("%Y%m%dT%H%M%SZ")
         .to_string();

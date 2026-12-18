@@ -3,7 +3,7 @@
 mod cloudflare;
 mod providers;
 mod resolver;
-pub(super) use providers::{profiles, valid_credentials};
+pub(super) use providers::{probe, profiles, valid_credentials};
 #[cfg(test)]
 pub(super) mod tests;
 

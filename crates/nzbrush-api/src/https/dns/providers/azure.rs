@@ -1,5 +1,5 @@
 use super::*;
-pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> {
+pub(super) async fn authorize(a: &Api<'_>) -> Result<(String, String)> {
     let k = &a.keys;
     let auth = format!(
         "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
@@ -19,6 +19,12 @@ pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> 
         "https://management.azure.com/subscriptions/{}/resourceGroups/{}",
         k["SubscriptionId"], k["ResourceGroup"]
     );
+    Ok((scope, bearer.to_owned()))
+}
+
+pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> {
+    let (scope, token) = authorize(a).await?;
+    let bearer = token.as_str();
     let url = format!(
         "{scope}/providers/Microsoft.Network/dnsZones/{}/TXT/{}?api-version=2018-05-01",
         a.zone,

@@ -9,6 +9,8 @@ mod hetzner;
 mod namecheap;
 mod ovh;
 mod porkbun;
+mod preflight;
+pub(in crate::https) use preflight::probe;
 mod route53;
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};

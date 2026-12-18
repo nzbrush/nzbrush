@@ -1,6 +1,10 @@
 use super::*;
 use quick_xml::{events::Event, Reader};
 type Fields = BTreeMap<String, String>;
+pub(super) async fn inspect(a: &Api<'_>) -> Result<()> {
+    parse_hosts(&call(a, "getHosts", Fields::new()).await?, a.zone, false)?;
+    Ok(())
+}
 async fn call(a: &Api<'_>, action: &str, mut data: Fields) -> Result<String> {
     let (sld, tld) = a.zone.split_once('.').context("Missing TLD")?;
     for (key, val) in [

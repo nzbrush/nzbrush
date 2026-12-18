@@ -1399,5 +1399,10 @@
   "Test the connection before retrying.": "再試行前に接続をテストしてください。",
   "Check the script log and published files.": "スクリプトログと出力ファイルを確認してください。",
   "Check backup servers and PAR2 availability.": "予備サーバーと PAR2 の可用性を確認してください。",
-  "Check archive volumes and PAR2 files.": "分割アーカイブと PAR2 ファイルを確認してください。"
+  "Check archive volumes and PAR2 files.": "分割アーカイブと PAR2 ファイルを確認してください。",
+  "Check HTTPS": "HTTPS を確認",
+  "DNS resolved. Check public access to port 80.": "名前解決に成功しました。外部からポート 80 に接続できるか確認してください。",
+  "Only the zone and credential format were checked.": "ゾーンと認証情報の形式のみ確認しました。",
+  "DNS read access verified. Write access was not tested.": "DNS の読み取りを確認しました。書き込み権限は未確認です。",
+  "Check DNS delegation, zone and read permissions": "CNAME 委任、ゾーン、読み取り権限を確認してください"
 }

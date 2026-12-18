@@ -1,5 +1,5 @@
 use super::*;
-pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> {
+pub(super) async fn signed(a: &Api<'_>, extra: BTreeMap<&str, &str>) -> Result<Value> {
     let nonce = uuid::Uuid::new_v4().to_string();
     let date = jiff::Timestamp::now()
         .strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -13,6 +13,25 @@ pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> 
         ("SignatureNonce", &nonce),
         ("AccessKeyId", &a.keys["AccessKeyId"]),
     ]);
+    fields.extend(extra);
+    let q = query(&fields);
+    let key = hmac::Key::new(
+        hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        format!("{}&", a.keys["AccessKeySecret"]).as_bytes(),
+    );
+    let sig = STANDARD.encode(hmac::sign(&key, format!("POST&%2F&{}", pct(&q)).as_bytes()));
+    let res = a
+        .req(Method::POST, "https://alidns.aliyuncs.com/")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("{q}&Signature={}", pct(&sig)))
+        .send()
+        .await?;
+    let result: Value = res.json().await?;
+    Ok(result)
+}
+
+pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> {
+    let mut fields = BTreeMap::new();
     if add {
         fields.extend([
             ("Action", "AddDomainRecord"),
@@ -27,19 +46,7 @@ pub(super) async fn update(a: &Api<'_>, p: &mut Proof, add: bool) -> Result<()> 
             ("RecordId", p.id.as_str()),
         ]);
     }
-    let q = query(&fields);
-    let key = hmac::Key::new(
-        hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-        format!("{}&", a.keys["AccessKeySecret"]).as_bytes(),
-    );
-    let sig = STANDARD.encode(hmac::sign(&key, format!("POST&%2F&{}", pct(&q)).as_bytes()));
-    let res = a
-        .req(Method::POST, "https://alidns.aliyuncs.com/")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(format!("{q}&Signature={}", pct(&sig)))
-        .send()
-        .await?;
-    let result: Value = res.json().await?;
+    let result = signed(a, fields).await?;
     if !add && result["Code"] == "InvalidRecordId.NotFound" {
         return Ok(());
     }

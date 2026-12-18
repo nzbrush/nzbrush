@@ -1399,5 +1399,10 @@
   "Test the connection before retrying.": "Teste a conexão antes de tentar novamente.",
   "Check the script log and published files.": "Confira o log do script e os arquivos publicados.",
   "Check backup servers and PAR2 availability.": "Verifique os servidores de reserva e a disponibilidade dos PAR2.",
-  "Check archive volumes and PAR2 files.": "Verifique os volumes do arquivo e os arquivos PAR2."
+  "Check archive volumes and PAR2 files.": "Verifique os volumes do arquivo e os arquivos PAR2.",
+  "Check HTTPS": "Verificar HTTPS",
+  "DNS resolved. Check public access to port 80.": "DNS resolvido. Verifique o acesso público à porta 80.",
+  "Only the zone and credential format were checked.": "Apenas a zona e o formato das credenciais foram verificados.",
+  "DNS read access verified. Write access was not tested.": "Leitura DNS verificada. Gravação não testada.",
+  "Check DNS delegation, zone and read permissions": "Confira delegação DNS, zona e permissões de leitura"
 }

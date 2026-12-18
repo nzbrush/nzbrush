@@ -543,7 +543,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         </div>
         ${token_set ? check("clear_token", I18N.t("Clear saved DNS credentials")) : '<input type="checkbox" hidden id="tls-clear_token">'}
         <div id="tls-redirect">${check("redirect_http", I18N.t("Redirect HTTP to HTTPS"))}</div>
+        <div id="tls-result" role="status" hidden></div>
         <div class="row form-actions">
+          <button type="button" data-aux id="tls-probe" class="secondary">${esc(I18N.t("Check HTTPS"))}</button>
           ${active_mode === "manual" && !pending ? `<button type="button" data-aux id="tls-reload" class="secondary">${esc(I18N.t("Reload certificate"))}</button>` : ""}
           <button type="submit">${esc(I18N.t("save"))}</button>
         </div>
@@ -578,6 +580,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         el(id).hidden = !show;
         el(id).querySelectorAll("input,select").forEach((v) => { v.disabled = !show || !permission().canWriteConfig; });
       }
+      el("probe").hidden = mode === "off";
+      el("result").hidden = true;
       el("domain").required = mode !== "off";
       for (const id of ["cert_path", "key_path"]) el(id).required = mode === "manual";
       for (const id of ["domain", "cert_path", "key_path"]) el(id).dataset.trim = "1";
@@ -602,7 +606,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
     sync();
     bindConfigValidation(panel);
     APP.trackConfigForms?.(panel);
-    async function submit(reload) {
+    async function submit(reload, probe = false) {
       if (!current() || !permission().canWriteConfig) return;
       const next = { ...s };
       for (const name of Object.keys(s)) {
@@ -615,6 +619,29 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         return;
       }
       const params = reload ? {} : { settings: JSON.stringify(next), token: credentials(), clear_token: el("clear_token").checked ? "1" : "0" };
+      const report = el("result");
+      report.hidden = !probe;
+      if (probe) {
+        report.className = "banner";
+        report.textContent = I18N.t("Loading...");
+        const response = await APP.apiRequest("preflight_https", params, { method: "POST" });
+        if (!current() || !form.isConnected || response.stale) return;
+        if (!response.ok) {
+          report.className = "banner danger";
+          report.textContent = I18N.t("Test failed") + " · " + I18N.t(response.error || "Unknown failure");
+          return;
+        }
+        const { checked, owner } = response.data;
+        report.className = checked === "format" ? "banner warn" : "banner ok";
+        report.textContent = [
+          checked === "manual" ? "✓ " + I18N.t("Manual certificate")
+            : checked === "http" ? I18N.t("DNS resolved. Check public access to port 80.")
+            : checked === "format" ? I18N.t("Only the zone and credential format were checked.")
+            : I18N.t("DNS read access verified. Write access was not tested."),
+          owner,
+        ].filter(Boolean).join(" · ");
+        return;
+      }
       const result = await APP.apiRequest(reload ? "reload_https" : "set_https", params, { method: "POST" });
       if (!current() || result.stale) return;
       if (!result.ok) return APP.showToast(result.error, "danger", true);
@@ -628,6 +655,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
       }
     }
     form.addEventListener("submit", (e) => { e.preventDefault(); APP.runFormSave(form, () => submit(false)); });
+    el("probe").addEventListener("click", () => {
+      if (form.checkValidity()) APP.runFormSave(form, () => submit(false, true));
+    });
     el("reload")?.addEventListener("click", () => APP.runFormSave(form, () => submit(true)));
     const preview = document.getElementById("g-reconnect-preview");
     if (preview && pending && s.mode === "off") preview.textContent = "http://" + window.location.hostname + ":" + m.port + "/" + (m.url_base || "").replace(/^\/+|\/+$/g, "");
