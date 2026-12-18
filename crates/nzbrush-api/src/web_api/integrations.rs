@@ -68,10 +68,15 @@ pub(super) fn handle_set_sorting(
                 .collect()
         })
         .unwrap_or_default();
-    let min_size_bytes = params
-        .get("min_size_bytes")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let min_size_bytes = match parse_optional_u64_param(params, "min_size_bytes") {
+        Ok(n) => n.unwrap_or(0),
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({"status":false, "error":error}),
+            )
+        }
+    };
     let multipart_label = params
         .get("multipart_label")
         .map(|s| s.trim().to_string())
@@ -157,10 +162,15 @@ pub(super) fn handle_preview_sorting(
         .map(|s| s.trim().trim_start_matches('.'))
         .filter(|s| !s.is_empty())
         .unwrap_or("mkv");
-    let size_bytes = params
-        .get("size_bytes")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(1_500_000_000);
+    let size_bytes = match parse_optional_u64_param(params, "size_bytes") {
+        Ok(n) => n.unwrap_or(1_500_000_000),
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({"status":false, "error":error}),
+            )
+        }
+    };
 
     let mut cfg = engine.config_snapshot();
     // Optional draft template preview without mutating config
@@ -193,7 +203,15 @@ pub(super) fn handle_preview_sorting(
             sort_type: draft_type,
             template: draft_tpl.clone(),
             categories: draft_cats,
-            min_size_bytes: 0,
+            min_size_bytes: match parse_optional_u64_param(params, "min_size_bytes") {
+                Ok(n) => n.unwrap_or(0),
+                Err(error) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({"status":false, "error":error}),
+                    )
+                }
+            },
             multipart_label: String::new(),
         }];
     }
@@ -210,7 +228,7 @@ pub(super) fn handle_preview_sorting(
     } else if parsed.is_none() {
         "Could not extract movie/TV/date metadata from sample name".into()
     } else {
-        "No enabled sorting rule matched both category, media type, and minimum size (or template produced an unsafe path)".into()
+        "No enabled sorting rule matched the category and media type".into()
     };
 
     let parsed_json = parsed.map(|p| match p {

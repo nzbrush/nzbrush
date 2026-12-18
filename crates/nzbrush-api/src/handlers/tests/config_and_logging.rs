@@ -1288,3 +1288,41 @@ async fn live_pressure_and_provider_targets_are_fullstatus_only() {
     assert_eq!(pipeline["backoff_secs"], 0);
     assert_eq!(pipeline["auth_locked"], false);
 }
+
+#[tokio::test]
+async fn sorting_preview_and_save_agree_on_rename_threshold() {
+    let api = TestApiHarness::new(false).await;
+    let mut rule = vec![
+        ("name", "TV"),
+        ("sort_type", "tv"),
+        ("template", "%sn/S%0sE%0e.%ext"),
+        ("min_size_bytes", "100"),
+    ];
+    let sample = [("sample", "Example.S01E02"), ("size_bytes", "99")];
+    let mut draft = rule.clone();
+    draft.extend(sample);
+    let preview = api.post_form_json("mode=preview_sorting", &draft).await;
+    assert_eq!(
+        preview["preview_path"].as_str().unwrap().replace('\\', "/"),
+        "Example/Example.S01E02.mkv"
+    );
+    assert!(api.engine.config_snapshot().sorting.is_empty());
+    let saved = api.post_form_json("mode=set_sorting", &rule).await;
+    assert_eq!(saved["rule"]["min_size_bytes"], 100);
+    let actual = api.post_form_json("mode=preview_sorting", &sample).await;
+    assert_eq!(preview["preview_path"], actual["preview_path"]);
+    let at_limit = api
+        .post_form_json("mode=preview_sorting", &[sample[0], ("size_bytes", "100")])
+        .await;
+    assert_eq!(
+        at_limit["preview_path"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/"),
+        "Example/S01E02.mkv"
+    );
+    rule[3] = ("min_size_bytes", "-1");
+    let invalid = api.post_form_resp("mode=set_sorting", &rule).await;
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(api.engine.config_snapshot().sorting[0].min_size_bytes, 100);
+}
