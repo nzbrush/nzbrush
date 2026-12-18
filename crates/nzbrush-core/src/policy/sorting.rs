@@ -1,4 +1,6 @@
-use crate::config::{Config, SortType, SortingRule, UnwantedExtAction};
+use crate::config::{Config, UnwantedExtAction};
+#[cfg(test)]
+use crate::config::{SortType, SortingRule};
 use crate::error::{NzbError, Result};
 use globset::Glob;
 use regex::Regex;
@@ -7,6 +9,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+mod template;
 
 /// Result of filename/directory sorting & deobfuscation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -638,16 +642,16 @@ pub fn parse_media_name(input: &str) -> Option<ParsedMedia> {
 
     let tv_ep = TV_EP_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(.+?)[\.\s_-]+S(\d{1,2})E(\d{1,3})(?:[\.\s_-]+(.*?))?(?:\.(mkv|mp4|avi|bin))?$",
+            r"(?i)^(.+?)[\.\s_-]+(?:S([0-9]{1,2})E|([0-9]{1,2})x)([0-9]{1,3})(?:[\.\s_-]+(.*?))?(?:\.(mkv|mp4|avi|bin))?$",
         )
         .unwrap()
     });
     if let Some(c) = tv_ep.captures(input) {
         let show = clean_title(&c[1]);
-        let season = c[2].parse().unwrap_or(1);
-        let episode = c[3].parse().ok();
+        let season = c.get(2).or_else(|| c.get(3))?.as_str().parse().ok()?;
+        let episode = c[4].parse().ok();
         let ep_title = c
-            .get(4)
+            .get(5)
             .map(|m| clean_title(m.as_str()))
             .unwrap_or_default();
         return Some(ParsedMedia::Tv {
@@ -872,37 +876,30 @@ pub fn plan_file_sort_in_root(
         stem = effective_filename.clone();
     }
 
-    // Prefer parsing individual episode filename first (for season packs), falling back to sanitized job name
-    let parsed_from_file = parse_media_name(&effective_filename);
-    let parsed_from_job = parse_media_name(&candidate_stem);
-    let parsed = match (parsed_from_file, parsed_from_job) {
-        (
-            p @ Some(ParsedMedia::Tv {
-                episode: Some(_), ..
-            }),
-            _,
-        ) => p,
-        (Some(p), None) => Some(p),
-        (None, Some(p)) => Some(p),
-        (Some(p), Some(_)) => Some(p),
-        (None, None) => None,
-    };
+    let parsed =
+        std::cell::LazyCell::new(|| template::media_for_sort(&candidate_stem, &effective_filename));
 
     for rule in &cfg.sorting {
-        if !rule.enabled || file_size < rule.min_size_bytes {
+        // Disc layouts depend on their original directory and filenames.
+        if skip_deobfuscate || !rule.enabled {
             continue;
         }
         if !rule.categories.is_empty()
             && !rule
                 .categories
                 .iter()
-                .any(|c| c == "*" || c.eq_ignore_ascii_case(category))
+                .any(|c| c.trim() == "*" || c.trim().eq_ignore_ascii_case(category.trim()))
         {
             continue;
         }
-        if let Some(rendered) =
-            render_sort_rule(rule, parsed.as_ref(), &candidate_stem, &stem, &ext)
-        {
+        if let Some(rendered) = template::render(
+            rule,
+            parsed.as_ref(),
+            &candidate_stem,
+            &stem,
+            &ext,
+            file_size >= rule.min_size_bytes && !is_auxiliary_stem(&stem),
+        ) {
             let norm_path: PathBuf = rendered
                 .split('/')
                 .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
@@ -967,85 +964,6 @@ pub fn plan_file_sort_in_root(
         matched_rule: None,
         deobfuscated,
         recovered_extension,
-    }
-}
-
-fn render_sort_rule(
-    rule: &SortingRule,
-    parsed: Option<&ParsedMedia>,
-    job_name: &str,
-    stem: &str,
-    ext: &str,
-) -> Option<String> {
-    let ext_dot = if ext.is_empty() {
-        String::new()
-    } else {
-        format!(".{ext}")
-    };
-    match (rule.sort_type, parsed) {
-        (
-            SortType::Tv,
-            Some(ParsedMedia::Tv {
-                show,
-                season,
-                episode,
-                ep_title,
-            }),
-        ) => {
-            let ep_num = episode.unwrap_or(0);
-            let out = rule
-                .template
-                .replace("%ext", &ext_dot)
-                .replace("%sn", show)
-                .replace("%en", ep_title)
-                .replace("%fn", stem)
-                .replace("%dn", job_name)
-                .replace("%0s", &format!("{season:02}"))
-                .replace("%0e", &format!("{ep_num:02}"))
-                .replace("%s", &season.to_string())
-                .replace("%e", &ep_num.to_string());
-            Some(out)
-        }
-        (
-            SortType::Date,
-            Some(ParsedMedia::Date {
-                show,
-                year,
-                month,
-                day,
-            }),
-        ) => {
-            let out = rule
-                .template
-                .replace("%sn", show)
-                .replace("%t", show)
-                .replace("%y", year)
-                .replace("%0m", month)
-                .replace("%0d", day)
-                .replace("%ext", &ext_dot)
-                .replace("%fn", stem)
-                .replace("%dn", job_name);
-            Some(out)
-        }
-        (SortType::Movie, Some(ParsedMedia::Movie { title, year })) => {
-            let out = rule
-                .template
-                .replace("%title", title)
-                .replace("%y", year)
-                .replace("%ext", &ext_dot)
-                .replace("%fn", stem)
-                .replace("%dn", job_name);
-            Some(out)
-        }
-        (SortType::Generic, _) => {
-            let out = rule
-                .template
-                .replace("%fn", stem)
-                .replace("%dn", job_name)
-                .replace("%ext", &ext_dot);
-            Some(out)
-        }
-        _ => None,
     }
 }
 
