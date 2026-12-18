@@ -312,6 +312,7 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "set_ui_prefs"
             | "reset_server_stats"
             | "orphan_action"
+            | "browse"
             | "browse_dir"
             | "benchmark"
             | "restart"
@@ -334,7 +335,6 @@ pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) ->
     match mode {
         "version"
         | "auth"
-        | "sessions"
         | "get_files"
         | "scriptlog"
         | "status"
@@ -354,11 +354,13 @@ pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) ->
         | "special_meta"
         | "proxy_explain"
         | "preview_sorting"
+        | "eval_sort"
         | "rss_items"
         | "notification_records"
         | "auto_backup_status"
+        | "browse"
         | "browse_dir" => true,
-        "queue" | "history" => params
+        "queue" | "history" | "sessions" => params
             .get("name")
             .map(|s| s.trim().is_empty())
             .unwrap_or(true),
@@ -648,6 +650,7 @@ pub(crate) fn authorize_api_action(
                 // RC3 allows the queue timer at these exposure levels but still
                 // subjects it to config_lock below.
                 if (is_config_write_mode(mode) && !is_config_pause(mode, name))
+                    || (mode == "sessions" && name.is_some_and(|s| !s.trim().is_empty()))
                     || matches!(mode, "revoke_session" | "preview_backup_restore")
                 {
                     return Err("External configuration modification denied");
@@ -784,6 +787,43 @@ fn matches_trusted_proxy(ip: IpAddr, trusted: &[String], allow_wildcard: bool) -
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn sab_management_aliases_keep_session_and_directory_boundaries() {
+        let mut cfg = Config::with_base_dir(std::env::temp_dir());
+        cfg.api_key = "full-key".into();
+        cfg.inet_exposure = InetExposure::FullWebNoConfig;
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let remote = ClientAccess {
+            peer_ip: ip,
+            effective_ip: ip,
+            via_trusted_proxy: false,
+            peer_is_trusted_proxy: false,
+            is_local: false,
+        };
+        let local = ClientAccess {
+            is_local: true,
+            ..remote.clone()
+        };
+        cfg.config_lock = true;
+        for mode in ["browse", "browse_dir"] {
+            assert!(authorize_api_call(&cfg, mode, KeyScope::ApiKey, &local).is_err());
+        }
+        assert!(is_session_readonly_mode("sessions", &HashMap::new()));
+        assert!(authorize_api_call(&cfg, "sessions", KeyScope::ApiKey, &remote).is_ok());
+        for name in ["delete", "delete_all", "DELETE_ALL"] {
+            let params = HashMap::from([("name".into(), name.into())]);
+            assert!(!is_session_readonly_mode("sessions", &params));
+            let allowed = |client| {
+                authorize_api_action(&cfg, "sessions", Some(name), KeyScope::ApiKey, client).is_ok()
+            };
+            assert!(!allowed(&remote));
+            assert!(allowed(&local));
+        }
+        cfg.config_lock = false;
+        assert!(authorize_api_call(&cfg, "browse", KeyScope::ApiKey, &remote).is_err());
+        assert!(authorize_api_call(&cfg, "eval_sort", KeyScope::NzbKey, &local).is_err());
+    }
 
     #[test]
     fn test_constant_time_eq() {

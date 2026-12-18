@@ -1,3 +1,4 @@
+mod compat;
 mod helpers;
 mod integrations;
 mod migrate;
@@ -75,7 +76,7 @@ pub(crate) async fn dispatch_web_api(
 ) -> Option<(StatusCode, Value)> {
     let engine = &state.engine;
     let res = match mode {
-        "sessions" => handle_list_sessions(state, headers),
+        "sessions" => compat::sessions(state, headers, &params),
         "revoke_session" => handle_revoke_session(state, &params),
         "reset_server_stats" => {
             let engine = engine.clone();
@@ -88,6 +89,7 @@ pub(crate) async fn dispatch_web_api(
         "set_sorting" => handle_set_sorting(engine, &params),
         "del_sorting" => handle_del_sorting(engine, &params),
         "reorder_sorting" => handle_reorder_sorting(engine, &params),
+        "eval_sort" => run_blocking_api("eval_sort", move || compat::eval_sort(cfg, &params)).await,
         "preview_sorting" => handle_preview_sorting(engine, &params),
         "set_notification" => handle_set_notification(engine, &params),
         "del_notification" => handle_del_notification(engine, &params),
@@ -118,9 +120,13 @@ pub(crate) async fn dispatch_web_api(
         "proxy_test" => handle_proxy_test(engine, &params).await,
         "special_meta" => handle_special_meta(&cfg, engine),
         "reset_special" => handle_reset_special(engine, &params),
-        "browse_dir" => {
+        "browse" | "browse_dir" => {
+            let legacy = mode == "browse";
             let engine = engine.clone();
-            run_blocking_api("browse_dir", move || handle_browse_dir(&engine, &params)).await
+            run_blocking_api("browse_dir", move || {
+                compat::browse(&engine, &params, legacy)
+            })
+            .await
         }
         "get_ui_prefs" => {
             let engine = engine.clone();
@@ -402,13 +408,19 @@ fn handle_revoke_session(
         };
         return (StatusCode::OK, json!({ "status": true, "revoked": count }));
     }
+    (
+        StatusCode::OK,
+        json!({ "status": revoke_by_id(state,target) }),
+    )
+}
+
+fn revoke_by_id(state: &ApiState, target: &str) -> bool {
     let mut guard = state.sessions.lock();
     let key_to_remove = guard
         .iter()
         .find(|(_, s)| s.revoke_id == target)
         .map(|(k, _)| k.clone());
-    let removed = key_to_remove.and_then(|k| guard.remove(&k)).is_some();
-    (StatusCode::OK, json!({ "status": removed }))
+    key_to_remove.and_then(|k| guard.remove(&k)).is_some()
 }
 
 /// Test NNTP server connectivity without modifying saved config.
@@ -943,99 +955,6 @@ fn handle_reset_special(
     (
         StatusCode::OK,
         json!({ "status": true, "key": key, "effect": effect, "restart_required": effect == Some("restart") }),
-    )
-}
-
-/// Browse directories strictly within the server's configured allowed root directories.
-fn handle_browse_dir(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
-    let cfg = engine.config_snapshot();
-    let allowed_roots = cfg.effective_root_dirs();
-    let canon_roots: Vec<PathBuf> = allowed_roots
-        .iter()
-        .filter_map(|r| std::fs::canonicalize(r).ok())
-        .collect();
-    if canon_roots.is_empty() {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({ "status": false, "error": "No existing allowed root directories available to browse" }),
-        );
-    }
-
-    let requested = params
-        .get("path")
-        .or_else(|| params.get("value"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let target = match requested {
-        Some(p) => PathBuf::from(p),
-        None => std::fs::canonicalize(&cfg.complete_dir)
-            .ok()
-            .unwrap_or_else(|| canon_roots[0].clone()),
-    };
-    let canonical = match resolve_path_within_roots(&target, &allowed_roots, true) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::FORBIDDEN,
-                json!({ "status": false, "error": e }),
-            );
-        }
-    };
-    if !canonical.is_dir() {
-        return (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": format!("Directory '{}' does not exist", canonical.display()) }),
-        );
-    }
-    let parent = canonical
-        .parent()
-        .filter(|p| canon_roots.iter().any(|r| p.starts_with(r)))
-        .map(|p| p.to_string_lossy().into_owned());
-    let mut dirs = Vec::new();
-    match std::fs::read_dir(&canonical) {
-        Ok(rd) => {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    if let Ok(canon_child) = std::fs::canonicalize(&p) {
-                        if !canon_roots.iter().any(|r| canon_child.starts_with(r)) {
-                            continue;
-                        }
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        dirs.push(json!({
-                            "name": name,
-                            "path": canon_child.to_string_lossy().into_owned(),
-                        }));
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            return (
-                StatusCode::FORBIDDEN,
-                json!({ "status": false, "error": format!("Cannot read '{}': {e}", canonical.display()) }),
-            );
-        }
-    }
-    dirs.sort_by(|a, b| {
-        a["name"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["name"].as_str().unwrap_or(""))
-    });
-    let root_strings: Vec<String> = canon_roots
-        .iter()
-        .map(|r| r.to_string_lossy().into_owned())
-        .collect();
-    (
-        StatusCode::OK,
-        json!({
-            "status": true,
-            "current": canonical.to_string_lossy(),
-            "parent": parent,
-            "roots": root_strings,
-            "directories": dirs,
-        }),
     )
 }
 
