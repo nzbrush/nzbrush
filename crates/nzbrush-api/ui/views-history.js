@@ -308,6 +308,7 @@
                         ${stageTimingsHtml}
                         ${item.perf_telemetry ? historyPerformance([item]) : ""}
                         <div><strong>${esc(I18N.t("Output Storage:"))}</strong> <code class="mono">${esc(item.storage || item.path || "(none)")}</code></div>
+                        ${isFailed || item.status === "Completed" ? `<div><button type="button" class="secondary sm" data-h-act="inspect" data-id="${esc(item.nzo_id)}">${esc(isFailed ? I18N.t("Diagnose failure") : I18N.t("Files at publication"))}</button></div>` : ""}
                         <div><strong>${esc(I18N.t("Stage Log:"))}</strong> ${stages ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.25rem;">${stages}</ul>` : `<span class="muted">${esc(I18N.t("None recorded"))}</span>`}</div>
                         <div>${scriptHtml}</div>
                       </div>
@@ -679,7 +680,7 @@
         <strong>${esc(recoveryAdvice(d.kind))}</strong>
         ${d.total ? `<p>${esc(I18N.t("Verified articles"))} · ${d.verified} / ${d.total}</p>` : ""}
         ${password ? uiField({ id: "recovery-password", type: "password", autocomplete: "new-password", label: I18N.t("Archive password") }) : ""}
-        <p>${esc(plan || I18N.t("Retry with password or NZB"))}</p>
+        ${plan ? `<p>${esc(plan)}</p>` : ""}
         <div role="alert" class="field-error"></div>`;
       if (plan) actions.push({
         label: d.plan === "restart" ? plan : I18N.t("Retry Now"), className: "primary",
@@ -725,12 +726,15 @@
       parent.append(row);
     }
     if (r.data.files.length || !d) {
-      if (item.storage || item.path) addPath(body, item.storage || item.path);
+      if (item.path || item.storage) addPath(body, item.path || item.storage);
+      if (!r.data.files.length && item.path && item.storage && item.path !== item.storage) {
+        addPath(body, item.storage);
+      }
       const list = document.createElement("div");
       body.append(list);
       function show(data, start) {
         list.textContent = I18N.t("Files at publication");
-        if (!data.files.length) list.textContent += " —";
+        if (!data.files.length) list.textContent += " · " + I18N.t("None recorded");
         for (const path of data.files) addPath(list, path);
         function page(label, offset) {
           const button = document.createElement("button");
