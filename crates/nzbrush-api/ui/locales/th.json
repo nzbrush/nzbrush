@@ -1372,7 +1372,6 @@
   "Certificate chain (PEM)": "สายใบรับรอง (PEM)",
   "Private key (PEM)": "คีย์ส่วนตัว (PEM)",
   "Contact email": "อีเมลติดต่อ",
-  "Clear saved token": "ลบโทเค็นที่บันทึกไว้",
   "Forward public port 80 to the HTTP listener.": "ส่งต่อพอร์ตสาธารณะ 80 ไปยังพอร์ตรับฟัง HTTP",
   "Test CA (untrusted)": "CA ทดสอบ (ไม่เชื่อถือ)",
   "I agree to the subscriber agreement": "ฉันยอมรับข้อตกลงสำหรับผู้สมัคร",
@@ -1380,5 +1379,9 @@
   "Redirect HTTP to HTTPS": "เปลี่ยนเส้นทาง HTTP ไปยัง HTTPS",
   "Reload certificate": "โหลดใบรับรองใหม่",
   "HTTPS": "HTTPS",
-  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "หากมอบสิทธิ์ผ่าน CNAME ให้ใช้รหัสโซนและโทเค็น Cloudflare ของปลายทางสุดท้าย"
+  "DNS provider": "ผู้ให้บริการ DNS",
+  "DNS zone": "โซน DNS",
+  "(optional)": "(ไม่บังคับ)",
+  "Clear saved DNS credentials": "ล้างข้อมูลรับรอง DNS ที่บันทึกไว้",
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "หากมอบสิทธิ์ผ่าน CNAME ให้กรอกโซน DNS และข้อมูลรับรองของปลายทางสุดท้าย"
 }

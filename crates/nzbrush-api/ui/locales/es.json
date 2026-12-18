@@ -1372,7 +1372,6 @@
   "Certificate chain (PEM)": "Cadena de certificados (PEM)",
   "Private key (PEM)": "Clave privada (PEM)",
   "Contact email": "Correo de contacto",
-  "Clear saved token": "Borrar el token guardado",
   "Forward public port 80 to the HTTP listener.": "Redirige el puerto público 80 al puerto HTTP de escucha.",
   "Test CA (untrusted)": "CA de prueba (no confiable)",
   "I agree to the subscriber agreement": "Acepto el acuerdo de suscripción",
@@ -1380,5 +1379,9 @@
   "Redirect HTTP to HTTPS": "Redirigir HTTP a HTTPS",
   "Reload certificate": "Recargar certificado",
   "HTTPS": "HTTPS",
-  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "Si delegas mediante CNAME, usa el ID de zona y el token de Cloudflare del destino final."
+  "DNS provider": "Proveedor de DNS",
+  "DNS zone": "Zona DNS",
+  "(optional)": "(opcional)",
+  "Clear saved DNS credentials": "Borrar credenciales DNS guardadas",
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "Si delegas mediante CNAME, introduce la zona DNS y las credenciales del destino final."
 }

@@ -1372,7 +1372,6 @@
   "Certificate chain (PEM)": "Certificaatketen (PEM)",
   "Private key (PEM)": "Privésleutel (PEM)",
   "Contact email": "E-mailadres voor contact",
-  "Clear saved token": "Opgeslagen token wissen",
   "Forward public port 80 to the HTTP listener.": "Stuur openbare poort 80 door naar de HTTP-luisterpoort.",
   "Test CA (untrusted)": "Test-CA (niet vertrouwd)",
   "I agree to the subscriber agreement": "Ik ga akkoord met de gebruiksvoorwaarden",
@@ -1380,5 +1379,9 @@
   "Redirect HTTP to HTTPS": "HTTP doorsturen naar HTTPS",
   "Reload certificate": "Certificaat opnieuw laden",
   "HTTPS": "HTTPS",
-  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "Gebruik bij CNAME-delegatie de Cloudflare-zone-ID en het token van het uiteindelijke doel."
+  "DNS provider": "DNS-provider",
+  "DNS zone": "DNS-zone",
+  "(optional)": "(optioneel)",
+  "Clear saved DNS credentials": "Opgeslagen DNS-inloggegevens wissen",
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "Vul bij CNAME-delegatie de DNS-zone en inloggegevens van het uiteindelijke doel in."
 }

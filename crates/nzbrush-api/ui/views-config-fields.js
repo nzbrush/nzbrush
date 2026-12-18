@@ -501,13 +501,13 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         </div>
         <div id="tls-auto" class="stack">
           <div class="grid-2">
-            ${uiSelect({ id: "tls-challenge", label: "ACME", selected: s.challenge, options: [["http-01","HTTP-01"],["dns-01","DNS-01 · Cloudflare"]] })}
+            ${uiSelect({ id: "tls-challenge", label: "ACME", selected: s.challenge, options: [["http-01","HTTP-01"],["dns-01","DNS-01"]] })}
             ${field("email", I18N.t("Contact email"), { type: "email" })}
           </div>
           <div id="tls-dns" class="grid-2">
-            <div class="muted">${esc(I18N.t("For CNAME delegation, use the Cloudflare zone ID and token for the final target."))}</div>
-            ${field("zone_id","Cloudflare Zone ID")}
-            ${field("token","Cloudflare API Token", { type: "password", autocomplete: "new-password", placeholder: token_set ? I18N.t("Saved — leave blank to keep") : "" })}
+            ${uiSelect({ id: "tls-dns_provider", label: I18N.t("DNS provider"), selected: s.dns_provider, options: r.data.dns_profiles.map(([id, label]) => [id, label]) })}
+            <div class="muted">${esc(I18N.t("For CNAME delegation, enter the DNS zone and credentials for the final target."))}</div>
+            <div id="tls-credentials" class="grid-2 tls-credentials"></div>
           </div>
           <div class="muted" id="tls-http-note">${esc(I18N.t("Forward public port 80 to the HTTP listener."))}</div>
           <div class="row">
@@ -517,7 +517,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
           </div>
           <div class="banner warn">${esc(I18N.t("After restart, the UI is unavailable until a certificate is issued."))}</div>
         </div>
-        ${token_set ? check("clear_token", I18N.t("Clear saved token")) : '<input type="checkbox" hidden id="tls-clear_token">'}
+        ${token_set ? check("clear_token", I18N.t("Clear saved DNS credentials")) : '<input type="checkbox" hidden id="tls-clear_token">'}
         <div id="tls-redirect">${check("redirect_http", I18N.t("Redirect HTTP to HTTPS"))}</div>
         <div class="row">
           <button type="submit">${esc(I18N.t("save"))}</button>
@@ -526,7 +526,27 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
       </form>`;
     const form = panel.querySelector("form");
     const el = (name) => form.querySelector("#tls-" + name);
+    let renderedProvider, keys;
+    const needsCredentials = () => !token_set || renderedProvider !== s.dns_provider || el("zone_id").value.trim() !== s.zone_id;
+    const renderCredentials = () => {
+      const provider = el("dns_provider").value;
+      if (provider === renderedProvider) return;
+      renderedProvider = provider;
+      keys = r.data.dns_profiles.find(([id]) => id === provider)[2];
+      const cf = provider === "cloudflare";
+      el("credentials").innerHTML = field("zone_id", cf ? "Cloudflare Zone ID" : I18N.t("DNS zone"), {
+        value: provider === s.dns_provider ? s.zone_id : "",
+        placeholder: cf ? "" : provider === "duckdns" ? "home.duckdns.org" : "example.org",
+      }) + keys.map((key, i) => field("key-" + i, key.endsWith("?") ? key.slice(0, -1) + " " + I18N.t("(optional)") : key,
+        { type: "password", autocomplete: "new-password" })).join("");
+    };
+    const credentials = () => {
+      const pairs = keys.map((key, i) => [key.replace(/\?$/, ""), el("key-" + i).value.trim()]);
+      if (!pairs.some(([, v]) => v)) return "";
+      return renderedProvider === "cloudflare" ? pairs[0][1] : JSON.stringify(Object.fromEntries(pairs));
+    };
     const sync = () => {
+      renderCredentials();
       const mode = el("mode").value, auto = mode === "automatic", dns = el("challenge").value === "dns-01";
       for (const [id, show] of [["manual",mode === "manual"],["auto",auto],["dns",auto && dns],["http-note",auto && !dns],["redirect",mode !== "off"]]) {
         el(id).hidden = !show;
@@ -534,15 +554,16 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
       }
       el("domain").required = mode !== "off";
       el("port").disabled = mode === "off" || !permission().canWriteConfig;
-      if (!window.isSecureContext) {
-        el("token").disabled = true;
-        el("token").placeholder = "HTTPS / localhost";
-      }
       el("accept_terms").required = auto;
       el("zone_id").required = auto && dns;
-      el("token").required = auto && dns && (!token_set || el("zone_id").value !== s.zone_id);
-      if (!auto || !dns) el("token").value = "";
-      if (el("token").value) el("clear_token").checked = false;
+      const replacing = !!credentials();
+      keys.forEach((key, i) => {
+        const input = el("key-" + i);
+        if (!auto || !dns || !window.isSecureContext) input.value = "";
+        if (!window.isSecureContext) input.disabled = true;
+        input.placeholder = !window.isSecureContext ? "HTTPS / localhost" : needsCredentials() ? "" : I18N.t("Saved — leave blank to keep");
+        input.required = auto && dns && (needsCredentials() || replacing) && !key.endsWith("?");
+      });
       el("clear_token").disabled = (auto && dns) || !token_set || !permission().canWriteConfig;
       if (auto && dns) el("clear_token").checked = false;
     };
@@ -558,11 +579,11 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         if (node) next[name] = node.type === "checkbox" ? node.checked : node.type === "number" ? Number(node.value) : node.value.trim();
       }
       if (!reload && next.mode === "automatic" && next.challenge === "dns-01" &&
-          !window.isSecureContext && (!token_set || next.zone_id !== s.zone_id)) {
-        APP.showToast("Cloudflare API Token · HTTPS / localhost", "warn");
+          !window.isSecureContext && needsCredentials()) {
+        APP.showToast("DNS-01 · HTTPS / localhost", "warn");
         return;
       }
-      const params = reload ? {} : { settings: JSON.stringify(next), token: el("token").value, clear_token: el("clear_token").checked ? "1" : "0" };
+      const params = reload ? {} : { settings: JSON.stringify(next), token: credentials(), clear_token: el("clear_token").checked ? "1" : "0" };
       const result = await APP.apiRequest(reload ? "reload_https" : "set_https", params, { method: "POST" });
       if (!current() || result.stale) return;
       if (!result.ok) return APP.showToast(result.error, "danger", true);

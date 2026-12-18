@@ -1372,7 +1372,6 @@
   "Certificate chain (PEM)": "証明書チェーンのパス（PEM）",
   "Private key (PEM)": "秘密鍵のパス（PEM）",
   "Contact email": "連絡先メールアドレス",
-  "Clear saved token": "保存したトークンを削除",
   "Forward public port 80 to the HTTP listener.": "外部ポート 80 を HTTP 待受ポートに転送してください。",
   "Test CA (untrusted)": "テスト用 CA（未信頼）",
   "I agree to the subscriber agreement": "利用規約に同意します",
@@ -1380,5 +1379,9 @@
   "Redirect HTTP to HTTPS": "HTTP を HTTPS にリダイレクト",
   "Reload certificate": "証明書を再読み込み",
   "HTTPS": "HTTPS",
-  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "CNAME で委任する場合は、最終的な委任先の Cloudflare ゾーン ID とトークンを指定してください。"
+  "DNS provider": "DNS プロバイダー",
+  "DNS zone": "DNS ゾーン",
+  "(optional)": "（任意）",
+  "Clear saved DNS credentials": "保存した DNS 認証情報を削除",
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "CNAME で委任する場合は、最終参照先の DNS ゾーンと認証情報を入力してください。"
 }

@@ -1372,7 +1372,6 @@
   "Certificate chain (PEM)": "憑證鏈路徑（PEM）",
   "Private key (PEM)": "私密金鑰路徑（PEM）",
   "Contact email": "聯絡信箱",
-  "Clear saved token": "清除已儲存的權杖",
   "Forward public port 80 to the HTTP listener.": "請將公網連接埠 80 轉送至 HTTP 監聽埠。",
   "Test CA (untrusted)": "使用測試 CA（瀏覽器不信任）",
   "I agree to the subscriber agreement": "我同意用戶協議",
@@ -1380,5 +1379,9 @@
   "Redirect HTTP to HTTPS": "將 HTTP 重新導向至 HTTPS",
   "Reload certificate": "重新載入憑證",
   "HTTPS": "HTTPS",
-  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "若透過 CNAME 委派驗證，請填入最終目標網域所屬的 Cloudflare 區域 ID 和權杖。"
+  "DNS provider": "DNS 服務商",
+  "DNS zone": "DNS 區域",
+  "(optional)": "（選填）",
+  "Clear saved DNS credentials": "清除已儲存的 DNS 認證資料",
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "若透過 CNAME 委派驗證，請填寫最終目標的 DNS 區域與認證資料。"
 }

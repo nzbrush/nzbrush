@@ -1372,7 +1372,6 @@
   "Certificate chain (PEM)": "Цепочка сертификатов (PEM)",
   "Private key (PEM)": "Закрытый ключ (PEM)",
   "Contact email": "Контактная почта",
-  "Clear saved token": "Удалить сохранённый токен",
   "Forward public port 80 to the HTTP listener.": "Перенаправьте внешний порт 80 на порт HTTP сервера.",
   "Test CA (untrusted)": "Тестовый УЦ (недоверенный)",
   "I agree to the subscriber agreement": "Я принимаю условия соглашения",
@@ -1380,5 +1379,9 @@
   "Redirect HTTP to HTTPS": "Перенаправлять HTTP на HTTPS",
   "Reload certificate": "Перезагрузить сертификат",
   "HTTPS": "HTTPS",
-  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "При делегировании через CNAME укажите идентификатор зоны и токен Cloudflare для конечного домена."
+  "DNS provider": "Провайдер DNS",
+  "DNS zone": "Зона DNS",
+  "(optional)": "(необязательно)",
+  "Clear saved DNS credentials": "Удалить сохранённые учётные данные DNS",
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "При делегировании через CNAME укажите зону DNS и учётные данные конечного домена."
 }

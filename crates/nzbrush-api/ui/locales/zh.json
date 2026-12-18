@@ -1372,7 +1372,6 @@
   "Certificate chain (PEM)": "证书链路径（PEM）",
   "Private key (PEM)": "私钥路径（PEM）",
   "Contact email": "联系邮箱",
-  "Clear saved token": "清除已保存的令牌",
   "Forward public port 80 to the HTTP listener.": "请将公网 80 端口转发到 HTTP 监听端口。",
   "Test CA (untrusted)": "使用测试 CA（浏览器不信任）",
   "I agree to the subscriber agreement": "我同意用户协议",
@@ -1380,5 +1379,9 @@
   "Redirect HTTP to HTTPS": "将 HTTP 请求重定向到 HTTPS",
   "Reload certificate": "重新加载证书",
   "HTTPS": "HTTPS",
-  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "若通过 CNAME 委托验证，请填写最终目标域名所在的 Cloudflare 区域 ID 和令牌。"
+  "DNS provider": "DNS 服务商",
+  "DNS zone": "DNS 区域",
+  "(optional)": "（可选）",
+  "Clear saved DNS credentials": "清除已保存的 DNS 凭据",
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "若通过 CNAME 委托验证，请填写最终目标所在的 DNS 区域和对应凭据。"
 }

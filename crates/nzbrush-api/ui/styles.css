@@ -3779,3 +3779,5 @@ tr.q-drop-invalid td {
   #queue-body td:nth-child(5) .muted { font-size: 0.8rem; }
   #panel-queue > .card { gap: 0.45rem; }
 }
+
+#tls-credentials { grid-column: 1 / -1; }
