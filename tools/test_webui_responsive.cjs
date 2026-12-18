@@ -171,6 +171,7 @@ test("edited WebUI JavaScript files parse cleanly without syntax errors", () => 
     "views-search.js",
     "views-wizard.js",
     "views-status.js",
+    "views-config-fields.js",
     "views-config.js",
     "views-config-providers.js",
     "views-config-automation.js",
@@ -238,6 +239,7 @@ test("all split WebUI view scripts load cleanly in exact index.html order", () =
     "views-history.js",
     "views-search.js",
     "views-wizard.js",
+    "views-config-fields.js",
     "views-config.js",
     "views-config-providers.js",
     "views-config-automation.js",
@@ -527,6 +529,7 @@ test("views-config.js renders responsive cards with data-labels across config se
   });
   vm.runInContext(readUi("i18n.js"), ctx);
   vm.runInContext(readUi("core.js"), ctx);
+  vm.runInContext(readUi("views-config-fields.js"), ctx);
   vm.runInContext(readUi("views-config.js"), ctx);
   vm.runInContext(readUi("views-config-providers.js"), ctx);
   vm.runInContext(readUi("views-config-automation.js"), ctx);

@@ -1355,6 +1355,8 @@
   "Save your changes before leaving?": "離開前要儲存變更嗎？",
   "Keep editing": "繼續編輯",
   "Discard changes": "捨棄變更",
+  "Search settings": "搜尋設定",
+  "No matching settings": "找不到符合的設定",
   "Restore default": "還原預設值",
   "Show only non-default settings": "只顯示已修改的設定",
   "No matching settings.": "沒有符合條件的設定。"

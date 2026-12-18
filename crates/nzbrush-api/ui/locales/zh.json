@@ -1355,6 +1355,8 @@
   "Save your changes before leaving?": "离开前要保存更改吗？",
   "Keep editing": "继续编辑",
   "Discard changes": "放弃更改",
+  "Search settings": "搜索配置项",
+  "No matching settings": "未找到匹配的配置项",
   "Restore default": "恢复默认值",
   "Show only non-default settings": "只显示已修改的设置",
   "No matching settings.": "没有符合条件的设置。"

@@ -1355,6 +1355,8 @@
   "Save your changes before leaving?": "Сохранить изменения перед выходом?",
   "Keep editing": "Продолжить редактирование",
   "Discard changes": "Отменить изменения",
+  "Search settings": "Поиск настроек",
+  "No matching settings": "Настройки не найдены",
   "Restore default": "Вернуть по умолчанию",
   "Show only non-default settings": "Только изменённые настройки",
   "No matching settings.": "Подходящих настроек нет."

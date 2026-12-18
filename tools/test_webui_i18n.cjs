@@ -8,6 +8,8 @@ const vm = require("node:vm");
 const ui = join(__dirname, "../crates/nzbrush-api/ui");
 const read = (path) => readFileSync(join(ui, path), "utf8");
 const html = read("index.html");
+// Keep setting-label and navigation checks in the regular WebUI CI suite.
+require("./webui_settings_cases.cjs");
 const catalogs = {};
 const window = { NZB_LOCALES: catalogs };
 const document = { documentElement: { lang: "en" } };
@@ -25,6 +27,7 @@ test("every static UI label has a translation in each selectable language", () =
   for (const [, desc] of html.matchAll(/desc: "([^"]+)"/g)) labels.add(desc);
   for (const file of [
     "core.js",
+    "views-config-fields.js",
     "views-config.js",
     "views-config-providers.js",
     "views-config-automation.js",
@@ -134,6 +137,7 @@ test("switches validate retention and save all fields in one request", async () 
     window: { NZB_APP: app, NZB_I18N: i18n },
     document: { getElementById: (id) => elements[id], querySelectorAll: () => [] },
   };
+  vm.runInNewContext(read("views-config-fields.js"), scope);
   vm.runInNewContext(read("views-config.js"), scope);
   vm.runInNewContext(read("views-config-providers.js"), scope);
   vm.runInNewContext(read("views-config-automation.js"), scope);
@@ -309,6 +313,7 @@ function createWebUiHarness(options = {}) {
   vm.runInContext(read("views-history.js"), context);
   vm.runInContext(read("views-search.js"), context);
   vm.runInContext(read("views-wizard.js"), context);
+  vm.runInContext(read("views-config-fields.js"), context);
   vm.runInContext(read("views-config.js"), context);
   vm.runInContext(read("views-config-providers.js"), context);
   vm.runInContext(read("views-config-automation.js"), context);
@@ -1994,7 +1999,7 @@ test("split main view modules stay under 1800 lines and expose full NZB_VIEWS_MA
 
   const expectedOrder = [
     "i18n", "core", "views-main", "views-queue", "views-history",
-    "views-search", "views-wizard", "views-config", "views-config-providers",
+    "views-search", "views-wizard", "views-config-fields", "views-config", "views-config-providers",
     "views-config-automation", "views-status",
   ].map((name) => `/ui/js/${name}.js?v=__V:${name}.js__`);
   let prevIdx = -1;
@@ -2268,9 +2273,8 @@ test("configuration errors are attached to fields and only the first invalid fie
     window: { NZB_APP: {}, NZB_I18N: i18n }, URL,
     document: { createElement: () => ({ remove() {} }) },
   };
-  vm.runInNewContext(read("views-config.js").replace("window.NZB_VIEWS_CONFIG = {",
-    "window.NZB_VIEWS_CONFIG = { bindConfigValidation,"), scope);
-  scope.window.NZB_VIEWS_CONFIG.bindConfigValidation({ querySelectorAll: () => [form] });
+  vm.runInNewContext(read("views-config-fields.js"), scope);
+  scope.window.NZB_CONFIG_FIELDS().bindConfigValidation({ querySelectorAll: () => [form] });
   let blocked = false;
   form.submit({ preventDefault() {}, stopImmediatePropagation() { blocked = true; } });
   assert.equal(blocked, true);

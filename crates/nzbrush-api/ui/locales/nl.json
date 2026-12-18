@@ -1355,6 +1355,8 @@
   "Save your changes before leaving?": "Wijzigingen opslaan voordat u vertrekt?",
   "Keep editing": "Verder bewerken",
   "Discard changes": "Wijzigingen negeren",
+  "Search settings": "Instellingen zoeken",
+  "No matching settings": "Geen overeenkomende instellingen",
   "Restore default": "Standaardwaarde herstellen",
   "Show only non-default settings": "Alleen gewijzigde instellingen tonen",
   "No matching settings.": "Geen overeenkomende instellingen."

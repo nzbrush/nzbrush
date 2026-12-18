@@ -393,7 +393,7 @@
           </div>
           <div>
             <div class="muted" style="margin-bottom:0.35rem;">${esc(I18N.t("Trigger Events (leave all unchecked for ALL events):"))}</div>
-            <div class="row">${Array.from(events, ([value, label]) => uiCheck({ className: "n-ev-chk", value, label })).join("")}</div>
+            <div class="row" id="n-events">${Array.from(events, ([value, label]) => uiCheck({ className: "n-ev-chk", value, label })).join("")}</div>
           </div>
           ${uiCheck({ id: "n-enabled", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div id="n-test-out" aria-live="polite"></div>
@@ -550,7 +550,7 @@
             ${uiSelect({ id: "sch-act", param: "action", label: I18N.t("Action"), options: actions })}
             <div id="sch-args" style="display:contents"></div>
           </div>
-          <div class="row">${dayNames.map((dn, idx) => uiCheck({ className: "sch-day", value: idx + 1, label: dn })).join("")}</div>
+          <div class="row" id="sch-days">${dayNames.map((dn, idx) => uiCheck({ className: "sch-day", value: idx + 1, label: dn })).join("")}</div>
           ${uiCheck({ id: "sch-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div class="row form-actions">
             <button type="submit">${esc(I18N.t("Save Schedule"))}</button>

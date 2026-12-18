@@ -1355,6 +1355,8 @@
   "Save your changes before leaving?": "บันทึกการเปลี่ยนแปลงก่อนออกหรือไม่",
   "Keep editing": "แก้ไขต่อ",
   "Discard changes": "ละทิ้งการเปลี่ยนแปลง",
+  "Search settings": "ค้นหาการตั้งค่า",
+  "No matching settings": "ไม่พบการตั้งค่าที่ตรงกัน",
   "Restore default": "คืนค่าเริ่มต้น",
   "Show only non-default settings": "แสดงเฉพาะการตั้งค่าที่ต่างจากค่าเริ่มต้น",
   "No matching settings.": "ไม่พบการตั้งค่าที่ตรงกัน"

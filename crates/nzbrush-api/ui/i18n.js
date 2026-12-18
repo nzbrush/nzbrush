@@ -294,6 +294,10 @@
     message(source) {
       return translate(source, this.getLang());
     },
+    settingLabel(key, lang, section = false) {
+      const source = section ? EN.configNav[key] : (typeof EN[key] === "string" ? EN[key] : key);
+      return translate(source, lang).replace("{column}", translate("Age / Script", lang));
+    },
     configLabel(section) {
       return Object.hasOwn(EN.configNav, section) ? this.t(EN.configNav[section]) : section;
     },

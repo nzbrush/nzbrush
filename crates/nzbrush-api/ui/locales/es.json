@@ -1355,6 +1355,8 @@
   "Save your changes before leaving?": "¿Guardar los cambios antes de salir?",
   "Keep editing": "Seguir editando",
   "Discard changes": "Descartar cambios",
+  "Search settings": "Buscar ajustes",
+  "No matching settings": "No se encontraron ajustes",
   "Restore default": "Restaurar valor predeterminado",
   "Show only non-default settings": "Mostrar solo los ajustes modificados",
   "No matching settings.": "No hay ajustes coincidentes."

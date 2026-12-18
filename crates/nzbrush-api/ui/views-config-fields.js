@@ -1,0 +1,463 @@
+// Field validation and settings search share the rendered controls, never their stored values.
+window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
+  const APP = window.NZB_APP;
+  const I18N = window.NZB_I18N;
+  const { esc } = APP;
+
+  // Use the browser's constraints, but keep all feedback visible after focus moves.
+  const fieldErrors = new WeakMap();
+  let errorId = 0;
+
+  function clearFieldError(input) {
+    const previous = fieldErrors.get(input);
+    if (!previous) return;
+    const { target, message } = previous;
+    const ids = (target.getAttribute("aria-describedby") || "").split(/\s+/).filter(id => id && id !== message.id);
+    if (ids.length) target.setAttribute("aria-describedby", ids.join(" "));
+    else target.removeAttribute("aria-describedby");
+    target.removeAttribute("aria-invalid");
+    message.remove();
+    input.removeEventListener("input", clearOnEdit);
+    input.removeEventListener("change", clearOnEdit);
+    fieldErrors.delete(input);
+  }
+
+  function clearOnEdit(ev) {
+    clearFieldError(ev.currentTarget);
+  }
+
+  function markFieldError(input, text) {
+    clearFieldError(input);
+    const target = input._selectTrigger || input;
+    const message = document.createElement("span");
+    message.id = "cfg-error-" + ++errorId;
+    message.className = "field-error config-field-error";
+    message.textContent = text;
+    target.after(message);
+    target.setAttribute("aria-invalid", "true");
+    target.setAttribute("aria-describedby", [target.getAttribute("aria-describedby"), message.id].filter(Boolean).join(" "));
+    fieldErrors.set(input, { target, message });
+    input.addEventListener("input", clearOnEdit);
+    input.addEventListener("change", clearOnEdit);
+    return target;
+  }
+
+  function revealError(target) {
+    if (!target?.isConnected || target.closest("[hidden]")) return;
+    for (let parent = target.parentElement; parent; parent = parent.parentElement) {
+      if (parent.tagName === "DETAILS") parent.open = true;
+    }
+    const focus = () => {
+      if (!target.isConnected) return;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center", inline: "nearest" });
+    };
+    // runFormSave releases inert in its finally handler.
+    if (target.closest("[inert]")) requestAnimationFrame(focus);
+    else focus();
+  }
+
+  function constraintMessage(input) {
+    if (!input.willValidate || input.closest("[hidden]")) return "";
+    const v = input.validity;
+    if (v.customError) return input.validationMessage;
+    const value = input.value.trim();
+    if (v.valueMissing || (input.required && !value && input.dataset.trim === "1")) return I18N.t("Required");
+    if (v.rangeUnderflow) return I18N.t("Minimum: {value}", { value: input.min });
+    if (v.rangeOverflow) return I18N.t("Maximum: {value}", { value: input.max });
+    const socks = input.id === "px-socks5";
+    if (value && (socks || ["px-http", "px-https", "idx-url", "px-test-url"].includes(input.id))) {
+      let url;
+      try { url = new URL(value); } catch { /* Invalid address */ }
+      const schemes = socks ? ["socks5:", "socks5h:"] : ["http:", "https:"];
+      if (!url?.hostname || !schemes.includes(url.protocol) || url.port === "0" || !/^[a-z0-9]+:\/\/[^/]/i.test(value)
+          || (socks && (url.search || url.hash || (url.pathname && url.pathname !== "/")))) {
+        return I18N.t("Invalid address. Example: {example}", { example: socks ? "socks5://localhost:1080" : "https://example.com" });
+      }
+    }
+    return input.validationMessage;
+  }
+
+  function bindConfigValidation(host) {
+    host.querySelectorAll("form").forEach(form => {
+      form.noValidate = true;
+      const fields = () => Array.from(form.querySelectorAll("input, select, textarea"));
+      form.addEventListener("submit", ev => {
+        let first;
+        for (const input of fields()) {
+          clearFieldError(input);
+          const text = constraintMessage(input);
+          if (text) {
+            const target = markFieldError(input, text);
+            first ||= target;
+          }
+        }
+        if (first) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          revealError(first);
+        }
+      }, true);
+
+      form.showSaveError = result => {
+        if (!form.isConnected || result.stale) return;
+        const keyword = result.data?.keyword || result.data?.field;
+        if (!keyword) return; // Generic failures stay in the form's notification.
+        const input = fields().find(el => el.dataset.param === keyword && !el.disabled);
+        if (input) revealError(markFieldError(input, result.error || I18N.t("Error")));
+      };
+    });
+  }
+
+  // Only static metadata goes into the index. Never read settings, form values or saved names.
+  const SEARCH_FIELDS = {
+    general: [
+      ["g-host", "host", "Listen Host (Restart required)"],
+      ["g-port", "port", "Listen Port (Restart required)"],
+      ["g-urlbase", "url_base", "URL Base Prefix (Restart required)"],
+      ["g-exposure", "inet_exposure", "External Access (inet_exposure)"],
+      ["g-bwmax", "bandwidth_max", "Max Line Speed (bandwidth_max, e.g. 100M)"],
+      ["g-xff", "xff_trusted_hosts", "Trusted proxy hosts and CIDR ranges"],
+      ["g-prefixes", "script_env_prefixes", "Script environment variable prefixes"],
+      ["g-lang", "language", "Default UI Language"],
+      ["g-refresh", "ui_refresh_secs", "Default UI Refresh (secs, 0=off)"],
+      ["g-lock", "config_lock", "Prevent configuration changes via the API or Web UI"],
+      ["g-webuser", "web_username", "Web Username"],
+      ["g-webpass", "web_password", "Web Password"],
+      ["bk-cfg-path", "", "Config Backup File Path"],
+      ["bk-preserve-keys", "", "Keep current API and NZB keys and web login on restore"],
+      ["bk-db-path", "", "State DB Backup File Path"],
+      ["ab-enabled", "auto_backup_enabled", "Enable automatic backups"],
+      ["ab-interval", "auto_backup_interval", "Schedule"],
+      ["ab-retention", "auto_backup_retention", "Keep last N backups"],
+      ["ab-inc-cfg", "auto_backup_include_config", "Include Config TOML (redacted)"],
+      ["ab-inc-db", "auto_backup_include_state_db", "Include State Database (SQLite)"],
+      ["btn-rot-api", "api_key", "Admin API Key"],
+      ["btn-rot-nzb", "nzb_key", "Add-Only NZB Key"],
+      ["bk-upload-file", "", "Upload & Restore .db"],
+    ],
+    preferences: [
+      ["pref-refresh", "refreshSecs", "Auto-Refresh Interval"],
+      ["pref-qpage", "queuePageSize", "Queue jobs per page"],
+      ["pref-hpage", "historyPageSize", "History entries per page"],
+      ["pref-date", "dateFormat", "Date Format"],
+      ["pref-speed", "speedUnit", "Transfer Rate Unit"],
+      ["pref-size", "sizeUnit", "Size Unit"],
+      ["pref-density", "density", "Layout Density"],
+      ["pref-skin", "skin", "designTheme"],
+      ["pref-theme", "theme", "colorMode"],
+      ["pref-lang", "lang", "Language"],
+      ["pref-extra", "extraColumns", "Show the {column} column in the queue"],
+      ["pref-shortcuts", "shortcuts", "Enable keyboard shortcuts (r, /, p, 1-6; disabled while typing)"],
+      ["pref-confdel", "confirmDelete", "Require delete confirmation modal"],
+      ["cfg-appearance-card", "ui_theme", "Theme"],
+    ],
+    folders: [
+      ["f-minfree", "min_free_space_bytes", "Minimum Free Space (bytes or e.g. 2G)"],
+      ["f-watchsecs", "watch_dir_scan_secs", "Watch Scan Interval (seconds)"],
+      ["f-roots", "allowed_root_dirs", "Allowed root directories"],
+      ["f-download", "download_dir", "Temporary Download Folder (download_dir)"],
+      ["f-complete", "complete_dir", "Completed Download Folder (complete_dir)"],
+      ["f-admin", "admin_dir", "Admin / State Folder (admin_dir)"],
+      ["f-watch", "dirscan_dir", "Watched Folder (watch_dir)"],
+      ["f-script", "script_dir", "Scripts Folder (script_dir)"],
+      ["f-backup", "nzb_backup_dir", "NZB Backup Folder (nzb_backup_dir)"],
+      ["f-pwfile", "password_file", "Password Dictionary File (optional)"],
+    ],
+    server: [
+      ["srv-display", "display_name", "Name"],
+      ["srv-host", "host", "Host (domain or IP)"],
+      ["srv-port", "port", "Port"],
+      ["srv-conns", "connections", "Connections"],
+      ["srv-prio", "priority", "Priority (0 = highest)"],
+      ["srv-user", "username", "Username"],
+      ["srv-pass", "password", "Password"],
+      ["srv-ssl", "ssl", "TLS Enabled"],
+      ["srv-verify", "ssl_verify", "Certificate Verification"],
+      ["srv-ciphers", "ssl_ciphers", "TLS Ciphers (optional)"],
+      ["srv-ipver", "ip_version", "IP Version"],
+      ["srv-timeout", "timeout_secs", "Timeout (seconds)"],
+      ["srv-retention", "retention_days", "Retention (days, 0=unlimited)"],
+      ["srv-expire", "expire_date", "Expiry Date (YYYY-MM-DD)"],
+      ["srv-quota", "quota", "Quota (e.g. 500G or blank)"],
+      ["srv-pipe", "articles_per_request", "Pipelining Override (blank=default)"],
+      ["srv-notes", "notes", "Notes"],
+      ["srv-enabled", "enabled", "Enabled"],
+      ["srv-required", "required", "Pause the queue if this server fails"],
+      ["srv-optional", "optional", "Temporarily skip this server on failure"],
+      ["srv-sendgroup", "send_group", "Send GROUP"],
+    ],
+    categories: [
+      ["c-name", "name", "Category Name"],
+      ["c-dir", "dir", "Folder / Path (append * to omit job subdir)"],
+      ["c-order", "order", "Order"],
+      ["c-prio", "priority", "Priority"],
+      ["c-pp", "pp", "postProcessing"],
+      ["c-script", "script", "Script"],
+      ["c-groups", "groups", "Indexer categories and newsgroups"],
+    ],
+    switches: [
+      ["sw-defpp", "default_pp", "Default Post-Processing Level"],
+      ["sw-retries", "max_art_tries", "Max Article Retries"],
+      ["sw-propdelay", "propagation_delay", "Wait after posting (minutes)"],
+      ["sw-prescript", "pre_script", "Pre-Queue Script"],
+      ["sw-endscript", "end_queue_script", "End-of-Queue Script"],
+      ["sw-pwrar", "pause_on_pwrar", "Encrypted Archive Policy (pause_on_pwrar)"],
+      ["sw-unwext", "unwanted_extensions", "File extensions to check"],
+      ["sw-unwmode", "unwanted_extensions_mode", "Action on extension match"],
+      ["sw-cleanup", "cleanup_list", "File extensions to remove after processing"],
+      ["sw-qcignore", "quick_check_ext_ignore", "File extensions to ignore during PAR2 quick checks"],
+      ["sw-nodup", "no_dupes", "Exact Dupes"],
+      ["sw-noserdup", "no_series_dupes", "Series Dupes"],
+      ["sw-nosmartdup", "no_smart_dupes", "Smart Dupes"],
+      ["sw-qsize", "quota_size", "Quota Size (e.g. 500G or blank=disabled)"],
+      ["sw-qperiod", "quota_period", "Quota Period"],
+      ["sw-qresume", "quota_resume", "Auto-resume queue when quota period resets"],
+      ["sw-hret", "history_retention", "History Retention Policy"],
+      ["sw-directwrite", "direct_write", "Direct Write (write decoded segments straight to disk)"],
+      ["sw-directunpack", "direct_unpack", "Direct Unpack (extract RAR volumes while downloading)"],
+      ["sw-precheck", "pre_check", "Pre-Check articles before downloading"],
+      ["sw-failhopeless", "fail_hopeless_jobs", "Abort hopeless jobs when missing blocks exceed recovery"],
+      ["sw-allowinc", "allow_incomplete_nzb", "Try to read incomplete NZB files"],
+      ["sw-toponly", "top_only", "Wait for the first job if its category is paused or propagation is pending"],
+      ["sw-disconn", "disconnect_on_empty_queue", "Close idle NNTP connections when the queue is empty"],
+      ["sw-flat", "flat_unpack", "Ignore subfolders when unpacking"],
+      ["sw-rec", "enable_recursive", "Process nested archives and PAR2 files"],
+      ["sw-keepbroken", "keep_broken_archives", "Keep Broken Archives (retain intact/partial files with .broken marker)"],
+      ["sw-sfv", "sfv_check", "SFV Verification"],
+      ["sw-onlyver", "only_process_verified", "Only unpack verified jobs during post-processing"],
+      ["sw-deobf", "deobfuscate_final_filenames", "Deobfuscate final filenames"],
+      ["sw-repsp", "replace_spaces", "Replace spaces with underscores"],
+      ["sw-repdot", "replace_dots", "Replace dots with spaces"],
+      ["sw-repill", "replace_illegal", "Replace illegal filesystem characters"],
+      ["sw-scriptfail", "script_can_fail", "Mark job Failed if post-processing script exits non-zero"],
+    ],
+    sorting: [
+      ["so-name", "name", "Rule Name"],
+      ["so-type", "sort_type", "Media Type"],
+      ["so-tpl", "template", "Template"],
+      ["so-cats", "categories", "Categories"],
+      ["so-en", "enabled", "Enabled"],
+      ["sp-sample", "sample", "Sample Release Name"],
+      ["sp-cat", "category", "Category"],
+      ["sp-ext", "ext", "Extension"],
+    ],
+    notify: [
+      ["n-events", "events", "Trigger Events (leave all unchecked for ALL events):"],
+      ["n-name", "name", "Channel Name"],
+      ["n-kind", "kind", "Type"],
+      ["n-cats", "categories", "Categories"],
+      ["n-url", "url", "Webhook URL"],
+      ["n-enabled", "enabled", "Enabled"],
+      ["n-smtp-host", "host", "SMTP Host"],
+      ["n-smtp-port", "port", "SMTP Port"],
+      ["n-smtp-from", "from", "From"],
+      ["n-smtp-to", "to", "Recipients"],
+      ["n-smtp-user", "username", "Username (optional)"],
+      ["n-smtp-pass", "password", "Password (optional)"],
+      ["n-apprise-urls", "urls", "Apprise URLs (one per line)"],
+      ["n-script-name", "script_name", "Script"],
+    ],
+    scheduling: [
+      ["sch-h", "hour", "Hour (0-23)"],
+      ["sch-m", "minute", "Minute (0-59)"],
+      ["sch-act", "action", "Action"],
+      ["sch-en", "enabled", "Enabled"],
+      ["sch-days", "days", "Days of the week"],
+    ],
+    rss: [
+      ["rss-name", "name", "Feed Name"],
+      ["rss-cat", "category", "Default Category"],
+      ["rss-prio", "priority", "Default Priority"],
+      ["rss-uris", "uris", "Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"],
+      ["rss-en", "enabled", "Enabled"],
+      ["rss-cart", "is_cart", "Indexer Cart Feed"],
+      ["rss-dupes", "allow_duplicates", "Allow Duplicate / Re-fetch Cart Entries"],
+      ["rf-pattern", "filters", "Pattern (e.g. *1080p* or re:S02E)"],
+    ],
+    nzbsearch: [
+      ["idx-global-en", "search_enabled", "Enable Built-In Parallel Indexer Search"],
+      ["idx-name", "name", "Name"],
+      ["idx-url", "url", "Newznab API URL"],
+      ["idx-key", "api_key", "API Key"],
+      ["idx-en", "enabled", "Enabled"],
+      ["idx-use-proxy", "use_proxy", "Use proxy for API calls"],
+      ["idx-limit-en", "", "Limit API calls per rolling window"],
+      ["idx-limit-window", "api_limit_window_hours", "Window (hours)"],
+      ["idx-limit-count", "api_limit_count", "Max API calls"],
+    ],
+    proxy: [
+      ["px-socks5", "socks5_url", "SOCKS5 Proxy URL"],
+      ["px-http", "http_proxy", "HTTP Proxy URL"],
+      ["px-https", "https_proxy", "HTTPS Proxy URL"],
+      ["px-noproxy", "no_proxy", "Bypass Rules"],
+      ["px-nntp-connect", "nntp_over_http_connect", "NNTP over HTTP CONNECT"],
+      ["px-test-url", "target_url", "Target HTTP(S) URL (NZB / RSS / Indexer)"],
+      ["px-test-nntp", "nntp_host", "Target NNTP Host"],
+      ["px-test-port", "nntp_port", "Target NNTP Port"],
+    ],
+  };
+
+  function findSettings(query, special) {
+    const normalize = s => s.normalize("NFKC").toLowerCase().replace(/[_.-]+/g, " ").trim();
+    if (!normalize(query)) return [];
+    const phrase = normalize(query).replace(/\s+/g, " ");
+    const words = phrase.split(" ");
+    const lang = I18N.getLang();
+    const languages = [...new Set([lang, "en", ...(/\p{Script=Han}/u.test(query) ? ["zh", "zh-TW"] : [])])];
+    const results = [];
+    for (const section of [...Object.keys(SEARCH_FIELDS), "special"]) {
+      const titles = languages.map(l => I18N.settingLabel(section, l, true));
+      const fields = section === "special"
+        ? special.map(({ key, description }) => [null, key, description || key])
+        : SEARCH_FIELDS[section];
+      for (const [id, key, source] of fields) {
+        const labels = languages.map(l => I18N.settingLabel(source, l));
+        const needle = normalize(key + " " + labels.join(" "));
+        const haystack = needle + " " + normalize(titles.join(" "));
+        if (words.every(w => haystack.includes(w))) {
+          const exact = key && (normalize(key) === phrase || titles.some(title => normalize(title + " " + key) === phrase));
+          const rank = exact ? 0 : words.every(w => needle.includes(w)) ? 1 : 2;
+          results.push({ section, id, key, title: titles[0], label: labels[0], rank });
+        }
+      }
+    }
+    return results.sort((a, b) => a.rank - b.rank);
+  }
+
+  const editorForms = {
+    server: "server", categories: "cat", sorting: "sort", notify: "notify",
+    scheduling: "sch", rss: "rss", nzbsearch: "idx",
+  };
+
+  function revealSetting({ section, id, key }) {
+    if (APP.state.route.tab !== "config" || APP.state.route.configSection !== section) return;
+    const byId = name => document.getElementById(name);
+    const form = editorForms[section];
+    let target = id ? byId(id) : null;
+    if (section === "special") {
+      const changed = byId("special-changed");
+      if (changed?.checked) {
+        changed.checked = false;
+        changed.dispatchEvent(new Event("change"));
+      }
+      const filter = byId("special-filter");
+      if (filter) {
+        filter.value = "";
+        filter.dispatchEvent(new Event("input"));
+      }
+      target = document.querySelector('[data-spec-input="' + CSS.escape(key) + '"]');
+    } else if (!target && form && !byId("cfg-" + form + "-form")) {
+      // Open a blank editor only when there is no existing draft to replace.
+      openEditor(section);
+      target = byId(id);
+    }
+    if (section === "notify" && !target) {
+      const kind = byId("n-kind");
+      const editor = byId("cfg-notify-form");
+      // Search may switch a blank template, never a user's draft.
+      if (kind && editor && !APP.state.dirtyForms.has(editor)) {
+        kind.value = id === "n-url" ? "webhook" : id.split("-")[1];
+        kind.dispatchEvent(new Event("change"));
+        APP.formSaved(editor);
+      }
+      target = byId(id) || kind;
+    }
+    // Do not enable a quota just to reveal its fields.
+    if (section === "nzbsearch" && target?.closest("[hidden]")) target = byId("idx-limit-en");
+    if (!target) return;
+    const group = target.closest("label, tr, .row-between") || target;
+    const focus = target._selectTrigger || target;
+    const focusGroup = focus.disabled || focus.tabIndex < 0;
+    if (focusGroup) group.tabIndex = -1;
+    (focusGroup ? group : focus).focus({ preventScroll: true });
+    group.scrollIntoView({ block: "center" });
+    group.classList.add("setting-highlight");
+    setTimeout(() => group.classList.remove("setting-highlight"), 2500);
+  }
+
+  let searchRevision = 0;
+  function resetSettingsSearch() {
+    searchRevision++;
+    const box = document.getElementById("settings-search");
+    if (!box) return;
+    box.hidden = true;
+    document.getElementById("settings-query").value = "";
+    const list = document.getElementById("settings-results");
+    list.replaceChildren();
+    list.hidden = true;
+    list.onclick = null;
+  }
+
+  function bindSettingsSearch() {
+    const box = document.getElementById("settings-search");
+    if (!box) return;
+    box.hidden = false;
+    const input = document.getElementById("settings-query");
+    const list = document.getElementById("settings-results");
+    function clear() {
+      searchRevision++;
+      input.value = "";
+      list.hidden = true;
+      list.replaceChildren();
+    }
+    function choose(item) {
+      clear();
+      if (APP.state.route.configSection === item.section) revealSetting(item);
+      else APP.navigate("config", item.section, true, () => revealSetting(item));
+    }
+    function render() {
+      const q = input.value.trim();
+      if (!q) {
+        list.hidden = true;
+        list.replaceChildren();
+        return;
+      }
+      const matches = findSettings(q, APP.state.specialMeta || []);
+      list.hidden = false;
+      list.innerHTML = matches.length ? matches.map(({ title, label, key }, i) =>
+        `<button type="button" class="secondary" data-result="${i}"><span>${esc(title)} · ${esc(label)}</span><code>${esc(key)}</code></button>`
+      ).join("") : `<span role="status" class="muted">${esc(I18N.t("No matching settings"))}</span>`;
+      list.onclick = ev => {
+        const button = ev.target.closest("[data-result]");
+        if (button) choose(matches[button.dataset.result]);
+      };
+    }
+    let pending = false;
+    input.oninput = () => {
+      render();
+      const revision = searchRevision;
+      const update = () => {
+        if (revision === searchRevision && input.value && document.activeElement === input) render();
+      };
+      if (/\p{Script=Han}/u.test(input.value)) {
+        for (const lang of ["zh", "zh-TW"]) if (!I18N.isLoaded(lang)) I18N.load(lang).then(update);
+      }
+      if (input.value.trim() && !APP.state.specialMeta && !pending) {
+        pending = true;
+        APP.apiRequest("special_meta").then(r => {
+          if (!r.stale && r.ok && revision === searchRevision) {
+            APP.state.specialMeta = r.data.items || [];
+            update();
+          }
+        }).finally(() => { pending = false; });
+      }
+    };
+    box.onkeydown = ev => {
+      if (ev.isComposing || list.hidden) return;
+      const buttons = Array.from(list.querySelectorAll("button"));
+      const index = buttons.indexOf(ev.target);
+      if (ev.key === "Escape") { clear(); input.focus(); }
+      else if (ev.key === "ArrowDown") buttons[index + 1]?.focus();
+      else if (ev.key === "ArrowUp") (buttons[index - 1] || input).focus();
+      else if (ev.key === "Enter" && ev.target === input) buttons[0]?.click();
+      else return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    if (input.value && box.dataset.language !== I18N.renderKey()) render();
+    box.dataset.language = I18N.renderKey();
+  }
+
+  return { bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+};

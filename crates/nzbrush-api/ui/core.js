@@ -671,6 +671,7 @@
     state.cats = ["*"];
     state.orphans = null;
     state.specialMeta = null;
+    window.NZB_VIEWS_CONFIG?.resetSettingsSearch?.();
     state.logs = null;
     state.notificationsLog = null;
     state.sessions = null;

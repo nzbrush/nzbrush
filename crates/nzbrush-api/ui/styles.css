@@ -1706,6 +1706,35 @@ details.disclosure > summary .muted {
 
 /* ------------------------------------------------------------- config -- */
 
+#settings-search {
+  margin-bottom: var(--space);
+}
+#settings-query {
+  width: 100%;
+}
+#settings-results {
+  margin-top: 0.5rem;
+  max-height: 40vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  gap: 0.25rem;
+}
+#settings-results button {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  text-align: start;
+  white-space: normal;
+}
+#settings-results :is(span, code) {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+#config-content .setting-highlight {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .config-layout {
   display: grid;
   grid-template-columns: 210px minmax(0, 1fr);
