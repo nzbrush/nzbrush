@@ -2089,3 +2089,56 @@ test("equivalent form and action labels agree across catalogs", () => {
     }
   }
 });
+
+test("catalogs preserve all keys, nonempty labels and interpolation arguments", () => {
+  const keys = Object.keys(catalogs.zh).sort();
+  const args = (text) => (text.match(/\{\w+\}/g) || []).sort();
+  for (const [lang, catalog] of Object.entries(catalogs)) {
+    assert.deepEqual(Object.keys(catalog).sort(), keys, lang);
+    for (const [key, value] of Object.entries(catalog)) {
+      assert.ok(value.trim(), lang + " " + key);
+      assert.deepEqual(args(value), args(key), lang + " " + key);
+    }
+  }
+});
+
+test("translated labels do not accidentally mix unrelated writing systems", () => {
+  const rules = [
+    [/\p{Script=Han}/u, ["zh", "zh-TW", "ja"]],
+    [/[\p{Script=Hiragana}\p{Script=Katakana}]/u, ["ja"]],
+    [/\p{Script=Hangul}/u, ["ko"]],
+    [/\p{Script=Thai}/u, ["th"]],
+    [/\p{Script=Cyrillic}/u, ["ru"]],
+  ];
+  for (const [lang, catalog] of Object.entries(catalogs)) {
+    for (const [pattern, allowed] of rules) {
+      if (allowed.includes(lang)) continue;
+      for (const [key, value] of Object.entries(catalog)) {
+        assert.doesNotMatch(value, pattern, lang + " " + key);
+      }
+    }
+  }
+});
+
+test("queue and search share size sort labels and use consistent terminology", () => {
+  for (const key of ["sortSizeAsc", "sortSizeDesc"]) {
+    assert.ok(html.includes('data-i18n="' + key + '"'));
+    assert.ok(read("views-queue.js").includes('I18N.t("' + key + '")'));
+  }
+  assert.equal(catalogs.zh.Schedules, "定时任务");
+  assert.equal(catalogs.ja.Indexer, "インデクサー");
+  for (const key of ["Resume", "Resume Category", "Resume Download", "Resume Post-Processing"]) {
+    assert.match(catalogs.es[key], /reanudar/i, key);
+    assert.match(catalogs.ko[key], /재개/, key);
+  }
+});
+
+test("view templates localize visible English sentences", () => {
+  // Catch literal prose between tags without treating protocol names or units as sentences.
+  const prose = /<(?:span|p|button|label|option|strong|div|th|td|li|h[1-6])\b[^<>]*>\s*([A-Za-z][a-z]{2,}\s+[A-Za-z]{2,})/g;
+  assert.match("<span>Probe HTTP 200</span>", prose);
+  for (const file of require("node:fs").readdirSync(ui).filter(f => /^(core|views-.+)\.js$/.test(f))) {
+    const source = read(file).replace(/^\s*\/\/.*$/gm, "");
+    assert.deepEqual(source.match(prose) || [], [], file);
+  }
+});

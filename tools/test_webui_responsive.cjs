@@ -554,6 +554,7 @@ test("views-config.js renders responsive cards with data-labels across config se
       const html = getEl("config-content").innerHTML;
       const translated = (key) => app.esc(win.NZB_I18N.t(key));
       if (section === "server") {
+        assert.ok(html.includes(`<h2>${app.esc(win.NZB_I18N.configLabel("server"))} (1)</h2>`), lang);
         assert.ok(html.includes(`data-label="${translated("Host")}"`), lang);
         assert.match(html, /news\.example\.test<span class="server-port">:563<\/span>/);
         const policy = html.split('class="server-policy">')[1].split("</td>")[0];
