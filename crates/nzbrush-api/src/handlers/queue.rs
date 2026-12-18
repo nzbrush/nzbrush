@@ -1,12 +1,11 @@
+mod edits;
 use super::{
     build_shared_runtime_fields, format_mb, format_speed, parse_pause_duration_secs,
     parse_speed_limit_spec, run_batch_delete, run_blocking_api,
 };
 use crate::web_api;
 use axum::http::StatusCode;
-use nzbrush_core::config::{
-    collect_config_secrets, scrub_secrets_in_text, PostProcessLevel, Priority,
-};
+use nzbrush_core::config::{collect_config_secrets, scrub_secrets_in_text, PostProcessLevel};
 use nzbrush_core::state::{JobRecord, JobStatus};
 use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
@@ -225,45 +224,7 @@ fn handle_queue_sync(
                     }),
                 );
             }
-            "priority" => {
-                let Some(prio) = value2.parse::<i32>().ok().and_then(Priority::from_i32) else {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        json!({ "status": false, "error": "Invalid priority value2" }),
-                    );
-                };
-                if ids.is_empty() {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        json!({
-                            "status": false,
-                            "error": "No queue job IDs specified",
-                            "updated": 0,
-                            "total": 0,
-                        }),
-                    );
-                }
-                let total = ids.len();
-                let mut updated = 0usize;
-                let mut failed_ids: Vec<&str> = Vec::new();
-                for id in ids {
-                    if engine.change_job_priority(id, prio).unwrap_or(false) {
-                        updated += 1;
-                    } else {
-                        failed_ids.push(id);
-                    }
-                }
-                let ok = updated == total;
-                return (
-                    StatusCode::OK,
-                    json!({
-                        "status": ok,
-                        "updated": updated,
-                        "total": total,
-                        "failed_ids": failed_ids,
-                    }),
-                );
-            }
+            "priority" => return edits::priority(engine, &ids, value2),
             "change_opts" => {
                 let Some(pp) = value2
                     .parse::<i32>()
@@ -293,15 +254,7 @@ fn handle_queue_sync(
                 return (StatusCode::OK, json!({ "status": ok }));
             }
             "rename" => {
-                let pw = params
-                    .get("value3")
-                    .or_else(|| params.get("password"))
-                    .cloned();
-                let new_name = if value2.is_empty() && pw.is_some() {
-                    None
-                } else {
-                    Some(value2.to_string())
-                };
+                let (new_name, pw) = edits::rename_values(value2, params);
                 let ok = engine
                     .change_job_options(value, new_name, None, None, pw)
                     .unwrap_or(false);
