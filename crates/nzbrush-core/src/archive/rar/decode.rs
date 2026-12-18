@@ -714,7 +714,7 @@ struct DerivedRar5FileKeys {
 fn uses_legacy_cipher(spec: &RarFileStreamSpec<'_>) -> bool {
     !spec.is_rar5
         && spec.encrypted
-        && matches!(spec.unp_ver, 13 | 15)
+        && matches!(spec.unp_ver, 13 | 15 | 20 | 26)
         && spec.rar4_salt.is_none()
         && spec.confirmed_rar350_mode.is_none()
 }
@@ -727,7 +727,7 @@ fn legacy_keys(
         return Ok(None);
     }
     let pw = password
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && p.len() <= 255)
         .ok_or(RarDecodeFailure::WrongPassword)?;
     Ok(Some(super::crypto::Legacy::new(spec.unp_ver, pw)))
 }
