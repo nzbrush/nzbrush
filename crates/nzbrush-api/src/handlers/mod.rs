@@ -539,15 +539,6 @@ pub async fn api_post_handler(
             }
         }
         let mut authenticated = if session_authed {
-            if is_backup_upload_mode(&params) {
-                let mode_l = params
-                    .get("mode")
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if let Err(msg) = authorize_api_call(&cfg, &mode_l, KeyScope::ApiKey, &client) {
-                    return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
-                }
-            }
             true
         } else {
             match validate_early_request_auth(&cfg, &params, &headers, &client) {
@@ -555,6 +546,13 @@ pub async fn api_post_handler(
                 Err((code, msg)) => return auth_error_response(&params, &client, code, msg),
             }
         };
+        if authenticated && is_backup_upload_mode(&params) {
+            if let Err(msg) =
+                authorize_api_call(&cfg, "restore_uploaded_backup", KeyScope::ApiKey, &client)
+            {
+                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+            }
+        }
 
         let query_has_apikey = has_nonempty_apikey(&params);
         let upload_tmp_dir = cfg.admin_dir.join("upload_tmp");

@@ -1141,3 +1141,116 @@ async fn preview_backup_restore_covers_retained_and_uploaded_auth_exposure_lock_
     assert!(api.engine.get_job(&job_v1).unwrap().is_some());
     assert!(api.engine.get_job(&job_v2).unwrap().is_some());
 }
+
+#[tokio::test]
+async fn preview_backup_restore_multipart_rejects_locked_or_restricted_before_reading_body() {
+    use tokio::io::AsyncReadExt;
+
+    let api = TestApiHarness::with_custom_state(|st| {
+        st.engine.update_config(|cfg| {
+            cfg.auto_backup.enabled = true;
+            cfg.auto_backup.include_config = false;
+            cfg.auto_backup.include_state_db = true;
+            cfg.web_username = "admin".into();
+            cfg.web_password = "secret-pw".into();
+            cfg.inet_exposure = InetExposure::FullWeb;
+            cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
+        });
+    })
+    .await;
+
+    let run_body = api.post_json("mode=run_auto_backup").await;
+    assert_eq!(run_body["status"], true);
+    let db_filename = run_body["report"]["state_db_backup"]["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (cookie, csrf) = login_web_session(&api, "admin", "secret-pw").await;
+
+    // Helper that sends ONLY HTTP request headers advertising a 10 MiB multipart body
+    // while withholding all body bytes (0 body bytes sent), and asserts an immediate response.
+    let send_zero_body_multipart = |path_and_query: String, extra_headers: String| {
+        let host_port = api.host_port();
+        async move {
+            let mut stream = tokio::net::TcpStream::connect(&host_port).await.unwrap();
+            let raw_req = format!(
+                "POST {path_and_query} HTTP/1.1\r\n\
+                 Host: {host_port}\r\n\
+                 Content-Type: multipart/form-data; boundary=boundary123\r\n\
+                 Content-Length: 10485760\r\n\
+                 {extra_headers}\
+                 Connection: close\r\n\r\n"
+            );
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut raw_resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut raw_resp))
+                .await
+                .expect("server must reject before reading multipart body bytes")
+                .unwrap();
+            let text = String::from_utf8_lossy(&raw_resp);
+            let status: u16 = text
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body_str = text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body: serde_json::Value = serde_json::from_str(body_str)
+                .unwrap_or_else(|e| panic!("invalid JSON body ({e}): {body_str}"));
+            (status, body)
+        }
+    };
+
+    // 1. config_lock = true: API key multipart preview rejects with 403 config_locked after 0 body bytes.
+    api.engine.update_config(|c| c.config_lock = true);
+    let zero_body_api = SlowMultipartConn::connect_raw_post(
+        &api.host_port(),
+        "/api?mode=preview_backup_restore&apikey=test-api-key",
+        "multipart/form-data; boundary=boundary123",
+        10_485_760,
+        &[],
+    )
+    .await;
+    let (api_status, api_body) = zero_body_api
+        .read_status_and_json(Duration::from_secs(2))
+        .await;
+    assert_eq!(api_status, 403);
+    assert_eq!(api_body["status"], false);
+    assert_eq!(api_body["code"], "config_locked");
+
+    // 2. config_lock = true: cookie-session + valid CSRF multipart preview ALSO rejects after 0 body bytes.
+    let (sess_status, sess_body) = send_zero_body_multipart(
+        "/api?mode=preview_backup_restore".into(),
+        format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+    )
+    .await;
+    assert_eq!(sess_status, 403);
+    assert_eq!(sess_body["status"], false);
+    assert_eq!(sess_body["code"], "config_locked");
+
+    // 3. Non-multipart retained backup preview remains strictly read-only and allowed when config_lock = true.
+    let retained_ok = api
+        .post_json(&format!("mode=preview_backup_restore&value={db_filename}"))
+        .await;
+    assert_eq!(retained_ok["status"], true);
+    assert_eq!(retained_ok["preview"]["filename"], db_filename);
+
+    // 4. External restricted exposure rejects multipart preview with 403 forbidden after 0 body bytes.
+    api.engine.update_config(|c| {
+        c.config_lock = false;
+        c.inet_exposure = InetExposure::FullWebNoConfig;
+    });
+    let (ext_status, ext_body) = send_zero_body_multipart(
+        "/api?mode=preview_backup_restore&apikey=test-api-key".into(),
+        "X-Forwarded-For: 198.51.100.42\r\n".into(),
+    )
+    .await;
+    assert_eq!(ext_status, 403);
+    assert_eq!(ext_body["status"], false);
+    assert_eq!(ext_body["code"], "forbidden");
+}
