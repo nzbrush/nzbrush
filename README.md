@@ -49,6 +49,16 @@ Open **Config → General → HTTPS**. Leave HTTPS off when a reverse proxy term
 - **HTTP-01** requires public TCP port 80 to reach the configured HTTP port. In Docker, an example mapping is `80:8080` and `443:443`. Ensure that both IPv4 and IPv6 DNS records point to working listeners.
 - **DNS-01** uses Cloudflare. Enter the zone ID and a DNS edit token scoped to that zone over HTTPS or localhost. The token stays in the local SecretStore. NZBrush checks TXT propagation using Cloudflare DNS over HTTPS and deletes only the record it created.
 
+### Delegating DNS-01 via CNAME
+
+The certificate hostname can use any authoritative DNS host. For example, to issue a certificate for `nzb.example.org`, add this permanent public DNS record at the original host:
+
+```dns
+_acme-challenge.nzb.example.org. IN CNAME nzb-proof.example.net.
+```
+
+Keep `nzb.example.org` as the HTTPS domain. Select DNS-01 and supply the Cloudflare zone ID and DNS edit token for `example.net`. Use a dedicated target you control and keep the CNAME visible in public DNS. Do not put TXT records alongside the CNAME. NZBrush follows up to eight aliases on each challenge, writes the temporary TXT at the final target and checks the proof through the original hostname. Without a CNAME, it writes the TXT directly. Remove the delegation when you stop using the target.
+
 When enabled, HTTP serves only `/healthz`, challenge responses and optional redirects. Keep the HTTP and HTTPS ports distinct. For a nonprivileged process use a high port such as 8443. A first issuance failure leaves the management UI unavailable. For recovery set `mode = "off"` under `[https]` in the TOML and restart on a trusted network. Save the private `admin/https/secrets` directory separately when moving servers.
 
 ```toml

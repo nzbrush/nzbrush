@@ -1379,5 +1379,6 @@
   "After restart, the UI is unavailable until a certificate is issued.": "หลังเริ่มระบบใหม่ จะใช้หน้าจัดการไม่ได้จนกว่าจะออกใบรับรองสำเร็จ",
   "Redirect HTTP to HTTPS": "เปลี่ยนเส้นทาง HTTP ไปยัง HTTPS",
   "Reload certificate": "โหลดใบรับรองใหม่",
-  "HTTPS": "HTTPS"
+  "HTTPS": "HTTPS",
+  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "หากมอบสิทธิ์ผ่าน CNAME ให้ใช้รหัสโซนและโทเค็น Cloudflare ของปลายทางสุดท้าย"
 }

@@ -26,7 +26,11 @@ pub(super) async fn issue(state: &ApiState) -> Result<Certificate> {
         LetsEncrypt::Production
     };
     let result = timeout(
-        Duration::from_secs(360),
+        Duration::from_secs(if c.challenge == Challenge::Dns {
+            660
+        } else {
+            360
+        }),
         provision(state, &storage, directory.url(), Account::builder()?),
     )
     .await;

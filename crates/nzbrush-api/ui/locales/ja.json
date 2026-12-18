@@ -1379,5 +1379,6 @@
   "After restart, the UI is unavailable until a certificate is issued.": "再起動後、証明書が発行されるまで管理画面は利用できません。",
   "Redirect HTTP to HTTPS": "HTTP を HTTPS にリダイレクト",
   "Reload certificate": "証明書を再読み込み",
-  "HTTPS": "HTTPS"
+  "HTTPS": "HTTPS",
+  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "CNAME で委任する場合は、最終的な委任先の Cloudflare ゾーン ID とトークンを指定してください。"
 }

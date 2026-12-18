@@ -192,7 +192,7 @@ async fn dns_token_is_private_and_only_created_record_is_deleted() {
         let api=format!("/zones/{}/dns_records","a".repeat(32));
         if method==Method::POST{
             assert_eq!(uri.path(),api);
-            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(),json!({"name":"_acme-challenge.test.invalid","content":"proof","ttl":60,"type":"TXT"}));
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(),json!({"name":"_proof.delegated.example.com","content":"proof","ttl":60,"type":"TXT"}));
         }else{
             assert_eq!(method,Method::DELETE);
             assert_eq!(uri.path(),format!("{api}/{id}"));
@@ -200,7 +200,7 @@ async fn dns_token_is_private_and_only_created_record_is_deleted() {
         axum::Json(json!({"success":true,"result":{"id":id}}))
     });
     let server = tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
-    dns::exercise_cloudflare(&storage, &cfg, &base)
+    dns::tests::exercise_cloudflare(&storage, &cfg, &base)
         .await
         .unwrap();
     server.abort();

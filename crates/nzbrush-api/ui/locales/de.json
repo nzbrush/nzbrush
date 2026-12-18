@@ -1379,5 +1379,6 @@
   "After restart, the UI is unavailable until a certificate is issued.": "Nach dem Neustart ist die Oberfläche erst verfügbar, wenn das Zertifikat ausgestellt wurde.",
   "Redirect HTTP to HTTPS": "HTTP auf HTTPS umleiten",
   "Reload certificate": "Zertifikat neu laden",
-  "HTTPS": "HTTPS"
+  "HTTPS": "HTTPS",
+  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "Bei CNAME-Delegierung die Cloudflare-Zonen-ID und das Token für das endgültige Ziel verwenden."
 }

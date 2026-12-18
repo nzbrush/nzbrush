@@ -505,6 +505,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
             ${field("email", I18N.t("Contact email"), { type: "email" })}
           </div>
           <div id="tls-dns" class="grid-2">
+            <div class="muted">${esc(I18N.t("For CNAME delegation, use the Cloudflare zone ID and token for the final target."))}</div>
             ${field("zone_id","Cloudflare Zone ID")}
             ${field("token","Cloudflare API Token", { type: "password", autocomplete: "new-password", placeholder: token_set ? I18N.t("Saved — leave blank to keep") : "" })}
           </div>

@@ -1379,5 +1379,6 @@
   "After restart, the UI is unavailable until a certificate is issued.": "重启后，需等证书签发成功才能访问管理界面。",
   "Redirect HTTP to HTTPS": "将 HTTP 请求重定向到 HTTPS",
   "Reload certificate": "重新加载证书",
-  "HTTPS": "HTTPS"
+  "HTTPS": "HTTPS",
+  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "若通过 CNAME 委托验证，请填写最终目标域名所在的 Cloudflare 区域 ID 和令牌。"
 }

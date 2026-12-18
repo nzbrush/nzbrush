@@ -1379,5 +1379,6 @@
   "After restart, the UI is unavailable until a certificate is issued.": "다시 시작한 후 인증서가 발급될 때까지 관리 화면을 사용할 수 없습니다.",
   "Redirect HTTP to HTTPS": "HTTP를 HTTPS로 리디렉션",
   "Reload certificate": "인증서 다시 불러오기",
-  "HTTPS": "HTTPS"
+  "HTTPS": "HTTPS",
+  "For CNAME delegation, use the Cloudflare zone ID and token for the final target.": "CNAME으로 위임하는 경우 최종 대상의 Cloudflare 영역 ID와 토큰을 입력하세요."
 }
