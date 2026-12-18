@@ -1344,7 +1344,10 @@
   "Invalid backup snapshot": "Instantánea de copia de seguridad no válida",
   "Completion": "Completitud",
   "430 Missing": "430 Faltantes",
-  "Transport Errors": "Errores de transporte",
+  "Other Errors": "Otros errores",
+  "Non-430 protocol, transport, and decode errors": "Errores de protocolo, transporte y decodificación (distintos de 430)",
+  "+{count} legacy": "+{count} heredados",
+  "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "{count} fallo(s) heredado(s) previos a la actualización excluidos de Otros errores",
   "Traffic Share": "Cuota de tráfico",
   "First-byte RTT": "RTT del primer byte",
   "Provider Quality & Completion": "Calidad y completitud de proveedores"

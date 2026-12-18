@@ -1344,7 +1344,10 @@
   "Invalid backup snapshot": "無效的備份快照",
   "Completion": "完整率",
   "430 Missing": "430 缺失",
-  "Transport Errors": "傳輸錯誤",
+  "Other Errors": "其他錯誤",
+  "Non-430 protocol, transport, and decode errors": "非 430 協定、傳輸與解碼錯誤",
+  "+{count} legacy": "+{count} 筆舊紀錄",
+  "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "{count} 筆升級前的舊失敗紀錄未計入「其他錯誤」",
   "Traffic Share": "流量占比",
   "First-byte RTT": "首位元組 RTT",
   "Provider Quality & Completion": "服務商品質與完整率"

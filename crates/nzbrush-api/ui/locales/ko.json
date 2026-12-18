@@ -1344,7 +1344,10 @@
   "Invalid backup snapshot": "유효하지 않은 백업 스냅샷",
   "Completion": "완료율",
   "430 Missing": "430 누락",
-  "Transport Errors": "전송 오류",
+  "Other Errors": "기타 오류",
+  "Non-430 protocol, transport, and decode errors": "430 외 프로토콜, 전송 및 디코딩 오류",
+  "+{count} legacy": "+{count}건 이전 기록",
+  "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "업그레이드 이전의 기록 실패 {count}건은 기타 오류에서 제외됩니다",
   "Traffic Share": "트래픽 비중",
   "First-byte RTT": "첫 바이트 RTT",
   "Provider Quality & Completion": "공급자 품질 및 완료율"

@@ -105,10 +105,11 @@
       I18N.t("Server"),
       I18N.t("Completion"),
       I18N.t("430 Missing"),
-      I18N.t("Transport Errors"),
+      I18N.t("Other Errors"),
       I18N.t("Traffic Share"),
       I18N.t("First-byte RTT"),
     ];
+    const otherErrorsTip = I18N.t("Non-430 protocol, transport, and decode errors");
     return uiTable({
       headers,
       emptyText: I18N.t("No servers configured."),
@@ -118,9 +119,12 @@
         const tried = Number(sv.articles_tried || 0);
         const success = Number(sv.articles_success || 0);
         const missing = Number(sv.articles_missing || 0);
-        const transportErrs = sv.articles_transport_errors != null
-          ? Number(sv.articles_transport_errors)
-          : Math.max(0, Number(sv.articles_failed || 0) - missing);
+        const unclassified = Number(sv.articles_unclassified || 0);
+        const otherErrs = sv.articles_other_errors != null
+          ? Number(sv.articles_other_errors)
+          : (sv.articles_transport_errors != null
+            ? Number(sv.articles_transport_errors)
+            : Math.max(0, Number(sv.articles_failed || 0) - missing - unclassified));
         const compPct = sv.completion_rate_pct != null
           ? Number(sv.completion_rate_pct)
           : (tried > 0 ? (success / tried) * 100 : null);
@@ -129,7 +133,7 @@
           : (tried > 0 ? (missing / tried) * 100 : null);
         const errPct = sv.error_rate_pct != null
           ? Number(sv.error_rate_pct)
-          : (tried > 0 ? (transportErrs / tried) * 100 : null);
+          : (tried > 0 ? (otherErrs / tried) * 100 : null);
         const bytesTotal = Math.max(0, Number(sv.bytes_total || 0));
         const sharePct = sv.traffic_share_pct != null
           ? Number(sv.traffic_share_pct)
@@ -144,9 +148,15 @@
         const missingCell = missingPct == null
           ? '<span class="muted">—</span>'
           : `${esc(missingPct.toFixed(1))}% <span class="muted">(${esc(missing)})</span>`;
-        const errCell = errPct == null
+        const legacyNote = unclassified > 0
+          ? I18N.t("{count} legacy pre-upgrade failure(s) excluded from Other Errors", { count: unclassified })
+          : "";
+        const legacySuffix = unclassified > 0
+          ? ` <span class="muted" title="${esc(legacyNote)}">(${esc(I18N.t("+{count} legacy", { count: unclassified }))})</span>`
+          : "";
+        const errCell = (errPct == null
           ? '<span class="muted">—</span>'
-          : `${esc(errPct.toFixed(1))}% <span class="muted">(${esc(transportErrs)})</span>`;
+          : `${esc(errPct.toFixed(1))}% <span class="muted">(${esc(otherErrs)})</span>`) + legacySuffix;
         const shareCell = sharePct == null
           ? `— <span class="muted">(${esc(I18N.formatBytes(bytesTotal))})</span>`
           : `${esc(sharePct.toFixed(1))}% <span class="muted">(${esc(I18N.formatBytes(bytesTotal))})</span>`;
@@ -156,7 +166,7 @@
           <td data-label="${esc(headers[0])}" class="col-job"><span class="job-title">${esc(sv.displayname || sv.servername)}</span> <span class="pill${isBackup ? "" : " ok"}">${esc(roleLabel)}</span>${sv.serveractive ? "" : ` <span class="pill">${esc(I18N.t("Disabled"))}</span>`}</td>
           <td data-label="${esc(headers[1])}">${compCell}</td>
           <td data-label="${esc(headers[2])}" class="mono">${missingCell}</td>
-          <td data-label="${esc(headers[3])}" class="mono${transportErrs > 0 ? " field-error" : ""}">${errCell}</td>
+          <td data-label="${esc(headers[3])}" class="mono${otherErrs > 0 ? " field-error" : ""}" title="${esc(otherErrorsTip)}">${errCell}</td>
           <td data-label="${esc(headers[4])}" class="mono">${shareCell}</td>
           <td data-label="${esc(headers[5])}" class="mono">${rttCell}</td>
         </tr>`;

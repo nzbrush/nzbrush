@@ -1344,7 +1344,10 @@
   "Invalid backup snapshot": "無効なバックアップスナップショット",
   "Completion": "完了率",
   "430 Missing": "430 欠損",
-  "Transport Errors": "転送エラー",
+  "Other Errors": "その他のエラー",
+  "Non-430 protocol, transport, and decode errors": "430 以外のプロトコル・転送・デコードエラー",
+  "+{count} legacy": "+{count} 件の旧記録",
+  "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "アップグレード前の旧失敗 {count} 件は「その他のエラー」から除外されています",
   "Traffic Share": "トラフィック比率",
   "First-byte RTT": "先頭バイト RTT",
   "Provider Quality & Completion": "プロバイダー品質と完了率"

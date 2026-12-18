@@ -1344,7 +1344,10 @@
   "Invalid backup snapshot": "Ongeldige back-upmomentopname",
   "Completion": "Volledigheid",
   "430 Missing": "430 Ontbrekend",
-  "Transport Errors": "Transportfouten",
+  "Other Errors": "Overige fouten",
+  "Non-430 protocol, transport, and decode errors": "Protocol-, transport- en decodeerfouten (exclusief 430)",
+  "+{count} legacy": "+{count} oud",
+  "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "{count} eerdere fout(en) van vóór de upgrade uitgesloten van Overige fouten",
   "Traffic Share": "Verkeersaandeel",
   "First-byte RTT": "Eerste-byte RTT",
   "Provider Quality & Completion": "Providerkwaliteit en volledigheid"

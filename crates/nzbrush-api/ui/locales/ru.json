@@ -1344,7 +1344,10 @@
   "Invalid backup snapshot": "Недопустимый снимок резервной копии",
   "Completion": "Полнота",
   "430 Missing": "430 Отсутствует",
-  "Transport Errors": "Ошибки передачи",
+  "Other Errors": "Прочие ошибки",
+  "Non-430 protocol, transport, and decode errors": "Ошибки протокола, передачи и декодирования (кроме 430)",
+  "+{count} legacy": "+{count} устар.",
+  "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "{count} устаревш. сбоев до обновления исключено из «Прочие ошибки»",
   "Traffic Share": "Доля трафика",
   "First-byte RTT": "RTT первого байта",
   "Provider Quality & Completion": "Качество и полнота провайдеров"

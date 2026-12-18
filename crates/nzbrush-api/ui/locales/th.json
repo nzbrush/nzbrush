@@ -1344,7 +1344,10 @@
   "Invalid backup snapshot": "สแนปช็อตไฟล์สำรองไม่ถูกต้อง",
   "Completion": "อัตราความสมบูรณ์",
   "430 Missing": "430 ไม่พบข้อมูล",
-  "Transport Errors": "ข้อผิดพลาดการรับส่งข้อมูล",
+  "Other Errors": "ข้อผิดพลาดอื่น",
+  "Non-430 protocol, transport, and decode errors": "ข้อผิดพลาดโปรโตคอล การรับส่งข้อมูล และการถอดรหัส (ไม่ใช่ 430)",
+  "+{count} legacy": "+{count} เดิม",
+  "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "ไม่รวมความล้มเหลวเดิมก่อนอัปเกรด {count} รายการในข้อผิดพลาดอื่น",
   "Traffic Share": "สัดส่วนทราฟฟิก",
   "First-byte RTT": "RTT ไบต์แรก",
   "Provider Quality & Completion": "คุณภาพและความสมบูรณ์ของผู้ให้บริการ"
