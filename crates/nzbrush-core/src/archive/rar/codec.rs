@@ -1,3 +1,5 @@
+mod history;
+type Rar5Sink<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
 use super::crypto::is_cancelled;
 use super::lz::{
     decompress_rar20_stream, BitSource, CanonHuff as HuffTable, MsbBitReader as BitReader,
@@ -235,7 +237,7 @@ fn apply_rar5_filter_with_scratch(
 /// RAR 1.5-2.9 dictionary maximum (4 MiB); also the minimum history the RAR5 stream decoder keeps.
 pub const RAR4_DICT_SIZE: u64 = 4 * 1024 * 1024;
 /// Dictionary size placeholder for callers that do not know the declared RAR5 dictionary:
-/// the stream decoder then never discards history (always correct, unbounded memory).
+/// older history is spooled on demand up to the RAR7 addressable distance.
 pub const RAR5_DICT_UNKNOWN: u64 = u64::MAX;
 
 /// Dictionary size (bytes) declared by a RAR5 file header's compression-information field.
@@ -276,6 +278,7 @@ pub struct Rar5StreamDecoder {
     /// History (bytes) that must stay addressable behind the output position: the declared
     /// dictionary size, never below 4 MiB. Already-emitted bytes older than this may be dropped.
     dict_retain: usize,
+    history: history::History,
     main_tbl: HuffTable,
     dist_tbl: HuffTable,
     low_dist_tbl: HuffTable,
@@ -296,13 +299,14 @@ impl Rar5StreamDecoder {
         Self {
             in_buf: Vec::new(),
             in_byte_pos: 0,
-            window: Vec::with_capacity(unpacked_size.unwrap_or(0).min(4 * 1024 * 1024)),
+            window: Vec::new(),
             window_discarded: 0,
             file_start: 0,
             emitted_in_file: 0,
             expected_unpacked: unpacked_size,
             dc: if use_large_dc { 80 } else { 64 },
             dict_retain: Self::retain_for(dict_size),
+            history: history::History::default(),
             main_tbl: HuffTable::default(),
             dist_tbl: HuffTable::default(),
             low_dist_tbl: HuffTable::default(),
@@ -345,13 +349,9 @@ impl Rar5StreamDecoder {
         if !solid {
             self.output_failed = false;
             self.window.clear();
-            if let Some(sz) = unpacked_size {
-                let want = sz
-                    .min(self.dict_retain.saturating_mul(2))
-                    .min(8 * 1024 * 1024);
-                if self.window.capacity() < want {
-                    self.window.reserve(want - self.window.len());
-                }
+            self.history = history::History::default();
+            if self.window.capacity() > 8 * 1024 * 1024 {
+                self.window = Vec::new();
             }
             self.window_discarded = 0;
             self.file_start = 0;
@@ -400,25 +400,42 @@ impl Rar5StreamDecoder {
                 "RAR5 decoder output previously failed".into(),
             ));
         }
-        self.decode_blocks_cancellable(cancel)?;
-        let produced_in_file =
-            self.window_discarded + self.window.len().saturating_sub(self.file_start);
-        let mut safe_limit = produced_in_file;
-        for f in &self.filters {
-            let f_end = f.block_start.saturating_add(f.block_length);
-            if f_end > produced_in_file {
-                safe_limit = safe_limit.min(f.block_start);
+        self.decode_blocks_cancellable(cancel, &mut on_chunk)?;
+        self.flush_ready(&mut on_chunk)
+    }
+
+    fn flush_ready(&mut self, on_chunk: &mut Rar5Sink<'_>) -> Result<()> {
+        let produced = self.window_discarded + self.window.len().saturating_sub(self.file_start);
+        let mut limit = produced;
+        // A filter crossing the candidate boundary must remain entirely pending,
+        // including overlapping filters earlier in the descriptor list.
+        for f in self.filters.iter().rev() {
+            if f.block_start.saturating_add(f.block_length) > limit {
+                limit = limit.min(f.block_start);
             }
         }
-        self.emit_range_with(safe_limit, false, &mut on_chunk)?;
-        self.trim_window_if_safe();
+        if produced.saturating_sub(limit) > history::MAX_PENDING {
+            self.output_failed = true;
+            return Err(NzbError::Archive(
+                "RAR5 filter span exceeds pending output limit".into(),
+            ));
+        }
+        self.emit_range_with(limit, false, on_chunk)?;
+        if let Err(err) = self.trim_window_if_safe() {
+            self.output_failed = true;
+            return Err(err);
+        }
         Ok(())
     }
 
-    fn decode_blocks_cancellable(&mut self, cancel: Option<&AtomicBool>) -> Result<()> {
+    fn decode_blocks_cancellable(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+        on_chunk: &mut Rar5Sink<'_>,
+    ) -> Result<()> {
         let mut in_buf = std::mem::take(&mut self.in_buf);
         let start = self.in_byte_pos;
-        let res = self.decode_blocks_from_slice(&in_buf[start..], cancel);
+        let res = self.decode_blocks_from_slice(&in_buf[start..], cancel, Some(on_chunk));
         match res {
             Ok(consumed) => {
                 let new_pos = start + consumed;
@@ -442,15 +459,20 @@ impl Rar5StreamDecoder {
         &mut self,
         input: &[u8],
         cancel: Option<&AtomicBool>,
+        mut sink: Option<&mut Rar5Sink<'_>>,
     ) -> Result<usize> {
         const NC: usize = 306;
         const LDC: usize = 16;
         const RC: usize = 44;
         const BC: usize = 20;
 
-        let target_win_len = self
+        let mut flush_at = self.window.len().saturating_add(history::FLUSH_STEP);
+        let mut target_win_len = self
             .expected_unpacked
-            .map(|sz| self.file_start + sz.saturating_sub(self.window_discarded))
+            .map(|sz| {
+                self.file_start
+                    .saturating_add(sz.saturating_sub(self.window_discarded))
+            })
             .unwrap_or(usize::MAX);
         let mut pos = 0usize;
 
@@ -573,22 +595,33 @@ impl Rar5StreamDecoder {
                 if is_cancelled(cancel) {
                     return Err(NzbError::Cancelled);
                 }
+                if self.window.len() >= flush_at {
+                    if let Some(out) = sink.as_deref_mut() {
+                        let before = self.window.len();
+                        self.flush_ready(out)?;
+                        target_win_len = target_win_len.saturating_sub(before - self.window.len());
+                    }
+                    flush_at = self.window.len().saturating_add(history::FLUSH_STEP);
+                }
+                const HEADROOM: usize = 65536 + 8192;
+                self.reserve_window(
+                    (target_win_len - self.window.len()).min(HEADROOM),
+                    sink.is_some(),
+                )?;
+                // Reserve a full match past the literal run unless we already have
+                // capacity for the entire declared output (then all matches clip to it).
+                let batch_end = flush_at.min(if target_win_len <= self.window.capacity() {
+                    target_win_len
+                } else {
+                    self.window.capacity() - 8192
+                });
                 let mut batch_rem = 65536u32;
-                while batch_rem > 0
-                    && br.bit_pos < block_end_bit
-                    && self.window.len() < target_win_len
-                {
+                while batch_rem > 0 && br.bit_pos < block_end_bit && self.window.len() < batch_end {
                     batch_rem -= 1;
                     let mut sym = self.main_tbl.decode(&mut br)? as usize;
                     if sym < 256 {
                         let cur_len = self.window.len();
-                        if self.window.capacity() - cur_len < 256 {
-                            let want = (target_win_len - cur_len).min(64 * 1024);
-                            self.window.reserve(want);
-                        }
-                        let max_run = (target_win_len - cur_len)
-                            .min(self.window.capacity() - cur_len)
-                            .min(batch_rem as usize + 1);
+                        let max_run = (batch_end - cur_len).min(batch_rem as usize + 1);
                         let spare = self.window.spare_capacity_mut();
                         spare[0].write(sym as u8);
                         let (fast_n, mut next_sym) = self.main_tbl.decode_fast_literals(
@@ -632,20 +665,18 @@ impl Rar5StreamDecoder {
                         };
                         let cur_file_pos = self.window_discarded
                             + self.window.len().saturating_sub(self.file_start);
+                        if self.filters.len() >= 65536 {
+                            return Err(NzbError::Archive("Too many pending RAR5 filters".into()));
+                        }
                         self.filters.push(Rar5Filter {
-                            block_start: cur_file_pos + rel_start,
+                            block_start: cur_file_pos.saturating_add(rel_start),
                             block_length,
                             filter_type,
                             channels,
                         });
                     } else if sym == 257 {
                         if self.last_length > 0 {
-                            copy_lz_match(
-                                &mut self.window,
-                                self.old_dist[0],
-                                self.last_length,
-                                target_win_len,
-                            )?;
+                            self.copy_match(self.old_dist[0], self.last_length, target_win_len)?;
                         }
                     } else if (258..262).contains(&sym) {
                         let idx = sym - 258;
@@ -657,7 +688,7 @@ impl Rar5StreamDecoder {
                         let len_slot = self.rep_len_tbl.decode(&mut br)? as usize;
                         let length = slot_to_length(len_slot, &mut br)?;
                         self.last_length = length;
-                        copy_lz_match(&mut self.window, dist, length, target_win_len)?;
+                        self.copy_match(dist, length, target_win_len)?;
                     } else {
                         let len_slot = sym - 262;
                         let mut length = slot_to_length(len_slot, &mut br)?;
@@ -666,19 +697,26 @@ impl Rar5StreamDecoder {
                             dist_slot + 1
                         } else {
                             let extra_bits = (dist_slot / 2) - 1;
-                            let base = (2 + (dist_slot & 1)) << extra_bits;
+                            let base = (2u64 + (dist_slot & 1) as u64) << extra_bits;
                             let extra = if extra_bits >= 4 {
-                                let hi = if extra_bits > 4 {
-                                    (br.read_bits(extra_bits - 4)? as usize) << 4
+                                let high_bits = extra_bits - 4;
+                                let hi = if high_bits > 32 {
+                                    ((br.read_bits(high_bits - 32)? as u64) << 32)
+                                        | br.read_bits(32)? as u64
+                                } else if high_bits > 0 {
+                                    br.read_bits(high_bits)? as u64
                                 } else {
                                     0
                                 };
-                                let lo = self.low_dist_tbl.decode(&mut br)? as usize;
-                                hi + lo
+                                (hi << 4) + self.low_dist_tbl.decode(&mut br)? as u64
                             } else {
-                                br.read_bits(extra_bits)? as usize
+                                br.read_bits(extra_bits)? as u64
                             };
-                            base + extra + 1
+                            usize::try_from(base + extra + 1).map_err(|_| {
+                                NzbError::Archive(
+                                    "RAR5 distance exceeds platform address space".into(),
+                                )
+                            })?
                         };
                         if dist > 0x100 {
                             length += 1;
@@ -694,7 +732,7 @@ impl Rar5StreamDecoder {
                         self.old_dist[1] = self.old_dist[0];
                         self.old_dist[0] = dist;
                         self.last_length = length;
-                        copy_lz_match(&mut self.window, dist, length, target_win_len)?;
+                        self.copy_match(dist, length, target_win_len)?;
                     }
                 }
             }
@@ -712,7 +750,7 @@ impl Rar5StreamDecoder {
         &mut self,
         safe_limit: usize,
         clip_remaining_filters: bool,
-        on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
+        on_chunk: &mut Rar5Sink<'_>,
     ) -> Result<()> {
         let emit_base = self.emitted_in_file;
         let has_bytes = safe_limit > emit_base;
@@ -798,29 +836,6 @@ impl Rar5StreamDecoder {
         Ok(())
     }
 
-    fn trim_window_if_safe(&mut self) {
-        // Bound peak memory for large streaming RAR5 files (including solid entries) by trimming
-        // already-emitted bytes older than the declared dictionary (at least 4 MiB) when no filters
-        // are pending. LZ matches may reach back a full dictionary, so nothing newer than that may
-        // go. Trimming only after `slack` extra bytes keeps the memmove cost amortised.
-        if self.filters.is_empty() {
-            let retain = self.dict_retain;
-            let slack = (retain / 2).max(RAR4_DICT_SIZE as usize);
-            let abs_emitted =
-                self.file_start + self.emitted_in_file.saturating_sub(self.window_discarded);
-            if abs_emitted > retain.saturating_add(slack) {
-                let drop_bytes = abs_emitted - retain;
-                self.window.drain(..drop_bytes);
-                if drop_bytes <= self.file_start {
-                    self.file_start -= drop_bytes;
-                } else {
-                    self.window_discarded += drop_bytes - self.file_start;
-                    self.file_start = 0;
-                }
-            }
-        }
-    }
-
     /// Finalize stream after final volume has been fed; returns remaining plaintext bytes.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
         self.finish_cancellable(None)
@@ -868,7 +883,7 @@ impl Rar5StreamDecoder {
     }
 
     fn decode_slice_into_vec(mut self, compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
-        self.decode_blocks_from_slice(compressed, None)?;
+        self.decode_blocks_from_slice(compressed, None, None)?;
         let produced_in_file = self.window.len();
         if produced_in_file != unpacked_size {
             return Err(NzbError::Archive(format!(
