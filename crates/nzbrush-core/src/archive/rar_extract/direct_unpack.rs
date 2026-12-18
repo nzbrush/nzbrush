@@ -726,6 +726,18 @@ impl SingleSetDirectUnpacker {
         let mut plain_buf = Vec::new();
 
         for ch in info.chunks {
+            if !ch.is_rar5 && ch.unp_ver == 13 {
+                self.abort_with_context(
+                    vol_index,
+                    &vol_name,
+                    Some(&ch.filename),
+                    0,
+                    ch.unpacked_size,
+                    "Legacy RAR checksum requires standard extraction",
+                    None,
+                );
+                return Ok(false);
+            }
             if ch.encrypted {
                 self.any_encrypted = true;
             }

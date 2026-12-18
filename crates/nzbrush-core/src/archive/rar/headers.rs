@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+mod legacy;
 pub const RAR4_SIGNATURE: &[u8; 7] = b"Rar!\x1a\x07\x00";
 pub const RAR5_SIGNATURE: &[u8; 8] = b"Rar!\x1a\x07\x01\x00";
 
@@ -1373,6 +1374,10 @@ pub fn parse_any_rar_volume_with_password(
     if data.len() >= 8 && &data[..8] == RAR5_SIGNATURE {
         return parse_rar5_volume_with_password(data, password);
     }
+    if data.starts_with(legacy::MAGIC) {
+        return legacy::parse(&mut SliceHeaderSource { data }, None)
+            .map(ParsedRarHeaders::into_unified_volume);
+    }
     if data.len() >= 7 && &data[..7] == RAR4_SIGNATURE {
         return parse_rar4_unified_with_password(data, password);
     }
@@ -1548,6 +1553,9 @@ pub(crate) fn parse_rar_volume_headers_from_file_cached(
     }
     let mut src = FileHeaderSource::new(&mut f, file_len, path);
     let sig_len = file_len.min(8) as usize;
+    if src.read_slice_at(0, 4, "Truncated RAR signature")? == legacy::MAGIC {
+        return legacy::parse(&mut src, cancel).map(ParsedRarHeaders::into_header_info);
+    }
     let (is_rar5, is_rar4) = {
         let sig = src.read_slice_at(0, sig_len, "Unrecognized RAR signature")?;
         (

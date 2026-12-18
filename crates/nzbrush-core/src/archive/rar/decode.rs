@@ -131,6 +131,7 @@ impl Drop for RarDecodeAttemptGuard<'_, '_, '_> {
 
 struct CrcCountingWriter<'a, 'o, W: Write> {
     inner: W,
+    rolling: Option<u16>,
     hasher: crc32fast::Hasher,
     blake2sp: Option<Blake2spHasher>,
     written: u64,
@@ -141,12 +142,14 @@ struct CrcCountingWriter<'a, 'o, W: Write> {
 impl<'a, 'o, W: Write> CrcCountingWriter<'a, 'o, W> {
     fn new(
         inner: W,
+        spec: &RarFileStreamSpec<'_>,
         enable_blake2sp: bool,
         cancel: Option<&'a AtomicBool>,
         observer: Option<&'a mut (dyn RarDecodeWriteObserver + 'o)>,
     ) -> Self {
         Self {
             inner,
+            rolling: (!spec.is_rar5 && spec.unp_ver == 13).then_some(0),
             hasher: crc32fast::Hasher::new(),
             blake2sp: enable_blake2sp.then(Blake2spHasher::new),
             written: 0,
@@ -163,7 +166,8 @@ impl<'a, 'o, W: Write> CrcCountingWriter<'a, 'o, W> {
         Ok((
             self.inner,
             self.written,
-            self.hasher.finalize(),
+            self.rolling
+                .map_or_else(|| self.hasher.finalize(), u32::from),
             self.blake2sp.map(|b| b.finalize()),
         ))
     }
@@ -187,7 +191,13 @@ impl<W: Write> Write for CrcCountingWriter<'_, '_, W> {
         }
         let n = self.inner.write(buf)?;
         if n > 0 {
-            self.hasher.update(&buf[..n]);
+            if let Some(sum) = &mut self.rolling {
+                for &byte in &buf[..n] {
+                    *sum = sum.wrapping_add(u16::from(byte)).rotate_left(1);
+                }
+            } else {
+                self.hasher.update(&buf[..n]);
+            }
             if let Some(ref mut b2) = self.blake2sp {
                 b2.update(&buf[..n]);
             }
@@ -335,6 +345,7 @@ fn open_rar_output_writer<'a, 'o>(
     let buf_cap = rar_io_buf_capacity(spec.unpacked_size, spec.unp_unknown);
     Ok(CrcCountingWriter::new(
         BufWriter::with_capacity(buf_cap, f),
+        spec,
         enable_blake2sp,
         cancel,
         observer,
@@ -1026,7 +1037,8 @@ pub(in crate::archive) fn decode_rar_file_payload_spec(
             )
             .map_err(|_| RarDecodeFailure::Cancelled)?;
             let reader = AesCbcStreamReader::new(Cursor::new(raw_packed), &aes_key, &iv);
-            let mut writer = CrcCountingWriter::new(Vec::with_capacity(cap), false, None, None);
+            let mut writer =
+                CrcCountingWriter::new(Vec::with_capacity(cap), &stream_spec, false, None, None);
             let decode_res =
                 decode_reader_into_writer(reader, &stream_spec, true, state, &mut writer, None);
             match finalize_decode_attempt(
@@ -1054,7 +1066,8 @@ pub(in crate::archive) fn decode_rar_file_payload_spec(
         ..
     } = derive_rar5_file_keys(&stream_spec, password, false, None, state)?;
     let treat_err_as_wrong_pw = stream_spec.encrypted;
-    let mut writer = CrcCountingWriter::new(Vec::with_capacity(cap), false, None, None);
+    let mut writer =
+        CrcCountingWriter::new(Vec::with_capacity(cap), &stream_spec, false, None, None);
     let decode_res = if let Some((ref key, ref iv)) = rar5_aes_key_iv {
         let reader = AesCbcStreamReader::new(Cursor::new(raw_packed), key, iv);
         decode_reader_into_writer(

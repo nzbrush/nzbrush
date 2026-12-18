@@ -701,7 +701,7 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         if n >= 8 && &header[..8] == b"Rar!\x1a\x07\x01\x00" {
             return Some(ArchiveFormat::Rar5);
         }
-        if n >= 7 && &header[..7] == b"Rar!\x1a\x07\x00" {
+        if (n >= 4 && &header[..4] == b"RE~^") || (n >= 7 && &header[..7] == b"Rar!\x1a\x07\x00") {
             return Some(ArchiveFormat::Rar4);
         }
         // PKWARE split-ZIP companion volumes (`.z01`..`.zNN`) are opened via `<stem>.zip` and
