@@ -1386,5 +1386,18 @@
   "For CNAME delegation, enter the DNS zone and credentials for the final target.": "若通过 CNAME 委托验证，请填写最终目标所在的 DNS 区域和对应凭据。",
   "Enter a whole number.": "请输入整数。",
   "Enter a valid email address.": "请输入有效的电子邮箱地址。",
-  "Check the format of this field.": "请检查输入格式。"
+  "Check the format of this field.": "请检查输入格式。",
+  "Diagnose failure": "诊断失败原因",
+  "Files at publication": "发布时的文件",
+  "Copy path": "复制路径",
+  "Verified articles": "已校验分片",
+  "Verify and repair local files": "重新校验本地文件，必要时修复",
+  "Resume and fetch missing articles": "从断点继续，补下载缺失分片",
+  "Free disk space before retrying.": "请清理磁盘空间后重试。",
+  "Check directory permissions.": "请检查目录的读写权限。",
+  "Check credentials and quota.": "请检查账号凭据和剩余配额。",
+  "Test the connection before retrying.": "请先测试服务器连接，再重试。",
+  "Check the script log and published files.": "请检查脚本日志和已发布的文件。",
+  "Check backup servers and PAR2 availability.": "请检查备用服务器和 PAR2 恢复卷是否可用。",
+  "Check archive volumes and PAR2 files.": "请检查压缩分卷和 PAR2 文件是否齐全。"
 }

@@ -3842,3 +3842,8 @@ tr.q-drop-invalid td {
   /* The provider precedes the zone, so an even child ends an odd row. */
   #tls-credentials > :last-child:nth-child(even) { grid-column: 1 / -1; }
 }
+
+.history-inspect { overflow-wrap: anywhere; }
+.output-path { display: flex; align-items: center; gap: .6rem; padding: .5rem 0; border-bottom: var(--border-w) solid var(--border); }
+.output-path code { flex: 1; min-width: 0; white-space: pre-wrap; user-select: all; }
+.output-path button { flex: none; }

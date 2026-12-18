@@ -338,6 +338,7 @@ pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) ->
         "version"
         | "auth"
         | "get_files"
+        | "history_inspect"
         | "scriptlog"
         | "status"
         | "fullstatus"

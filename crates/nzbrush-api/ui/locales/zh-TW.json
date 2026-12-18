@@ -1386,5 +1386,18 @@
   "For CNAME delegation, enter the DNS zone and credentials for the final target.": "若透過 CNAME 委派驗證，請填寫最終目標的 DNS 區域與認證資料。",
   "Enter a whole number.": "請輸入整數。",
   "Enter a valid email address.": "請輸入有效的電子郵件地址。",
-  "Check the format of this field.": "請檢查輸入格式。"
+  "Check the format of this field.": "請檢查輸入格式。",
+  "Diagnose failure": "診斷失敗原因",
+  "Files at publication": "發佈時的檔案",
+  "Copy path": "複製路徑",
+  "Verified articles": "已驗證分段",
+  "Verify and repair local files": "重新驗證本機檔案，必要時修復",
+  "Resume and fetch missing articles": "繼續下載並補齊缺少的分段",
+  "Free disk space before retrying.": "請釋放磁碟空間後重試。",
+  "Check directory permissions.": "請檢查目錄的讀寫權限。",
+  "Check credentials and quota.": "請檢查帳號憑證與剩餘配額。",
+  "Test the connection before retrying.": "請先測試伺服器連線再重試。",
+  "Check the script log and published files.": "請檢查指令碼記錄與已發佈檔案。",
+  "Check backup servers and PAR2 availability.": "請檢查備用伺服器和 PAR2 修復檔是否可用。",
+  "Check archive volumes and PAR2 files.": "請檢查壓縮分卷與 PAR2 檔案是否齊全。"
 }

@@ -1386,5 +1386,18 @@
   "For CNAME delegation, enter the DNS zone and credentials for the final target.": "Vul bij CNAME-delegatie de DNS-zone en inloggegevens van het uiteindelijke doel in.",
   "Enter a whole number.": "Voer een geheel getal in.",
   "Enter a valid email address.": "Voer een geldig e-mailadres in.",
-  "Check the format of this field.": "Controleer de opmaak van dit veld."
+  "Check the format of this field.": "Controleer de opmaak van dit veld.",
+  "Diagnose failure": "Fout onderzoeken",
+  "Files at publication": "Bestanden bij publicatie",
+  "Copy path": "Pad kopiëren",
+  "Verified articles": "Geverifieerde artikelen",
+  "Verify and repair local files": "Lokale bestanden controleren en herstellen",
+  "Resume and fetch missing articles": "Hervatten en ontbrekende artikelen ophalen",
+  "Free disk space before retrying.": "Maak eerst schijfruimte vrij.",
+  "Check directory permissions.": "Controleer de maprechten.",
+  "Check credentials and quota.": "Controleer inloggegevens en quotum.",
+  "Test the connection before retrying.": "Test eerst de verbinding.",
+  "Check the script log and published files.": "Controleer het scriptlogboek en de uitvoerbestanden.",
+  "Check backup servers and PAR2 availability.": "Controleer reserveservers en beschikbare PAR2-bestanden.",
+  "Check archive volumes and PAR2 files.": "Controleer archiefdelen en PAR2-bestanden."
 }

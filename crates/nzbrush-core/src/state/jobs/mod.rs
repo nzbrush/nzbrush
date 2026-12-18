@@ -551,6 +551,43 @@ impl StateStore {
         update_job_progress_row(&self.conn.lock(), &enc)
     }
 
+    /// Record the exact publication snapshot before external scripts can move files.
+    pub fn update_published_job(
+        &self,
+        job: &JobRecord,
+        files: &[std::path::PathBuf],
+    ) -> Result<()> {
+        let enc = EncodedJobProgress::new(job, None);
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        update_job_progress_row(&tx, &enc)?;
+        tx.execute(
+            "DELETE FROM published_outputs WHERE nzo_id=?1",
+            [&job.nzo_id],
+        )
+        .map_err(db_err)?;
+        {
+            let mut insert = tx
+                .prepare("INSERT INTO published_outputs VALUES (?1,?2,?3)")
+                .map_err(db_err)?;
+            for (pos, file) in files.iter().enumerate() {
+                insert
+                    .execute(params![job.nzo_id, pos, file.to_string_lossy().as_ref()])
+                    .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    pub fn published_outputs(&self, id: &str, start: u32) -> Result<Vec<String>> {
+        let conn = self.read_conn();
+        let mut stmt=conn.prepare("SELECT path FROM published_outputs WHERE nzo_id=?1 AND position>=?2 ORDER BY position LIMIT 101").map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![id, start], |r| r.get(0))
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
     /// Category changes inherit these four settings, never progress or ordering.
     /// If the target category's priority is `Paused` and the job is not already in post-processing
     /// or terminal state, atomically marks `paused = 1` (and `status = 'Paused'` when `Queued`).

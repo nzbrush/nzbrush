@@ -641,9 +641,125 @@
     }
   }
 
+  function recoveryAdvice(kind) {
+    switch (kind) {
+      case "disk": return I18N.t("Free disk space before retrying.");
+      case "permission": return I18N.t("Check directory permissions.");
+      case "auth": return I18N.t("Check credentials and quota.");
+      case "network": return I18N.t("Test the connection before retrying.");
+      case "password": return I18N.t("Archive password");
+      case "script": return I18N.t("Check the script log and published files.");
+      case "missing": return I18N.t("Check backup servers and PAR2 availability.");
+      case "archive":
+      case "verify": return I18N.t("Check archive volumes and PAR2 files.");
+      default: return I18N.t("Unknown failure");
+    }
+  }
+
+  async function inspectHistory(item, trigger) {
+    const seq = APP.getIdentitySeq();
+    const id = item.nzo_id;
+    const read = (start) => APP.apiRequest("history_inspect", { value: id, start });
+    const r = await read(0);
+    if (seq !== APP.getIdentitySeq()) return;
+    if (!r.ok) return APP.showToast(r.error, "danger", true);
+    const d = r.data.diagnosis;
+    const body = document.createElement("div");
+    body.className = "history-inspect";
+    const actions = [{ label: I18N.t("cancel"), className: "secondary" }];
+    if (d) {
+      const plan = {
+        postproc: I18N.t("Keep downloaded files and re-run post-processing only"),
+        verify: I18N.t("Verify and repair local files"),
+        resume: I18N.t("Resume and fetch missing articles"),
+        restart: I18N.t("Download again"),
+      }[d.plan];
+      const password = d.kind === "password" && plan;
+      body.innerHTML = `<p>${esc(item.fail_message || "")}</p>
+        <strong>${esc(recoveryAdvice(d.kind))}</strong>
+        ${d.total ? `<p>${esc(I18N.t("Verified articles"))} · ${d.verified} / ${d.total}</p>` : ""}
+        ${password ? uiField({ id: "recovery-password", type: "password", autocomplete: "new-password", label: I18N.t("Archive password") }) : ""}
+        <p>${esc(plan || I18N.t("Retry with password or NZB"))}</p>
+        <div role="alert" class="field-error"></div>`;
+      if (plan) actions.push({
+        label: d.plan === "restart" ? plan : I18N.t("Retry Now"), className: "primary",
+        onClick: async () => {
+          if (seq !== APP.getIdentitySeq()) return;
+          const p = { value: id, retry_plan: d.plan };
+          if (password) {
+            const input = body.querySelector("#recovery-password");
+            if (!input.value) { input.focus(); return true; }
+            p.password = input.value;
+          }
+          const res = await APP.apiRequest("retry", p, { method: "POST" });
+          if (seq !== APP.getIdentitySeq()) return;
+          if (!res.ok) {
+            body.querySelector("[role=alert]").textContent = res.error || I18N.t("Retry failed");
+            return true;
+          }
+          forgetHistoryItem(id);
+          APP.showToast(I18N.t("Retrying “{name}” (ID: {id})", { name: item.name, id: res.data.nzo_id || id }), "ok");
+          await APP.refreshActiveView(true);
+        },
+      });
+    }
+    function addPath(parent, path) {
+      const row = document.createElement("div");
+      row.className = "output-path";
+      const text = document.createElement("code");
+      text.textContent = path;
+      const copy = document.createElement("button");
+      copy.className = "secondary sm";
+      copy.type = "button";
+      copy.textContent = I18N.t("Copy path");
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(path);
+          copy.textContent = "✓";
+        } catch {
+          window.getSelection()?.selectAllChildren(text);
+          document.execCommand("copy");
+        }
+      };
+      row.append(text, copy);
+      parent.append(row);
+    }
+    if (r.data.files.length || !d) {
+      if (item.storage || item.path) addPath(body, item.storage || item.path);
+      const list = document.createElement("div");
+      body.append(list);
+      function show(data, start) {
+        list.textContent = I18N.t("Files at publication");
+        if (!data.files.length) list.textContent += " —";
+        for (const path of data.files) addPath(list, path);
+        function page(label, offset) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = label;
+          button.onclick = async () => {
+            list.querySelectorAll("button").forEach(b => { b.disabled = true; });
+            const res = await read(offset);
+            if (seq !== APP.getIdentitySeq() || !list.isConnected) return;
+            list.querySelectorAll("button").forEach(b => { b.disabled = false; });
+            if (!res.ok) return APP.showToast(res.error, "danger", true);
+            show(res.data, offset);
+            list.scrollIntoView({ block: "start" });
+          };
+          list.append(button);
+        }
+        if (start) page(I18N.t("Prev"), start - 100);
+        if (data.more) page(I18N.t("Next"), start + 100);
+      }
+      show(r.data, 0);
+    }
+    APP.openModal({ title: item.name, bodyEl: body, triggerEl: trigger, actions });
+  }
+
+
   async function runHistoryAction(act, id, trigger) {
     const slots = (APP.state.history && APP.state.history.slots) || [];
     const item = slots.find((s) => s.nzo_id === id);
+    if (act === "inspect" && item) return inspectHistory(item, trigger);
     if (act === "rerun" || act === "export-nzb") {
       if (!item?.has_saved_nzb) return;
       const identity = APP.getIdentitySeq();
@@ -746,6 +862,7 @@
         onSelect: run("inline-pw"),
       },
       needsPw && { sep: true },
+      !isActive && { label: isFailed ? I18N.t("Diagnose failure") : I18N.t("Files at publication"), onSelect: run("inspect") },
       { label: expanded ? I18N.t("hideDetails") : I18N.t("showDetails"), onSelect: run("toggle") },
       !isActive && { label: I18N.t("Download again"), disabled: !item.has_saved_nzb, onSelect: run("rerun") },
       !isActive && { label: I18N.t("Export NZB"), disabled: !item.has_saved_nzb, hint: item.has_saved_nzb ? "" : I18N.t("NZB unavailable"), onSelect: run("export-nzb") },

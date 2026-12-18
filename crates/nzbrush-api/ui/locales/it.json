@@ -1386,5 +1386,18 @@
   "For CNAME delegation, enter the DNS zone and credentials for the final target.": "Per la delega CNAME, inserisci la zona DNS e le credenziali della destinazione finale.",
   "Enter a whole number.": "Inserisci un numero intero.",
   "Enter a valid email address.": "Inserisci un indirizzo email valido.",
-  "Check the format of this field.": "Controlla il formato di questo campo."
+  "Check the format of this field.": "Controlla il formato di questo campo.",
+  "Diagnose failure": "Diagnostica errore",
+  "Files at publication": "File alla pubblicazione",
+  "Copy path": "Copia percorso",
+  "Verified articles": "Articoli verificati",
+  "Verify and repair local files": "Verifica e ripara i file locali",
+  "Resume and fetch missing articles": "Riprendi e scarica gli articoli mancanti",
+  "Free disk space before retrying.": "Libera spazio prima di riprovare.",
+  "Check directory permissions.": "Verifica i permessi della cartella.",
+  "Check credentials and quota.": "Controlla credenziali e quota.",
+  "Test the connection before retrying.": "Prova la connessione prima di riprovare.",
+  "Check the script log and published files.": "Verifica il log dello script e i file pubblicati.",
+  "Check backup servers and PAR2 availability.": "Verifica server di riserva e disponibilità dei PAR2.",
+  "Check archive volumes and PAR2 files.": "Verifica i volumi e i file PAR2."
 }

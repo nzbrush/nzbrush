@@ -1386,5 +1386,18 @@
   "For CNAME delegation, enter the DNS zone and credentials for the final target.": "หากมอบสิทธิ์ผ่าน CNAME ให้กรอกโซน DNS และข้อมูลรับรองของปลายทางสุดท้าย",
   "Enter a whole number.": "ป้อนจำนวนเต็ม",
   "Enter a valid email address.": "ป้อนที่อยู่อีเมลที่ถูกต้อง",
-  "Check the format of this field.": "ตรวจสอบรูปแบบข้อมูลในช่องนี้"
+  "Check the format of this field.": "ตรวจสอบรูปแบบข้อมูลในช่องนี้",
+  "Diagnose failure": "วิเคราะห์สาเหตุ",
+  "Files at publication": "ไฟล์ ณ เวลาเผยแพร่",
+  "Copy path": "คัดลอกเส้นทาง",
+  "Verified articles": "ส่วนที่ตรวจสอบแล้ว",
+  "Verify and repair local files": "ตรวจสอบและซ่อมไฟล์ในเครื่อง",
+  "Resume and fetch missing articles": "ดาวน์โหลดต่อและดึงส่วนที่ขาด",
+  "Free disk space before retrying.": "เพิ่มพื้นที่ว่างแล้วลองอีกครั้ง",
+  "Check directory permissions.": "ตรวจสอบสิทธิ์ของโฟลเดอร์",
+  "Check credentials and quota.": "ตรวจสอบข้อมูลเข้าสู่ระบบและโควตา",
+  "Test the connection before retrying.": "ทดสอบการเชื่อมต่อก่อนลองอีกครั้ง",
+  "Check the script log and published files.": "ตรวจสอบบันทึกสคริปต์และไฟล์ที่เผยแพร่",
+  "Check backup servers and PAR2 availability.": "ตรวจสอบเซิร์ฟเวอร์สำรองและไฟล์ PAR2",
+  "Check archive volumes and PAR2 files.": "ตรวจสอบไฟล์บีบอัดแต่ละส่วนและไฟล์ PAR2"
 }

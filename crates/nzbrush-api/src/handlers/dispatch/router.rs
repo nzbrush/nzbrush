@@ -530,6 +530,12 @@ async fn route_api_mode_inner(
             })
             .await
         }
+        "history_inspect" => {
+            run_blocking_api("history_inspect", move || {
+                history::inspect(&engine, &params)
+            })
+            .await
+        }
         "scriptlog" => handle_scriptlog(engine, params).await,
         "status" | "fullstatus" => handle_status(engine, mode == "fullstatus").await,
         "server_stats" => handle_server_stats(engine).await,

@@ -1386,5 +1386,18 @@
   "For CNAME delegation, enter the DNS zone and credentials for the final target.": "CNAME で委任する場合は、最終参照先の DNS ゾーンと認証情報を入力してください。",
   "Enter a whole number.": "整数を入力してください。",
   "Enter a valid email address.": "有効なメールアドレスを入力してください。",
-  "Check the format of this field.": "入力形式を確認してください。"
+  "Check the format of this field.": "入力形式を確認してください。",
+  "Diagnose failure": "失敗の原因を診断",
+  "Files at publication": "出力時のファイル",
+  "Copy path": "パスをコピー",
+  "Verified articles": "検証済みの記事",
+  "Verify and repair local files": "ローカルファイルを検証し必要に応じて修復",
+  "Resume and fetch missing articles": "再開して不足分を取得",
+  "Free disk space before retrying.": "空き容量を確保して再試行してください。",
+  "Check directory permissions.": "ディレクトリの権限を確認してください。",
+  "Check credentials and quota.": "認証情報と残りの割り当てを確認してください。",
+  "Test the connection before retrying.": "再試行前に接続をテストしてください。",
+  "Check the script log and published files.": "スクリプトログと出力ファイルを確認してください。",
+  "Check backup servers and PAR2 availability.": "予備サーバーと PAR2 の可用性を確認してください。",
+  "Check archive volumes and PAR2 files.": "分割アーカイブと PAR2 ファイルを確認してください。"
 }

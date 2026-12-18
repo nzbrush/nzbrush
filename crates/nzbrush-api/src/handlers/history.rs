@@ -418,6 +418,160 @@ pub(super) fn handle_cancel_pp(
     )
 }
 
+fn failure_kind(message: &str) -> &'static str {
+    let s = message.to_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| s.contains(k));
+    if has(&["no space", "disk full", "disk space", "os error 28"]) {
+        "disk"
+    } else if has(&[
+        "permission denied",
+        "read-only file system",
+        "access denied",
+    ]) {
+        "permission"
+    } else if has(&["authentication", "unauthorized", "quota", "forbidden"]) {
+        "auth"
+    } else if is_password_failure_message(message)
+        || has(&["wrong password", "incorrect password", "password required"])
+    {
+        "password"
+    } else if has(&[
+        "missing article",
+        "missing segment",
+        "missing block",
+        "not enough recovery",
+        "missing volume",
+        "missing trailing",
+        "article not found",
+        "missing parts",
+        "missing articles",
+    ]) {
+        "missing"
+    } else if has(&["script"]) {
+        "script"
+    } else if has(&[
+        "timeout",
+        "timed out",
+        "connection",
+        "dns error",
+        "tls error",
+        "failed to fetch",
+    ]) {
+        "network"
+    } else if has(&[
+        "crc",
+        "integrity",
+        "repair",
+        "verification",
+        "checksum",
+        "par2",
+    ]) {
+        "verify"
+    } else if has(&["unpack", "extract", "archive"]) {
+        "archive"
+    } else {
+        "unknown"
+    }
+}
+
+fn inspect_inner(engine: &NzbEngine, id: &str, start: u32) -> Option<Value> {
+    let h = engine.get_history_item(id).ok()??;
+    let store = engine.state_store();
+    let mut files = store.published_outputs(id, start).ok()?;
+    let more = files.len() > 100;
+    files.truncate(100);
+    let secrets = collect_config_secrets(&engine.config_snapshot());
+    let files: Vec<_> = files
+        .iter()
+        .map(|f| scrub_secrets_in_text(f, &secrets))
+        .collect();
+    let mut data = json!({"status":true,"files":files,"more":more});
+    if h.status != "Failed" {
+        return Some(data);
+    }
+    let kind = failure_kind(&h.fail_message);
+    let mut plan = "manual";
+    let mut retained = 0;
+    let mut total = 0;
+    if let Some(job) = engine.get_job(id).ok()? {
+        if !job.published {
+            let stats = store.get_job_file_segment_summaries(id).ok()?;
+            let mut complete = true;
+            let safe_dir = job.work_dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+            for f in store
+                .get_job_files(id)
+                .ok()?
+                .into_iter()
+                .filter(|f| !f.deleted && !f.is_par2_recovery)
+            {
+                let Some(s) = stats.get(&f.file_index) else {
+                    complete = false;
+                    continue;
+                };
+                total += s.total_count;
+                let path = std::path::Path::new(&f.filename);
+                let meta = if safe_dir
+                    && matches!(
+                        path.components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )
+                    && path.components().count() == 1
+                {
+                    job.work_dir
+                        .join(path)
+                        .symlink_metadata()
+                        .ok()
+                        .filter(|m| m.is_file() && m.len() > 0)
+                } else {
+                    None
+                };
+                if let Some(m) = meta {
+                    retained += s.verified_count;
+                    complete &= f.completed
+                        && s.total_count > 0
+                        && s.total_count == s.verified_count
+                        && f.actual_total_size.is_none_or(|n| m.len() == n);
+                } else {
+                    complete = false;
+                }
+            }
+            if complete && total > 0 && engine.can_repostprocess_failed_job(id) {
+                plan = if matches!(kind, "verify" | "missing") {
+                    "verify"
+                } else {
+                    "postproc"
+                };
+            } else if engine.history_retry_available(id) {
+                plan = if retained > 0 { "resume" } else { "restart" };
+            }
+        }
+    } else if engine.history_retry_available(id) {
+        plan = "restart";
+    }
+    data["diagnosis"] = json!({"kind":kind,"plan":plan,"verified":retained,"total":total});
+    Some(data)
+}
+
+pub(in crate::handlers) fn inspect(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let start = params
+        .get("start")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_default();
+    match params
+        .get("value")
+        .and_then(|id| inspect_inner(engine, id, start))
+    {
+        Some(data) => (StatusCode::OK, data),
+        None => (
+            StatusCode::NOT_FOUND,
+            json!({"status":false,"error":"History unavailable"}),
+        ),
+    }
+}
+
 pub(super) async fn handle_retry(
     engine: &Arc<NzbEngine>,
     params: &HashMap<String, String>,
@@ -430,7 +584,34 @@ pub(super) async fn handle_retry(
         );
     };
     let password = params.get("password").cloned().filter(|s| !s.is_empty());
-    let postproc_only = web_api::parse_bool_param(params.get("postproc_only"), false)
+    let smart_postproc = if let Some(expected) = params.get("retry_plan") {
+        let worker = engine.clone();
+        let id = nzo_id.clone();
+        let current = tokio::task::spawn_blocking(move || inspect_inner(&worker, &id, 0))
+            .await
+            .ok()
+            .flatten();
+        if uploaded.is_some()
+            || !matches!(
+                expected.as_str(),
+                "postproc" | "verify" | "resume" | "restart"
+            )
+            || current
+                .as_ref()
+                .and_then(|v| v["diagnosis"]["plan"].as_str())
+                != Some(expected.as_str())
+        {
+            return (
+                StatusCode::CONFLICT,
+                json!({"status":false,"error":"Retry plan changed"}),
+            );
+        }
+        matches!(expected.as_str(), "postproc" | "verify")
+    } else {
+        false
+    };
+    let postproc_only = smart_postproc
+        || web_api::parse_bool_param(params.get("postproc_only"), false)
         || web_api::parse_bool_param(params.get("repostprocess"), false);
     if postproc_only {
         if uploaded.is_some() {

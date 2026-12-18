@@ -802,12 +802,23 @@ async fn test_retry_space_padded_password_unlocks_paused_queue_and_failed_histor
         .unwrap_or("")
         .contains("tried password sources:"));
 
+    let inspection = api
+        .get_json(&format!("mode=history_inspect&value={failed_id}"))
+        .await;
+    assert_eq!(inspection["diagnosis"]["kind"], "password", "{inspection}");
+    assert_eq!(inspection["diagnosis"]["plan"], "postproc");
+    assert_eq!(
+        api.post_resp(&format!("mode=retry&value={failed_id}&retry_plan=restart"))
+            .await
+            .status(),
+        409
+    );
     let h_retry = api
         .post_form_json(
             "mode=retry",
             &[
                 ("value", failed_id.as_str()),
-                ("postproc_only", "1"),
+                ("retry_plan", "postproc"),
                 ("password", space_pw),
             ],
         )
@@ -828,6 +839,14 @@ async fn test_retry_space_padded_password_unlocks_paused_queue_and_failed_histor
         done_h_hist.fail_message
     );
     assert_eq!(read_published(&done_h_hist.storage), expected_payload);
+    let snapshot = api
+        .get_json(&format!("mode=history_inspect&value={new_id}"))
+        .await;
+    assert!(
+        !snapshot["files"].as_array().unwrap().is_empty(),
+        "{snapshot}"
+    );
+    assert_eq!(snapshot["more"], false);
 
     let h_after = api.get_json("mode=history").await;
     for slot in h_after["history"]["slots"].as_array().unwrap() {

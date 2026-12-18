@@ -666,6 +666,13 @@ impl StateStore {
             CREATE INDEX IF NOT EXISTS idx_history_recent
                 ON history(completed DESC, nzo_id, bytes, archived);
 
+            CREATE TABLE IF NOT EXISTS published_outputs (
+                nzo_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL,
+                PRIMARY KEY(nzo_id, position)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS trg_output_cleanup AFTER DELETE ON history
+            BEGIN DELETE FROM published_outputs WHERE nzo_id = OLD.nzo_id; END;
+
             CREATE TABLE IF NOT EXISTS script_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 nzo_id TEXT NOT NULL,

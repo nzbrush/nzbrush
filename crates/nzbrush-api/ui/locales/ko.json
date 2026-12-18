@@ -1386,5 +1386,18 @@
   "For CNAME delegation, enter the DNS zone and credentials for the final target.": "CNAME 위임 시 최종 대상의 DNS 영역과 자격 증명을 입력하세요.",
   "Enter a whole number.": "정수를 입력하세요.",
   "Enter a valid email address.": "올바른 이메일 주소를 입력하세요.",
-  "Check the format of this field.": "입력 형식을 확인하세요."
+  "Check the format of this field.": "입력 형식을 확인하세요.",
+  "Diagnose failure": "실패 원인 진단",
+  "Files at publication": "게시 당시 파일",
+  "Copy path": "경로 복사",
+  "Verified articles": "검증된 조각",
+  "Verify and repair local files": "로컬 파일 검사 및 필요시 복구",
+  "Resume and fetch missing articles": "이어서 누락된 조각 다운로드",
+  "Free disk space before retrying.": "디스크 공간을 확보한 후 다시 시도하세요.",
+  "Check directory permissions.": "디렉터리 권한을 확인하세요.",
+  "Check credentials and quota.": "인증 정보와 할당량을 확인하세요.",
+  "Test the connection before retrying.": "다시 시도하기 전에 연결을 테스트하세요.",
+  "Check the script log and published files.": "스크립트 로그와 게시된 파일을 확인하세요.",
+  "Check backup servers and PAR2 availability.": "보조 서버와 PAR2 사용 가능 여부를 확인하세요.",
+  "Check archive volumes and PAR2 files.": "분할 압축 파일과 PAR2 파일을 확인하세요."
 }

@@ -1386,5 +1386,18 @@
   "For CNAME delegation, enter the DNS zone and credentials for the final target.": "При делегировании через CNAME укажите зону DNS и учётные данные конечного домена.",
   "Enter a whole number.": "Введите целое число.",
   "Enter a valid email address.": "Введите корректный адрес электронной почты.",
-  "Check the format of this field.": "Проверьте формат этого поля."
+  "Check the format of this field.": "Проверьте формат этого поля.",
+  "Diagnose failure": "Диагностика сбоя",
+  "Files at publication": "Файлы на момент публикации",
+  "Copy path": "Копировать путь",
+  "Verified articles": "Проверенные сегменты",
+  "Verify and repair local files": "Проверить и восстановить локальные файлы",
+  "Resume and fetch missing articles": "Продолжить и докачать сегменты",
+  "Free disk space before retrying.": "Освободите место на диске и повторите попытку.",
+  "Check directory permissions.": "Проверьте права на каталог.",
+  "Check credentials and quota.": "Проверьте учётные данные и квоту.",
+  "Test the connection before retrying.": "Сначала проверьте подключение.",
+  "Check the script log and published files.": "Проверьте журнал скрипта и опубликованные файлы.",
+  "Check backup servers and PAR2 availability.": "Проверьте резервные серверы и наличие PAR2.",
+  "Check archive volumes and PAR2 files.": "Проверьте тома архива и файлы PAR2."
 }
