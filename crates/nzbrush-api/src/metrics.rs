@@ -379,18 +379,42 @@ pub fn render_prometheus_metrics(engine: &NzbEngine) -> String {
 
     let _ = writeln!(
         out,
-        "# HELP nzbrush_provider_articles_errors_total Cumulative non-430 transport and protocol article errors per configured server."
+        "# HELP nzbrush_provider_articles_errors_total Total non-430 article failures (protocol, transport, and decode errors) per provider."
     );
     let _ = writeln!(out, "# TYPE nzbrush_provider_articles_errors_total counter");
     for name in &provider_names {
         let escaped = escape_prometheus_label_value(name);
         let errors = stats_by_name
             .get(name)
-            .map(|s| s.articles_failed.saturating_sub(s.articles_missing))
+            .map(|s| {
+                s.articles_failed
+                    .saturating_sub(s.articles_missing)
+                    .saturating_sub(s.articles_unclassified)
+            })
             .unwrap_or(0);
         let _ = writeln!(
             out,
             "nzbrush_provider_articles_errors_total{{server=\"{escaped}\"}} {errors}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_provider_articles_unclassified_total Legacy pre-upgrade article failures whose 430 vs error breakdown was not recorded."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE nzbrush_provider_articles_unclassified_total counter"
+    );
+    for name in &provider_names {
+        let escaped = escape_prometheus_label_value(name);
+        let unclassified = stats_by_name
+            .get(name)
+            .map(|s| s.articles_unclassified)
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "nzbrush_provider_articles_unclassified_total{{server=\"{escaped}\"}} {unclassified}"
         );
     }
 

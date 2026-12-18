@@ -2,7 +2,7 @@ use super::tests::{test_history_record, TestApiHarness};
 use crate::metrics::escape_prometheus_label_value;
 use crate::{ApiState, WebSession};
 use nzbrush_core::config::{Config, InetExposure, PostProcessLevel, ServerConfig};
-use nzbrush_core::state::StageTimings;
+use nzbrush_core::state::{ServerStatsRecord, StageTimings, StateStore};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use serde_json::Value;
 use std::sync::Arc;
@@ -190,6 +190,9 @@ async fn metrics_endpoint_enforces_strict_auth_and_exposure() {
         "# HELP nzbrush_provider_articles_errors_total ",
         "# TYPE nzbrush_provider_articles_errors_total counter",
         r#"nzbrush_provider_articles_errors_total{server="prov\"a\\b\nc"} 0"#,
+        "# HELP nzbrush_provider_articles_unclassified_total ",
+        "# TYPE nzbrush_provider_articles_unclassified_total counter",
+        r#"nzbrush_provider_articles_unclassified_total{server="prov\"a\\b\nc"} 0"#,
         "# HELP nzbrush_server_pipeline_target_depth ",
         "# TYPE nzbrush_server_pipeline_target_depth gauge",
         r#"nzbrush_server_pipeline_target_depth{server="prov\"a\\b\nc"} "#,
@@ -864,11 +867,14 @@ async fn provider_quality_analytics_status_server_stats_and_metrics() {
     assert_eq!(p_row["articles_tried"], 3);
     assert_eq!(p_row["articles_success"], 1);
     assert_eq!(p_row["articles_missing"], 1);
+    assert_eq!(p_row["articles_unclassified"], 0);
     assert_eq!(p_row["articles_failed"], 2);
+    assert_eq!(p_row["articles_other_errors"], 1);
     assert_eq!(p_row["articles_transport_errors"], 1);
     assert_eq!(p_row["completion_rate_pct"], 33.33);
     assert_eq!(p_row["missing_rate_pct"], 33.33);
     assert_eq!(p_row["error_rate_pct"], 33.33);
+    assert_eq!(p_row["unclassified_rate_pct"], 0.0);
     let p_bytes = p_row["bytes_total"].as_u64().unwrap();
     let b_bytes = b_row["bytes_total"].as_u64().unwrap();
     assert!(p_bytes > 0);
@@ -880,20 +886,24 @@ async fn provider_quality_analytics_status_server_stats_and_metrics() {
     assert_eq!(b_row["articles_tried"], 2);
     assert_eq!(b_row["articles_success"], 2);
     assert_eq!(b_row["articles_missing"], 0);
+    assert_eq!(b_row["articles_unclassified"], 0);
     assert_eq!(b_row["articles_failed"], 0);
+    assert_eq!(b_row["articles_other_errors"], 0);
     assert_eq!(b_row["articles_transport_errors"], 0);
     assert_eq!(b_row["completion_rate_pct"], 100.0);
     assert_eq!(b_row["missing_rate_pct"], 0.0);
     assert_eq!(b_row["error_rate_pct"], 0.0);
+    assert_eq!(b_row["unclassified_rate_pct"], 0.0);
 
     // Idle server with 0 attempts returns null rates and 0.0% traffic share
     assert_eq!(i_row["articles_tried"], 0);
     assert!(i_row["completion_rate_pct"].is_null());
     assert!(i_row["missing_rate_pct"].is_null());
     assert!(i_row["error_rate_pct"].is_null());
+    assert!(i_row["unclassified_rate_pct"].is_null());
     assert_eq!(i_row["traffic_share_pct"], 0.0);
 
-    // 2. Verify mode=server_stats exposes articles_missing & articles_transport_errors
+    // 2. Verify mode=server_stats exposes articles_missing, articles_unclassified, articles_other_errors & legacy alias
     let ss: Value = client
         .get(format!(
             "http://{api_addr}/api?mode=server_stats&output=json"
@@ -906,11 +916,15 @@ async fn provider_quality_analytics_status_server_stats_and_metrics() {
         .await
         .unwrap();
     assert_eq!(ss["servers"]["qa-primary"]["articles_missing"], 1);
+    assert_eq!(ss["servers"]["qa-primary"]["articles_unclassified"], 0);
+    assert_eq!(ss["servers"]["qa-primary"]["articles_other_errors"], 1);
     assert_eq!(ss["servers"]["qa-primary"]["articles_transport_errors"], 1);
     assert_eq!(ss["servers"]["qa-backup"]["articles_missing"], 0);
+    assert_eq!(ss["servers"]["qa-backup"]["articles_unclassified"], 0);
+    assert_eq!(ss["servers"]["qa-backup"]["articles_other_errors"], 0);
     assert_eq!(ss["servers"]["qa-backup"]["articles_transport_errors"], 0);
 
-    // 3. Verify /metrics exposes split missing vs error counters
+    // 3. Verify /metrics exposes split missing, error, and unclassified counters
     let metrics_body = client
         .get(format!("http://{api_addr}/metrics"))
         .header("X-Api-Key", "qa-admin-key")
@@ -937,6 +951,13 @@ async fn provider_quality_analytics_status_server_stats_and_metrics() {
     assert_eq!(
         find_metric_value(
             &metrics_body,
+            r#"nzbrush_provider_articles_unclassified_total{server="qa-primary"} "#
+        ),
+        "0"
+    );
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
             r#"nzbrush_provider_articles_missing_total{server="qa-backup"} "#
         ),
         "0"
@@ -948,8 +969,184 @@ async fn provider_quality_analytics_status_server_stats_and_metrics() {
         ),
         "0"
     );
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
+            r#"nzbrush_provider_articles_unclassified_total{server="qa-backup"} "#
+        ),
+        "0"
+    );
 
     api_handle.abort();
     primary_task.abort();
     backup_task.abort();
+}
+
+#[tokio::test]
+async fn legacy_unclassified_article_failures_excluded_from_other_errors_and_metrics() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.api_key = "legacy-qa-key".into();
+    cfg.servers = vec![
+        ServerConfig {
+            name: "legacy-only".into(),
+            display_name: "Legacy Only".into(),
+            host: "127.0.0.1".into(),
+            port: 119,
+            connections: 1,
+            priority: 0,
+            enabled: false,
+            ssl: false,
+            ..Default::default()
+        },
+        ServerConfig {
+            name: "legacy-mixed".into(),
+            display_name: "Legacy Mixed".into(),
+            host: "127.0.0.1".into(),
+            port: 119,
+            connections: 1,
+            priority: 1,
+            enabled: false,
+            ssl: false,
+            ..Default::default()
+        },
+    ];
+
+    std::fs::create_dir_all(&cfg.admin_dir).unwrap();
+    let store = StateStore::open(cfg.admin_dir.join("nzbrush_state.db")).unwrap();
+    store
+        .upsert_server_stats(&ServerStatsRecord {
+            server_name: "legacy-only".into(),
+            bytes_total: 4096,
+            articles_tried: 10,
+            articles_success: 8,
+            articles_failed: 2,
+            articles_missing: 0,
+            articles_unclassified: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_server_stats(&ServerStatsRecord {
+            server_name: "legacy-mixed".into(),
+            bytes_total: 2048,
+            articles_tried: 10,
+            articles_success: 5,
+            articles_failed: 5,
+            articles_missing: 1,
+            articles_unclassified: 3,
+            ..Default::default()
+        })
+        .unwrap();
+    drop(store);
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    let state = ApiState::new(Arc::clone(&engine));
+    let (api_addr, api_handle) = crate::spawn_http_server_with_state(state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    let fullstatus: Value = client
+        .get(format!("http://{api_addr}/api?mode=fullstatus&output=json"))
+        .header("X-Api-Key", "legacy-qa-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let servers = fullstatus["status"]["servers"].as_array().unwrap();
+    let only = servers
+        .iter()
+        .find(|s| s["servername"] == "legacy-only")
+        .unwrap();
+    let mixed = servers
+        .iter()
+        .find(|s| s["servername"] == "legacy-mixed")
+        .unwrap();
+
+    assert_eq!(only["articles_failed"], 2);
+    assert_eq!(only["articles_missing"], 0);
+    assert_eq!(only["articles_unclassified"], 2);
+    assert_eq!(only["articles_other_errors"], 0);
+    assert_eq!(only["articles_transport_errors"], 0);
+    assert_eq!(only["error_rate_pct"], 0.0);
+    assert_eq!(only["unclassified_rate_pct"], 20.0);
+
+    assert_eq!(mixed["articles_failed"], 5);
+    assert_eq!(mixed["articles_missing"], 1);
+    assert_eq!(mixed["articles_unclassified"], 3);
+    assert_eq!(mixed["articles_other_errors"], 1);
+    assert_eq!(mixed["articles_transport_errors"], 1);
+    assert_eq!(mixed["missing_rate_pct"], 10.0);
+    assert_eq!(mixed["error_rate_pct"], 10.0);
+    assert_eq!(mixed["unclassified_rate_pct"], 30.0);
+
+    let ss: Value = client
+        .get(format!(
+            "http://{api_addr}/api?mode=server_stats&output=json"
+        ))
+        .header("X-Api-Key", "legacy-qa-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ss["servers"]["legacy-only"]["articles_unclassified"], 2);
+    assert_eq!(ss["servers"]["legacy-only"]["articles_other_errors"], 0);
+    assert_eq!(ss["servers"]["legacy-only"]["articles_transport_errors"], 0);
+    assert_eq!(ss["servers"]["legacy-mixed"]["articles_unclassified"], 3);
+    assert_eq!(ss["servers"]["legacy-mixed"]["articles_other_errors"], 1);
+    assert_eq!(
+        ss["servers"]["legacy-mixed"]["articles_transport_errors"],
+        1
+    );
+
+    let metrics_body = client
+        .get(format!("http://{api_addr}/metrics"))
+        .header("X-Api-Key", "legacy-qa-key")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_body.contains(
+        "# HELP nzbrush_provider_articles_errors_total Total non-430 article failures (protocol, transport, and decode errors) per provider."
+    ));
+    assert!(metrics_body.contains(
+        "# HELP nzbrush_provider_articles_unclassified_total Legacy pre-upgrade article failures whose 430 vs error breakdown was not recorded."
+    ));
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
+            r#"nzbrush_provider_articles_errors_total{server="legacy-only"} "#
+        ),
+        "0"
+    );
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
+            r#"nzbrush_provider_articles_unclassified_total{server="legacy-only"} "#
+        ),
+        "2"
+    );
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
+            r#"nzbrush_provider_articles_errors_total{server="legacy-mixed"} "#
+        ),
+        "1"
+    );
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
+            r#"nzbrush_provider_articles_unclassified_total{server="legacy-mixed"} "#
+        ),
+        "3"
+    );
+
+    api_handle.abort();
 }

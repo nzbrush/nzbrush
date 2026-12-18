@@ -566,22 +566,15 @@ fn flush_download_progress_batch_short_circuits_unlocked_and_commits_atomically(
             articles_tried: 5,
             articles_success: 4,
             articles_failed: 1,
-            articles_missing: 0,
-            last_error: None,
             quota_baseline_bytes: 100,
+            ..Default::default()
         },
         ServerStatsRecord {
             server_name: "fill.news".into(),
-            bytes_total: 0,
-            bytes_day: 0,
-            bytes_week: 0,
-            bytes_month: 0,
             articles_tried: 2,
-            articles_success: 0,
             articles_failed: 2,
-            articles_missing: 0,
             last_error: Some("430 No Such Article".into()),
-            quota_baseline_bytes: 0,
+            ..Default::default()
         },
     ];
 
@@ -1636,10 +1629,7 @@ fn inspect_restore_from_reports_live_vs_snapshot_diff_detects_legacy_schema_and_
             bytes_month: 4096,
             articles_tried: 10,
             articles_success: 10,
-            articles_failed: 0,
-            articles_missing: 0,
-            last_error: None,
-            quota_baseline_bytes: 0,
+            ..Default::default()
         })
         .unwrap();
     store.set_auto_backup_last_run(1_775_000_000).unwrap();
@@ -1780,4 +1770,171 @@ fn inspect_restore_from_reports_live_vs_snapshot_diff_detects_legacy_schema_and_
     std::fs::write(&corrupt_path, b"not-a-valid-sqlite-database").unwrap();
     assert!(store.inspect_restore_from(&corrupt_path).is_err());
     assert!(store.get_job("nzo_live_extra").unwrap().is_some());
+}
+
+#[test]
+fn inspect_restore_from_never_writes_legacy_secrets_to_live_secret_store() {
+    let dir = tempdir().unwrap();
+    let live_db = dir.path().join("live_with_secrets.db");
+    let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+    let existing_ref = secret_store.put_secret("ExistingLiveSecret99").unwrap();
+    let store = StateStore::open_with_secret_store(&live_db, Arc::clone(&secret_store)).unwrap();
+
+    let creds_path = secret_store.file_path().to_path_buf();
+    let creds_before = std::fs::read(&creds_path).unwrap();
+
+    let legacy_backup = dir.path().join("legacy_inline_secret.db");
+    let legacy_nzb = nzb_doc_with_pw(
+        "hash_legacy_preview",
+        "LegacyPreviewSecret42",
+        vec![nzb_file("secret.rar", "leg-sec-seg", 1, 256, 1_700_000_000)],
+    )
+    .to_xml();
+    assert!(legacy_nzb.contains("<meta type=\"password\">LegacyPreviewSecret42</meta>"));
+
+    seed_legacy_sqlite(
+        &legacy_backup,
+        &format!(
+            "{LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL}
+             CREATE TABLE job_files (
+                 nzo_id TEXT NOT NULL,
+                 file_index INTEGER NOT NULL,
+                 filename TEXT NOT NULL,
+                 subject TEXT NOT NULL DEFAULT '',
+                 poster TEXT NOT NULL DEFAULT '',
+                 post_date INTEGER NOT NULL DEFAULT 0,
+                 declared_bytes INTEGER NOT NULL DEFAULT 0,
+                 groups_json TEXT NOT NULL DEFAULT '[]',
+                 is_par2 INTEGER NOT NULL DEFAULT 0,
+                 is_par2_recovery INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (nzo_id, file_index)
+             );
+             CREATE TABLE job_segments (
+                 nzo_id TEXT NOT NULL,
+                 file_index INTEGER NOT NULL,
+                 seg_number INTEGER NOT NULL,
+                 message_id TEXT NOT NULL DEFAULT '',
+                 declared_bytes INTEGER NOT NULL DEFAULT 0,
+                 state TEXT NOT NULL DEFAULT 'pending',
+                 offset INTEGER,
+                 decoded_len INTEGER,
+                 crc32 INTEGER,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (nzo_id, file_index, seg_number)
+             );
+             CREATE TABLE history (
+                 nzo_id TEXT PRIMARY KEY,
+                 status TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 bytes INTEGER NOT NULL DEFAULT 0,
+                 completed INTEGER NOT NULL DEFAULT 1700000000,
+                 archived INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE server_stats (server_name TEXT PRIMARY KEY);"
+        ),
+    );
+    {
+        let conn = Connection::open(&legacy_backup).unwrap();
+        conn.execute(
+            "INSERT INTO jobs (
+                 nzo_id, name, source_json, category, priority, pp_level, script, password,
+                 status, paused, fail_message, recovered_incomplete, recovered_files,
+                 recovered_segments, warnings_json, content_hash, failure_url, work_dir,
+                 final_dir, queue_order, created_at, completed_at, bytes_total, bytes_downloaded,
+                 post_date, nzb_xml
+             ) VALUES (
+                 'nzo_legacy_secret', 'LegacySecretJob',
+                 '{\"kind\":\"upload\",\"origin\":\"legacy.nzb\",\"original_filename\":\"legacy.nzb\"}',
+                 '*', 0, 3, '', NULL, 'Queued', 0, '', 0, 0, 0, '[]', 'hash_legacy_preview',
+                 NULL, '/tmp/legacy', NULL, 1, 1700000000, NULL, 256, 0, 1700000000, ?1
+             )",
+            params![legacy_nzb],
+        )
+        .unwrap();
+    }
+
+    for _ in 0..2 {
+        let insp = store.inspect_restore_from(&legacy_backup).unwrap();
+        assert!(insp.schema_migration_needed);
+        assert_eq!(insp.snapshot.active_jobs, 1);
+    }
+
+    let corrupt_backup = dir.path().join("corrupt_secret_preview.db");
+    std::fs::write(&corrupt_backup, b"not-a-valid-sqlite-db").unwrap();
+    assert!(store.inspect_restore_from(&corrupt_backup).is_err());
+
+    let creds_after = std::fs::read(&creds_path).unwrap();
+    assert_eq!(
+        creds_after, creds_before,
+        "read-only inspect_restore_from must never mutate live credentials.json"
+    );
+    assert!(
+        !String::from_utf8_lossy(&creds_after).contains("LegacyPreviewSecret42"),
+        "preview must never leak legacy backup secrets into live credentials.json"
+    );
+    assert_eq!(
+        secret_store.get_secret(&existing_ref).unwrap().as_deref(),
+        Some("ExistingLiveSecret99")
+    );
+}
+
+#[test]
+fn inspect_restore_from_detects_column_and_index_level_schema_migrations() {
+    let dir = tempdir().unwrap();
+    let live_db = dir.path().join("schema_diff_live.db");
+    let store = StateStore::open(&live_db).unwrap();
+
+    // Fresh current-version backup requires zero schema migrations.
+    let current_backup = dir.path().join("current_version.db");
+    store.backup_to(&current_backup).unwrap();
+    let current_insp = store.inspect_restore_from(&current_backup).unwrap();
+    assert!(
+        !current_insp.schema_migration_needed,
+        "fresh current-version backup must report schema_migration_needed=false"
+    );
+
+    // Previous-version DB containing ALL modern tables (including job_payloads,
+    // job_payload_secret_refs, clean_restart_files, state_meta, indexer_api_calls,
+    // pending_fetches, retry_sources, rss_items, app_warnings, script_logs) EXCEPT
+    // `server_stats` lacks `articles_missing` (matching pre-column-upgrade a5d3344 schema).
+    let missing_col_backup = dir.path().join("prev_version_missing_articles_missing.db");
+    store.backup_to(&missing_col_backup).unwrap();
+    {
+        let conn = Connection::open(&missing_col_backup).unwrap();
+        conn.execute_batch(
+            "DROP TABLE server_stats;
+             CREATE TABLE server_stats (
+                 server_name TEXT PRIMARY KEY,
+                 bytes_total INTEGER NOT NULL DEFAULT 0,
+                 bytes_day INTEGER NOT NULL DEFAULT 0,
+                 bytes_week INTEGER NOT NULL DEFAULT 0,
+                 bytes_month INTEGER NOT NULL DEFAULT 0,
+                 articles_tried INTEGER NOT NULL DEFAULT 0,
+                 articles_success INTEGER NOT NULL DEFAULT 0,
+                 articles_failed INTEGER NOT NULL DEFAULT 0,
+                 last_error TEXT,
+                 quota_baseline_bytes INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+    }
+    let missing_col_insp = store.inspect_restore_from(&missing_col_backup).unwrap();
+    assert!(
+        missing_col_insp.schema_migration_needed,
+        "backup missing `server_stats.articles_missing` must report schema_migration_needed=true"
+    );
+
+    // Previous-version DB containing all modern tables and columns EXCEPT missing an index.
+    let missing_idx_backup = dir.path().join("prev_version_missing_index.db");
+    store.backup_to(&missing_idx_backup).unwrap();
+    {
+        let conn = Connection::open(&missing_idx_backup).unwrap();
+        conn.execute_batch("DROP INDEX idx_script_logs_job;")
+            .unwrap();
+    }
+    let missing_idx_insp = store.inspect_restore_from(&missing_idx_backup).unwrap();
+    assert!(
+        missing_idx_insp.schema_migration_needed,
+        "backup missing `idx_script_logs_job` must report schema_migration_needed=true"
+    );
 }

@@ -510,6 +510,7 @@ impl StateStore {
                 stats.last_error,
                 stats.quota_baseline_bytes as i64,
                 stats.articles_missing as i64,
+                stats.articles_unclassified as i64,
             ],
         )
         .map_err(db_err)?;
@@ -522,7 +523,7 @@ impl StateStore {
             &conn,
             "SELECT server_name, bytes_total, bytes_day, bytes_week, bytes_month,
                     articles_tried, articles_success, articles_failed, last_error,
-                    quota_baseline_bytes, articles_missing
+                    quota_baseline_bytes, articles_missing, articles_unclassified
              FROM server_stats",
             [],
             row_to_server_stats,

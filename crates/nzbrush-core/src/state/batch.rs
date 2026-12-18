@@ -500,6 +500,7 @@ impl StateStore {
                     stats.last_error,
                     stats.quota_baseline_bytes as i64,
                     stats.articles_missing as i64,
+                    stats.articles_unclassified as i64,
                 ])
                 .map_err(db_err)?;
             }
@@ -672,21 +673,68 @@ mod tests {
         assert_eq!(loaded[0].server_name, "legacy-srv");
         assert_eq!(loaded[0].articles_failed, 2);
         assert_eq!(loaded[0].articles_missing, 0);
+        assert_eq!(loaded[0].articles_unclassified, 2);
+        assert_eq!(
+            loaded[0]
+                .articles_failed
+                .saturating_sub(loaded[0].articles_missing)
+                .saturating_sub(loaded[0].articles_unclassified),
+            0
+        );
 
+        // Add one real post-upgrade non-430 failure and reopen the migrated DB:
+        // articles_unclassified must remain 2 so the new failure counts as other_errors = 1.
         store
+            .upsert_server_stats(&ServerStatsRecord {
+                server_name: "legacy-srv".into(),
+                bytes_total: 4096,
+                articles_tried: 11,
+                articles_success: 8,
+                articles_failed: 3,
+                articles_missing: 0,
+                articles_unclassified: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+
+        let reopened = StateStore::open(&db_path).unwrap();
+        let after_reopen = reopened.list_server_stats().unwrap();
+        assert_eq!(after_reopen.len(), 1);
+        assert_eq!(after_reopen[0].articles_failed, 3);
+        assert_eq!(after_reopen[0].articles_missing, 0);
+        assert_eq!(after_reopen[0].articles_unclassified, 2);
+        assert_eq!(
+            after_reopen[0]
+                .articles_failed
+                .saturating_sub(after_reopen[0].articles_missing)
+                .saturating_sub(after_reopen[0].articles_unclassified),
+            1
+        );
+
+        reopened
             .upsert_server_stats(&ServerStatsRecord {
                 server_name: "legacy-srv".into(),
                 bytes_total: 8192,
                 articles_tried: 20,
-                articles_success: 15,
-                articles_failed: 5,
+                articles_success: 14,
+                articles_failed: 6,
                 articles_missing: 3,
+                articles_unclassified: 2,
                 ..Default::default()
             })
             .unwrap();
-        let updated = store.list_server_stats().unwrap();
+        let updated = reopened.list_server_stats().unwrap();
         assert_eq!(updated.len(), 1);
-        assert_eq!(updated[0].articles_failed, 5);
+        assert_eq!(updated[0].articles_failed, 6);
         assert_eq!(updated[0].articles_missing, 3);
+        assert_eq!(updated[0].articles_unclassified, 2);
+        assert_eq!(
+            updated[0]
+                .articles_failed
+                .saturating_sub(updated[0].articles_missing)
+                .saturating_sub(updated[0].articles_unclassified),
+            1
+        );
     }
 }

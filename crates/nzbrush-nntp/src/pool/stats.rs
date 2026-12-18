@@ -325,6 +325,7 @@ pub(super) struct ProviderStats {
     articles_success: AtomicU64,
     articles_failed: AtomicU64,
     articles_missing: AtomicU64,
+    articles_unclassified: AtomicU64,
 }
 
 impl ProviderStats {
@@ -354,6 +355,9 @@ impl ProviderStats {
             articles_success: AtomicU64::new(initial.map(|s| s.articles_success).unwrap_or(0)),
             articles_failed: AtomicU64::new(initial.map(|s| s.articles_failed).unwrap_or(0)),
             articles_missing: AtomicU64::new(initial.map(|s| s.articles_missing).unwrap_or(0)),
+            articles_unclassified: AtomicU64::new(
+                initial.map(|s| s.articles_unclassified).unwrap_or(0),
+            ),
         }
     }
 
@@ -498,6 +502,7 @@ impl ProviderStats {
                 self.articles_success.store(0, Ordering::Relaxed);
                 self.articles_failed.store(0, Ordering::Relaxed);
                 self.articles_missing.store(0, Ordering::Relaxed);
+                self.articles_unclassified.store(0, Ordering::Relaxed);
                 self.day_start_sec.store(new_start, Ordering::Release);
                 self.next_rollover_sec.store(new_end, Ordering::Release);
                 true
@@ -523,6 +528,7 @@ impl ProviderStats {
             articles_success: self.articles_success.load(Ordering::Relaxed),
             articles_failed: self.articles_failed.load(Ordering::Relaxed),
             articles_missing: self.articles_missing.load(Ordering::Relaxed),
+            articles_unclassified: self.articles_unclassified.load(Ordering::Relaxed),
             last_error,
             quota_baseline_bytes: self.quota_baseline_bytes.load(Ordering::Relaxed),
         }
@@ -753,16 +759,17 @@ mod tests {
             bytes_week: 5_000,
             bytes_month: 10_000,
             articles_tried: 10,
-            articles_success: 7,
-            articles_failed: 3,
+            articles_success: 6,
+            articles_failed: 4,
             articles_missing: 2,
+            articles_unclassified: 1,
             last_error: None,
             quota_baseline_bytes: 0,
         };
         let stats = ProviderStats::new(Some(&initial));
         let ts = Timestamp::now();
 
-        // 1 success, 2 missing (430), 1 transport/protocol error
+        // 1 success, 2 missing (430), 1 non-430 protocol/transport/decode error
         stats.record_article_tried();
         stats.record_article_success();
         stats.record_bytes_at(1_024, ts);
@@ -778,11 +785,14 @@ mod tests {
 
         let snap = stats.snapshot_at("primary".to_string(), None, ts);
         assert_eq!(snap.articles_tried, 14);
-        assert_eq!(snap.articles_success, 8);
-        assert_eq!(snap.articles_failed, 6);
+        assert_eq!(snap.articles_success, 7);
+        assert_eq!(snap.articles_failed, 7);
         assert_eq!(snap.articles_missing, 4);
+        assert_eq!(snap.articles_unclassified, 1);
         assert_eq!(
-            snap.articles_failed.saturating_sub(snap.articles_missing),
+            snap.articles_failed
+                .saturating_sub(snap.articles_missing)
+                .saturating_sub(snap.articles_unclassified),
             2
         );
 
@@ -790,31 +800,36 @@ mod tests {
         let rehydrated = ProviderStats::new(Some(&snap));
         let snap2 = rehydrated.snapshot_at("primary".to_string(), None, ts);
         assert_eq!(snap2.articles_tried, 14);
-        assert_eq!(snap2.articles_success, 8);
-        assert_eq!(snap2.articles_failed, 6);
+        assert_eq!(snap2.articles_success, 7);
+        assert_eq!(snap2.articles_failed, 7);
         assert_eq!(snap2.articles_missing, 4);
+        assert_eq!(snap2.articles_unclassified, 1);
 
-        // Period resets preserve cumulative article counters
+        // Period resets preserve cumulative article counters including legacy unclassified
         assert!(!rehydrated.reset("day"));
         assert!(!rehydrated.reset("week"));
         assert!(!rehydrated.reset("month"));
         let after_period = rehydrated.snapshot_at("primary".to_string(), None, ts);
         assert_eq!(after_period.articles_missing, 4);
-        assert_eq!(after_period.articles_failed, 6);
+        assert_eq!(after_period.articles_unclassified, 1);
+        assert_eq!(after_period.articles_failed, 7);
 
-        // Full reset ("all" / "total") clears articles_missing alongside articles_failed
+        // Full reset ("all" / "total") clears articles_missing & articles_unclassified alongside articles_failed
         assert!(rehydrated.reset("all"));
         let after_all = rehydrated.snapshot_at("primary".to_string(), None, ts);
         assert_eq!(after_all.articles_tried, 0);
         assert_eq!(after_all.articles_success, 0);
         assert_eq!(after_all.articles_failed, 0);
         assert_eq!(after_all.articles_missing, 0);
+        assert_eq!(after_all.articles_unclassified, 0);
 
-        rehydrated.record_article_tried();
-        rehydrated.record_article_missing();
-        assert!(rehydrated.reset("total"));
-        let after_total = rehydrated.snapshot_at("primary".to_string(), None, ts);
+        let total_rehydrated = ProviderStats::new(Some(&initial));
+        total_rehydrated.record_article_tried();
+        total_rehydrated.record_article_missing();
+        assert!(total_rehydrated.reset("total"));
+        let after_total = total_rehydrated.snapshot_at("primary".to_string(), None, ts);
         assert_eq!(after_total.articles_failed, 0);
         assert_eq!(after_total.articles_missing, 0);
+        assert_eq!(after_total.articles_unclassified, 0);
     }
 }

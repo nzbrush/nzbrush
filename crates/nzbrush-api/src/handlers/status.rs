@@ -77,8 +77,11 @@ fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
             let articles_tried = st.map_or(0, |st| st.articles_tried);
             let articles_success = st.map_or(0, |st| st.articles_success);
             let articles_missing = st.map_or(0, |st| st.articles_missing);
+            let articles_unclassified = st.map_or(0, |st| st.articles_unclassified);
             let articles_failed = st.map_or(0, |st| st.articles_failed);
-            let articles_transport_errors = articles_failed.saturating_sub(articles_missing);
+            let articles_other_errors = articles_failed
+                .saturating_sub(articles_missing)
+                .saturating_sub(articles_unclassified);
             let bytes_total = st.map_or(0, |st| st.bytes_total);
             let (active_conn, idle_conn, srv_bps) =
                 live_by_name.get(&s.name).copied().unwrap_or((0, 0, 0));
@@ -102,11 +105,14 @@ fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
                 "articles_tried": articles_tried,
                 "articles_success": articles_success,
                 "articles_missing": articles_missing,
+                "articles_unclassified": articles_unclassified,
                 "articles_failed": articles_failed,
-                "articles_transport_errors": articles_transport_errors,
+                "articles_other_errors": articles_other_errors,
+                "articles_transport_errors": articles_other_errors,
                 "completion_rate_pct": pct_rate(articles_success, articles_tried),
                 "missing_rate_pct": pct_rate(articles_missing, articles_tried),
-                "error_rate_pct": pct_rate(articles_transport_errors, articles_tried),
+                "error_rate_pct": pct_rate(articles_other_errors, articles_tried),
+                "unclassified_rate_pct": pct_rate(articles_unclassified, articles_tried),
                 "bytes_total": bytes_total,
                 "traffic_share_pct": pct_rate(bytes_total, total_provider_bytes),
             });
@@ -255,6 +261,10 @@ fn handle_server_stats_sync(engine: &NzbEngine) -> (StatusCode, Value) {
             ((s.articles_tried.saturating_sub(s.articles_failed)) as f64 / s.articles_tried as f64)
                 * 100.0
         };
+        let articles_other_errors = s
+            .articles_failed
+            .saturating_sub(s.articles_missing)
+            .saturating_sub(s.articles_unclassified);
         servers_map.insert(
             s.server_name.clone(),
             json!({
@@ -267,7 +277,9 @@ fn handle_server_stats_sync(engine: &NzbEngine) -> (StatusCode, Value) {
                 "articles_success": s.articles_success,
                 "articles_failed": day_map(s.articles_failed),
                 "articles_missing": s.articles_missing,
-                "articles_transport_errors": s.articles_failed.saturating_sub(s.articles_missing),
+                "articles_unclassified": s.articles_unclassified,
+                "articles_other_errors": articles_other_errors,
+                "articles_transport_errors": articles_other_errors,
                 "availability": (avail_pct * 100.0).round() / 100.0,
                 "last_error": s.last_error.as_deref().map(|e| scrub_secrets_in_text(e, &secrets)),
             }),

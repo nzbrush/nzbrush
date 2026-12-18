@@ -20,7 +20,7 @@ pub use perf::{DownloadTailTelemetry, JobPerfTelemetry, StageTimings};
 pub use records::{IndexerApiQuotaReservation, IndexerApiQuotaStatus};
 pub use segments::FileSegmentSummary;
 
-use sql::{collect_par2_flag_updates, db_err, ensure_columns};
+use sql::{collect_par2_flag_updates, db_err, ensure_columns, table_has_column};
 pub use sql::{
     deduplicate_job_filename, nzb_deduplicated_declared_bytes, strip_dedup_filename_suffix,
 };
@@ -299,7 +299,7 @@ pub struct ScriptLogRecord {
     pub finished_at: i64,
 }
 
-/// Server statistics tracking tried/succeeded/failed/missing articles and byte totals.
+/// Server statistics tracking tried/succeeded/failed/missing/unclassified articles and byte totals.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerStatsRecord {
     pub server_name: String,
@@ -312,6 +312,8 @@ pub struct ServerStatsRecord {
     pub articles_failed: u64,
     #[serde(default)]
     pub articles_missing: u64,
+    #[serde(default)]
+    pub articles_unclassified: u64,
     pub last_error: Option<String>,
     #[serde(default)]
     pub quota_baseline_bytes: u64,
@@ -725,6 +727,7 @@ impl StateStore {
                 articles_success INTEGER NOT NULL DEFAULT 0,
                 articles_failed INTEGER NOT NULL DEFAULT 0,
                 articles_missing INTEGER NOT NULL DEFAULT 0,
+                articles_unclassified INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
                 quota_baseline_bytes INTEGER NOT NULL DEFAULT 0
             );
@@ -854,14 +857,35 @@ impl StateStore {
             ],
         )?;
         ensure_columns(conn, "jobs", &[("indexer_password", "TEXT")])?;
-        ensure_columns(
-            conn,
-            "server_stats",
-            &[
-                ("quota_baseline_bytes", "INTEGER NOT NULL DEFAULT 0"),
-                ("articles_missing", "INTEGER NOT NULL DEFAULT 0"),
-            ],
-        )?;
+        let had_articles_unclassified =
+            table_has_column(conn, "server_stats", "articles_unclassified")?;
+        let server_stats_cols = &[
+            ("bytes_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("bytes_day", "INTEGER NOT NULL DEFAULT 0"),
+            ("bytes_week", "INTEGER NOT NULL DEFAULT 0"),
+            ("bytes_month", "INTEGER NOT NULL DEFAULT 0"),
+            ("articles_tried", "INTEGER NOT NULL DEFAULT 0"),
+            ("articles_success", "INTEGER NOT NULL DEFAULT 0"),
+            ("articles_failed", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_error", "TEXT"),
+            ("quota_baseline_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("articles_missing", "INTEGER NOT NULL DEFAULT 0"),
+            ("articles_unclassified", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+        if had_articles_unclassified {
+            ensure_columns(conn, "server_stats", server_stats_cols)?;
+        } else {
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            ensure_columns(&tx, "server_stats", server_stats_cols)?;
+            tx.execute(
+                "UPDATE server_stats
+                 SET articles_unclassified = MAX(0, articles_failed - articles_missing)
+                 WHERE articles_failed > articles_missing",
+                [],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+        }
         ensure_columns(
             conn,
             "history",

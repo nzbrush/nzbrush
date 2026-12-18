@@ -24,6 +24,19 @@ pub(super) const HISTORY_SELECT_COLS: &str =
      archived, stage_log_json, retry_count, password, failure_url, content_hash, perf_json,
      stage_timings_json";
 
+pub(super) fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(db_err)?;
+    let mut rows = stmt.query([]).map_err(db_err)?;
+    while let Some(row) = rows.next().map_err(db_err)? {
+        if row.get::<_, String>(1).map_err(db_err)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn ensure_columns(
     conn: &Connection,
     table: &str,
@@ -327,6 +340,7 @@ pub(super) fn row_to_server_stats(r: &Row<'_>) -> rusqlite::Result<ServerStatsRe
         articles_success: r.get::<_, i64>(6)? as u64,
         articles_failed: r.get::<_, i64>(7)? as u64,
         articles_missing: r.get::<_, Option<i64>>(10)?.unwrap_or(0).max(0) as u64,
+        articles_unclassified: r.get::<_, Option<i64>>(11)?.unwrap_or(0).max(0) as u64,
         last_error: r.get(8)?,
         quota_baseline_bytes: r.get::<_, i64>(9)? as u64,
     })
@@ -634,8 +648,8 @@ pub(super) const UPSERT_SERVER_STATS_SQL: &str = r#"
     INSERT OR REPLACE INTO server_stats (
         server_name, bytes_total, bytes_day, bytes_week, bytes_month,
         articles_tried, articles_success, articles_failed, last_error,
-        quota_baseline_bytes, articles_missing
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        quota_baseline_bytes, articles_missing, articles_unclassified
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
 "#;
 
 pub(super) fn update_job_row(conn: &Connection, enc: &EncodedJobProgress<'_>) -> Result<()> {
