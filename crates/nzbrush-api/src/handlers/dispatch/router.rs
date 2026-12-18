@@ -262,13 +262,21 @@ pub(super) async fn dispatch_api(
         client,
         headers,
     };
+    let version_request = mode == "version";
     let audit_mode = api_logging.then(|| mode.clone());
     let (status, payload) =
         route_api_mode_inner(state, cfg, mode, params, uploaded, staged_backup, caller).await;
     if let Some(ref logged_mode) = audit_mode {
         emit_api_audit_log(true, logged_mode, status, req_start);
     }
-    format_api_response(status, &output_fmt, payload)
+    let mut response = format_api_response(status, &output_fmt, payload);
+    if version_request {
+        response.headers_mut().append(
+            axum::http::header::VARY,
+            axum::http::HeaderValue::from_static("User-Agent"),
+        );
+    }
+    response
 }
 
 /// An authenticated caller, as resolved by [`dispatch_api`] or the in-process host path.
@@ -313,7 +321,24 @@ async fn route_api_mode_inner(
     } = caller;
     let action_name = params.get("name").map(String::as_str);
     match mode.as_str() {
-        "version" => (StatusCode::OK, json!({ "version": API_VERSION })),
+        "version" => {
+            // These clients compare the SAB protocol version against a minimum
+            // before accepting a downloader. Keep our own release number separate.
+            let arr_client = headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|ua| ua.split_once('/'))
+                .is_some_and(|(app, version)| {
+                    (app.eq_ignore_ascii_case("Sonarr") || app.eq_ignore_ascii_case("Radarr"))
+                        && version.starts_with(|c: char| c.is_ascii_digit())
+                });
+            let body = if arr_client {
+                json!({"version":"5.2.0", "implementation":"NZBrush", "nzbrush_version":API_VERSION})
+            } else {
+                json!({"version":API_VERSION})
+            };
+            (StatusCode::OK, body)
+        }
         "auth" => {
             let credentials_configured = has_usable_credentials(&cfg);
             let has_web_login = !cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty();
