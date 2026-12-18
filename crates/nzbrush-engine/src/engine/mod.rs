@@ -532,6 +532,7 @@ pub struct NzbEngine {
     /// restart can be detected dynamically.
     startup_host: String,
     startup_port: u16,
+    pub startup_https: nzbrush_core::config::HttpsConfig,
     startup_url_base: String,
     /// Runtime-only listener overrides from external CLI flags or environment variables.
     /// Stored separately from `self.config` so persisting config changes never overwrites the
@@ -955,6 +956,9 @@ impl NzbEngine {
         }
         if !port_overridden && cfg.port != self.startup_port {
             fields.push("port");
+        }
+        if cfg.https != self.startup_https {
+            fields.push("https");
         }
         if normalize_url_base_str(&cfg.url_base) != self.startup_url_base {
             fields.push("url_base");

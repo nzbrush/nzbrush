@@ -322,6 +322,20 @@ impl SecretStore {
         Ok(removed)
     }
 
+    /// Retire superseded DNS credentials on startup, after the old listener has drained.
+    /// Account keys, certificate bundles and pending challenge IDs share this store.
+    pub fn retire_https_tokens(&self, active_id: &str) -> Result<usize> {
+        let keep = format!("sec:token-{active_id}");
+        let stale: Vec<_> = self
+            .cache
+            .lock()
+            .keys()
+            .filter(|k| k.starts_with("sec:token-") && **k != keep)
+            .cloned()
+            .collect();
+        self.remove_secrets_batch(&stale)
+    }
+
     /// Remove every entry whose key is NOT in `live_refs` in a single atomic disk write.
     /// Performs zero disk writes when no orphaned keys exist.
     pub fn prune_unreferenced_secrets(&self, live_refs: &HashSet<String>) -> Result<usize> {

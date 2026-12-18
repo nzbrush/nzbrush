@@ -1,6 +1,8 @@
+mod https;
 pub mod indexer_policy;
 mod proxy;
 pub mod secret_store;
+pub use https::*;
 mod secrets;
 
 pub use indexer_policy::{
@@ -1282,6 +1284,9 @@ pub struct Config {
     // Logging
     pub logging: LoggingConfig,
 
+    #[serde(default)]
+    pub https: HttpsConfig,
+
     // Automatic scheduled backups
     #[serde(default)]
     pub auto_backup: AutoBackupConfig,
@@ -1417,6 +1422,7 @@ impl Default for Config {
             xff_trusted_hosts: Vec::new(),
             proxy: ProxyConfig::default(),
             logging: LoggingConfig::default(),
+            https: HttpsConfig::default(),
             auto_backup: AutoBackupConfig::default(),
             servers: Vec::new(),
             allow_incomplete_nzb: false,

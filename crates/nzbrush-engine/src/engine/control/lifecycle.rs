@@ -120,6 +120,21 @@ impl NzbEngine {
         }
     }
 
+    pub async fn notify_https_warning(&self, message: &str) {
+        let _ = self.record_warning("https", message);
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Warning,
+                "NZBrush HTTPS",
+                message,
+                None,
+                None,
+            )
+            .await;
+    }
+
     /// Dispatch a daemon startup notification across configured channels.
     pub async fn notify_startup(&self) {
         let cfg = self.config_snapshot();
@@ -264,6 +279,7 @@ impl NzbEngine {
         let initial_log_level = cfg.logging.clamped_log_level();
         let startup_host = cfg.host.trim().to_string();
         let startup_port = cfg.port;
+        let startup_https = cfg.https.clone();
         let startup_url_base = normalize_url_base_str(&cfg.url_base);
 
         let should_repersist_config = (resolved_secrets.had_plaintext_secrets
@@ -289,6 +305,7 @@ impl NzbEngine {
             open_handles_capacity: AtomicUsize::new(initial_open_handles),
             startup_host,
             startup_port,
+            startup_https,
             startup_url_base,
             listener_overrides: Mutex::new(ListenerOverrides {
                 host: host_override,
