@@ -757,6 +757,15 @@ pub fn redact_url_secrets(raw: &str) -> String {
             push_redacted_authority(&mut out, authority);
             out.push_str(&redact_last_non_empty_path_segment(path));
         }
+        "ntfy" | "ntfys" => {
+            // Topic names can be access secrets, including the bare cloud shorthand.
+            if path.trim_matches('/').is_empty() {
+                out.push_str(SECRET_MASK);
+            } else {
+                push_redacted_authority(&mut out, authority);
+                out.push_str(&redact_all_non_empty_path_segments(path));
+            }
+        }
         "bark" | "barks" => {
             push_redacted_authority(&mut out, authority);
             out.push_str(&redact_all_non_empty_path_segments(path));

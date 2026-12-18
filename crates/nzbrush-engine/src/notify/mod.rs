@@ -1,4 +1,5 @@
 mod mattermost;
+mod ntfy;
 
 use crate::http_client::{build_http_client, percent_decode_utf8_strict};
 use crate::scripts::run_notification_script;
@@ -536,14 +537,7 @@ async fn send_apprise_url(
             )
             .await
         }
-        "ntfy" | "ntfys" => {
-            let origin = apprise_http_origin(&parsed, &scheme, "ntfy")?;
-            let target = format!("{origin}{}", parsed.path());
-            send_http_post(cfg, &target, "ntfy", |req| {
-                req.header("Title", title).body(message.to_string())
-            })
-            .await
-        }
+        "ntfy" | "ntfys" => ntfy::send(cfg, &parsed, title, message).await,
         "mmost" | "mmosts" => mattermost::send(cfg, &parsed, title, message).await,
         "discord" => {
             let wid = parsed.host_str().ok_or("discord URL missing webhook_id")?;
