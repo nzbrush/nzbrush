@@ -5,6 +5,7 @@ pub mod rar;
 mod rar_extract;
 pub mod rar_recovery;
 mod sevenz;
+pub(crate) mod sevenz_reader;
 #[cfg(test)]
 mod tests;
 mod zip_split;
@@ -433,10 +434,10 @@ fn prescan_7z_par2(
     let Ok(volumes) = discover_7z_volumes(first_volume, all_dir_files) else {
         return 0;
     };
-    let mut pw_list: Vec<sevenz_rust::Password> = Vec::with_capacity(passwords.len() + 1);
-    pw_list.push(sevenz_rust::Password::empty());
+    let mut pw_list: Vec<sevenz_rust2::Password> = Vec::with_capacity(passwords.len() + 1);
+    pw_list.push(sevenz_rust2::Password::empty());
     for pw in passwords {
-        pw_list.push(sevenz_rust::Password::from(pw.value.as_str()));
+        pw_list.push(sevenz_rust2::Password::from(pw.value.as_str()));
     }
 
     for pw in pw_list {
@@ -446,9 +447,9 @@ fn prescan_7z_par2(
         let Ok(multi) = MultiVolumeReader::open(&volumes) else {
             return 0;
         };
-        let total_len = multi.total_len();
         let mut reader = CancellableReader::new(multi, cancel);
-        let Ok(arch) = sevenz_rust::Archive::read(&mut reader, total_len, pw.as_ref()) else {
+        let Ok(arch) = sevenz_reader::read_archive(&mut reader, &pw, sevenz_reader::MEMORY_KIB)
+        else {
             continue;
         };
 
@@ -466,10 +467,10 @@ fn prescan_7z_par2(
             let Some((_, is_rec)) = resolve_prescan_par2_dir(dest_dir, f.name(), flat) else {
                 continue;
             };
-            let Some(Some(folder_idx)) = arch.stream_map.file_folder_index.get(f_idx) else {
+            let Some(Some(folder_idx)) = arch.stream_map.file_block_index.get(f_idx) else {
                 continue;
             };
-            let Some(folder) = arch.folders.get(*folder_idx) else {
+            let Some(folder) = arch.blocks.get(*folder_idx) else {
                 continue;
             };
             if folder.get_unpack_size() <= MAX_PRESCAN_7Z_SOLID_FOLDER_BYTES {
@@ -497,56 +498,50 @@ fn prescan_7z_par2(
                 break;
             }
             if folder_only_rec && !dirs_with_index.is_empty() {
-                let start = arch
-                    .stream_map
-                    .folder_first_file_index
-                    .get(folder_idx)
-                    .copied()
-                    .unwrap_or(0);
-                let cnt = arch.folders[folder_idx].num_unpack_sub_streams;
-                let all_covered = arch
-                    .files
-                    .get(start..start.saturating_add(cnt))
-                    .is_some_and(|slice| {
-                        slice.iter().all(|ef| {
-                            !wanted_names.contains(ef.name())
-                                || resolve_prescan_par2_dir(dest_dir, ef.name(), flat)
-                                    .is_some_and(|(d, r)| r && dirs_with_index.contains(&d))
-                        })
-                    });
+                let decoder =
+                    sevenz_rust2::BlockDecoder::new(1, folder_idx, &arch, &pw, &mut reader);
+                let all_covered = decoder.entries().iter().all(|ef| {
+                    !wanted_names.contains(ef.name())
+                        || resolve_prescan_par2_dir(dest_dir, ef.name(), flat)
+                            .is_some_and(|(d, r)| r && dirs_with_index.contains(&d))
+                });
                 if all_covered {
                     continue;
                 }
             }
 
             let mut decoded_in_folder: Vec<(bool, PathBuf, Vec<u8>)> = Vec::new();
-            let block_dec =
-                sevenz_rust::BlockDecoder::new(folder_idx, &arch, pw.as_ref(), &mut reader);
-            let _ = block_dec.for_each_entries(&mut |entry, entry_reader| {
-                if is_cancelled(cancel) {
-                    return Ok(false);
-                }
-                if !wanted_names.contains(entry.name()) {
-                    let _ = std::io::copy(entry_reader, &mut std::io::sink());
-                    return Ok(true);
-                }
-                let size = entry.size();
-                if let Some((target_dir, is_rec)) =
-                    resolve_prescan_par2_dir(dest_dir, entry.name(), flat)
-                {
-                    if !(is_rec && dirs_with_index.contains(&target_dir))
-                        && budget_used.saturating_add(size) <= MAX_PRESCAN_TOTAL_BYTES
+            let _ = sevenz_reader::visit_block(
+                &arch,
+                &pw,
+                folder_idx,
+                &mut reader,
+                &mut |entry, entry_reader| {
+                    if is_cancelled(cancel) {
+                        return Ok(false);
+                    }
+                    if !wanted_names.contains(entry.name()) {
+                        let _ = std::io::copy(entry_reader, &mut std::io::sink());
+                        return Ok(true);
+                    }
+                    let size = entry.size();
+                    if let Some((target_dir, is_rec)) =
+                        resolve_prescan_par2_dir(dest_dir, entry.name(), flat)
                     {
-                        if let Some(buf) = read_bounded_entry(&mut *entry_reader, size) {
-                            budget_used += size;
-                            decoded_in_folder.push((is_rec, target_dir, buf));
-                            return Ok(true);
+                        if !(is_rec && dirs_with_index.contains(&target_dir))
+                            && budget_used.saturating_add(size) <= MAX_PRESCAN_TOTAL_BYTES
+                        {
+                            if let Some(buf) = read_bounded_entry(&mut *entry_reader, size) {
+                                budget_used += size;
+                                decoded_in_folder.push((is_rec, target_dir, buf));
+                                return Ok(true);
+                            }
                         }
                     }
-                }
-                let _ = std::io::copy(entry_reader, &mut std::io::sink());
-                Ok(true)
-            });
+                    let _ = std::io::copy(entry_reader, &mut std::io::sink());
+                    Ok(true)
+                },
+            );
 
             decoded_in_folder.sort_by_key(|(is_rec, _, buf)| (*is_rec, buf.len()));
             for (is_rec, target_dir, buf) in decoded_in_folder {

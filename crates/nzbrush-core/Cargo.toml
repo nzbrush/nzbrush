@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-test-support = []
+test-support = ["dep:sevenz-rust"]
 
 [dependencies]
 aes.workspace = true
@@ -25,7 +25,10 @@ regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sevenz-rust.workspace = true
+sevenz-rust2.workspace = true
+deflate64.workspace = true
+# Independent encoder used by the fixture helpers only.
+sevenz-rust = { workspace = true, optional = true }
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -40,12 +43,8 @@ zstd.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
-# Unlocks sha2's inline-asm ARMv8 SHA-256 backend (runtime-detected via cpufeatures) for 7z
-# AES-256-SHA256 key derivation without pulling `.S` assembly onto Windows MSVC.
-sha2 = { version = "0.10", features = ["asm"] }
-
 [dev-dependencies]
+sevenz-rust.workspace = true
 proptest.workspace = true
 
 [[bench]]

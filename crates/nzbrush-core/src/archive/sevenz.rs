@@ -673,23 +673,28 @@ fn map_precheck_read_err(
     }
 }
 
-fn format_7z_error(err: &sevenz_rust::Error) -> String {
+fn format_7z_error(err: &sevenz_rust2::Error) -> String {
     match err {
-        sevenz_rust::Error::BadSignature(_) => "7z archive has invalid signature".into(),
-        sevenz_rust::Error::UnsupportedVersion { major, minor } => {
+        sevenz_rust2::Error::Io(e, _) if e.kind() == ErrorKind::UnexpectedEof => {
+            "7z data truncated before declared size".into()
+        }
+        sevenz_rust2::Error::BadSignature(_) => "7z archive has invalid signature".into(),
+        sevenz_rust2::Error::UnsupportedVersion { major, minor } => {
             format!("7z archive has unsupported version {major}.{minor}")
         }
-        sevenz_rust::Error::ChecksumVerificationFailed => {
+        sevenz_rust2::Error::ChecksumVerificationFailed => {
             "7z checksum verification failed (corrupted data)".into()
         }
-        sevenz_rust::Error::NextHeaderCrcMismatch => {
+        sevenz_rust2::Error::NextHeaderCrcMismatch => {
             "7z next header CRC mismatch (corrupted header)".into()
         }
-        sevenz_rust::Error::UnsupportedCompressionMethod(m) => {
+        sevenz_rust2::Error::UnsupportedCompressionMethod(m) => {
             format!("7z unsupported compression method: {m}")
         }
-        sevenz_rust::Error::Unsupported(m) => format!("7z unsupported feature: {m}"),
-        sevenz_rust::Error::MaybeBadPassword(_) => "7z decryption or integrity check failed".into(),
+        sevenz_rust2::Error::Unsupported(m) => format!("7z unsupported feature: {m}"),
+        sevenz_rust2::Error::MaybeBadPassword(_) => {
+            "7z decryption or integrity check failed".into()
+        }
         other => format!("7z error: {other}"),
     }
 }
@@ -801,7 +806,7 @@ fn extract_7z_plan(
     }
 
     struct SevenZRunFailure {
-        err: sevenz_rust::Error,
+        err: sevenz_rust2::Error,
         cancelled: bool,
         write_err: Option<std::io::Error>,
         reader_fault: Option<VolumeReadFault>,
@@ -811,12 +816,12 @@ fn extract_7z_plan(
         collision_renames: usize,
     }
 
-    let run_extract = |pw: sevenz_rust::Password,
+    let run_extract = |pw: sevenz_rust2::Password,
                        keep_partial_on_err: bool|
      -> std::result::Result<(Vec<PathBuf>, usize), Box<SevenZRunFailure>> {
         if is_cancelled(cancel) {
             return Err(Box::new(SevenZRunFailure {
-                err: sevenz_rust::Error::other("cancelled"),
+                err: super::sevenz_reader::error("cancelled"),
                 cancelled: true,
                 write_err: None,
                 reader_fault: None,
@@ -834,7 +839,7 @@ fn extract_7z_plan(
                     message: e.to_string(),
                 };
                 return Err(Box::new(SevenZRunFailure {
-                    err: sevenz_rust::Error::io(e),
+                    err: e.into(),
                     cancelled: false,
                     write_err: None,
                     reader_fault: Some(fault),
@@ -852,11 +857,11 @@ fn extract_7z_plan(
         let mut collision_renames = 0usize;
         let mut write_err: Option<std::io::Error> = None;
         let mut copy_buf = vec![0u8; COPY_CHUNK_BYTES];
-        let res = sevenz_rust::decompress_with_extract_fn_and_password(
+        let res = super::sevenz_reader::visit(
             BufReader::with_capacity(64 * 1024, CancellableReader::new(multi, cancel)),
-            dest_dir,
             pw,
-            |entry, reader, _| {
+            super::sevenz_reader::MEMORY_KIB,
+            |entry, reader| {
                 if is_cancelled(cancel) {
                     return Err(std::io::Error::other("cancelled").into());
                 }
@@ -864,13 +869,13 @@ fn extract_7z_plan(
                     return Ok(true);
                 }
                 let desired_target = safe_join_extract_path(dest_dir, entry.name(), options.flat)
-                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+                    .map_err(|e| super::sevenz_reader::error(e.to_string()))?;
                 let (target, out_file) = match create_unique_extract_file(&desired_target) {
                     Ok(v) => v,
                     Err(e) => {
                         let msg = e.to_string();
                         write_err = Some(e);
-                        return Err(sevenz_rust::Error::other(msg));
+                        return Err(super::sevenz_reader::error(msg));
                     }
                 };
                 if entry.has_stream {
@@ -894,7 +899,7 @@ fn extract_7z_plan(
                             let _ = std::fs::remove_file(&target);
                             let msg = e.to_string();
                             write_err = Some(e);
-                            return Err(sevenz_rust::Error::other(msg));
+                            return Err(super::sevenz_reader::error(msg));
                         }
                         Err(CopySideError::Read { written, err }) => {
                             if !is_cancelled(cancel) && keep_partial_on_err && written > 0 {
@@ -917,7 +922,7 @@ fn extract_7z_plan(
                     if !is_cancelled(cancel) {
                         let msg = e.to_string();
                         write_err = Some(e);
-                        return Err(sevenz_rust::Error::other(msg));
+                        return Err(super::sevenz_reader::error(msg));
                     }
                     return Err(e.into());
                 }
@@ -940,9 +945,9 @@ fn extract_7z_plan(
                         let _ = std::fs::remove_file(&target);
                     }
                     return if crc_mismatch && !size_mismatch {
-                        Err(sevenz_rust::Error::ChecksumVerificationFailed)
+                        Err(sevenz_rust2::Error::ChecksumVerificationFailed)
                     } else {
-                        Err(sevenz_rust::Error::other(format!(
+                        Err(super::sevenz_reader::error(format!(
                             "7z entry '{}' truncated/size mismatch: extracted {written} bytes, expected {expected_size}",
                             entry.name()
                         )))
@@ -983,7 +988,7 @@ fn extract_7z_plan(
     // 1. Try without password first. `sevenz-rust` deterministically returns
     //    `Error::PasswordRequired` when an encrypted header or stream is encountered
     //    with an empty password, so we never confuse truncation/corruption with a password error.
-    let first_fail = match run_extract(sevenz_rust::Password::empty(), options.keep_broken) {
+    let first_fail = match run_extract(sevenz_rust2::Password::empty(), options.keep_broken) {
         Ok((extracted, collision_renames)) => {
             return Ok(ExtractOutcome::Success(ExtractReport {
                 format: ArchiveFormat::SevenZ,
@@ -1021,7 +1026,7 @@ fn extract_7z_plan(
         return Err(NzbError::Io(fault.to_io_error()));
     }
 
-    let password_required = matches!(first_fail.err, sevenz_rust::Error::PasswordRequired);
+    let password_required = matches!(first_fail.err, sevenz_rust2::Error::PasswordRequired);
     if !password_required {
         let reason = match first_fail.reader_fault {
             Some(VolumeReadFault::PrematureEof(msg)) => msg,
@@ -1066,7 +1071,7 @@ fn extract_7z_plan(
     for cand in passwords {
         check_cancelled(cancel)?;
         match run_extract(
-            sevenz_rust::Password::from(cand.value.as_str()),
+            sevenz_rust2::Password::from(cand.value.as_str()),
             options.keep_broken,
         ) {
             Ok((extracted, collision_renames)) => {
@@ -1167,10 +1172,10 @@ fn extract_7z_plan(
                     let _ = std::fs::remove_file(p);
                 }
                 match fail.err {
-                    sevenz_rust::Error::UnsupportedCompressionMethod(_)
-                    | sevenz_rust::Error::Unsupported(_)
-                    | sevenz_rust::Error::ExternalUnsupported
-                    | sevenz_rust::Error::MaxMemLimited { .. } => {
+                    sevenz_rust2::Error::UnsupportedCompressionMethod(_)
+                    | sevenz_rust2::Error::Unsupported(_)
+                    | sevenz_rust2::Error::ExternalUnsupported
+                    | sevenz_rust2::Error::MaxMemLimited { .. } => {
                         non_password_corrupt = Some(format_7z_error(&fail.err));
                     }
                     _ => {

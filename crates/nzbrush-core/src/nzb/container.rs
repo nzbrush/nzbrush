@@ -268,10 +268,11 @@ fn extract_7z_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbE
     let mut remaining_budget = MAX_NZB_DECOMPRESSED_BYTES;
     let mut bound_err: Option<NzbError> = None;
     let cursor = std::io::Cursor::new(data);
-    let extract_res = sevenz_rust::decompress_with_extract_fn(
+    let extract_res = crate::archive::sevenz_reader::visit(
         cursor,
-        std::path::Path::new("."),
-        |entry, reader, _| {
+        sevenz_rust2::Password::empty(),
+        256 * 1024,
+        |entry, reader| {
             if entry.is_directory() {
                 return Ok(true);
             }
@@ -291,7 +292,9 @@ fn extract_7z_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbE
                     bound_err = Some(NzbError::Parse(format!(
                         "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
                     )));
-                    return Err(sevenz_rust::Error::other("bounded decompression limit"));
+                    return Err(crate::archive::sevenz_reader::error(
+                        "bounded decompression limit",
+                    ));
                 }
                 match read_bounded_nzb_stream(header[..length].chain(reader), remaining_budget) {
                     Ok(buf) => {
@@ -308,7 +311,9 @@ fn extract_7z_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbE
                     }
                     Err(e) => {
                         bound_err = Some(e);
-                        return Err(sevenz_rust::Error::other("bounded decompression aborted"));
+                        return Err(crate::archive::sevenz_reader::error(
+                            "bounded decompression aborted",
+                        ));
                     }
                 }
             }
