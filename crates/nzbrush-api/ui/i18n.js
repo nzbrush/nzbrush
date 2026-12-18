@@ -186,7 +186,7 @@
       switches: "Switches",
       sorting: "Sorting",
       notify: "Notifications",
-      scheduling: "Scheduling",
+      scheduling: "Schedules",
       rss: "RSS",
       nzbsearch: "Indexers",
       special: "Special",

@@ -570,6 +570,8 @@ test("views-config.js renders responsive cards with data-labels across config se
       }
       if (section === "categories") assert.ok(html.includes(translated("postProcessing")), lang);
       if (section === "scheduling") {
+        assert.ok(html.includes(`<h2>${app.esc(win.NZB_I18N.configLabel("scheduling"))} (1)</h2>`), lang);
+        assert.ok(html.includes(translated("Add Schedule")), lang);
         assert.ok(html.includes(translated("Days of the week")), lang);
         assert.ok(html.includes(translated("Pause Download")), lang);
         const select = getEl("sch-act");

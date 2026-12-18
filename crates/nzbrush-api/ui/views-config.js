@@ -1637,10 +1637,10 @@
       ${lockBanner}
       <div class="card">
         <div class="row-between">
-          <h2>${esc(I18N.t("Schedules"))} (${list.length})</h2>
+          <h2>${esc(I18N.configLabel("scheduling"))} (${list.length})</h2>
           <button type="button" class="primary sm" id="btn-sch-new">${esc(I18N.t("Add Schedule"))}</button>
         </div>
-        <p class="muted">${esc(I18N.t("Schedules run in the server time zone ({zone}) at the specified minute.", { zone: tz }))}</p>
+        <p class="muted">${esc(I18N.t("Schedules use the server time zone ({zone}).", { zone: tz }))}</p>
         ${uiTable({
           headers: [I18N.t("Time"), I18N.t("Days of the week"), I18N.t("Action"), I18N.t("metricStatus"), I18N.t("Actions")],
           emptyText: I18N.t("No schedules configured."),
@@ -1658,7 +1658,7 @@
                   ${act.bps != null ? ` (${esc(I18N.formatSpeed(act.bps))})` : ""}${act.server ? ` [${esc(serverNames.get(act.server) || act.server)}]` : ""}${act.category ? ` [${esc(act.category)}]` : ""}
                   ${missingSrv ? `<div class="field-error">${esc(I18N.t("Provider “{name}” does not exist.", { name: targetSrv }))}</div>` : ""}
                 </td>
-                <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${s.enabled ? "ok" : ""}">${s.enabled ? I18N.t("Enabled (Saved)") : I18N.t("Disabled")}</span></td>
+                <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${s.enabled ? "ok" : ""}">${s.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
                 <td data-label="${esc(I18N.t("Actions"))}" class="col-actions"><button type="button" class="secondary danger sm" data-sch-del="${esc(s.id)}">${esc(I18N.t("delete"))}</button></td>
               </tr>`;
           }),
@@ -1739,7 +1739,7 @@
           return { ...APP.collectFormParams(form), days: Array.from(host.querySelectorAll(".sch-day:checked")).map(c => c.value).join(",") };
         },
         onSuccess: () => { creatingSection = null; },
-        okMsg: I18N.t("Schedule saved (will run at scheduled daemon time)."),
+        okMsg: I18N.t("Schedule saved."),
       });
     }
   }
