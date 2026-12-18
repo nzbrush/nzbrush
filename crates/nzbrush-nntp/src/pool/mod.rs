@@ -63,6 +63,8 @@ pub(super) const BACKUP_AUTH_BACKOFF_MAX: Duration = Duration::from_secs(3600);
 pub struct ProviderPipelineStatus {
     pub target_depth: usize,
     pub first_byte_ewma_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_byte_rtt_ms: Option<f64>,
     pub backoff_secs: u64,
     pub auth_locked: bool,
 }

@@ -957,6 +957,7 @@ async fn tail_hedge_uses_only_idle_primary_and_never_fails_over() {
         assert!(matches!(copy.outcome, Err(NntpError::ArticleNotFound)));
         assert_eq!(runtime.success_epoch(), epoch + 1);
         assert_eq!(runtime.snapshot_stats().articles_failed, 1);
+        assert_eq!(runtime.snapshot_stats().articles_missing, 1);
         assert!(backup.requests_per_id.lock().is_empty());
         while control.idle_connections() == 0 {
             tokio::task::yield_now().await;
@@ -1109,4 +1110,74 @@ async fn unclaimed_hedge_distinguishes_pause_from_live_preemption() {
         assert_eq!(out.capacity(), 2);
         assert_eq!(control.idle_connections(), 0);
     }
+}
+
+#[tokio::test]
+async fn test_pool_splits_430_missing_from_non_430_transport_errors() {
+    let ok_mid = "<ok-seg@test>".to_string();
+    let missing_mid = "<missing-seg@test>".to_string();
+    let err_mid = "<err-500-seg@test>".to_string();
+
+    let mut state = MockServerState::raw(HashMap::from([(
+        ok_mid.clone(),
+        encode_test_yenc(b"hello-world", "ok.bin"),
+    )]));
+    state.actions.insert(
+        err_mid.clone(),
+        MockAction::StatusAlways {
+            code: 500,
+            msg: "internal server fault".to_string(),
+        },
+    );
+    let (port, _srv) = spawn_mock_nntp(state.into_arc()).await;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![make_server_cfg("primary", port, 0, 1, 1)],
+        ProxyConfig::default(),
+        4,
+        2,
+        0,
+        &[],
+    ));
+
+    let harness = DynamicStreamHarness::spawn(
+        &pool,
+        FetchStreamOptions {
+            decode_yenc: true,
+            ..Default::default()
+        },
+        8,
+    );
+    harness.send(make_dyn_item(0, ok_mid)).await;
+    harness.send(make_dyn_item(1, missing_mid)).await;
+    harness.send(make_dyn_item(2, err_mid)).await;
+    let (results, _summary) = harness
+        .collect_all_and_finish(Duration::from_secs(10))
+        .await;
+
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().any(|r| r.id == 0 && r.outcome.is_ok()));
+    assert!(results
+        .iter()
+        .any(|r| r.id == 1 && matches!(r.outcome, Err(NntpError::ArticleNotFound))));
+    assert!(results.iter().any(|r| r.id == 2
+        && r.outcome.is_err()
+        && !matches!(r.outcome, Err(NntpError::ArticleNotFound))));
+
+    let stats = pool.all_stats();
+    assert_eq!(stats.len(), 1);
+    let st = &stats[0];
+    assert_eq!(st.server_name, "primary");
+    assert_eq!(st.articles_tried, 3);
+    assert_eq!(st.articles_success, 1);
+    assert_eq!(st.articles_missing, 1);
+    assert_eq!(st.articles_failed, 2);
+    assert_eq!(st.articles_failed - st.articles_missing, 1);
+
+    pool.reset_server_stats(Some("primary"), "all");
+    let after_reset = pool.all_stats();
+    assert_eq!(after_reset[0].articles_tried, 0);
+    assert_eq!(after_reset[0].articles_success, 0);
+    assert_eq!(after_reset[0].articles_missing, 0);
+    assert_eq!(after_reset[0].articles_failed, 0);
 }

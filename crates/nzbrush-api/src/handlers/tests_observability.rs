@@ -184,6 +184,12 @@ async fn metrics_endpoint_enforces_strict_auth_and_exposure() {
         "# TYPE nzbrush_provider_articles_total counter",
         r#"nzbrush_provider_articles_total{provider="prov\"a\\b\nc",result="ok"} 0"#,
         r#"nzbrush_provider_articles_total{provider="prov\"a\\b\nc",result="failed"} 0"#,
+        "# HELP nzbrush_provider_articles_missing_total ",
+        "# TYPE nzbrush_provider_articles_missing_total counter",
+        r#"nzbrush_provider_articles_missing_total{server="prov\"a\\b\nc"} 0"#,
+        "# HELP nzbrush_provider_articles_errors_total ",
+        "# TYPE nzbrush_provider_articles_errors_total counter",
+        r#"nzbrush_provider_articles_errors_total{server="prov\"a\\b\nc"} 0"#,
         "# HELP nzbrush_server_pipeline_target_depth ",
         "# TYPE nzbrush_server_pipeline_target_depth gauge",
         r#"nzbrush_server_pipeline_target_depth{server="prov\"a\\b\nc"} "#,
@@ -644,4 +650,306 @@ async fn metrics_reports_pipeline_sqlite_storage_and_live_download_pressure_with
 
     api_handle.abort();
     nntp_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_quality_analytics_status_server_stats_and_metrics() {
+    let payload_a = b"PRIMARY_PAYLOAD!";
+    let payload_b = b"BACKUP_PAYLOAD_12345678901234567";
+    let payload_c = b"BACKUP_ERR_FALLBACK_PAYLOAD_1234";
+    let make_yenc = |data: &[u8], name: &str| {
+        let crc = ieee_crc32(data);
+        let enc: Vec<u8> = data.iter().map(|&b| b.wrapping_add(42)).collect();
+        let mut out = format!("=ybegin line=128 size={} name={name}\r\n", data.len()).into_bytes();
+        out.extend_from_slice(&enc);
+        out.extend_from_slice(
+            format!("\r\n=yend size={} crc32={crc:08x}\r\n.\r\n", data.len()).as_bytes(),
+        );
+        out
+    };
+    let yenc_a = make_yenc(payload_a, "a.bin");
+    let yenc_b = make_yenc(payload_b, "b.bin");
+    let yenc_c = make_yenc(payload_c, "c.bin");
+
+    // Primary serves seg-a (222), returns 430 for seg-b, returns 500 for seg-c.
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = primary_listener.accept().await {
+            let yenc_a = yenc_a.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let _ = write_half.write_all(b"200 primary ready\r\n").await;
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim();
+                    if cmd.eq_ignore_ascii_case("QUIT") {
+                        let _ = write_half.write_all(b"205 bye\r\n").await;
+                        break;
+                    } else if cmd.to_ascii_uppercase().starts_with("GROUP ") {
+                        let _ = write_half
+                            .write_all(b"211 1 1 1 alt.binaries.test\r\n")
+                            .await;
+                    } else if cmd.contains("<qa-seg-a@example.invalid>") {
+                        let _ = write_half
+                            .write_all(b"222 0 <qa-seg-a@example.invalid> body\r\n")
+                            .await;
+                        let _ = write_half.write_all(&yenc_a).await;
+                    } else if cmd.contains("<qa-seg-b@example.invalid>") {
+                        let _ = write_half.write_all(b"430 No such article\r\n").await;
+                    } else if cmd.contains("<qa-seg-c@example.invalid>") {
+                        let _ = write_half.write_all(b"500 internal fault\r\n").await;
+                    } else {
+                        let _ = write_half.write_all(b"430 No such article\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    // Backup serves seg-b and seg-c cleanly.
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    let backup_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = backup_listener.accept().await {
+            let yenc_b = yenc_b.clone();
+            let yenc_c = yenc_c.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let _ = write_half.write_all(b"200 backup ready\r\n").await;
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim();
+                    if cmd.eq_ignore_ascii_case("QUIT") {
+                        let _ = write_half.write_all(b"205 bye\r\n").await;
+                        break;
+                    } else if cmd.to_ascii_uppercase().starts_with("GROUP ") {
+                        let _ = write_half
+                            .write_all(b"211 1 1 1 alt.binaries.test\r\n")
+                            .await;
+                    } else if cmd.contains("<qa-seg-b@example.invalid>") {
+                        let _ = write_half
+                            .write_all(b"222 0 <qa-seg-b@example.invalid> body\r\n")
+                            .await;
+                        let _ = write_half.write_all(&yenc_b).await;
+                    } else if cmd.contains("<qa-seg-c@example.invalid>") {
+                        let _ = write_half
+                            .write_all(b"222 0 <qa-seg-c@example.invalid> body\r\n")
+                            .await;
+                        let _ = write_half.write_all(&yenc_c).await;
+                    } else {
+                        let _ = write_half.write_all(b"430 No such article\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.api_key = "qa-admin-key".into();
+    cfg.servers = vec![
+        ServerConfig {
+            name: "qa-primary".into(),
+            display_name: "Primary".into(),
+            host: primary_addr.ip().to_string(),
+            port: primary_addr.port(),
+            connections: 1,
+            priority: 0,
+            enabled: true,
+            ssl: false,
+            timeout_secs: 15,
+            articles_per_request: Some(1),
+            ..Default::default()
+        },
+        ServerConfig {
+            name: "qa-backup".into(),
+            display_name: "Backup".into(),
+            host: backup_addr.ip().to_string(),
+            port: backup_addr.port(),
+            connections: 1,
+            priority: 1,
+            optional: true,
+            enabled: true,
+            ssl: false,
+            timeout_secs: 15,
+            articles_per_request: Some(1),
+            ..Default::default()
+        },
+        ServerConfig {
+            name: "qa-idle".into(),
+            display_name: "Idle".into(),
+            host: "127.0.0.1".into(),
+            port: 119,
+            connections: 1,
+            priority: 2,
+            optional: true,
+            enabled: false,
+            ssl: false,
+            timeout_secs: 15,
+            ..Default::default()
+        },
+    ];
+    let engine = NzbEngine::new(cfg).unwrap();
+    let state = ApiState::new(Arc::clone(&engine));
+    let (api_addr, api_handle) = crate::spawn_http_server_with_state(state, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    let nzb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.invalid" date="1700000000" subject="QA - &quot;a.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="16" number="1">qa-seg-a@example.invalid</segment></segments>
+  </file>
+  <file poster="p@example.invalid" date="1700000000" subject="QA - &quot;b.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="32" number="1">qa-seg-b@example.invalid</segment></segments>
+  </file>
+  <file poster="p@example.invalid" date="1700000000" subject="QA - &quot;c.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="32" number="1">qa-seg-c@example.invalid</segment></segments>
+  </file>
+</nzb>"#;
+
+    engine
+        .add_nzb_bytes(
+            "qa.nzb",
+            nzb.as_bytes(),
+            AddJobOptions {
+                name: Some("QA".into()),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(engine.download_next_job().await.unwrap());
+
+    // 1. Verify mode=fullstatus quality analytics fields
+    let fullstatus: Value = client
+        .get(format!("http://{api_addr}/api?mode=fullstatus&output=json"))
+        .header("X-Api-Key", "qa-admin-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let servers = fullstatus["status"]["servers"].as_array().unwrap();
+    let p_row = servers
+        .iter()
+        .find(|s| s["servername"] == "qa-primary")
+        .unwrap();
+    let b_row = servers
+        .iter()
+        .find(|s| s["servername"] == "qa-backup")
+        .unwrap();
+    let i_row = servers
+        .iter()
+        .find(|s| s["servername"] == "qa-idle")
+        .unwrap();
+
+    assert_eq!(p_row["articles_tried"], 3);
+    assert_eq!(p_row["articles_success"], 1);
+    assert_eq!(p_row["articles_missing"], 1);
+    assert_eq!(p_row["articles_failed"], 2);
+    assert_eq!(p_row["articles_transport_errors"], 1);
+    assert_eq!(p_row["completion_rate_pct"], 33.33);
+    assert_eq!(p_row["missing_rate_pct"], 33.33);
+    assert_eq!(p_row["error_rate_pct"], 33.33);
+    let p_bytes = p_row["bytes_total"].as_u64().unwrap();
+    let b_bytes = b_row["bytes_total"].as_u64().unwrap();
+    assert!(p_bytes > 0);
+    assert!(b_bytes > p_bytes);
+    let p_share = p_row["traffic_share_pct"].as_f64().unwrap();
+    let b_share = b_row["traffic_share_pct"].as_f64().unwrap();
+    assert!((p_share + b_share - 100.0).abs() <= 0.05);
+
+    assert_eq!(b_row["articles_tried"], 2);
+    assert_eq!(b_row["articles_success"], 2);
+    assert_eq!(b_row["articles_missing"], 0);
+    assert_eq!(b_row["articles_failed"], 0);
+    assert_eq!(b_row["articles_transport_errors"], 0);
+    assert_eq!(b_row["completion_rate_pct"], 100.0);
+    assert_eq!(b_row["missing_rate_pct"], 0.0);
+    assert_eq!(b_row["error_rate_pct"], 0.0);
+
+    // Idle server with 0 attempts returns null rates and 0.0% traffic share
+    assert_eq!(i_row["articles_tried"], 0);
+    assert!(i_row["completion_rate_pct"].is_null());
+    assert!(i_row["missing_rate_pct"].is_null());
+    assert!(i_row["error_rate_pct"].is_null());
+    assert_eq!(i_row["traffic_share_pct"], 0.0);
+
+    // 2. Verify mode=server_stats exposes articles_missing & articles_transport_errors
+    let ss: Value = client
+        .get(format!(
+            "http://{api_addr}/api?mode=server_stats&output=json"
+        ))
+        .header("X-Api-Key", "qa-admin-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ss["servers"]["qa-primary"]["articles_missing"], 1);
+    assert_eq!(ss["servers"]["qa-primary"]["articles_transport_errors"], 1);
+    assert_eq!(ss["servers"]["qa-backup"]["articles_missing"], 0);
+    assert_eq!(ss["servers"]["qa-backup"]["articles_transport_errors"], 0);
+
+    // 3. Verify /metrics exposes split missing vs error counters
+    let metrics_body = client
+        .get(format!("http://{api_addr}/metrics"))
+        .header("X-Api-Key", "qa-admin-key")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
+            r#"nzbrush_provider_articles_missing_total{server="qa-primary"} "#
+        ),
+        "1"
+    );
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
+            r#"nzbrush_provider_articles_errors_total{server="qa-primary"} "#
+        ),
+        "1"
+    );
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
+            r#"nzbrush_provider_articles_missing_total{server="qa-backup"} "#
+        ),
+        "0"
+    );
+    assert_eq!(
+        find_metric_value(
+            &metrics_body,
+            r#"nzbrush_provider_articles_errors_total{server="qa-backup"} "#
+        ),
+        "0"
+    );
+
+    api_handle.abort();
+    primary_task.abort();
+    backup_task.abort();
 }

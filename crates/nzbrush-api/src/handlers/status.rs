@@ -23,6 +23,15 @@ pub(super) fn sqlite_storage_to_json(m: &nzbrush_core::state::SqliteStorageMetri
     })
 }
 
+fn pct_rate(part: u64, total: u64) -> Option<f64> {
+    if total == 0 {
+        None
+    } else {
+        let pct = (part as f64 / total as f64) * 100.0;
+        Some((pct * 100.0).round() / 100.0)
+    }
+}
+
 pub(super) async fn handle_status(engine: Arc<NzbEngine>, full: bool) -> (StatusCode, Value) {
     let op = if full { "fullstatus" } else { "status" };
     run_blocking_api(op, move || handle_status_sync(&engine, full)).await
@@ -51,15 +60,26 @@ fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
         .collect();
     let live_by_name = engine.server_runtime_metrics();
     let pipelines = full.then(|| engine.provider_pipeline_status());
+    let total_provider_bytes: u64 = cfg
+        .servers
+        .iter()
+        .map(|s| stats_by_name.get(&s.name).map_or(0, |st| st.bytes_total))
+        .fold(0u64, u64::saturating_add);
     let servers_status: Vec<Value> = cfg
         .servers
         .iter()
         .map(|s| {
-            let err_str = stats_by_name
-                .get(&s.name)
+            let st = stats_by_name.get(&s.name);
+            let err_str = st
                 .and_then(|st| st.last_error.as_deref())
                 .map(|e| scrub_secrets_in_text(e, &secrets))
                 .unwrap_or_default();
+            let articles_tried = st.map_or(0, |st| st.articles_tried);
+            let articles_success = st.map_or(0, |st| st.articles_success);
+            let articles_missing = st.map_or(0, |st| st.articles_missing);
+            let articles_failed = st.map_or(0, |st| st.articles_failed);
+            let articles_transport_errors = articles_failed.saturating_sub(articles_missing);
+            let bytes_total = st.map_or(0, |st| st.bytes_total);
             let (active_conn, idle_conn, srv_bps) =
                 live_by_name.get(&s.name).copied().unwrap_or((0, 0, 0));
             let mut row = json!({
@@ -79,6 +99,16 @@ fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
                 "serverpriority": s.priority,
                 "serveroptional": if s.optional { 1 } else { 0 },
                 "serverbps": srv_bps.to_string(),
+                "articles_tried": articles_tried,
+                "articles_success": articles_success,
+                "articles_missing": articles_missing,
+                "articles_failed": articles_failed,
+                "articles_transport_errors": articles_transport_errors,
+                "completion_rate_pct": pct_rate(articles_success, articles_tried),
+                "missing_rate_pct": pct_rate(articles_missing, articles_tried),
+                "error_rate_pct": pct_rate(articles_transport_errors, articles_tried),
+                "bytes_total": bytes_total,
+                "traffic_share_pct": pct_rate(bytes_total, total_provider_bytes),
             });
             if let Some(pipeline) = pipelines.as_ref().and_then(|all| all.get(&s.name)) {
                 row["pipeline"] = json!(pipeline);
@@ -236,6 +266,8 @@ fn handle_server_stats_sync(engine: &NzbEngine) -> (StatusCode, Value) {
                 "articles_tried": day_map(s.articles_tried),
                 "articles_success": s.articles_success,
                 "articles_failed": day_map(s.articles_failed),
+                "articles_missing": s.articles_missing,
+                "articles_transport_errors": s.articles_failed.saturating_sub(s.articles_missing),
                 "availability": (avail_pct * 100.0).round() / 100.0,
                 "last_error": s.last_error.as_deref().map(|e| scrub_secrets_in_text(e, &secrets)),
             }),

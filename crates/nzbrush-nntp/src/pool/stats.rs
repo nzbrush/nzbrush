@@ -324,6 +324,7 @@ pub(super) struct ProviderStats {
     articles_tried: AtomicU64,
     articles_success: AtomicU64,
     articles_failed: AtomicU64,
+    articles_missing: AtomicU64,
 }
 
 impl ProviderStats {
@@ -352,6 +353,7 @@ impl ProviderStats {
             articles_tried: AtomicU64::new(initial.map(|s| s.articles_tried).unwrap_or(0)),
             articles_success: AtomicU64::new(initial.map(|s| s.articles_success).unwrap_or(0)),
             articles_failed: AtomicU64::new(initial.map(|s| s.articles_failed).unwrap_or(0)),
+            articles_missing: AtomicU64::new(initial.map(|s| s.articles_missing).unwrap_or(0)),
         }
     }
 
@@ -448,6 +450,11 @@ impl ProviderStats {
         self.articles_failed.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(super) fn record_article_missing(&self) {
+        self.articles_failed.fetch_add(1, Ordering::Relaxed);
+        self.articles_missing.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn current_bps(&self) -> u64 {
         self.speed_window.fixed_window_bps()
     }
@@ -490,6 +497,7 @@ impl ProviderStats {
                 self.articles_tried.store(0, Ordering::Relaxed);
                 self.articles_success.store(0, Ordering::Relaxed);
                 self.articles_failed.store(0, Ordering::Relaxed);
+                self.articles_missing.store(0, Ordering::Relaxed);
                 self.day_start_sec.store(new_start, Ordering::Release);
                 self.next_rollover_sec.store(new_end, Ordering::Release);
                 true
@@ -514,6 +522,7 @@ impl ProviderStats {
             articles_tried: self.articles_tried.load(Ordering::Relaxed),
             articles_success: self.articles_success.load(Ordering::Relaxed),
             articles_failed: self.articles_failed.load(Ordering::Relaxed),
+            articles_missing: self.articles_missing.load(Ordering::Relaxed),
             last_error,
             quota_baseline_bytes: self.quota_baseline_bytes.load(Ordering::Relaxed),
         }
@@ -733,5 +742,79 @@ mod tests {
         assert!(pool.server_runtime_metrics()["conc_srv"].2 > 0);
         assert_eq!(pool.all_stats()[0].bytes_total, expected_wave1 * 2);
         assert_eq!(pool.all_stats()[0].bytes_day, expected_wave1 * 2);
+    }
+
+    #[test]
+    fn test_provider_stats_missing_vs_transport_error_round_trip_and_reset() {
+        let initial = ServerStatsRecord {
+            server_name: "primary".to_string(),
+            bytes_total: 10_000,
+            bytes_day: 2_000,
+            bytes_week: 5_000,
+            bytes_month: 10_000,
+            articles_tried: 10,
+            articles_success: 7,
+            articles_failed: 3,
+            articles_missing: 2,
+            last_error: None,
+            quota_baseline_bytes: 0,
+        };
+        let stats = ProviderStats::new(Some(&initial));
+        let ts = Timestamp::now();
+
+        // 1 success, 2 missing (430), 1 transport/protocol error
+        stats.record_article_tried();
+        stats.record_article_success();
+        stats.record_bytes_at(1_024, ts);
+
+        stats.record_article_tried();
+        stats.record_article_missing();
+
+        stats.record_article_tried();
+        stats.record_article_missing();
+
+        stats.record_article_tried();
+        stats.record_article_failed();
+
+        let snap = stats.snapshot_at("primary".to_string(), None, ts);
+        assert_eq!(snap.articles_tried, 14);
+        assert_eq!(snap.articles_success, 8);
+        assert_eq!(snap.articles_failed, 6);
+        assert_eq!(snap.articles_missing, 4);
+        assert_eq!(
+            snap.articles_failed.saturating_sub(snap.articles_missing),
+            2
+        );
+
+        // Re-hydrate from persisted record
+        let rehydrated = ProviderStats::new(Some(&snap));
+        let snap2 = rehydrated.snapshot_at("primary".to_string(), None, ts);
+        assert_eq!(snap2.articles_tried, 14);
+        assert_eq!(snap2.articles_success, 8);
+        assert_eq!(snap2.articles_failed, 6);
+        assert_eq!(snap2.articles_missing, 4);
+
+        // Period resets preserve cumulative article counters
+        assert!(!rehydrated.reset("day"));
+        assert!(!rehydrated.reset("week"));
+        assert!(!rehydrated.reset("month"));
+        let after_period = rehydrated.snapshot_at("primary".to_string(), None, ts);
+        assert_eq!(after_period.articles_missing, 4);
+        assert_eq!(after_period.articles_failed, 6);
+
+        // Full reset ("all" / "total") clears articles_missing alongside articles_failed
+        assert!(rehydrated.reset("all"));
+        let after_all = rehydrated.snapshot_at("primary".to_string(), None, ts);
+        assert_eq!(after_all.articles_tried, 0);
+        assert_eq!(after_all.articles_success, 0);
+        assert_eq!(after_all.articles_failed, 0);
+        assert_eq!(after_all.articles_missing, 0);
+
+        rehydrated.record_article_tried();
+        rehydrated.record_article_missing();
+        assert!(rehydrated.reset("total"));
+        let after_total = rehydrated.snapshot_at("primary".to_string(), None, ts);
+        assert_eq!(after_total.articles_failed, 0);
+        assert_eq!(after_total.articles_missing, 0);
     }
 }

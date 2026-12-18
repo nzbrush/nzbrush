@@ -357,6 +357,43 @@ pub fn render_prometheus_metrics(engine: &NzbEngine) -> String {
         );
     }
 
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_provider_articles_missing_total Cumulative NNTP 430 missing articles per configured server."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE nzbrush_provider_articles_missing_total counter"
+    );
+    for name in &provider_names {
+        let escaped = escape_prometheus_label_value(name);
+        let missing = stats_by_name
+            .get(name)
+            .map(|s| s.articles_missing)
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "nzbrush_provider_articles_missing_total{{server=\"{escaped}\"}} {missing}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_provider_articles_errors_total Cumulative non-430 transport and protocol article errors per configured server."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_provider_articles_errors_total counter");
+    for name in &provider_names {
+        let escaped = escape_prometheus_label_value(name);
+        let errors = stats_by_name
+            .get(name)
+            .map(|s| s.articles_failed.saturating_sub(s.articles_missing))
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "nzbrush_provider_articles_errors_total{{server=\"{escaped}\"}} {errors}"
+        );
+    }
+
     write_provider_pipeline_metrics(&mut out, &provider_names, engine);
     write_download_pressure_metrics(&mut out, &download_pressure);
     write_sqlite_storage_metrics(&mut out, sqlite_storage);

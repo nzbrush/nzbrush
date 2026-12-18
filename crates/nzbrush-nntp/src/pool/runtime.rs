@@ -273,9 +273,13 @@ impl ProviderRuntime {
     }
 
     pub(super) fn pipeline_status(&self) -> super::ProviderPipelineStatus {
+        let first_byte_ewma_us = self.adaptive_pipeline.first_byte_rtt_ewma_us();
+        let first_byte_rtt_ms =
+            (first_byte_ewma_us > 0).then(|| (first_byte_ewma_us as f64 / 100.0).round() / 10.0);
         super::ProviderPipelineStatus {
             target_depth: self.adaptive_pipeline.target_depth(),
-            first_byte_ewma_us: self.adaptive_pipeline.first_byte_rtt_ewma_us(),
+            first_byte_ewma_us,
+            first_byte_rtt_ms,
             backoff_secs: self
                 .remaining_backoff()
                 .map_or(0, |d| d.as_secs_f64().ceil() as u64),
@@ -621,7 +625,7 @@ impl ProviderRuntime {
     }
 
     pub(super) fn on_article_not_found(&self) {
-        self.stats.record_article_failed();
+        self.stats.record_article_missing();
         self.health.on_article_not_found();
     }
 
