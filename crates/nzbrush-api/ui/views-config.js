@@ -75,7 +75,7 @@
   const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
 
   const {
-    bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
+    loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
   } = window.NZB_CONFIG_FIELDS(section => {
     creatingSection = section;
     invalidateAndRender();
@@ -256,6 +256,7 @@
         </form>
       </div>
 
+      <div class="card stack" id="cfg-https">HTTPS · ${esc(I18N.t("Loading..."))}</div>
       <div class="grid-2">
         <div class="card stack">
           <h2>${esc(I18N.t("API Credentials"))}</h2>
@@ -374,6 +375,7 @@
       window.NZB_PREFS.set({ lang: "" });
     };
     document.getElementById("g-follow-language")?.addEventListener("click", followLanguage);
+    void loadHttps(m, getBackupWritePerm, invalidateHash);
     bindMiscForm("cfg-general-form", {
       onSaved(key, value) {
         // The form posts every field, including an unchanged server default.
@@ -1338,24 +1340,48 @@
     }, true));
     const restartBtn = document.getElementById("btn-cfg-pending-restart");
     if (restartBtn) {
-      restartBtn.addEventListener("click", () => {
+      restartBtn.addEventListener("click", async () => {
         if (restartBtn.disabled) return;
+        let nextAddress = "";
+        if (pendingRestartFields.includes("https")) {
+          const result = await APP.apiRequest("https_status");
+          if (result.stale || !restartBtn.isConnected) return;
+          if (!result.ok || !result.data?.settings) return APP.showToast(result.error, "danger", true);
+          const tls = result.data.settings;
+          const next = new URL(window.location.href);
+          const enabled = tls.mode !== "off";
+          next.protocol = enabled ? "https:" : "http:";
+          if (enabled) next.hostname = tls.domain;
+          next.port = String(enabled ? tls.port : cfg.misc.port);
+          next.pathname = "/" + (cfg.misc.url_base || "").replace(/^\/+|\/+$/g, "");
+          next.search = next.hash = "";
+          if (next.origin !== window.location.origin) nextAddress = next.href;
+        }
         APP.openModal({
           title: I18N.t("Restart NZBrush Daemon"),
-          bodyEl: I18N.t("Restart NZBrush now? Downloads will pause and progress will be saved. This page will reconnect automatically."),
+          bodyEl: nextAddress ? I18N.t("Effective reconnect URL after network change:") + " " + nextAddress : I18N.t("Restart NZBrush now? Downloads will pause and progress will be saved. This page will reconnect automatically."),
           triggerEl: restartBtn,
           actions: [
             { label: I18N.t("cancel"), className: "secondary" },
             {
               label: I18N.t("Restart Now"),
               className: "secondary caution",
-              onClick: async () => {
+              onClick: async (button, dialog) => {
                 const r = await APP.apiRequest("restart", {}, { method: "POST" });
                 if (!r.ok) {
                   APP.showToast(r.error, "danger", true);
                   return true;
                 }
                 APP.showToast(I18N.t("Daemon restart requested."), "warn", true);
+                if (nextAddress) {
+                  // Let the user reconnect without forwarding credentials to a different origin.
+                  const link = document.createElement("a");
+                  link.href = link.textContent = nextAddress;
+                  link.rel = "noreferrer";
+                  dialog.querySelector(".modal-body").replaceChildren(I18N.t("Daemon restart requested.") + " ", link);
+                  button.hidden = true;
+                  return true;
+                }
                 for (let i = 0; i < 20; i++) {
                   await new Promise((res) => setTimeout(res, 600));
                   const probe = await APP.apiRequest("version", {}, { allowErrorStatus: true });

@@ -1364,5 +1364,20 @@
   "No matching settings": "未找到匹配的配置项",
   "Restore default": "恢复默认值",
   "Show only non-default settings": "只显示已修改的设置",
-  "No matching settings.": "没有符合条件的设置。"
+  "No matching settings.": "没有符合条件的设置。",
+  "Manual certificate": "手动指定证书",
+  "Expires {date}": "到期时间 {date}",
+  "Renewal {date}": "计划续期 {date}",
+  "Domain name": "域名",
+  "Certificate chain (PEM)": "证书链路径（PEM）",
+  "Private key (PEM)": "私钥路径（PEM）",
+  "Contact email": "联系邮箱",
+  "Clear saved token": "清除已保存的令牌",
+  "Forward public port 80 to the HTTP listener.": "请将公网 80 端口转发到 HTTP 监听端口。",
+  "Test CA (untrusted)": "使用测试 CA（浏览器不信任）",
+  "I agree to the subscriber agreement": "我同意用户协议",
+  "After restart, the UI is unavailable until a certificate is issued.": "重启后，需等证书签发成功才能访问管理界面。",
+  "Redirect HTTP to HTTPS": "将 HTTP 请求重定向到 HTTPS",
+  "Reload certificate": "重新加载证书",
+  "HTTPS": "HTTPS"
 }

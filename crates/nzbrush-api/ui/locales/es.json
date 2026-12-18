@@ -1364,5 +1364,20 @@
   "No matching settings": "No se encontraron ajustes",
   "Restore default": "Restaurar valor predeterminado",
   "Show only non-default settings": "Mostrar solo los ajustes modificados",
-  "No matching settings.": "No hay ajustes coincidentes."
+  "No matching settings.": "No hay ajustes coincidentes.",
+  "Manual certificate": "Certificado manual",
+  "Expires {date}": "Caduca el {date}",
+  "Renewal {date}": "Renovación el {date}",
+  "Domain name": "Dominio",
+  "Certificate chain (PEM)": "Cadena de certificados (PEM)",
+  "Private key (PEM)": "Clave privada (PEM)",
+  "Contact email": "Correo de contacto",
+  "Clear saved token": "Borrar el token guardado",
+  "Forward public port 80 to the HTTP listener.": "Redirige el puerto público 80 al puerto HTTP de escucha.",
+  "Test CA (untrusted)": "CA de prueba (no confiable)",
+  "I agree to the subscriber agreement": "Acepto el acuerdo de suscripción",
+  "After restart, the UI is unavailable until a certificate is issued.": "Tras reiniciar, la interfaz no estará disponible hasta que se emita el certificado.",
+  "Redirect HTTP to HTTPS": "Redirigir HTTP a HTTPS",
+  "Reload certificate": "Recargar certificado",
+  "HTTPS": "HTTPS"
 }

@@ -1364,5 +1364,20 @@
   "No matching settings": "一致する設定はありません",
   "Restore default": "既定値に戻す",
   "Show only non-default settings": "既定値と異なる設定のみ表示",
-  "No matching settings.": "一致する設定がありません。"
+  "No matching settings.": "一致する設定がありません。",
+  "Manual certificate": "証明書を手動で指定",
+  "Expires {date}": "有効期限 {date}",
+  "Renewal {date}": "更新予定 {date}",
+  "Domain name": "ドメイン名",
+  "Certificate chain (PEM)": "証明書チェーンのパス（PEM）",
+  "Private key (PEM)": "秘密鍵のパス（PEM）",
+  "Contact email": "連絡先メールアドレス",
+  "Clear saved token": "保存したトークンを削除",
+  "Forward public port 80 to the HTTP listener.": "外部ポート 80 を HTTP 待受ポートに転送してください。",
+  "Test CA (untrusted)": "テスト用 CA（未信頼）",
+  "I agree to the subscriber agreement": "利用規約に同意します",
+  "After restart, the UI is unavailable until a certificate is issued.": "再起動後、証明書が発行されるまで管理画面は利用できません。",
+  "Redirect HTTP to HTTPS": "HTTP を HTTPS にリダイレクト",
+  "Reload certificate": "証明書を再読み込み",
+  "HTTPS": "HTTPS"
 }

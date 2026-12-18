@@ -40,6 +40,31 @@ cargo test --workspace
 ./target/release/nzbrush diagnose --config ./nzbrush.toml
 ```
 
+## Built-in HTTPS
+
+Open **Config → General → HTTPS**. Leave HTTPS off when a reverse proxy terminates TLS. Otherwise choose a single hostname and an unused TLS port on the same listen address. Save and restart NZBrush. Configure your clients with the HTTPS URL directly. Browser sessions and API keys do not transfer across origins.
+
+- **Manual certificate** reads a PEM certificate chain (leaf first) and a matching unencrypted PEM private key from local files. NZBrush checks for changes each minute. **Reload certificate** applies them immediately. A failed reload keeps the current certificate in service.
+- **Automatic** uses Let's Encrypt. Review the [subscriber agreement](https://letsencrypt.org/repository/) before opting in. The staging CA issues untrusted test certificates. Production and staging have separate account and certificate caches.
+- **HTTP-01** requires public TCP port 80 to reach the configured HTTP port. In Docker, an example mapping is `80:8080` and `443:443`. Ensure that both IPv4 and IPv6 DNS records point to working listeners.
+- **DNS-01** uses Cloudflare. Enter the zone ID and a DNS edit token scoped to that zone over HTTPS or localhost. The token stays in the local SecretStore. NZBrush checks TXT propagation using Cloudflare DNS over HTTPS and deletes only the record it created.
+
+When enabled, HTTP serves only `/healthz`, challenge responses and optional redirects. Keep the HTTP and HTTPS ports distinct. For a nonprivileged process use a high port such as 8443. A first issuance failure leaves the management UI unavailable. For recovery set `mode = "off"` under `[https]` in the TOML and restart on a trusted network. Save the private `admin/https/secrets` directory separately when moving servers.
+
+```toml
+[https]
+mode = "automatic"
+domain = "nzb.example.com"
+port = 8443
+redirect_http = true
+challenge = "http-01"
+email = "admin@example.com"
+staging = true
+accept_terms = false # Set true only after accepting the subscriber agreement
+```
+
+Renewal starts after two thirds of the certificate lifetime. Failures trigger a warning and exponential retries up to six hours apart. Successful rotation applies to new connections without restarting downloads.
+
 ## SABconnect++
 
 In the extension settings, set **SABnzbd URL** to `http://127.0.0.1:8080/sabconnect` and enter the full NZBrush API key. Substitute your host and port. With a reverse proxy prefix such as `/nzb`, use `https://your-host/nzb/sabconnect`.

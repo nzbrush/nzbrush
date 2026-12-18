@@ -1364,5 +1364,20 @@
   "No matching settings": "Настройки не найдены",
   "Restore default": "Вернуть по умолчанию",
   "Show only non-default settings": "Только изменённые настройки",
-  "No matching settings.": "Подходящих настроек нет."
+  "No matching settings.": "Подходящих настроек нет.",
+  "Manual certificate": "Свой сертификат",
+  "Expires {date}": "Действителен до {date}",
+  "Renewal {date}": "Продление {date}",
+  "Domain name": "Доменное имя",
+  "Certificate chain (PEM)": "Цепочка сертификатов (PEM)",
+  "Private key (PEM)": "Закрытый ключ (PEM)",
+  "Contact email": "Контактная почта",
+  "Clear saved token": "Удалить сохранённый токен",
+  "Forward public port 80 to the HTTP listener.": "Перенаправьте внешний порт 80 на порт HTTP сервера.",
+  "Test CA (untrusted)": "Тестовый УЦ (недоверенный)",
+  "I agree to the subscriber agreement": "Я принимаю условия соглашения",
+  "After restart, the UI is unavailable until a certificate is issued.": "После перезапуска интерфейс будет недоступен до выдачи сертификата.",
+  "Redirect HTTP to HTTPS": "Перенаправлять HTTP на HTTPS",
+  "Reload certificate": "Перезагрузить сертификат",
+  "HTTPS": "HTTPS"
 }

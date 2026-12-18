@@ -1364,5 +1364,20 @@
   "No matching settings": "일치하는 설정이 없습니다",
   "Restore default": "기본값 복원",
   "Show only non-default settings": "기본값과 다른 설정만 표시",
-  "No matching settings.": "일치하는 설정이 없습니다."
+  "No matching settings.": "일치하는 설정이 없습니다.",
+  "Manual certificate": "인증서 직접 지정",
+  "Expires {date}": "만료일 {date}",
+  "Renewal {date}": "갱신 예정일 {date}",
+  "Domain name": "도메인 이름",
+  "Certificate chain (PEM)": "인증서 체인 경로(PEM)",
+  "Private key (PEM)": "개인 키 경로(PEM)",
+  "Contact email": "연락처 이메일",
+  "Clear saved token": "저장된 토큰 삭제",
+  "Forward public port 80 to the HTTP listener.": "외부 포트 80을 HTTP 수신 포트로 전달하세요.",
+  "Test CA (untrusted)": "테스트 CA(신뢰되지 않음)",
+  "I agree to the subscriber agreement": "가입자 약관에 동의합니다",
+  "After restart, the UI is unavailable until a certificate is issued.": "다시 시작한 후 인증서가 발급될 때까지 관리 화면을 사용할 수 없습니다.",
+  "Redirect HTTP to HTTPS": "HTTP를 HTTPS로 리디렉션",
+  "Reload certificate": "인증서 다시 불러오기",
+  "HTTPS": "HTTPS"
 }

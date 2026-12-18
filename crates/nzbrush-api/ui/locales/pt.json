@@ -1364,5 +1364,20 @@
   "No matching settings": "Nenhuma configuração encontrada",
   "Restore default": "Restaurar padrão",
   "Show only non-default settings": "Mostrar apenas configurações alteradas",
-  "No matching settings.": "Nenhuma configuração correspondente."
+  "No matching settings.": "Nenhuma configuração correspondente.",
+  "Manual certificate": "Certificado manual",
+  "Expires {date}": "Expira em {date}",
+  "Renewal {date}": "Renovação em {date}",
+  "Domain name": "Nome de domínio",
+  "Certificate chain (PEM)": "Cadeia de certificados (PEM)",
+  "Private key (PEM)": "Chave privada (PEM)",
+  "Contact email": "E-mail de contato",
+  "Clear saved token": "Remover token salvo",
+  "Forward public port 80 to the HTTP listener.": "Encaminhe a porta pública 80 para a porta de escuta HTTP.",
+  "Test CA (untrusted)": "AC de teste (não confiável)",
+  "I agree to the subscriber agreement": "Aceito o contrato de assinante",
+  "After restart, the UI is unavailable until a certificate is issued.": "Após reiniciar, a interface ficará indisponível até a emissão do certificado.",
+  "Redirect HTTP to HTTPS": "Redirecionar HTTP para HTTPS",
+  "Reload certificate": "Recarregar certificado",
+  "HTTPS": "HTTPS"
 }

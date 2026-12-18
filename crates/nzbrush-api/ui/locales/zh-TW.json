@@ -1364,5 +1364,20 @@
   "No matching settings": "找不到符合的設定",
   "Restore default": "還原預設值",
   "Show only non-default settings": "只顯示已修改的設定",
-  "No matching settings.": "沒有符合條件的設定。"
+  "No matching settings.": "沒有符合條件的設定。",
+  "Manual certificate": "手動指定憑證",
+  "Expires {date}": "到期時間 {date}",
+  "Renewal {date}": "預計續期 {date}",
+  "Domain name": "網域名稱",
+  "Certificate chain (PEM)": "憑證鏈路徑（PEM）",
+  "Private key (PEM)": "私密金鑰路徑（PEM）",
+  "Contact email": "聯絡信箱",
+  "Clear saved token": "清除已儲存的權杖",
+  "Forward public port 80 to the HTTP listener.": "請將公網連接埠 80 轉送至 HTTP 監聽埠。",
+  "Test CA (untrusted)": "使用測試 CA（瀏覽器不信任）",
+  "I agree to the subscriber agreement": "我同意用戶協議",
+  "After restart, the UI is unavailable until a certificate is issued.": "重新啟動後，必須等憑證簽發成功才能使用管理介面。",
+  "Redirect HTTP to HTTPS": "將 HTTP 重新導向至 HTTPS",
+  "Reload certificate": "重新載入憑證",
+  "HTTPS": "HTTPS"
 }

@@ -1364,5 +1364,20 @@
   "No matching settings": "Geen overeenkomende instellingen",
   "Restore default": "Standaardwaarde herstellen",
   "Show only non-default settings": "Alleen gewijzigde instellingen tonen",
-  "No matching settings.": "Geen overeenkomende instellingen."
+  "No matching settings.": "Geen overeenkomende instellingen.",
+  "Manual certificate": "Handmatig certificaat",
+  "Expires {date}": "Verloopt op {date}",
+  "Renewal {date}": "Verlenging op {date}",
+  "Domain name": "Domeinnaam",
+  "Certificate chain (PEM)": "Certificaatketen (PEM)",
+  "Private key (PEM)": "Privésleutel (PEM)",
+  "Contact email": "E-mailadres voor contact",
+  "Clear saved token": "Opgeslagen token wissen",
+  "Forward public port 80 to the HTTP listener.": "Stuur openbare poort 80 door naar de HTTP-luisterpoort.",
+  "Test CA (untrusted)": "Test-CA (niet vertrouwd)",
+  "I agree to the subscriber agreement": "Ik ga akkoord met de gebruiksvoorwaarden",
+  "After restart, the UI is unavailable until a certificate is issued.": "Na de herstart is de interface pas beschikbaar zodra het certificaat is uitgegeven.",
+  "Redirect HTTP to HTTPS": "HTTP doorsturen naar HTTPS",
+  "Reload certificate": "Certificaat opnieuw laden",
+  "HTTPS": "HTTPS"
 }

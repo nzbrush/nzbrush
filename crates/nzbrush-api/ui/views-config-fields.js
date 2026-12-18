@@ -112,6 +112,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
   // Only static metadata goes into the index. Never read settings, form values or saved names.
   const SEARCH_FIELDS = {
     general: [
+      ["cfg-https", "https", "HTTPS"],
       ["g-host", "host", "Listen Host (Restart required)"],
       ["g-port", "port", "Listen Port (Restart required)"],
       ["g-urlbase", "url_base", "URL Base Prefix (Restart required)"],
@@ -461,5 +462,124 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
     box.dataset.language = I18N.renderKey();
   }
 
-  return { bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+  async function loadHttps(m, permission, invalidateHash) {
+    const { uiField, uiSelect, uiCheck } = APP;
+    const panel = document.getElementById("cfg-https");
+    if (!panel) return;
+    const identity = APP.getIdentitySeq();
+    const current = () => panel.isConnected && APP.getIdentitySeq() === identity;
+    const r = await APP.apiRequest("https_status", {}, { allowErrorStatus: true });
+    if (!current() || r.stale) return;
+    if (!r.ok || !r.data?.settings) {
+      panel.textContent = r.error || "HTTPS";
+      return;
+    }
+    const { settings: s, certificate, active_mode, pending, token_set } = r.data;
+    const modes = [["off", I18N.t("Off")], ["manual", I18N.t("Manual certificate")], ["automatic", I18N.t("Automatic")]];
+    const date = (ts) => new Date(ts * 1000).toLocaleString();
+    const status = [modes.find(([key]) => key === active_mode)?.[1] || active_mode];
+    if (certificate) {
+      status.push(certificate.issuer, I18N.t("Expires {date}", { date: date(certificate.expires) }));
+      if (active_mode === "automatic") status.push(I18N.t("Renewal {date}", { date: date(certificate.renew_at) }));
+    }
+    if (pending) status.push(I18N.t("Restart required"));
+    const field = (id, label, extra = {}) => uiField({ id: "tls-" + id, label, value: s[id] || "", ...extra });
+    const check = (id, label) => uiCheck({ id: "tls-" + id, label, checked: !!s[id] });
+    panel.innerHTML = `
+      <h2>HTTPS</h2>
+      <div class="muted">${esc(status.join(" · "))}</div>
+      ${r.data.last_error ? `<div class="banner warn">${esc(r.data.last_error)} ${r.data.retry_at ? esc(date(r.data.retry_at)) : ""}</div>` : ""}
+      <form id="cfg-https-form" class="stack">
+        <div class="grid-3">
+          ${uiSelect({ id: "tls-mode", label: "HTTPS · " + I18N.t("Restart required"), options: modes, selected: s.mode })}
+          ${field("domain", I18N.t("Domain name"), { placeholder: "nzb.example.com" })}
+          ${field("port", "HTTPS " + I18N.t("Port"), { type: "number", min: 1, max: 65535 })}
+        </div>
+        <div id="tls-manual" class="grid-2">
+          ${field("cert_path", I18N.t("Certificate chain (PEM)"), { placeholder: "/etc/nzbrush/fullchain.pem" })}
+          ${field("key_path", I18N.t("Private key (PEM)"), { placeholder: "/etc/nzbrush/privkey.pem" })}
+        </div>
+        <div id="tls-auto" class="stack">
+          <div class="grid-2">
+            ${uiSelect({ id: "tls-challenge", label: "ACME", selected: s.challenge, options: [["http-01","HTTP-01"],["dns-01","DNS-01 · Cloudflare"]] })}
+            ${field("email", I18N.t("Contact email"), { type: "email" })}
+          </div>
+          <div id="tls-dns" class="grid-2">
+            ${field("zone_id","Cloudflare Zone ID")}
+            ${field("token","Cloudflare API Token", { type: "password", autocomplete: "new-password", placeholder: token_set ? I18N.t("Saved — leave blank to keep") : "" })}
+          </div>
+          <div class="muted" id="tls-http-note">${esc(I18N.t("Forward public port 80 to the HTTP listener."))}</div>
+          <div class="row">
+            ${check("staging", I18N.t("Test CA (untrusted)"))}
+            ${check("accept_terms", I18N.t("I agree to the subscriber agreement"))}
+            <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener noreferrer">Let's Encrypt ↗</a>
+          </div>
+          <div class="banner warn">${esc(I18N.t("After restart, the UI is unavailable until a certificate is issued."))}</div>
+        </div>
+        ${token_set ? check("clear_token", I18N.t("Clear saved token")) : '<input type="checkbox" hidden id="tls-clear_token">'}
+        <div id="tls-redirect">${check("redirect_http", I18N.t("Redirect HTTP to HTTPS"))}</div>
+        <div class="row">
+          <button type="submit">${esc(I18N.t("save"))}</button>
+          ${active_mode === "manual" && !pending ? `<button type="button" id="tls-reload" class="secondary">${esc(I18N.t("Reload certificate"))}</button>` : ""}
+        </div>
+      </form>`;
+    const form = panel.querySelector("form");
+    const el = (name) => form.querySelector("#tls-" + name);
+    const sync = () => {
+      const mode = el("mode").value, auto = mode === "automatic", dns = el("challenge").value === "dns-01";
+      for (const [id, show] of [["manual",mode === "manual"],["auto",auto],["dns",auto && dns],["http-note",auto && !dns],["redirect",mode !== "off"]]) {
+        el(id).hidden = !show;
+        el(id).querySelectorAll("input,select").forEach((v) => { v.disabled = !show || !permission().canWriteConfig; });
+      }
+      el("domain").required = mode !== "off";
+      el("port").disabled = mode === "off" || !permission().canWriteConfig;
+      if (!window.isSecureContext) {
+        el("token").disabled = true;
+        el("token").placeholder = "HTTPS / localhost";
+      }
+      el("accept_terms").required = auto;
+      el("zone_id").required = auto && dns;
+      el("token").required = auto && dns && (!token_set || el("zone_id").value !== s.zone_id);
+      if (!auto || !dns) el("token").value = "";
+      if (el("token").value) el("clear_token").checked = false;
+      el("clear_token").disabled = (auto && dns) || !token_set || !permission().canWriteConfig;
+      if (auto && dns) el("clear_token").checked = false;
+    };
+    if (!permission().canWriteConfig) form.querySelectorAll("select,input,button").forEach((v) => { v.disabled = true; });
+    form.addEventListener("input", sync);
+    sync();
+    APP.trackConfigForms?.(panel);
+    async function submit(reload) {
+      if (!current() || !permission().canWriteConfig) return;
+      const next = { ...s };
+      for (const name of Object.keys(s)) {
+        const node = el(name);
+        if (node) next[name] = node.type === "checkbox" ? node.checked : node.type === "number" ? Number(node.value) : node.value.trim();
+      }
+      if (!reload && next.mode === "automatic" && next.challenge === "dns-01" &&
+          !window.isSecureContext && (!token_set || next.zone_id !== s.zone_id)) {
+        APP.showToast("Cloudflare API Token · HTTPS / localhost", "warn");
+        return;
+      }
+      const params = reload ? {} : { settings: JSON.stringify(next), token: el("token").value, clear_token: el("clear_token").checked ? "1" : "0" };
+      const result = await APP.apiRequest(reload ? "reload_https" : "set_https", params, { method: "POST" });
+      if (!current() || result.stale) return;
+      if (!result.ok) return APP.showToast(result.error, "danger", true);
+      APP.showToast(I18N.t("Saved"), "ok");
+      if (!reload) {
+        APP.formSaved(form);
+        invalidateHash();
+        await APP.refreshActiveView(true);
+      } else if (!APP.state.dirtyForms?.has(form)) {
+        await loadHttps(m, permission, invalidateHash);
+      }
+    }
+    form.addEventListener("submit", (e) => { e.preventDefault(); APP.runFormSave(form, () => submit(false)); });
+    el("reload")?.addEventListener("click", () => APP.runFormSave(form, () => submit(true)));
+    const preview = document.getElementById("g-reconnect-preview");
+    if (preview && pending && s.mode === "off") preview.textContent = "http://" + window.location.hostname + ":" + m.port + "/" + (m.url_base || "").replace(/^\/+|\/+$/g, "");
+    if (preview && s.mode !== "off") preview.textContent = "https://" + s.domain + (s.port === 443 ? "" : ":" + s.port) + (m.url_base ? "/" + m.url_base.replace(/^\/+|\/+$/g, "") : "") + "/";
+  }
+
+  return { bindConfigValidation, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
 };
