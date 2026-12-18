@@ -40,6 +40,7 @@ use crate::par2::{
 use bzip2::read::BzDecoder;
 use extract_observer::{lookup_unpack_par2_cache, ExtractWriteObserverGuard};
 use flate2::read::GzDecoder;
+pub(crate) use formats::zip_member_name;
 use formats::{extract_tar, extract_zip};
 use io_helpers::{check_cancelled, is_cancelled, CancellableReader};
 use rar_extract::{
@@ -361,9 +362,10 @@ fn prescan_zip_par2(
         if size == 0 || size > MAX_PRESCAN_PAR2_ENTRY_BYTES {
             continue;
         }
-        if let Some((target_dir, is_rec)) =
-            resolve_prescan_par2_dir(dest_dir, formats::zip_member_name(&raw_entry), flat)
-        {
+        let Ok(name) = zip_member_name(&raw_entry) else {
+            continue;
+        };
+        if let Some((target_dir, is_rec)) = resolve_prescan_par2_dir(dest_dir, &name, flat) {
             cands.push((is_rec, size, idx, target_dir));
         }
     }

@@ -890,16 +890,16 @@ fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
     std::fs::write(&enc_zip_path, &enc_zip).unwrap();
     assert_second_entry_corrupt_matrix("zip", std::slice::from_ref(&enc_zip_path));
 
-    //    (b) Encrypted ZIP with unsupported compression method (method 14 = LZMA) -> Corrupt!
+    //    (b) Encrypted ZIP with unsupported compression method (reserved method 65535) -> Corrupt!
     let mut unsup_zip = build_zip_bytes(&[("only.bin", &data_a)], None);
     unsup_zip[6..8].copy_from_slice(&0x0001u16.to_le_bytes());
-    unsup_zip[8..10].copy_from_slice(&14u16.to_le_bytes());
+    unsup_zip[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
     let cd_pos = (4..unsup_zip.len() - 4)
         .find(|&i| unsup_zip[i..i + 4] == *b"PK\x01\x02")
         .expect("CD header");
     unsup_zip[cd_pos + 8..cd_pos + 10].copy_from_slice(&0x0001u16.to_le_bytes());
-    unsup_zip[cd_pos + 10..cd_pos + 12].copy_from_slice(&14u16.to_le_bytes());
-    let unsup_path = zip_dir.join("unsupported_lzma.zip");
+    unsup_zip[cd_pos + 10..cd_pos + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+    let unsup_path = zip_dir.join("unsupported_method.zip");
     std::fs::write(&unsup_path, &unsup_zip).unwrap();
     assert_extract_corrupt_msg(
         "zip_unsup",

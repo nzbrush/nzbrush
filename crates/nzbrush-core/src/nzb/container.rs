@@ -217,7 +217,7 @@ fn extract_zip_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzb
         if entry.is_dir() {
             continue;
         }
-        let ename = entry.name().to_string();
+        let ename = crate::archive::zip_member_name(&entry)?.into_owned();
         let elower = ename.to_ascii_lowercase();
         if elower.ends_with(".nfo") {
             continue;

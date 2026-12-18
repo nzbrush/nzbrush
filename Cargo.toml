@@ -60,7 +60,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webpki-roots = "0.26"
-zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "aes-crypto"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "bzip2", "aes-crypto", "lzma", "ppmd", "zstd", "xz", "legacy-zip"] }
 zstd = { version = "0.14", default-features = false }
 
 nzbrush-core = { path = "crates/nzbrush-core" }

@@ -16,8 +16,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Prefer well-formed UTF-8 like our legacy RAR reader; keep zip's CP437
 /// fallback for non-UTF-8. Valid Unicode Path extra fields are already
 /// reflected in name_raw() by zip. Both paths still pass through safe_join.
-pub(super) fn zip_member_name<'a, R: Read>(entry: &'a zip::read::ZipFile<'_, R>) -> &'a str {
-    std::str::from_utf8(entry.name_raw()).unwrap_or_else(|_| entry.name())
+pub(crate) fn zip_member_name<'a, R: Read>(
+    entry: &'a zip::read::ZipFile<'_, R>,
+) -> Result<std::borrow::Cow<'a, str>> {
+    if let Ok(name) = std::str::from_utf8(entry.name_raw()) {
+        return Ok(std::borrow::Cow::Borrowed(name));
+    }
+    entry
+        .name()
+        .map_err(|err| NzbError::Archive(format!("Invalid ZIP member name: {err}")))
 }
 
 pub(super) fn extract_tar<R: Read>(
@@ -342,6 +349,15 @@ fn extract_zip_plan(
             Ok(e) => {
                 let enc = e.encrypted();
                 if enc {
+                    // ZipCrypto checks the password before opening the codec. Avoid
+                    // asking for another password when no password can help.
+                    // The crate’s supported-method list omits LZMA and legacy codecs.
+                    #[allow(deprecated)]
+                    if let zip::CompressionMethod::Unsupported(method) = e.compression() {
+                        return Ok(ExtractOutcome::Corrupt(format!(
+                            "ZIP unsupported compression method: {method}"
+                        )));
+                    }
                     is_encrypted = true;
                 }
                 entry_meta.push((enc, e.size()));
@@ -460,8 +476,9 @@ fn extract_zip_plan(
                     }
 
                     match e {
-                        zip::result::ZipError::UnsupportedArchive(msg) => {
-                            let reason = format!("ZIP unsupported archive feature: {msg}");
+                        zip::result::ZipError::UnsupportedArchive(_)
+                        | zip::result::ZipError::CompressionMethodNotSupported(_) => {
+                            let reason = format!("ZIP unsupported archive feature: {e}");
                             let kept = if !is_encrypted || pw_confirmed {
                                 extracted
                             } else {
@@ -522,7 +539,7 @@ fn extract_zip_plan(
                 continue;
             }
             let desired_target =
-                safe_join_extract_path(dest_dir, zip_member_name(&entry), options.flat)?;
+                safe_join_extract_path(dest_dir, &zip_member_name(&entry)?, options.flat)?;
             let (target, mut out) =
                 create_unique_extract_file(&desired_target).map_err(map_write_io_error)?;
             crate::storage::try_preallocate_file(&out, entry.size());
