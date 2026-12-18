@@ -1445,6 +1445,12 @@ button.job-toggle {
   color: var(--badge-active-text, var(--accent-contrast));
 }
 
+#special-body [data-nondefault="true"] td:first-child {
+  box-shadow: inset 3px 0 var(--accent);
+  background: var(--accent-soft);
+}
+#special-body [hidden] { display: none; }
+
 .pill.setting-timing {
   white-space: normal;
   overflow-wrap: anywhere;

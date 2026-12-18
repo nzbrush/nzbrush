@@ -1,8 +1,4 @@
 {
-  "Unsaved changes": "有未保存的更改",
-  "Save your changes before leaving?": "离开前要保存更改吗？",
-  "Keep editing": "继续编辑",
-  "Discard changes": "放弃更改",
   "NZBrush": "NZBrush",
   "Skip to main content": "跳到主内容",
   "Appearance": "外观",
@@ -1354,5 +1350,12 @@
   "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "{count} 条升级前的旧失败记录未计入“其他错误”",
   "Traffic Share": "流量占比",
   "First-byte RTT": "首字节 RTT",
-  "Provider Quality & Completion": "服务商质量与完整率"
+  "Provider Quality & Completion": "服务商质量与完整率",
+  "Unsaved changes": "有未保存的更改",
+  "Save your changes before leaving?": "离开前要保存更改吗？",
+  "Keep editing": "继续编辑",
+  "Discard changes": "放弃更改",
+  "Restore default": "恢复默认值",
+  "Show only non-default settings": "只显示已修改的设置",
+  "No matching settings.": "没有符合条件的设置。"
 }

@@ -1,8 +1,4 @@
 {
-  "Unsaved changes": "Niet-opgeslagen wijzigingen",
-  "Save your changes before leaving?": "Wijzigingen opslaan voordat u vertrekt?",
-  "Keep editing": "Verder bewerken",
-  "Discard changes": "Wijzigingen negeren",
   "NZBrush": "NZBrush",
   "Skip to main content": "Ga naar hoofdinhoud",
   "Appearance": "Weergave",
@@ -1354,5 +1350,12 @@
   "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "{count} eerdere fout(en) van vóór de upgrade uitgesloten van Overige fouten",
   "Traffic Share": "Verkeersaandeel",
   "First-byte RTT": "Eerste-byte RTT",
-  "Provider Quality & Completion": "Providerkwaliteit en volledigheid"
+  "Provider Quality & Completion": "Providerkwaliteit en volledigheid",
+  "Unsaved changes": "Niet-opgeslagen wijzigingen",
+  "Save your changes before leaving?": "Wijzigingen opslaan voordat u vertrekt?",
+  "Keep editing": "Verder bewerken",
+  "Discard changes": "Wijzigingen negeren",
+  "Restore default": "Standaardwaarde herstellen",
+  "Show only non-default settings": "Alleen gewijzigde instellingen tonen",
+  "No matching settings.": "Geen overeenkomende instellingen."
 }

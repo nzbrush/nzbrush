@@ -1,8 +1,4 @@
 {
-  "Unsaved changes": "Несохранённые изменения",
-  "Save your changes before leaving?": "Сохранить изменения перед выходом?",
-  "Keep editing": "Продолжить редактирование",
-  "Discard changes": "Отменить изменения",
   "NZBrush": "NZBrush",
   "Skip to main content": "Перейти к основному содержимому",
   "Appearance": "Внешний вид",
@@ -1354,5 +1350,12 @@
   "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "{count} устаревш. сбоев до обновления исключено из «Прочие ошибки»",
   "Traffic Share": "Доля трафика",
   "First-byte RTT": "RTT первого байта",
-  "Provider Quality & Completion": "Качество и полнота провайдеров"
+  "Provider Quality & Completion": "Качество и полнота провайдеров",
+  "Unsaved changes": "Несохранённые изменения",
+  "Save your changes before leaving?": "Сохранить изменения перед выходом?",
+  "Keep editing": "Продолжить редактирование",
+  "Discard changes": "Отменить изменения",
+  "Restore default": "Вернуть по умолчанию",
+  "Show only non-default settings": "Только изменённые настройки",
+  "No matching settings.": "Подходящих настроек нет."
 }

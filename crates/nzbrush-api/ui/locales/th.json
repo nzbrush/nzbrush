@@ -1,8 +1,4 @@
 {
-  "Unsaved changes": "การเปลี่ยนแปลงที่ยังไม่ได้บันทึก",
-  "Save your changes before leaving?": "บันทึกการเปลี่ยนแปลงก่อนออกหรือไม่",
-  "Keep editing": "แก้ไขต่อ",
-  "Discard changes": "ละทิ้งการเปลี่ยนแปลง",
   "NZBrush": "NZBrush",
   "Skip to main content": "ข้ามไปยังเนื้อหาหลัก",
   "Appearance": "รูปลักษณ์",
@@ -1354,5 +1350,12 @@
   "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "ไม่รวมความล้มเหลวเดิมก่อนอัปเกรด {count} รายการในข้อผิดพลาดอื่น",
   "Traffic Share": "สัดส่วนทราฟฟิก",
   "First-byte RTT": "RTT ไบต์แรก",
-  "Provider Quality & Completion": "คุณภาพและความสมบูรณ์ของผู้ให้บริการ"
+  "Provider Quality & Completion": "คุณภาพและความสมบูรณ์ของผู้ให้บริการ",
+  "Unsaved changes": "การเปลี่ยนแปลงที่ยังไม่ได้บันทึก",
+  "Save your changes before leaving?": "บันทึกการเปลี่ยนแปลงก่อนออกหรือไม่",
+  "Keep editing": "แก้ไขต่อ",
+  "Discard changes": "ละทิ้งการเปลี่ยนแปลง",
+  "Restore default": "คืนค่าเริ่มต้น",
+  "Show only non-default settings": "แสดงเฉพาะการตั้งค่าที่ต่างจากค่าเริ่มต้น",
+  "No matching settings.": "ไม่พบการตั้งค่าที่ตรงกัน"
 }

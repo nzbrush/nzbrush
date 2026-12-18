@@ -1,8 +1,4 @@
 {
-  "Unsaved changes": "저장하지 않은 변경 사항",
-  "Save your changes before leaving?": "나가기 전에 변경 사항을 저장하시겠습니까?",
-  "Keep editing": "계속 편집",
-  "Discard changes": "변경 사항 버리기",
   "NZBrush": "NZBrush",
   "Skip to main content": "메인 콘텐츠로 이동",
   "Appearance": "외관",
@@ -1354,5 +1350,12 @@
   "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "업그레이드 이전의 기록 실패 {count}건은 기타 오류에서 제외됩니다",
   "Traffic Share": "트래픽 비중",
   "First-byte RTT": "첫 바이트 RTT",
-  "Provider Quality & Completion": "공급자 품질 및 완료율"
+  "Provider Quality & Completion": "공급자 품질 및 완료율",
+  "Unsaved changes": "저장하지 않은 변경 사항",
+  "Save your changes before leaving?": "나가기 전에 변경 사항을 저장하시겠습니까?",
+  "Keep editing": "계속 편집",
+  "Discard changes": "변경 사항 버리기",
+  "Restore default": "기본값 복원",
+  "Show only non-default settings": "기본값과 다른 설정만 표시",
+  "No matching settings.": "일치하는 설정이 없습니다."
 }

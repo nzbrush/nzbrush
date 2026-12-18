@@ -1,8 +1,4 @@
 {
-  "Unsaved changes": "Ungespeicherte Änderungen",
-  "Save your changes before leaving?": "Änderungen vor dem Verlassen speichern?",
-  "Keep editing": "Weiter bearbeiten",
-  "Discard changes": "Änderungen verwerfen",
   "NZBrush": "NZBrush",
   "Skip to main content": "Zum Hauptinhalt springen",
   "Appearance": "Erscheinungsbild",
@@ -1354,5 +1350,12 @@
   "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "{count} ältere Fehler vor dem Upgrade sind von Andere Fehler ausgenommen",
   "Traffic Share": "Datenanteil",
   "First-byte RTT": "Erstes-Byte-RTT",
-  "Provider Quality & Completion": "Anbieterqualität & Vollständigkeit"
+  "Provider Quality & Completion": "Anbieterqualität & Vollständigkeit",
+  "Unsaved changes": "Ungespeicherte Änderungen",
+  "Save your changes before leaving?": "Änderungen vor dem Verlassen speichern?",
+  "Keep editing": "Weiter bearbeiten",
+  "Discard changes": "Änderungen verwerfen",
+  "Restore default": "Standard wiederherstellen",
+  "Show only non-default settings": "Nur abweichende Einstellungen anzeigen",
+  "No matching settings.": "Keine passenden Einstellungen."
 }

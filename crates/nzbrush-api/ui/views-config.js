@@ -1137,7 +1137,11 @@
     }
   }
 
-  function renderSpecial(host, _cfg, lockBanner) {
+  function renderSpecial(host, cfg, lockBanner) {
+    const auth = APP.state.authInfo || APP.state.auth || {};
+    const locked = auth.config_lock || cfg.misc?.config_lock || auth.can_write_config === false;
+    const query = host.querySelector("#special-filter")?.value || "";
+    const onlyChanged = !!host.querySelector("#special-changed")?.checked;
     const items = APP.state.specialMeta || [];
     const types = new Map([
       ["integer", I18N.t("Integer")], ["optional_integer", I18N.t("Optional integer")],
@@ -1154,65 +1158,96 @@
       <div class="card">
         <div class="row-between">
           <h2>${esc(I18N.t("Special Advanced Settings"))} (${items.length})</h2>
-          <input id="special-filter" type="search" placeholder="${esc(I18N.t("Filter special keys..."))}" style="min-width:220px;" />
+          <input id="special-filter" type="search" placeholder="${esc(I18N.t("Filter special keys..."))}" style="min-width:0;" />
         </div>
+        <label class="check"><input type="checkbox" id="special-changed" /><span>${esc(I18N.t("Show only non-default settings"))}</span></label>
         <p class="muted">${esc(I18N.t("Compare each setting with its default and check when changes take effect."))}</p>
         ${uiTable({
           bodyId: "special-body",
           headers: [I18N.t("Setting"), I18N.t("Type / Timing"), I18N.t("Current Value"), I18N.t("Default"), I18N.t("Actions")],
           rows: items.map(
             (it) => `
-            <tr data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))}">
-              <td data-label="${esc(I18N.t("Setting"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> ${it.is_default ? "" : `<span class="pill">${esc(I18N.t("Non-default"))}</span>`}</div><div class="muted">${esc(I18N.message(it.description))}</div></td>
+            <tr data-nondefault="${!it.is_default}" data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))}">
+              <td data-label="${esc(I18N.t("Setting"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> <span class="pill info" data-spec-badge ${it.is_default ? "hidden" : ""}>${esc(I18N.t("Non-default"))}</span></div><div class="muted">${esc(I18N.message(it.description))}</div></td>
               <td data-label="${esc(I18N.t("Type / Timing"))}"><span class="pill">${esc(types.get(it.type) ?? it.type)}</span> <span class="pill setting-timing ${it.effect?.startsWith("restart") ? "info" : ""}">${esc(settingTiming(it.effect))}</span></td>
               <td data-label="${esc(I18N.t("Current Value"))}">
                 ${
                   it.type === "boolean"
-                    ? `<select data-spec-input="${esc(it.key)}">${uiOptions(boolOptions, it.current ? 1 : 0)}</select>`
-                    : `<input type="text" data-spec-input="${esc(it.key)}" value="${esc(it.current == null ? "" : it.current)}" style="min-width:130px;" />`
+                    ? `<select data-spec-input="${esc(it.key)}" ${locked ? "disabled" : ""}>${uiOptions(boolOptions, it.current ? 1 : 0)}</select>`
+                    : `<input type="text" data-spec-input="${esc(it.key)}" ${locked ? "disabled" : ""} value="${esc(it.current == null ? "" : it.current)}" style="min-width:130px;" />`
                 }
               </td>
               <td data-label="${esc(I18N.t("Default"))}" class="mono">${esc(defaultLabel(it.default))}</td>
               <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
-                  <button type="button" class="primary sm" data-spec-save="${esc(it.key)}">${esc(I18N.t("save"))}</button>
-                  <button type="button" class="secondary sm" data-spec-reset="${esc(it.key)}" ${it.is_default ? "disabled" : ""}>${esc(I18N.t("Reset"))}</button>
+                  <button type="button" class="primary sm" data-spec-save="${esc(it.key)}" ${locked ? "disabled" : ""}>${esc(I18N.t("save"))}</button>
+                  <button type="button" class="secondary sm" data-spec-reset="${esc(it.key)}" ${locked || it.is_default ? "disabled" : ""}>${esc(I18N.t("Restore default"))}</button>
                 </div>
               </td>
             </tr>`
           ),
         })}
+        <p id="special-empty" class="muted" role="status" hidden>${esc(I18N.t("No matching settings."))}</p>
       </div>
     `;
 
-    document.getElementById("special-filter").addEventListener("input", (ev) => {
-      const q = ev.target.value.trim().toLowerCase();
+    const filter = document.getElementById("special-filter");
+    const changed = document.getElementById("special-changed");
+    const empty = document.getElementById("special-empty");
+    filter.value = query;
+    changed.checked = onlyChanged;
+    function applyFilters() {
+      const q = filter.value.trim().toLowerCase();
+      let any = false;
       host.querySelectorAll("[data-spec-row]").forEach((tr) => {
-        tr.hidden = q && !tr.dataset.specRow.toLowerCase().includes(q);
+        tr.hidden = (changed.checked && tr.dataset.nondefault !== "true") || !tr.dataset.specRow.toLowerCase().includes(q);
+        if (!tr.hidden) any = true;
       });
-    });
+      empty.hidden = any;
+    }
+    filter.addEventListener("input", applyFilters);
+    changed.addEventListener("change", applyFilters);
+    applyFilters();
+
+    async function changeSetting(btn, reset) {
+      if (locked || btn.disabled) return;
+      const key = reset ? btn.dataset.specReset : btn.dataset.specSave;
+      const row = btn.closest("[data-spec-row]");
+      const input = row.querySelector("[data-spec-input]");
+      const apply = async () => {
+        clearFieldError(input);
+        const result = reset
+          ? await APP.apiRequest("reset_special", { key }, { method: "POST" })
+          : await saveMiscPair(key, input.value);
+        if (result.stale || !row.isConnected) return;
+        if (!result.ok) {
+          if (reset) APP.showToast(result.error, "danger", true);
+          else revealError(markFieldError(input, result.error || I18N.t("Error")));
+          return;
+        }
+        const message = reset ? I18N.t("Restored default for {key}", { key }) : `${key} · ${I18N.t("Saved")}`;
+        APP.showToast(`${message} · ${settingTiming(result.data.effect)}`, "ok");
+        const previous = APP.state.specialMeta;
+        APP.formSaved?.(row);
+        await APP.refreshActiveView(true);
+
+        // A sibling draft can defer the complete render. Synchronize only this row
+        // with the server's canonical value, including normalized byte sizes and lists.
+        if (!row.isConnected || APP.state.specialMeta === previous) return;
+        const current = APP.state.specialMeta?.find(item => item.key === key);
+        if (!current || (reset && !current.is_default)) return;
+        input.value = current.type === "boolean" ? String(Number(current.current)) : current.current ?? "";
+        row.dataset.nondefault = String(!current.is_default);
+        row.querySelector("[data-spec-badge]").hidden = current.is_default;
+        row.querySelector("[data-spec-reset]").disabled = current.is_default;
+        APP.formSaved?.(row);
+        applyFilters();
+      };
+      return APP.runFormSave ? APP.runFormSave(row, apply) : apply();
+    }
     APP.bindActionButtons(host, [
-      {
-        selector: "[data-spec-save]",
-        onClick: async (btn) => {
-          const key = btn.dataset.specSave;
-          const input = host.querySelector(`[data-spec-input="${CSS.escape(key)}"]`);
-          const row = btn.closest("[data-spec-row]");
-          await APP.runFormSave(row, async () => {
-            if (input) clearFieldError(input);
-            const result = await saveMiscPair(key, input ? input.value : "");
-            if (!result.ok && input?.isConnected && !result.stale) {
-              revealError(markFieldError(input, result.error || I18N.t("Error")));
-            }
-            if (result.ok) {
-              APP.formSaved(row);
-              APP.showToast(`${key} · ${I18N.t("Saved")} · ${settingTiming(result.data.effect)}`, "ok");
-              await APP.refreshActiveView(true);
-            }
-          });
-        },
-      },
-      { selector: "[data-spec-reset]", mode: "reset_special", params: (btn) => ({ key: btn.dataset.specReset }), refreshOnError: false, okMsg: (r, btn) => `${I18N.t("Restored default for {key}", { key: btn.dataset.specReset })} · ${settingTiming(r.data.effect)}` },
+      { selector: "[data-spec-save]", onClick: btn => changeSetting(btn, false) },
+      { selector: "[data-spec-reset]", onClick: btn => changeSetting(btn, true) },
     ]);
   }
 

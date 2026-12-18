@@ -1,8 +1,4 @@
 {
-  "Unsaved changes": "未保存の変更",
-  "Save your changes before leaving?": "移動する前に変更を保存しますか？",
-  "Keep editing": "編集を続ける",
-  "Discard changes": "変更を破棄",
   "NZBrush": "NZBrush",
   "Skip to main content": "メインコンテンツへスキップ",
   "Appearance": "外観",
@@ -1354,5 +1350,12 @@
   "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "アップグレード前の旧失敗 {count} 件は「その他のエラー」から除外されています",
   "Traffic Share": "トラフィック比率",
   "First-byte RTT": "先頭バイト RTT",
-  "Provider Quality & Completion": "プロバイダー品質と完了率"
+  "Provider Quality & Completion": "プロバイダー品質と完了率",
+  "Unsaved changes": "未保存の変更",
+  "Save your changes before leaving?": "移動する前に変更を保存しますか？",
+  "Keep editing": "編集を続ける",
+  "Discard changes": "変更を破棄",
+  "Restore default": "既定値に戻す",
+  "Show only non-default settings": "既定値と異なる設定のみ表示",
+  "No matching settings.": "一致する設定がありません。"
 }

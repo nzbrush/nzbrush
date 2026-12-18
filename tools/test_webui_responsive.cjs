@@ -600,6 +600,10 @@ test("views-config.js renders responsive cards with data-labels across config se
         assert.equal(policy.match(/<div>/g).length, 3, lang);
       }
       if (section === "special") {
+        assert.ok(html.includes(translated("Restore default")), lang);
+        assert.ok(html.includes(translated("Show only non-default settings")), lang);
+        assert.match(html, /data-nondefault="true" data-spec-row="par2_inplace/);
+        assert.match(html, /data-spec-reset="article_timeout_secs" disabled/);
         assert.ok(html.includes(translated("Comma-separated")), lang);
         assert.ok(html.includes(translated("Disabled")), lang);
         assert.doesNotMatch(html, />(?:boolean|csv|true|false|integer)</);
@@ -640,6 +644,52 @@ test("views-config.js renders responsive cards with data-labels across config se
         assertEveryTdHasDataLabel(tableHtml, `config/${section}`);
       }
     }
+  }
+
+  // Restore just one modified setting when an unrelated draft prevents a full render.
+  {
+    const original = { bindActionButtons: app.bindActionButtons, refreshActiveView: app.refreshActiveView,
+      apiRequest: app.apiRequest, showToast: app.showToast };
+    let reset;
+    app.bindActionButtons = (_host, bindings) => {
+      reset = bindings.find(b => b.selector === "[data-spec-reset]").onClick;
+    };
+    app.state.specialMeta = app.state.specialMeta.map(x => ({ ...x, description: x.key }));
+    win.NZB_VIEWS_CONFIG.renderConfig();
+    const controls = { "[data-spec-input]": { value: "0" }, "[data-spec-badge]": {}, "[data-spec-reset]": {} };
+    const row = { isConnected: true, dataset: { nondefault: "true", specRow: "par2_inplace" },
+      querySelector: selector => controls[selector], querySelectorAll: () => [] };
+    const sibling = { dataset: { nondefault: "false", specRow: "other" }, value: "draft" };
+    const host = getEl("config-content");
+    const originalQuery = host.querySelectorAll;
+    host.querySelectorAll = () => [row, sibling];
+    const changed = getEl("special-changed");
+    changed.checked = true;
+    await changed.trigger("change");
+    assert.equal(row.hidden, false);
+    assert.equal(sibling.hidden, true);
+    let ok = false;
+    app.showToast = () => {};
+    app.apiRequest = async (mode, params, opts) => {
+      assert.equal(mode, "reset_special");
+      assert.equal(opts.method, "POST");
+      assert.equal(JSON.stringify(params), '{"key":"par2_inplace"}');
+      return { ok, data: { effect: "next_use" } };
+    };
+    app.refreshActiveView = async () => {
+      app.state.specialMeta = [{ key: "par2_inplace", type: "boolean", current: true, is_default: true }];
+    };
+    const btn = { dataset: { specReset: "par2_inplace" }, closest: () => row };
+    await reset(btn);
+    assert.equal(controls["[data-spec-input]"].value, "0");
+    ok = true;
+    await reset(btn);
+    assert.equal(controls["[data-spec-input]"].value, "1");
+    assert.equal(controls["[data-spec-reset]"].disabled, true);
+    assert.equal(row.hidden, true);
+    assert.equal(sibling.value, "draft");
+    host.querySelectorAll = originalQuery;
+    Object.assign(app, original);
   }
 
   // The last general form retains the same identity even after an ordinary refresh.

@@ -1,8 +1,4 @@
 {
-  "Unsaved changes": "有尚未儲存的變更",
-  "Save your changes before leaving?": "離開前要儲存變更嗎？",
-  "Keep editing": "繼續編輯",
-  "Discard changes": "捨棄變更",
   "NZBrush": "NZBrush",
   "Skip to main content": "跳到主內容",
   "Appearance": "外觀",
@@ -1354,5 +1350,12 @@
   "{count} legacy pre-upgrade failure(s) excluded from Other Errors": "{count} 筆升級前的舊失敗紀錄未計入「其他錯誤」",
   "Traffic Share": "流量占比",
   "First-byte RTT": "首位元組 RTT",
-  "Provider Quality & Completion": "服務商品質與完整率"
+  "Provider Quality & Completion": "服務商品質與完整率",
+  "Unsaved changes": "有尚未儲存的變更",
+  "Save your changes before leaving?": "離開前要儲存變更嗎？",
+  "Keep editing": "繼續編輯",
+  "Discard changes": "捨棄變更",
+  "Restore default": "還原預設值",
+  "Show only non-default settings": "只顯示已修改的設定",
+  "No matching settings.": "沒有符合條件的設定。"
 }
