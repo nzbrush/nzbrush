@@ -1,4 +1,104 @@
 (function () {
+  // Delegate to dynamic rows as well as controls mounted at startup.
+  function installTooltips() {
+    let anchor, bubble, timer, hint, touch, suppress;
+    const id = "nzbrush-hint";
+    const watch = new MutationObserver(() => {
+      if (!anchor?.isConnected) return hide();
+      if (anchor.hasAttribute("title")) {
+        hint = anchor.getAttribute("title");
+        anchor.removeAttribute("title");
+        if (!hint) return hide();
+        if (bubble) place();
+      }
+    });
+    function hide() {
+      clearTimeout(timer);
+      watch.disconnect();
+      bubble?.remove();
+      if (anchor) {
+        if (!anchor.hasAttribute("title")) anchor.setAttribute("title", hint);
+        const refs = (anchor.getAttribute("aria-describedby") || "").split(/\s+/).filter(x => x && x !== id);
+        if (refs.length) anchor.setAttribute("aria-describedby", refs.join(" "));
+        else anchor.removeAttribute("aria-describedby");
+      }
+      anchor = bubble = touch = null;
+    }
+    function place() {
+      bubble.textContent = hint;
+      const a = anchor.getBoundingClientRect();
+      const b = bubble.getBoundingClientRect();
+      const left = Math.max(8, Math.min(innerWidth - b.width - 8, a.left + (a.width - b.width) / 2));
+      const top = a.top >= b.height + 16 ? a.top - b.height - 8 : a.bottom + 8;
+      bubble.style.left = left + "px";
+      bubble.style.top = Math.max(8, Math.min(innerHeight - b.height - 8, top)) + "px";
+    }
+    function show(target, delay, finger) {
+      if (anchor?.contains(target)) return;
+      hide();
+      const node = target.closest?.("[title]");
+      if (!node?.getAttribute("title")) return;
+      anchor = node;
+      hint = node.getAttribute("title");
+      node.removeAttribute("title");
+      watch.observe(node, { attributes: true, attributeFilter: ["title"] });
+      watch.observe(document.body, { childList: true, subtree: true });
+      touch = finger;
+      timer = setTimeout(() => {
+        if (!node.isConnected) return hide();
+        bubble = document.createElement("div");
+        bubble.className = "app-hint";
+        bubble.id = id;
+        bubble.setAttribute("role", "tooltip");
+        document.body.append(bubble);
+        node.setAttribute("aria-describedby", ((node.getAttribute("aria-describedby") || "") + " " + id).trim());
+        place();
+        if (finger) suppress = node;
+      }, delay);
+    }
+    document.addEventListener("pointerover", e => {
+      if (e.pointerType !== "touch") show(e.target, 350);
+    }, true);
+    document.addEventListener("pointerout", e => {
+      if (e.pointerType !== "touch" && anchor && !anchor.contains(e.relatedTarget)) hide();
+    }, true);
+    document.addEventListener("focusin", e => {
+      if (e.target.matches(":focus-visible")) show(e.target, 0);
+    });
+    document.addEventListener("focusout", e => { if (anchor?.contains(e.target)) hide(); });
+    document.addEventListener("pointerdown", e => {
+      suppress = null;
+      hide();
+      if (e.pointerType === "touch") show(e.target, 500, e);
+    }, true);
+    document.addEventListener("pointermove", e => {
+      if (touch && Math.hypot(touch.clientX - e.clientX, touch.clientY - e.clientY) > 10) hide();
+    }, true);
+    document.addEventListener("pointerup", () => {
+      if (touch && !bubble) hide();
+      else if (touch) timer = setTimeout(hide, 4000);
+    }, true);
+    document.addEventListener("pointercancel", hide, true);
+    document.addEventListener("click", e => {
+      if (e.detail && suppress?.contains(e.target)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+      suppress = null;
+    }, true);
+    document.addEventListener("keydown", e => {
+      if (anchor && e.key === "Escape") {
+        if (bubble) e.stopImmediatePropagation();
+        hide();
+      }
+    }, true);
+    document.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide);
+    window.addEventListener("blur", hide);
+  }
+
+
+
   const BASE = (window.NZB_BASE || "").replace(/\/+$/, "");
   const API = `${BASE}/api`;
   const PREFS_KEY = "nzbrush_ui_prefs_v2";
@@ -2730,6 +2830,7 @@
   };
 
   window.addEventListener("DOMContentLoaded", () => {
+    installTooltips();
     state.route = parseRouteFromLocation();
     window.history.replaceState({ ...state.route, nzPosition: historyPosition }, "", window.location.href);
     // Intercept nav link clicks for SPA History navigation (still supports Cmd/Ctrl/middle click!)

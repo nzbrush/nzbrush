@@ -3847,3 +3847,21 @@ tr.q-drop-invalid td {
 .output-path { display: flex; align-items: center; gap: .6rem; padding: .5rem 0; border-bottom: var(--border-w) solid var(--border); }
 .output-path code { flex: 1; min-width: 0; white-space: pre-wrap; user-select: all; }
 .output-path button { flex: none; }
+
+.app-hint {
+  position: fixed;
+  z-index: 2500;
+  pointer-events: none;
+  max-width: min(34rem, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+  padding: .45rem .7rem;
+  border: var(--border-w) solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-strong);
+  box-shadow: var(--shadow);
+  font: .9rem/1.45 var(--font-ui);
+}
