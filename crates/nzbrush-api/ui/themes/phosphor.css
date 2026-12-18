@@ -356,6 +356,11 @@
   content: "]";
   opacity: 0.75;
 }
+[data-ui="phosphor"] .modal-footer button.primary:not(:disabled),
+[data-ui="phosphor"] .form-actions button[type="submit"]:not(.secondary):not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
 [data-ui="phosphor"] button.ok {
   background: transparent;
   color: var(--ok);

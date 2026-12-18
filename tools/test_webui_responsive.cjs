@@ -786,7 +786,7 @@ test("views-config.js renders responsive cards with data-labels across config se
     const actions = form.slice(start);
     assert.match(actions, /<button type="submit"/);
     assert.ok(actions.includes(`type="button" class="secondary" id="${cancelId}"`), cancelId);
-    assert.ok(actions.indexOf(cancelId) > actions.indexOf('type="submit"'));
+    assert.ok(actions.indexOf(cancelId) < actions.indexOf('type="submit"'));
   };
   assertCancelRow("cfg-server-form", "btn-srv-cancel-edit");
   const serverHtml = getEl("config-content").innerHTML;
@@ -854,4 +854,27 @@ test("ACME keeps DNS help outside the field columns and styles email like other 
     assert.match(readUi(file), /input\[type="text"\],\s*(?:\[data-ui="phosphor"\]\s*)?input\[type="email"\],/);
   }
   assert.match(css, /input\[type="email"\]:focus-visible/);
+});
+
+test("editor actions keep tools before cancel and submit last in DOM order", () => {
+  const files = ["views-config", "views-config-fields", "views-config-automation", "views-config-providers", "views-wizard"];
+  let count = 0;
+  for (const file of files) {
+    const rows = readUi(file + ".js").matchAll(/<div class="row form-actions">([\s\S]*?)<\/div>/g);
+    for (const [, html] of rows) {
+      const buttons = html.match(/<button\b[^>]*>/g);
+      assert.match(buttons.at(-1), /type="submit"/, file);
+      for (const b of buttons.slice(0, -1)) assert.match(b, /type="button"/, file);
+      for (const b of buttons.slice(0, -2)) assert.match(b, /data-aux/, file);
+      count++;
+    }
+  }
+  assert.ok(count >= 12);
+  assert.doesNotMatch(readUi("styles.css"), /\.modal-footer\s*\{[^}]*column-reverse/);
+});
+
+test("modal alternatives are distinct from final destructive confirmations", () => {
+  assert.match(readUi("core.js"), /tr\("Discard changes"\), intent: "discard"/);
+  assert.match(readUi("views-main.js"), /I18N.t\("Pause Indefinitely"\), intent: "alternate"/);
+  assert.match(readUi("styles.css"), /\[data-alternative="discard"\]\s*\{[^}]*var\(--danger-text\)/);
 });

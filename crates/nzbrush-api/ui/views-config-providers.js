@@ -137,9 +137,9 @@
           </div>
           <div id="srv-test-banner" aria-live="polite"></div>
           <div class="row form-actions">
-            <button type="submit" id="btn-srv-save">${editing ? I18N.t("save") : I18N.t("Add Server")}</button>
-            <button type="button" class="secondary" id="btn-srv-test-form">${esc(I18N.t("Test Connection (No Save)"))}</button>
+            <button type="button" data-aux class="secondary" id="btn-srv-test-form">${esc(I18N.t("Test Connection (No Save)"))}</button>
             <button type="button" class="secondary" id="btn-srv-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
+            <button type="submit" id="btn-srv-save">${editing ? I18N.t("save") : I18N.t("Add Server")}</button>
           </div>
         </form>
       </div>`
@@ -446,9 +446,9 @@
           </div>
           <div id="idx-test-out" aria-live="polite"></div>
           <div class="row form-actions">
-            <button type="submit" id="btn-idx-save">${esc(editing ? I18N.t("Save Indexer Changes") : I18N.t("Save Indexer"))}</button>
-            <button type="button" class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer (No Save)"))}</button>
+            <button type="button" data-aux class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer (No Save)"))}</button>
             <button type="button" class="secondary" id="btn-idx-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
+            <button type="submit" id="btn-idx-save">${esc(editing ? I18N.t("Save Indexer Changes") : I18N.t("Save Indexer"))}</button>
           </div>
         </form>
       </div>`
@@ -746,9 +746,9 @@
             ],
           })}
           <div class="row form-actions">
+            <button type="button" data-aux class="secondary caution" id="btn-px-clear-socks">${esc(I18N.t("Clear SOCKS5"))}</button>
+            <button type="button" data-aux class="secondary caution" id="btn-px-clear-http">${esc(I18N.t("Clear HTTP/HTTPS"))}</button>
             <button type="submit">${esc(I18N.t("save"))}</button>
-            <button type="button" class="secondary caution" id="btn-px-clear-socks">${esc(I18N.t("Clear SOCKS5"))}</button>
-            <button type="button" class="secondary caution" id="btn-px-clear-http">${esc(I18N.t("Clear HTTP/HTTPS"))}</button>
           </div>
         </form>
       </div>

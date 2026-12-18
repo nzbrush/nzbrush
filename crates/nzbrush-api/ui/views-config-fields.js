@@ -519,9 +519,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         </div>
         ${token_set ? check("clear_token", I18N.t("Clear saved DNS credentials")) : '<input type="checkbox" hidden id="tls-clear_token">'}
         <div id="tls-redirect">${check("redirect_http", I18N.t("Redirect HTTP to HTTPS"))}</div>
-        <div class="row">
+        <div class="row form-actions">
+          ${active_mode === "manual" && !pending ? `<button type="button" data-aux id="tls-reload" class="secondary">${esc(I18N.t("Reload certificate"))}</button>` : ""}
           <button type="submit">${esc(I18N.t("save"))}</button>
-          ${active_mode === "manual" && !pending ? `<button type="button" id="tls-reload" class="secondary">${esc(I18N.t("Reload certificate"))}</button>` : ""}
         </div>
       </form>`;
     const form = panel.querySelector("form");

@@ -275,10 +275,10 @@
               ${uiField({ id: "g-webuser", label: I18N.t("Web Username"), value: m.web_username || "", placeholder: I18N.t("Optional admin username") })}
               ${uiField({ id: "g-webpass", type: "password", label: I18N.t("Web Password"), value: "", placeholder: m.has_web_login ? I18N.t("Saved — leave blank to keep") : I18N.t("Enter password") })}
             </div>
-            <div class="row">
+            <div class="row form-actions">
+              <button type="button" data-aux class="secondary caution sm" id="btn-disable-weblogin">${esc(I18N.t("Disable Web Login"))}</button>
+              <button type="button" data-aux class="secondary danger sm" id="btn-revoke-all-sessions">${esc(I18N.t("Revoke All Sessions"))}</button>
               <button type="submit" class="sm">${esc(I18N.t("Save Web Login"))}</button>
-              <button type="button" class="secondary caution sm" id="btn-disable-weblogin">${esc(I18N.t("Disable Web Login"))}</button>
-              <button type="button" class="secondary danger sm" id="btn-revoke-all-sessions">${esc(I18N.t("Revoke All Sessions"))}</button>
             </div>
           </form>
           <h3>${esc(I18N.t("Active Sessions"))} (${sessions.length})</h3>
@@ -347,9 +347,9 @@
               ${uiCheck({ id: "ab-inc-cfg", param: "auto_backup_include_config", checked: m.auto_backup_include_config !== false, label: I18N.t("Include Config TOML (redacted)") })}
               ${uiCheck({ id: "ab-inc-db", param: "auto_backup_include_state_db", checked: m.auto_backup_include_state_db !== false, label: I18N.t("Include State Database (SQLite)") })}
             </div>
-            <div class="row">
+            <div class="row form-actions">
+              <button type="button" data-aux class="secondary" id="btn-run-autobackup"${backupPermAttrs}>${esc(I18N.t("Run Auto-Backup Now"))}</button>
               <button type="submit"${backupPermAttrs}>${esc(I18N.t("Save Auto-Backup Settings"))}</button>
-              <button type="button" class="secondary" id="btn-run-autobackup"${backupPermAttrs}>${esc(I18N.t("Run Auto-Backup Now"))}</button>
             </div>
             <div id="ab-perm-note" class="muted"${initialBackupPerm.reason ? "" : " hidden"}>${esc(initialBackupPerm.reason)}</div>
           </form>

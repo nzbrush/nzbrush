@@ -792,7 +792,7 @@
           onClose: () => resolve("stay"),
           actions: [
             { label: tr("Keep editing"), className: "secondary" },
-            { label: tr("Discard changes"), className: "secondary danger", onClick: choose("discard") },
+            { label: tr("Discard changes"), intent: "discard", onClick: choose("discard") },
             { label: tr("Save Changes"), className: "primary", onClick: choose("save") },
           ],
         });
@@ -1747,10 +1747,21 @@
 
     const footer = document.createElement("div");
     footer.className = "modal-footer";
-    for (const act of actions) {
+    // Action contract: optional alternative | safe exit, primary decision.
+    // Build in reading order so keyboard navigation never depends on CSS order.
+    const alternative = act => act.intent === "discard" || act.intent === "alternate";
+    const ordered = [...actions.filter(alternative), ...actions.filter(act => !alternative(act))];
+    let safeExit;
+    for (const act of ordered) {
       const btn = document.createElement("button");
       btn.type = act.type || "button";
-      btn.className = act.className || "secondary";
+      if (alternative(act)) {
+        btn.className = "secondary";
+        btn.dataset.alternative = act.intent;
+      } else {
+        btn.className = act.className || "secondary";
+        if (!act.onClick) safeExit ??= btn;
+      }
       btn.textContent = act.label;
       if (act.id) btn.id = act.id;
       btn.addEventListener("click", async () => {
@@ -1781,9 +1792,9 @@
         return;
       }
       if (ev.key === "Tab") {
-        const focusables = dialog.querySelectorAll(
-          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]):not(.select-native), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-        );
+        const focusables = Array.from(dialog.querySelectorAll(
+          "a[href], button, input, select, textarea, [tabindex]"
+        )).filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
         if (!focusables.length) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
@@ -1804,9 +1815,12 @@
     document.body.appendChild(backdrop);
     activeModal = { backdrop, prevFocus, onKeyDown, onClose };
 
-    // Move focus inside modal
-    const firstInput = dialog.querySelector("input:not([disabled]), select:not([disabled]):not(.select-native), textarea:not([disabled]), button:not([disabled])");
-    if (firstInput) firstInput.focus();
+    // Never focus a destructive confirmation or the header close button by default.
+    const confirmation = footer.querySelector(".danger, .warn, .caution");
+    const editor = !confirmation && Array.from(bodyWrap.querySelectorAll(
+      'input:not([type="hidden"]), select, textarea, button.select-trigger'
+    )).find(el => !el.matches(":disabled, [readonly]") && el.getClientRects().length);
+    (editor || safeExit || xBtn).focus();
     return dialog;
   }
 

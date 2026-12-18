@@ -125,8 +125,8 @@
           ${uiField({ id: "c-groups", param: "groups", label: listLabel(I18N.t("Indexer categories and newsgroups")), value: editCat ? (editCat.groups || []).join(", ") : "", placeholder: "tv, alt.binaries.tv*" })}
           <div class="muted">${esc(I18N.t("Effective path preview:"))} <code class="mono" id="c-dir-preview">${esc(effectiveDirPreview(editCat ? editCat.dir : ""))}</code></div>
           <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save Category"))}</button>
             <button type="button" class="secondary" id="c-cancel-edit">${esc(editCat ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
+            <button type="submit">${esc(I18N.t("Save Category"))}</button>
           </div>
         </form>
       </div>`
@@ -251,8 +251,8 @@
           <p class="muted">${esc(I18N.t("Smaller files and samples are moved without renaming."))}</p>
           ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button>
             <button type="button" class="secondary" id="btn-sort-cancel">${esc(I18N.t("cancel"))}</button>
+            <button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button>
           </div>
         </form>
       </div>`
@@ -408,9 +408,9 @@
           ${uiCheck({ id: "n-enabled", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div id="n-test-out" aria-live="polite"></div>
           <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save Channel"))}</button>
-            <button type="button" class="secondary" id="btn-n-test-draft">${esc(I18N.t("Test Draft (Unsaved)"))}</button>
+            <button type="button" data-aux class="secondary" id="btn-n-test-draft">${esc(I18N.t("Test Draft (Unsaved)"))}</button>
             <button type="button" class="secondary" id="btn-notify-cancel">${esc(I18N.t("cancel"))}</button>
+            <button type="submit">${esc(I18N.t("Save Channel"))}</button>
           </div>
         </form>
       </div>`
@@ -563,8 +563,8 @@
           <div class="row" id="sch-days">${dayNames.map((dn, idx) => uiCheck({ className: "sch-day", value: idx + 1, label: dn })).join("")}</div>
           ${uiCheck({ id: "sch-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save Schedule"))}</button>
             <button type="button" class="secondary" id="btn-sch-cancel">${esc(I18N.t("cancel"))}</button>
+            <button type="submit">${esc(I18N.t("Save Schedule"))}</button>
           </div>
         </form>
       </div>`
@@ -703,9 +703,9 @@
           </div>
 
           <div class="row form-actions">
-            <button type="submit">${esc(I18N.t("Save RSS Feed"))}</button>
-            <button type="button" class="secondary" id="btn-rss-preview-draft">${esc(I18N.t("Preview Current Rules (No Enqueue)"))}</button>
+            <button type="button" data-aux class="secondary" id="btn-rss-preview-draft">${esc(I18N.t("Preview Current Rules (No Enqueue)"))}</button>
             <button type="button" class="secondary" id="btn-rss-cancel-edit">${esc(editFeed ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
+            <button type="submit">${esc(I18N.t("Save RSS Feed"))}</button>
           </div>
         </form>
       </div>`

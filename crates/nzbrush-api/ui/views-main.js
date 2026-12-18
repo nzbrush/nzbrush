@@ -390,7 +390,7 @@
       triggerEl,
       actions: [
         { label: I18N.t("cancel"), className: "secondary" },
-        { label: I18N.t("Pause Indefinitely"), className: "warn", onClick: () => APP.postAction("pause", {}, { okMsg: I18N.t("Global downloads paused") }) },
+        { label: I18N.t("Pause Indefinitely"), intent: "alternate", onClick: () => APP.postAction("pause", {}, { okMsg: I18N.t("Global downloads paused") }) },
         {
           label: I18N.t("Start Timed Pause"),
           className: "primary",

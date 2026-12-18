@@ -755,9 +755,9 @@
                    </div>
                    <div id="wiz-test-out" aria-live="polite"></div>
                    <div class="row form-actions">
-                     <button type="submit" class="primary" id="wiz-save-btn">${esc(I18N.t("Save Server & Finish"))}</button>
-                     <button type="button" class="secondary" id="wiz-test-btn">${esc(I18N.t("Test Connection"))}</button>
+                     <button type="button" data-aux class="secondary" id="wiz-test-btn">${esc(I18N.t("Test Connection"))}</button>
                      <button type="button" class="secondary" id="wiz-back-2">${esc(I18N.t("Back"))}</button>
+                     <button type="submit" class="primary" id="wiz-save-btn">${esc(I18N.t("Save Server & Finish"))}</button>
                    </div>
                  </form>
                  ${renderWizardMigrateCard()}
