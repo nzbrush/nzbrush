@@ -12,6 +12,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Info-ZIP on Unix can store UTF-8 bytes without setting the UTF-8 flag.
+/// Prefer well-formed UTF-8 like our legacy RAR reader; keep zip's CP437
+/// fallback for non-UTF-8. Valid Unicode Path extra fields are already
+/// reflected in name_raw() by zip. Both paths still pass through safe_join.
+pub(super) fn zip_member_name<'a, R: Read>(entry: &'a zip::read::ZipFile<'_, R>) -> &'a str {
+    std::str::from_utf8(entry.name_raw()).unwrap_or_else(|_| entry.name())
+}
+
 pub(super) fn extract_tar<R: Read>(
     reader: R,
     source: &Path,
@@ -513,7 +521,8 @@ fn extract_zip_plan(
             if entry.is_dir() {
                 continue;
             }
-            let desired_target = safe_join_extract_path(dest_dir, entry.name(), options.flat)?;
+            let desired_target =
+                safe_join_extract_path(dest_dir, zip_member_name(&entry), options.flat)?;
             let (target, mut out) =
                 create_unique_extract_file(&desired_target).map_err(map_write_io_error)?;
             crate::storage::try_preallocate_file(&out, entry.size());

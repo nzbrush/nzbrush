@@ -874,3 +874,34 @@ fn test_rar_hp_password_candidates_keep_broken_no_error_pollution() {
         }
     }
 }
+
+#[test]
+fn zip_unflagged_unicode_and_cp437_keep_original_member_paths() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sample.zip");
+    for (raw, expected) in [
+        ("目录/示例.txt".as_bytes(), "目录/示例.txt"),
+        (b"caf\x82.txt", "café.txt"),
+    ] {
+        // Use an ASCII placeholder to reproduce an Info-ZIP header with no
+        // language flag or Unicode Path extra field in either directory.
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let placeholder = "x".repeat(raw.len());
+        zip.start_file(&placeholder, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"payload").unwrap();
+        let mut bytes = zip.finish().unwrap().into_inner();
+        let central = bytes.windows(4).rposition(|b| b == b"PK\x01\x02").unwrap();
+        for offset in [30, central + 46] {
+            assert_eq!(&bytes[offset..offset + raw.len()], placeholder.as_bytes());
+            bytes[offset..offset + raw.len()].copy_from_slice(raw);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let out = dir.path().join("out");
+        assert!(matches!(
+            extract_archive_set(&path, std::slice::from_ref(&path), &out, false, &[]).unwrap(),
+            ExtractOutcome::Success(_)
+        ));
+        assert_eq!(std::fs::read(out.join(expected)).unwrap(), b"payload");
+    }
+}

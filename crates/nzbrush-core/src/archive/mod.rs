@@ -362,7 +362,7 @@ fn prescan_zip_par2(
             continue;
         }
         if let Some((target_dir, is_rec)) =
-            resolve_prescan_par2_dir(dest_dir, raw_entry.name(), flat)
+            resolve_prescan_par2_dir(dest_dir, formats::zip_member_name(&raw_entry), flat)
         {
             cands.push((is_rec, size, idx, target_dir));
         }
