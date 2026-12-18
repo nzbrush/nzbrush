@@ -639,7 +639,15 @@ test("views-config.js renders responsive cards with data-labels across config se
         await select.trigger("change");
         assert.equal(fields.innerHTML, "");
       }
-      if (section === "sorting") assert.ok(html.includes(translated("TV")), lang);
+      if (section === "sorting") {
+        for (const label of ["TV", "Filename", "Job Name", "Resolution", "Decade", "Preview file size (bytes)"]) {
+          assert.ok(html.includes(translated(label)), lang + " " + label);
+        }
+        for (const token of ["%dn", "%fn", "%r", "%0m/%0d", "%decade/%0decade", ".%ext"]) {
+          assert.ok(html.includes("<code>" + token + "</code>"), lang + " " + token);
+        }
+        assert.ok(html.includes('data-param="size_bytes"'));
+      }
       const tables = [...html.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/g)].map((m) => m[0]);
       assert.ok(tables.length > 0, `config/${section}: expected at least one rendered table`);
       for (const tableHtml of tables) {
@@ -810,6 +818,12 @@ test("views-config.js renders responsive cards with data-labels across config se
     app.state.route = { tab: "config", configSection: section };
     win.NZB_VIEWS_CONFIG.renderConfig();
     click("#btn-" + key + "-new");
+    if (section === "sorting") {
+      const html = getEl("config-content").innerHTML;
+      assert.ok(html.includes('data-param="min_size_bytes"'));
+      assert.ok(html.includes('data-preset="%sn/%y/%sn - %y-%0m-%0d.%ext" data-ptype="date"'));
+      assert.ok(html.includes(win.NZB_I18N.t("Smaller files and samples are moved without renaming.")));
+    }
     assertCancelRow("cfg-" + (key === "srv" ? "server" : key) + "-form", cancel);
     click("#" + cancel);
     assert.ok(!getEl("config-content").innerHTML.includes('id="' + cancel + '"'));

@@ -199,7 +199,11 @@
         <p class="muted">${esc(I18N.t("The first enabled rule matching the category and media type is used."))}
           <code>%sn</code> (${esc(I18N.t("Show name"))}), <code>%s/%0s</code> (${esc(I18N.t("Season"))}),
           <code>%e/%0e</code> (${esc(I18N.t("Episode"))}), <code>%en</code> (${esc(I18N.t("Episode title"))}),
-          <code>%title</code>, <code>%y</code> (${esc(I18N.t("Year"))}), <code>%ext</code>.</p>
+          <code>%title</code> (${esc(I18N.t("Title"))}), <code>%r</code> (${esc(I18N.t("Resolution"))}),
+          <code>%y</code> (${esc(I18N.t("Year"))}), <code>%0m/%0d</code> (${esc(I18N.t("Date"))}),
+          <code>%decade/%0decade</code> (${esc(I18N.t("Decade"))}),
+          <code>%fn</code> (${esc(I18N.t("Filename"))}), <code>%dn</code> (${esc(I18N.t("Job Name"))}),
+          <code>.%ext</code> (${esc(I18N.t("Extension"))}).</p>
         ${uiTable({
           headers: ["#", I18N.t("Name"), I18N.t("Type"), I18N.t("Categories"), I18N.t("Template"), I18N.t("metricStatus"), I18N.t("Actions")],
           emptyText: I18N.t("No sorting rules configured."),
@@ -237,9 +241,11 @@
           <div class="row">
             <button type="button" class="secondary sm" data-preset="%sn/Season %0s/%sn - S%0sE%0e.%ext" data-ptype="tv">${esc(I18N.t("Preset: TV"))}</button>
             <button type="button" class="secondary sm" data-preset="%title (%y)/%title (%y).%ext" data-ptype="movie">${esc(I18N.t("Preset: Movie"))}</button>
-            <button type="button" class="secondary sm" data-preset="%sn/%y/%sn - %y-%m-%d.%ext" data-ptype="date">${esc(I18N.t("Preset: Date"))}</button>
+            <button type="button" class="secondary sm" data-preset="%sn/%y/%sn - %y-%0m-%0d.%ext" data-ptype="date">${esc(I18N.t("Preset: Date"))}</button>
           </div>
           ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, anime" })}
+          ${uiField({ id: "so-min", param: "min_size_bytes", type: "number", min: 0, label: I18N.t("Minimum size to rename (bytes)"), value: 0 })}
+          <p class="muted">${esc(I18N.t("Smaller files and samples are moved without renaming."))}</p>
           ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div class="row form-actions">
             <button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button>
@@ -259,6 +265,7 @@
             ${uiField({ id: "sp-cat", param: "category", trim: true, label: I18N.t("Category"), value: "tv" })}
             ${uiField({ id: "sp-ext", param: "ext", trim: true, label: I18N.t("Extension"), value: "mkv" })}
           </div>
+          ${uiField({ id: "sp-size", param: "size_bytes", type: "number", min: 0, label: I18N.t("Preview file size (bytes)"), value: 1500000000 })}
           <div class="row"><button type="submit" class="secondary">${esc(I18N.t("Run Preview"))}</button></div>
         </form>
         <div id="sp-result" style="margin-top:0.75rem;" aria-live="polite"></div>

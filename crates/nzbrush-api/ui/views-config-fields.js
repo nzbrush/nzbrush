@@ -237,10 +237,12 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
       ["so-type", "sort_type", "Media Type"],
       ["so-tpl", "template", "Template"],
       ["so-cats", "categories", "Categories"],
+      ["so-min", "min_size_bytes", "Minimum size to rename (bytes)"],
       ["so-en", "enabled", "Enabled"],
       ["sp-sample", "sample", "Sample Release Name"],
       ["sp-cat", "category", "Category"],
       ["sp-ext", "ext", "Extension"],
+      ["sp-size", "size_bytes", "Preview file size (bytes)"],
     ],
     notify: [
       ["n-events", "events", "Trigger Events (leave all unchecked for ALL events):"],
