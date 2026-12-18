@@ -1,3 +1,5 @@
+mod mattermost;
+
 use crate::http_client::{build_http_client, percent_decode_utf8_strict};
 use crate::scripts::run_notification_script;
 use base64::Engine;
@@ -413,7 +415,7 @@ fn apprise_http_origin(parsed: &Url, scheme: &str, service: &str) -> Result<Stri
 
 /// Pure-Rust Apprise URL dispatcher supporting `json://`, `jsons://`, `webhook://`, `webhooks://`,
 /// `tgram://`, `pover://`, `gotify://`, `gotifys://`, `bark://`, `barks://`, `pbul://`,
-/// `ntfy://`, `ntfys://`, `discord://`, `slack://`, `mailto://`, and `mailtos://`.
+/// `ntfy://`, `ntfys://`, `mmost://`, `mmosts://`, `discord://`, `slack://`, `mailto://`, and `mailtos://`.
 async fn send_apprise_url(
     cfg: &Config,
     raw_url: &str,
@@ -542,6 +544,7 @@ async fn send_apprise_url(
             })
             .await
         }
+        "mmost" | "mmosts" => mattermost::send(cfg, &parsed, title, message).await,
         "discord" => {
             let wid = parsed.host_str().ok_or("discord URL missing webhook_id")?;
             let wtok = parsed.path().trim_start_matches('/');

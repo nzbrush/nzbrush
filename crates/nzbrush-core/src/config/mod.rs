@@ -605,6 +605,14 @@ fn redact_webhook_path(path: &str, host_lower: &str) -> String {
         }
     }
 
+    // Mattermost incoming webhooks can live under a reverse proxy prefix.
+    for idx in 1..len {
+        if segs[idx - 1].eq_ignore_ascii_case("hooks") && !segs[idx].is_empty() {
+            segs[idx] = std::borrow::Cow::Borrowed(SECRET_MASK);
+            changed = true;
+        }
+    }
+
     // 3. Slack HTTPS webhooks:
     //    - `/services/<T...>/<B...>/<TOKEN>[/...]` -> preserve `<T...>/<B...>`, mask `<TOKEN>`
     //    - `/services/xox*[/...]` -> mask the `xox*` token and any subsequent segments
@@ -745,7 +753,7 @@ pub fn redact_url_secrets(raw: &str) -> String {
             let host_is_bot_token = is_slack_token_segment(authority_host);
             out.push_str(&redact_slack_apprise_path(path, host_is_bot_token));
         }
-        "gotify" | "gotifys" => {
+        "gotify" | "gotifys" | "mmost" | "mmosts" => {
             push_redacted_authority(&mut out, authority);
             out.push_str(&redact_last_non_empty_path_segment(path));
         }
