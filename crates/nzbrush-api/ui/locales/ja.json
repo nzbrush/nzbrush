@@ -1317,5 +1317,10 @@
   "Setup complete. Server settings saved.": "セットアップが完了し、サーバー設定を保存しました。",
   "Cancel automatic resume": "自動再開を取り消す",
   "Automatic resume cancelled. The queue is still paused.": "自動再開を取り消しました。キューは一時停止中です。",
-  "No log entries at this level. Select Debug for more detail.": "このレベルのログはありません。詳細を確認するには Debug を選択してください。"
+  "No log entries at this level. Select Debug for more detail.": "このレベルのログはありません。詳細を確認するには Debug を選択してください。",
+  "New connections": "新しい接続から適用",
+  "New HTTP requests": "新しい HTTP リクエストから適用",
+  "New jobs": "新規ジョブから適用",
+  "Next notification": "次の通知から適用",
+  "Connection settings apply to new connections. Active transfers may continue on existing connections.": "接続設定は新しい接続から適用されます。転送中は既存の接続を使い続ける場合があります。"
 }

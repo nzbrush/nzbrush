@@ -1317,5 +1317,10 @@
   "Setup complete. Server settings saved.": "설정이 완료되었습니다. 서버 설정을 저장했습니다.",
   "Cancel automatic resume": "자동 재개 취소",
   "Automatic resume cancelled. The queue is still paused.": "자동 재개를 취소했습니다. 대기열은 일시 정지 상태입니다.",
-  "No log entries at this level. Select Debug for more detail.": "이 수준의 로그가 없습니다. 자세한 내용을 보려면 Debug를 선택하세요."
+  "No log entries at this level. Select Debug for more detail.": "이 수준의 로그가 없습니다. 자세한 내용을 보려면 Debug를 선택하세요.",
+  "New connections": "새 연결부터 적용",
+  "New HTTP requests": "새 HTTP 요청부터 적용",
+  "New jobs": "새 작업부터 적용",
+  "Next notification": "다음 알림부터 적용",
+  "Connection settings apply to new connections. Active transfers may continue on existing connections.": "연결 설정은 새 연결부터 적용됩니다. 진행 중인 전송에는 기존 연결이 계속 사용될 수 있습니다."
 }

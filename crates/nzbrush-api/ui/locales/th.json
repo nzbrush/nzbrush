@@ -1317,5 +1317,10 @@
   "Setup complete. Server settings saved.": "ตั้งค่าเสร็จแล้ว บันทึกการตั้งค่าเซิร์ฟเวอร์แล้ว",
   "Cancel automatic resume": "ยกเลิกการทำงานต่ออัตโนมัติ",
   "Automatic resume cancelled. The queue is still paused.": "ยกเลิกการทำงานต่ออัตโนมัติแล้ว คิวยังคงหยุดชั่วคราว",
-  "No log entries at this level. Select Debug for more detail.": "ไม่มีบันทึกในระดับนี้ เลือก Debug เพื่อดูรายละเอียดเพิ่มเติม"
+  "No log entries at this level. Select Debug for more detail.": "ไม่มีบันทึกในระดับนี้ เลือก Debug เพื่อดูรายละเอียดเพิ่มเติม",
+  "New connections": "มีผลกับการเชื่อมต่อใหม่",
+  "New HTTP requests": "มีผลกับคำขอ HTTP ใหม่",
+  "New jobs": "มีผลกับงานใหม่",
+  "Next notification": "มีผลกับการแจ้งเตือนครั้งถัดไป",
+  "Connection settings apply to new connections. Active transfers may continue on existing connections.": "การตั้งค่ามีผลกับการเชื่อมต่อใหม่ การถ่ายโอนที่กำลังดำเนินอยู่อาจใช้การเชื่อมต่อเดิมต่อไป"
 }

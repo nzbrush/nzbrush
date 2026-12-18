@@ -1317,5 +1317,10 @@
   "Setup complete. Server settings saved.": "Configuración completada. Se han guardado los ajustes del servidor.",
   "Cancel automatic resume": "Cancelar reanudación automática",
   "Automatic resume cancelled. The queue is still paused.": "Reanudación automática cancelada. La cola sigue en pausa.",
-  "No log entries at this level. Select Debug for more detail.": "No hay registros en este nivel. Selecciona Debug para ver más detalles."
+  "No log entries at this level. Select Debug for more detail.": "No hay registros en este nivel. Selecciona Debug para ver más detalles.",
+  "New connections": "En conexiones nuevas",
+  "New HTTP requests": "En nuevas solicitudes HTTP",
+  "New jobs": "En tareas nuevas",
+  "Next notification": "En la próxima notificación",
+  "Connection settings apply to new connections. Active transfers may continue on existing connections.": "Los ajustes se aplican a conexiones nuevas. Las transferencias en curso pueden seguir usando las conexiones existentes."
 }

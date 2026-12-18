@@ -1317,5 +1317,10 @@
   "Setup complete. Server settings saved.": "Настройка завершена. Параметры сервера сохранены.",
   "Cancel automatic resume": "Отменить автоматическое возобновление",
   "Automatic resume cancelled. The queue is still paused.": "Автоматическое возобновление отменено. Очередь остаётся на паузе.",
-  "No log entries at this level. Select Debug for more detail.": "На этом уровне нет записей. Выберите Debug для получения подробностей."
+  "No log entries at this level. Select Debug for more detail.": "На этом уровне нет записей. Выберите Debug для получения подробностей.",
+  "New connections": "При новых подключениях",
+  "New HTTP requests": "При новых HTTP-запросах",
+  "New jobs": "Для новых заданий",
+  "Next notification": "Со следующего уведомления",
+  "Connection settings apply to new connections. Active transfers may continue on existing connections.": "Настройки действуют для новых подключений. Текущие передачи могут продолжаться через прежние подключения."
 }

@@ -1317,5 +1317,10 @@
   "Setup complete. Server settings saved.": "Installatie voltooid. Serverinstellingen opgeslagen.",
   "Cancel automatic resume": "Automatisch hervatten annuleren",
   "Automatic resume cancelled. The queue is still paused.": "Automatisch hervatten geannuleerd. De wachtrij blijft gepauzeerd.",
-  "No log entries at this level. Select Debug for more detail.": "Geen logregels op dit niveau. Kies Debug voor meer details."
+  "No log entries at this level. Select Debug for more detail.": "Geen logregels op dit niveau. Kies Debug voor meer details.",
+  "New connections": "Bij nieuwe verbindingen",
+  "New HTTP requests": "Bij nieuwe HTTP-verzoeken",
+  "New jobs": "Bij nieuwe taken",
+  "Next notification": "Bij de volgende melding",
+  "Connection settings apply to new connections. Active transfers may continue on existing connections.": "De instellingen gelden voor nieuwe verbindingen. Lopende overdrachten kunnen bestaande verbindingen blijven gebruiken."
 }

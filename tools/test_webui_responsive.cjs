@@ -553,6 +553,13 @@ test("views-config.js renders responsive cards with data-labels across config se
       win.NZB_VIEWS_CONFIG.renderConfig();
       const html = getEl("config-content").innerHTML;
       const translated = (key) => app.esc(win.NZB_I18N.t(key));
+      const timing = {
+        general: "Immediate", categories: "Next task or processing stage",
+        notify: "Next notification", scheduling: "Next polling cycle",
+        rss: "Next polling cycle", nzbsearch: "New HTTP requests",
+        server: "Connection settings apply to new connections. Active transfers may continue on existing connections.",
+      }[section];
+      if (timing) assert.ok(html.includes(translated(timing)), lang + " " + section);
       if (section === "server") {
         assert.ok(html.includes(`<h2>${app.esc(win.NZB_I18N.configLabel("server"))} (1)</h2>`), lang);
         assert.ok(html.includes(`data-label="${translated("Host")}"`), lang);
@@ -639,6 +646,9 @@ test("views-config.js renders responsive cards with data-labels across config se
   // Also test Proxy Effective Route Inspector table
   app.state.route = { tab: "config", configSection: "proxy" };
   win.NZB_VIEWS_CONFIG.renderConfig();
+  for (const key of ["New connections", "New HTTP requests"]) {
+    assert.ok(getEl("config-content").innerHTML.includes(win.NZB_I18N.t(key)));
+  }
   await getEl("cfg-proxy-explain-form").trigger("submit");
   await new Promise((resolve) => setImmediate(resolve));
   const proxyOut = getEl("px-explain-out").innerHTML;

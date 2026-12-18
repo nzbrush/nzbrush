@@ -4,7 +4,10 @@
   const { esc, uiField, uiSelect, uiCheck, uiOptions, uiTable, bindPostForm } = APP;
 
   // The API splits these fields on literal commas. Line-based URL fields use separate labels.
-  const listLabel = (label) => I18N.t("{label} (comma-separated)", { label });
+  const listLabel = (label, effect) => {
+    const text = I18N.t("{label} (comma-separated)", { label });
+    return effect ? `${text} · ${settingTiming(effect)}` : text;
+  };
 
   // Keep canonical mode references explicit for contract checks
   const CFG_MODES = { setServer: "mode=set_server", setCat: "mode=set_category" };
@@ -269,10 +272,10 @@
             ${uiField({ id: "g-host", param: hostOverridden ? undefined : "host", disabled: hostOverridden, trim: true, label: hostOverridden ? I18N.t("Listen Host (CLI/env override)") : I18N.t("Listen Host (Restart required)"), value: m.host || "127.0.0.1" })}
             ${uiField({ id: "g-port", param: portOverridden ? undefined : "port", disabled: portOverridden, trim: true, type: "number", min: 1, max: 65535, label: portOverridden ? I18N.t("Listen Port (CLI/env override)") : I18N.t("Listen Port (Restart required)"), value: m.port || 8080 })}
             ${uiField({ id: "g-urlbase", param: "url_base", trim: true, label: I18N.t("URL Base Prefix (Restart required)"), value: m.url_base || "", placeholder: "/nzbrush" })}
-            ${uiSelect({ id: "g-exposure", param: "inet_exposure", label: I18N.t("External Access (inet_exposure)"), options: exposureOptions(), selected: Number(m.inet_exposure ?? 5) })}
-            ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: I18N.t("Max Line Speed (bandwidth_max, e.g. 100M)"), value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
-            ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges")), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
-            ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: listLabel(I18N.t("Script environment variable prefixes")), value: (m.script_env_prefixes || []).join(", ") })}
+            ${uiSelect({ id: "g-exposure", param: "inet_exposure", label: `${I18N.t("External Access (inet_exposure)")} · ${settingTiming("hot")}`, options: exposureOptions(), selected: Number(m.inet_exposure ?? 5) })}
+            ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: `${I18N.t("Max Line Speed (bandwidth_max, e.g. 100M)")} · ${settingTiming("hot")}`, value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
+            ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges"), "hot"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
+            ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: listLabel(I18N.t("Script environment variable prefixes"), "next_use"), value: (m.script_env_prefixes || []).join(", ") })}
             <div class="stack">
               ${uiSelect({ id: "g-lang", param: "language", label: I18N.t("Default UI Language"), options: APP.LANG_OPTIONS, selected: I18N.normalize(m.language) })}
               ${I18N.getLang() !== I18N.normalize(m.language) ? `<button type="button" class="secondary sm" id="g-follow-language">${esc(I18N.t("useServerDefault"))}</button>` : ""}
@@ -299,6 +302,7 @@
           <h2>${esc(I18N.t("Web Login Account & Active Sessions"))}</h2>
           <p class="muted">${esc(I18N.t("Optional username/password login creates HttpOnly browser sessions. Leave blank to use API key authentication only."))}</p>
           <form id="cfg-weblogin-form" class="stack">
+            ${timingBadge("hot")}
             <div class="grid-2">
               ${uiField({ id: "g-webuser", label: I18N.t("Web Username"), value: m.web_username || "", placeholder: I18N.t("Optional admin username") })}
               ${uiField({ id: "g-webpass", type: "password", label: I18N.t("Web Password"), value: "", placeholder: m.has_web_login ? I18N.t("Saved — leave blank to keep") : I18N.t("Enter password") })}
@@ -347,6 +351,7 @@
           <h3>${esc(I18N.t("Automatic Scheduled Backups"))}</h3>
           <p class="muted">${esc(I18N.t("Automatically creates credential-redacted TOML config and scrubbed SQLite state backups in admin_dir/backups and rotates older automatic backups."))}</p>
           <form id="cfg-autobackup-form" class="stack">
+            ${timingBadge("next_cycle")}
             ${uiCheck({ id: "ab-enabled", param: "auto_backup_enabled", checked: !!m.auto_backup_enabled, label: I18N.t("Enable automatic backups") })}
             <div class="grid-2">
               ${uiSelect({
@@ -849,15 +854,15 @@
             .map(
               ([id, key, label, val, noBrowse]) => `
             <div class="row" style="align-items:flex-end;">
-              ${uiField({ id, param: key, trim: true, label, value: val, style: "flex:1;min-width:220px;" })}
+              ${uiField({ id, param: key, trim: true, label: `${label} · ${settingTiming(key === "admin_dir" ? "restart" : key === "dirscan_dir" ? "next_cycle" : "next_use")}`, value: val, style: "flex:1;min-width:220px;" })}
               ${noBrowse ? "" : `<button type="button" class="secondary" data-browse-for="${id}">${esc(I18N.t("Browse"))}</button>`}
             </div>`
             )
             .join("")}
           <div class="grid-3">
             ${uiField({ id: "f-minfree", param: "min_free_space_bytes", trim: true, label: I18N.t("Minimum Free Space (bytes or e.g. 2G)"), value: m.min_free_space_bytes || 0 })}
-            ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, label: I18N.t("Watch Scan Interval (seconds)"), value: m.watch_dir_scan_secs || 5 })}
-            ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: listLabel(I18N.t("Allowed root directories")), value: (m.allowed_root_dirs || []).join(", ") })}
+            ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, label: `${I18N.t("Watch Scan Interval (seconds)")} · ${settingTiming("next_cycle")}`, value: m.watch_dir_scan_secs || 5 })}
+            ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: listLabel(I18N.t("Allowed root directories"), "hot"), value: (m.allowed_root_dirs || []).join(", ") })}
           </div>
           <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
         </form>
@@ -890,6 +895,7 @@
             ${servers.length ? `<button type="button" class="ghost icon-btn sm" id="btn-srv-more" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen("btn-srv-more")}" aria-label="${esc(I18N.t("More actions"))}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>` : ""}
           </div>
         </div>
+        <p class="muted">${esc(I18N.t("Connection settings apply to new connections. Active transfers may continue on existing connections."))}</p>
         ${uiTable({
           headers: [I18N.t("Server"), I18N.t("Host"), I18N.t("Status / Live Conns"), I18N.t("Priority / Policy"), I18N.t("Usage & Articles"), I18N.t("Actions")],
           emptyText: I18N.t("No servers configured."),
@@ -1125,6 +1131,7 @@
           <h2>${esc(I18N.t("Categories"))} (${cats.length})</h2>
           <button type="button" class="primary sm" id="btn-cat-new">${esc(I18N.t("Add Category"))}</button>
         </div>
+        ${timingBadge("next_use")}
         <p class="muted">${esc(I18N.t("End the category path with * to extract directly into that folder without creating a job subfolder."))}
           ${esc(I18N.t("Script environment variable prefixes"))}: <code>${esc(prefixes)}</code></p>
         ${uiTable({
@@ -1256,7 +1263,8 @@
         <div class="grid-2">
           <div class="card stack">
             <h2>${esc(I18N.t("Queue & Download Switches"))}</h2>
-            ${uiSelect({ id: "sw-defpp", param: "default_pp", label: I18N.t("Default Post-Processing Level"), optionsHtml: APP.ppOptions({ selected: Number(m.default_pp ?? 3) }) })}
+            ${timingBadge("next_use")}
+            ${uiSelect({ id: "sw-defpp", param: "default_pp", label: `${I18N.t("Default Post-Processing Level")} · ${settingTiming("job")}`, optionsHtml: APP.ppOptions({ selected: Number(m.default_pp ?? 3) }) })}
             ${queueChecks.map(([id, param, label]) => uiCheck({ id, param, checked: !!m[param], label })).join("")}
             <div class="grid-2">
               ${uiField({ id: "sw-retries", param: "max_art_tries", type: "number", min: 1, label: `${I18N.t("Max Article Retries")} · ${settingTiming("next_use")}`, value: m.max_art_tries ?? 3 })}
@@ -1266,6 +1274,7 @@
 
           <div class="card stack">
             <h2>${esc(I18N.t("Post-Processing, Naming & Archives"))}</h2>
+            ${timingBadge("next_use")}
             ${ppChecks.map(([id, param, label]) => uiCheck({ id, param, checked: !!m[param], label })).join("")}
             <div class="grid-2">
               ${uiSelect({ id: "sw-prescript", param: "pre_script", label: I18N.t("Pre-Queue Script"), options: I18N.scriptOptions(scripts), selected: m.pre_script || "None" })}
@@ -1277,6 +1286,7 @@
         <div class="grid-2">
           <div class="card stack">
             <h2>${esc(I18N.t("Encrypted archives, file extensions and duplicate jobs"))}</h2>
+            ${timingBadge("next_use")}
             ${uiSelect({ id: "sw-pwrar", param: "pause_on_pwrar", label: I18N.t("Encrypted Archive Policy (pause_on_pwrar)"), options: [[0, I18N.t("0 - Ignore / try anyway")], [1, I18N.t("1 - Pause job")], [2, I18N.t("2 - Abort / fail job")]], selected: Number(m.pause_on_pwrar || 0) })}
             ${uiField({ id: "sw-unwext", param: "unwanted_extensions", label: listLabel(I18N.t("File extensions to check")), value: (m.unwanted_extensions || []).join(", "), placeholder: "exe, scr, vbs" })}
             ${uiSelect({ id: "sw-unwmode", param: "unwanted_extensions_mode", label: I18N.t("Action on extension match"), options: [[0, I18N.t("0 - Off")], [1, I18N.t("1 - Pause")], [2, I18N.t("2 - Fail")]], selected: Number(m.unwanted_extensions_mode || 0) })}
@@ -1338,6 +1348,7 @@
           <h2>${esc(I18N.t("Sorting & Renaming Rules"))} (${rules.length})</h2>
           <button type="button" class="primary sm" id="btn-sort-new">${esc(I18N.t("Add Sorting Rule"))}</button>
         </div>
+        ${timingBadge("next_use")}
         <p class="muted">${esc(I18N.t("The first enabled rule matching the category and media type is used."))}
           <code>%sn</code> (${esc(I18N.t("Show name"))}), <code>%s/%0s</code> (${esc(I18N.t("Season"))}),
           <code>%e/%0e</code> (${esc(I18N.t("Episode"))}), <code>%en</code> (${esc(I18N.t("Episode title"))}),
@@ -1496,6 +1507,7 @@
           <h2>${esc(I18N.t("Notification Channels"))} (${channels.length})</h2>
           <button type="button" class="primary sm" id="btn-notify-new">${esc(I18N.t("Add Notification Channel"))}</button>
         </div>
+        ${timingBadge("notification")}
         <p class="muted">${esc(I18N.t("Supports Webhook, SMTP Email, Apprise, Notification Script, and OS Desktop notifications (OS permissions apply for local Desktop alerts)."))}</p>
         ${uiTable({
           headers: [I18N.t("Name"), I18N.t("Type"), I18N.t("Events"), I18N.t("Categories"), I18N.t("metricStatus"), I18N.t("Actions")],
@@ -1654,6 +1666,7 @@
           <h2>${esc(I18N.configLabel("scheduling"))} (${list.length})</h2>
           <button type="button" class="primary sm" id="btn-sch-new">${esc(I18N.t("Add Schedule"))}</button>
         </div>
+        ${timingBadge("next_cycle")}
         <p class="muted">${esc(I18N.t("Schedules use the server time zone ({zone}).", { zone: tz }))}</p>
         ${uiTable({
           headers: [I18N.t("Time"), I18N.t("Days of the week"), I18N.t("Action"), I18N.t("metricStatus"), I18N.t("Actions")],
@@ -1776,6 +1789,7 @@
             <button type="button" class="primary sm" id="btn-rss-new">${esc(I18N.t("Add RSS Feed"))}</button>
           </div>
         </div>
+        ${timingBadge("next_cycle")}
         ${uiTable({
           headers: [I18N.t("Feed"), I18N.t("URLs"), I18N.t("Rules"), I18N.t("Options"), I18N.t("Actions")],
           emptyText: I18N.t("No RSS feeds configured."),
@@ -2055,6 +2069,7 @@
             ${uiCheck({ id: "idx-global-en", checked: m.search_enabled !== false, label: I18N.t("Enable Built-In Parallel Indexer Search") })}
           </div>
         </div>
+        ${timingBadge("http")}
         <p class="muted">${esc(I18N.t("Enabled indexers are queried in parallel so a slow or failing indexer never blocks results from fast indexers. API keys are redacted on display and never exposed in browser download links."))}</p>
         ${uiTable({
           headers: [I18N.t("Name"), "URL", I18N.t("API Key"), I18N.t("API Quota"), I18N.t("metricStatus"), I18N.t("Actions")],
@@ -2429,13 +2444,23 @@
   }
 
   /* ==================== 11. SPECIAL ==================== */
+  function timingBadge(effect, scope = "") {
+    return `<span class="pill setting-timing">${scope ? esc(scope) + " · " : ""}${esc(settingTiming(effect))}</span>`;
+  }
+
   function settingTiming(effect) {
     switch (effect) {
+      case "connection": return I18N.t("New connections");
+      case "job": return I18N.t("New jobs");
+      case "notification": return I18N.t("Next notification");
+      case "http": return I18N.t("New HTTP requests");
       case "next_use": return I18N.t("Next task or processing stage");
       case "next_cycle": return I18N.t("Next polling cycle");
       case "restart_on_decrease": return I18N.t("Restart to reduce the limit");
       case "restart": return I18N.t("Restart required");
-      default: return I18N.t("Immediate");
+      case "live":
+      case "hot": return I18N.t("Immediate");
+      default: return I18N.t("Unknown");
     }
   }
 
@@ -2466,7 +2491,7 @@
             (it) => `
             <tr data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))}">
               <td data-label="${esc(I18N.t("Setting"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> ${it.is_default ? "" : `<span class="pill">${esc(I18N.t("Non-default"))}</span>`}</div><div class="muted">${esc(I18N.message(it.description))}</div></td>
-              <td data-label="${esc(I18N.t("Type / Timing"))}"><span class="pill">${esc(types.get(it.type) ?? it.type)}</span> <span class="pill ${it.effect.startsWith("restart") ? "info" : ""}">${esc(settingTiming(it.effect))}</span></td>
+              <td data-label="${esc(I18N.t("Type / Timing"))}"><span class="pill">${esc(types.get(it.type) ?? it.type)}</span> <span class="pill setting-timing ${it.effect?.startsWith("restart") ? "info" : ""}">${esc(settingTiming(it.effect))}</span></td>
               <td data-label="${esc(I18N.t("Current Value"))}">
                 ${
                   it.type === "boolean"
@@ -2525,6 +2550,7 @@
       ${lockBanner}
       <div class="card">
         <h2>${esc(I18N.t("HTTP(S) & SOCKS5 Proxy Configuration"))}</h2>
+        <div class="row">${timingBadge("connection", "NNTP")}${timingBadge("http")}</div>
         <p class="muted">${esc(I18N.t("SOCKS5 takes precedence over HTTP and HTTPS proxies."))}
           ${esc(I18N.t("In Auto mode NNTP uses HTTP CONNECT with an http:// proxy. If only an https:// proxy is configured, NNTP connects directly."))}
           ${esc(I18N.t("Targets matching no_proxy connect directly. Saved credentials stay masked until you replace or clear them."))}</p>

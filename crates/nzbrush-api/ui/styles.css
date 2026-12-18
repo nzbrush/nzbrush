@@ -1439,6 +1439,12 @@ button.job-toggle {
   color: var(--badge-active-text, var(--accent-contrast));
 }
 
+.pill.setting-timing {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  justify-self: start;
+  align-self: flex-start;
+}
 .pill.ok {
   background: var(--ok-bg);
   border-color: color-mix(in srgb, var(--ok) 45%, transparent);

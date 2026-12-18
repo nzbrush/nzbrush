@@ -1317,5 +1317,10 @@
   "Setup complete. Server settings saved.": "设置完成，已保存服务器配置。",
   "Cancel automatic resume": "取消自动继续",
   "Automatic resume cancelled. The queue is still paused.": "已取消自动继续，队列仍处于暂停状态。",
-  "No log entries at this level. Select Debug for more detail.": "此级别暂无日志。选择 Debug 可查看更多详情。"
+  "No log entries at this level. Select Debug for more detail.": "此级别暂无日志。选择 Debug 可查看更多详情。",
+  "New connections": "新建连接时生效",
+  "New HTTP requests": "新的 HTTP 请求生效",
+  "New jobs": "新任务生效",
+  "Next notification": "下次发送通知时生效",
+  "Connection settings apply to new connections. Active transfers may continue on existing connections.": "连接设置对新连接生效。正在传输的数据可能继续使用原连接。"
 }
