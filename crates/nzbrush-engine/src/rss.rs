@@ -26,11 +26,16 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::Notify;
 
 /// Parsed raw RSS entry from an XML feed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ParsedRssEntry {
     pub guid: String,
     pub title: String,
     pub url: String,
+    // Search-only metadata. Keep the serialized RSS preview contract unchanged.
+    #[serde(skip)]
+    pub details_url: String,
+    #[serde(skip)]
+    pub password: bool,
     pub pub_date: i64,
     pub size_bytes: u64,
     pub category: String,
@@ -38,6 +43,15 @@ pub struct ParsedRssEntry {
     pub thumbnail_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thumbnail_candidates: Vec<String>,
+}
+
+impl std::fmt::Debug for ParsedRssEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedRssEntry")
+            .field("size_bytes", &self.size_bytes)
+            .field("pub_date", &self.pub_date)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Evaluation outcome of ordered RSS filter rules.
@@ -90,7 +104,7 @@ fn for_each_xml_attr(e: &quick_xml::events::BytesStart<'_>, mut visit: impl FnMu
     }
 }
 
-fn normalize_http_thumbnail_url(raw: &str) -> Option<String> {
+fn normalize_public_http_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -131,7 +145,7 @@ fn extract_img_srcs_from_description(desc: &str, out: &mut Vec<String>) {
                 .map(|m| m.as_str())
                 .unwrap_or("");
             let unescaped = unescape_xml_lenient(raw_src);
-            if let Some(valid) = normalize_http_thumbnail_url(&unescaped) {
+            if let Some(valid) = normalize_public_http_url(&unescaped) {
                 if !out.contains(&valid) {
                     out.push(valid);
                 }
@@ -141,7 +155,7 @@ fn extract_img_srcs_from_description(desc: &str, out: &mut Vec<String>) {
 }
 
 fn push_unique_thumbnail(bucket: &mut Vec<String>, raw: &str) {
-    if let Some(valid) = normalize_http_thumbnail_url(raw) {
+    if let Some(valid) = normalize_public_http_url(raw) {
         if !bucket.contains(&valid) {
             bucket.push(valid);
         }
@@ -154,6 +168,14 @@ fn push_unique_thumbnail(bucket: &mut Vec<String>, raw: &str) {
 /// missing `<channel>` in `<rss>` feeds, and truncated/unclosed XML documents so callers never
 /// misinterpret an error response as a valid empty feed.
 pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
+    Ok(parse_rss_page(xml)?.0)
+}
+
+pub(crate) fn parse_rss_page(xml: &str) -> Result<(Vec<ParsedRssEntry>, Option<u64>)> {
+    let mut total = None;
+    let mut comments = String::new();
+    let mut details = String::new();
+    let mut password = false;
     let mut reader = Reader::from_str(xml);
     let mut entries = Vec::new();
     let mut depth = 0usize;
@@ -245,6 +267,12 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                         entries.push(ParsedRssEntry {
                             guid: final_guid,
                             title: title.clone(),
+                            details_url: [&comments, &details, &guid, &link]
+                                .into_iter()
+                                .filter(|v| !v.is_empty() && **v != final_url)
+                                .find_map(|v| normalize_public_http_url(v))
+                                .unwrap_or_default(),
+                            password,
                             url: final_url,
                             pub_date,
                             size_bytes,
@@ -263,6 +291,8 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                             }
                         }
                         "guid" => guid = v,
+                        "comments" => comments = v,
+                        "details" | "detailsurl" => details = v,
                         "id" if root_tag.as_deref() == Some("feed") => {
                             if guid.is_empty() {
                                 guid = v;
@@ -348,6 +378,13 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
         if !is_empty_event {
             depth += 1;
         }
+        if !in_item && local == "response" && total.is_none() {
+            for_each_xml_attr(&e, |k, v| {
+                if k == "total" {
+                    total = v.trim().parse::<u64>().ok();
+                }
+            });
+        }
         if local == "channel" {
             saw_channel = true;
         }
@@ -363,6 +400,9 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                 link.clear();
                 enclosure_url.clear();
                 guid.clear();
+                comments.clear();
+                details.clear();
+                password = false;
                 category.clear();
                 pub_date = 0;
                 size_bytes = 0;
@@ -458,6 +498,13 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     }
                 } else if aname == "category" && category.is_empty() {
                     category = aval;
+                } else if aname == "password" {
+                    let flag = aval.trim();
+                    password |= flag.eq_ignore_ascii_case("true")
+                        || flag.eq_ignore_ascii_case("yes")
+                        || flag.parse::<u64>().is_ok_and(|n| n > 0);
+                } else if matches!(aname.as_str(), "details" | "detailsurl") {
+                    details = aval;
                 } else if aname == "coverurl" {
                     push_unique_thumbnail(&mut attr_cover_thumbs, &aval);
                 } else if matches!(aname.as_str(), "poster" | "thumb" | "thumbnail" | "image") {
@@ -505,7 +552,7 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
         ));
     }
 
-    Ok(entries)
+    Ok((entries, total))
 }
 
 fn unescape_xml_lenient(raw: &str) -> String {
@@ -971,6 +1018,8 @@ pub fn reevaluate_stored_feed_items(
             guid: item.guid.clone(),
             title: item.title.clone(),
             url: item.url.clone(),
+            details_url: String::new(),
+            password: false,
             pub_date: item.pub_date,
             size_bytes: item.size_bytes,
             category: item.category.clone(),

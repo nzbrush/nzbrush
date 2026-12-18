@@ -626,12 +626,16 @@ impl IndexerSearchQuery {
 }
 
 /// Single normalized search hit from a built-in Newznab indexer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct IndexerSearchItem {
     pub indexer: String,
     pub guid: String,
     pub title: String,
     pub download_url: String,
+    #[serde(default)]
+    pub details_url: String,
+    #[serde(default)]
+    pub password: bool,
     pub category: String,
     pub size_bytes: u64,
     pub pub_date: i64,
@@ -639,6 +643,15 @@ pub struct IndexerSearchItem {
     pub thumbnail_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thumbnail_candidates: Vec<String>,
+}
+
+impl std::fmt::Debug for IndexerSearchItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexerSearchItem")
+            .field("size_bytes", &self.size_bytes)
+            .field("pub_date", &self.pub_date)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Record of an enabled indexer that was intentionally not queried because its
@@ -655,6 +668,9 @@ pub struct IndexerQuotaSkipped {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexerSearchResponse {
     pub items: Vec<IndexerSearchItem>,
+    /// Sum of successful sources' totals, less duplicate downloads observed on this page.
+    #[serde(default)]
+    pub total_available: u64,
     pub errors: Vec<(String, String)>,
     #[serde(default)]
     pub quota_skipped: Vec<IndexerQuotaSkipped>,
@@ -926,12 +942,18 @@ pub async fn search_indexers_query_scheduled_with_hooks(
     let mut seen_urls = std::collections::HashSet::new();
     for (_, name, result) in outcomes {
         match result {
-            Ok(items) => {
+            Ok((items, total)) => {
+                let previous = resp.items.len();
+                let page_len = items.len();
                 for item in items {
                     if seen_urls.insert(item.download_url.clone()) {
                         resp.items.push(item);
                     }
                 }
+                let duplicates = page_len - (resp.items.len() - previous);
+                resp.total_available = resp.total_available.saturating_add(
+                    total.unwrap_or_default().max(page_len as u64) - duplicates as u64,
+                );
             }
             Err(err) => {
                 resp.errors.push((name, err));
@@ -1192,7 +1214,7 @@ async fn query_single_indexer_scheduled(
     auth_scope: Option<AuthScopeKey>,
     pre_send_check: Option<PreSendCheck>,
     on_abort: Option<Box<dyn FnOnce() + Send>>,
-) -> Result<Vec<IndexerSearchItem>, String> {
+) -> Result<(Vec<IndexerSearchItem>, Option<u64>), String> {
     let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
     let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
     validate_credentialed_http_scheme(&url, has_credentials)
@@ -1270,24 +1292,34 @@ async fn query_single_indexer_scheduled(
     )
     .await?;
 
-    let parsed = parse_rss_xml(&body).map_err(|e| redact_urls_in_text(&e.to_string()))?;
+    let (parsed, total) =
+        crate::rss::parse_rss_page(&body).map_err(|e| redact_urls_in_text(&e.to_string()))?;
     if let Some(p) = permit {
         p.finish_success();
     }
-    Ok(parsed
-        .into_iter()
-        .map(|e| IndexerSearchItem {
-            indexer: idx.name.clone(),
-            guid: e.guid,
-            title: e.title,
-            download_url: e.url,
-            category: e.category,
-            size_bytes: e.size_bytes,
-            pub_date: e.pub_date,
-            thumbnail_url: e.thumbnail_url,
-            thumbnail_candidates: e.thumbnail_candidates,
-        })
-        .collect())
+    Ok((
+        parsed
+            .into_iter()
+            .map(|e| IndexerSearchItem {
+                indexer: idx.name.clone(),
+                guid: e.guid,
+                title: e.title,
+                download_url: e.url,
+                details_url: if !idx.api_key.is_empty() && e.details_url.contains(&idx.api_key) {
+                    String::new()
+                } else {
+                    e.details_url
+                },
+                password: e.password,
+                category: e.category,
+                size_bytes: e.size_bytes,
+                pub_date: e.pub_date,
+                thumbnail_url: e.thumbnail_url,
+                thumbnail_candidates: e.thumbnail_candidates,
+            })
+            .collect(),
+        total,
+    ))
 }
 
 #[cfg(test)]

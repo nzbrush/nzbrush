@@ -34,7 +34,7 @@ async fn nzbsearch_caps_query_cache_and_single_use_addurl() {
                     assert_eq!(query["cat"], "5040");
                     count.fetch_add(1, Ordering::SeqCst);
                     format!(
-                        r#"<rss><channel><item><title>Demo</title><guid>test1</guid>
+                        r#"<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><newznab:response total="78" offset="0"/><item><comments>https://catalog.invalid/entry/test1#comments</comments><newznab:attr name="password" value="1"/><title>Demo</title><guid>test1</guid>
                         <enclosure url="{base}/api?t=get&amp;id=test1&amp;apikey={SECRET}"
                             length="2097152" type="application/x-nzb"/>
                         <category>TV</category></item></channel></rss>"#
@@ -78,6 +78,15 @@ async fn nzbsearch_caps_query_cache_and_single_use_addurl() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(first["nzbsearch"]["total"], 1, "{first}");
+    for response in [&first, &cached] {
+        let result = &response["nzbsearch"];
+        assert_eq!(result["total_available"], 78);
+        assert_eq!(
+            result["results"][0]["details_url"],
+            "https://catalog.invalid/entry/test1"
+        );
+        assert_eq!(result["results"][0]["password"], true);
+    }
     let row = &first["nzbsearch"]["results"][0];
     assert_eq!(row["title"], "Demo");
     assert_eq!(row["size_str"], "2.0 MB");

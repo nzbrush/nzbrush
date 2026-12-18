@@ -154,7 +154,7 @@ pub(super) async fn handle_search_indexers(
             let mut cache = state.search_cache.lock();
             cache.get(&pre_cache_key)
         };
-        if let Some((cached_items, cache_age_secs)) = cached_hit {
+        if let Some((cached_items, total_available, cache_age_secs)) = cached_hit {
             let live_by_id: HashMap<&str, &IndexerConfig> = cfg
                 .indexers
                 .iter()
@@ -186,6 +186,8 @@ pub(super) async fn handle_search_indexers(
                         "download_url": item.download_url,
                         "download_token": tok,
                         "thumbnail_url": item.thumbnail_url,
+                        "details_url": item.details_url,
+                        "password": item.password,
                         "category": item.category,
                         "size_bytes": item.size_bytes,
                         "pub_date": item.pub_date,
@@ -200,6 +202,7 @@ pub(super) async fn handle_search_indexers(
                         "enabled": cfg.search_enabled,
                         "enabled_indexers": enabled_count,
                         "items": safe_items,
+                        "total_available": total_available,
                         "errors": [],
                         "quota_skipped": [],
                         "cached": true,
@@ -233,6 +236,7 @@ pub(super) async fn handle_search_indexers(
     let now_ts = jiff::Timestamp::now().as_second();
     let mut safe_items: Vec<Value> = Vec::with_capacity(res.items.len());
     let mut cacheable_items: Vec<CachedSearchItem> = Vec::with_capacity(res.items.len());
+    let page_len = res.items.len();
     let mut all_items_cache_safe = true;
     {
         let mut token_store = state.search_tokens.lock();
@@ -264,6 +268,8 @@ pub(super) async fn handle_search_indexers(
             let safe_title = sanitize_upstream_field(&it.title, &item_secrets);
             let safe_url =
                 sanitize_search_display_url(&it.indexer, &it.download_url, &item_secrets);
+            let details =
+                sanitize_thumbnail_url(Some(&it.details_url), &item_secrets).unwrap_or_default();
             let thumb = it
                 .thumbnail_candidates
                 .iter()
@@ -277,6 +283,8 @@ pub(super) async fn handle_search_indexers(
                 "download_url": safe_url,
                 "download_token": tok,
                 "thumbnail_url": thumb,
+                "details_url": details,
+                "password": it.password,
                 "category": safe_category,
                 "size_bytes": it.size_bytes,
                 "pub_date": it.pub_date,
@@ -291,6 +299,8 @@ pub(super) async fn handle_search_indexers(
                     title: safe_title,
                     download_url: safe_url,
                     thumbnail_url: thumb,
+                    details_url: details,
+                    password: it.password,
                     category: safe_category,
                     size_bytes: it.size_bytes,
                     pub_date: it.pub_date,
@@ -298,6 +308,11 @@ pub(super) async fn handle_search_indexers(
             }
         }
     }
+    let total_available = if page_len == safe_items.len() {
+        res.total_available
+    } else {
+        safe_items.len() as u64
+    };
     let safe_errors: Vec<(String, String)> = res
         .errors
         .into_iter()
@@ -332,7 +347,7 @@ pub(super) async fn handle_search_indexers(
             SearchCacheKey::from_structured_request(&search_query, offset, limit, &post_cfg);
         if post_cache_key == pre_cache_key {
             let mut cache = state.search_cache.lock();
-            cache.insert(post_cache_key, cacheable_items);
+            cache.insert(post_cache_key, cacheable_items, total_available);
         }
     }
 
@@ -344,6 +359,7 @@ pub(super) async fn handle_search_indexers(
                 "enabled": post_cfg.search_enabled,
                 "enabled_indexers": enabled_count,
                 "items": safe_items,
+                "total_available": total_available,
                 "errors": safe_errors,
                 "quota_skipped": safe_quota_skipped,
                 "cached": false,
@@ -734,16 +750,15 @@ pub(super) async fn handle_nzbsearch(
             "title":item["title"], "url": format!("{NZBSEARCH_TOKEN_PREFIX}{token}"),
             "baselink":item["indexer"], "category":item["category"],
             "size_str": search_size(size),
-            "age":age,"details_url":"","password":false
+            "age":age,"details_url":item["details_url"],"password":item["password"]
         }));
     }
-    // Upstream totals are not retained by the engine. Report the known lower bound.
     let total = results.len();
     (
         code,
         json!({"nzbsearch":{
             "query":query.get("q").map(|s|s.trim()).unwrap_or_default(),
-            "results":results,"total":total,"total_available":total,
+            "results":results,"total":total,"total_available":search["total_available"],
             "errors":search["errors"],"quota_skipped":search["quota_skipped"]
         }}),
     )

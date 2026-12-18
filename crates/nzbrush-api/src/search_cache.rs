@@ -166,6 +166,8 @@ pub struct CachedSearchItem {
     pub guid: String,
     pub title: String,
     pub download_url: String,
+    pub details_url: String,
+    pub password: bool,
     pub thumbnail_url: Option<String>,
     pub category: String,
     pub size_bytes: u64,
@@ -193,6 +195,7 @@ impl std::fmt::Debug for CachedSearchItem {
 #[derive(Debug, Clone)]
 struct CachedSearchEntry {
     items: Vec<CachedSearchItem>,
+    total_available: u64,
     inserted_at: Instant,
     last_accessed: Instant,
     access_seq: u64,
@@ -250,17 +253,17 @@ impl SearchResultCache {
             .retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < ttl);
     }
 
-    /// Lookup `key` using the current monotonic clock, returning `(items, age_secs)` on hit.
-    pub fn get(&mut self, key: &SearchCacheKey) -> Option<(Vec<CachedSearchItem>, u64)> {
+    /// Lookup `key` using the current monotonic clock, returning `(items, total_available, age_secs)` on hit.
+    pub fn get(&mut self, key: &SearchCacheKey) -> Option<(Vec<CachedSearchItem>, u64, u64)> {
         self.get_at(key, Instant::now())
     }
 
-    /// Lookup `key` at an explicit monotonic timestamp `now`, returning `(items, age_secs)` on hit.
+    /// Lookup `key` at an explicit monotonic timestamp `now`, returning `(items, total_available, age_secs)` on hit.
     pub fn get_at(
         &mut self,
         key: &SearchCacheKey,
         now: Instant,
-    ) -> Option<(Vec<CachedSearchItem>, u64)> {
+    ) -> Option<(Vec<CachedSearchItem>, u64, u64)> {
         let age = {
             let entry = self.entries.get(key)?;
             now.saturating_duration_since(entry.inserted_at)
@@ -273,17 +276,28 @@ impl SearchResultCache {
         let entry = self.entries.get_mut(key)?;
         entry.last_accessed = now;
         entry.access_seq = seq;
-        Some((entry.items.clone(), age.as_secs()))
+        Some((entry.items.clone(), entry.total_available, age.as_secs()))
     }
 
     /// Insert or refresh `key` with `items` using the current monotonic clock.
-    pub fn insert(&mut self, key: SearchCacheKey, items: Vec<CachedSearchItem>) {
-        self.insert_at(key, items, Instant::now());
+    pub fn insert(
+        &mut self,
+        key: SearchCacheKey,
+        items: Vec<CachedSearchItem>,
+        total_available: u64,
+    ) {
+        self.insert_at(key, items, total_available, Instant::now());
     }
 
     /// Insert or refresh `key` at an explicit monotonic timestamp `now`, pruning expired entries
     /// and evicting the least-recently-used entry when at capacity.
-    pub fn insert_at(&mut self, key: SearchCacheKey, items: Vec<CachedSearchItem>, now: Instant) {
+    pub fn insert_at(
+        &mut self,
+        key: SearchCacheKey,
+        items: Vec<CachedSearchItem>,
+        total_available: u64,
+        now: Instant,
+    ) {
         self.prune_expired_at(now);
         if !self.entries.contains_key(&key) && self.entries.len() >= self.max_capacity {
             let target_len = self.max_capacity.saturating_sub(1);
@@ -305,6 +319,7 @@ impl SearchResultCache {
             key,
             CachedSearchEntry {
                 items,
+                total_available,
                 inserted_at: now,
                 last_accessed: now,
                 access_seq: seq,
@@ -541,6 +556,8 @@ mod tests {
             guid: "guid-1".into(),
             title: "Ubuntu.24.04".into(),
             download_url: "http://127.0.0.1:8080/api".into(),
+            details_url: String::new(),
+            password: false,
             thumbnail_url: None,
             category: "Apps".into(),
             size_bytes: 1024,
@@ -616,17 +633,23 @@ mod tests {
         let k2 = SearchCacheKey::from_request("two", None, 0, 25, &cfg);
         let k3 = SearchCacheKey::from_request("three", None, 0, 25, &cfg);
 
-        cache.insert_at(k1.clone(), vec![item.clone()], t0);
-        cache.insert_at(k2.clone(), vec![item.clone()], t0 + Duration::from_secs(1));
+        cache.insert_at(k1.clone(), vec![item.clone()], 31, t0);
+        cache.insert_at(
+            k2.clone(),
+            vec![item.clone()],
+            31,
+            t0 + Duration::from_secs(1),
+        );
         // Touch k1 so k2 becomes least recently used.
-        let (hit, age) = cache
+        let (hit, total, age) = cache
             .get_at(&k1, t0 + Duration::from_secs(5))
             .expect("k1 hit");
         assert_eq!(hit.len(), 1);
         assert_eq!(age, 5);
+        assert_eq!(total, 31);
 
         // Inserting k3 evicts k2 (LRU), keeping k1 and k3.
-        cache.insert_at(k3.clone(), vec![item], t0 + Duration::from_secs(6));
+        cache.insert_at(k3.clone(), vec![item], 31, t0 + Duration::from_secs(6));
         assert_eq!(cache.len(), 2);
         assert!(cache.get_at(&k2, t0 + Duration::from_secs(7)).is_none());
         assert!(cache.get_at(&k1, t0 + Duration::from_secs(7)).is_some());
@@ -652,6 +675,8 @@ mod tests {
             guid: "https://idx.example/details/GUID_SECRET_333".into(),
             title: "Ubuntu.24.04".into(),
             download_url: "https://idx.example/dl/DL_SECRET_444/file.nzb?sig=SIG_555".into(),
+            details_url: String::new(),
+            password: false,
             thumbnail_url: Some("https://img.example/cover/THUMB_666.jpg".into()),
             category: "Apps".into(),
             size_bytes: 1024,
@@ -684,7 +709,7 @@ mod tests {
         assert!(key_dbg.contains("https://idx.example:8443"));
 
         let mut cache = SearchResultCache::new();
-        cache.insert(key, vec![item]);
+        cache.insert(key, vec![item], 1);
         let cache_dbg = format!("{cache:?}");
         assert!(cache_dbg.contains("entries_len: 1"));
         assert!(!cache_dbg.contains("EXT_SECRET_111"));

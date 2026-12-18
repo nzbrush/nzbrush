@@ -852,3 +852,59 @@ async fn structured_tvsearch_and_movie_send_expected_newznab_urls() {
     assert!(reqs[1].contains("imdbid=0133093"), "req1={}", reqs[1]);
     assert!(reqs[1].contains("tmdbid=603"), "req1={}", reqs[1]);
 }
+
+#[tokio::test]
+async fn search_metadata_aggregates_paged_totals_and_filters_detail_links() {
+    let first = r#"<rss><channel><newznab:response offset="10" total="123"/>
+        <item><title>A</title><comments>https://example.test/details/1#comments</comments>
+        <link>https://example.test/get/1?apikey=secret</link>
+        <newznab:attr name="password" value="1"/></item>
+        <item><title>B</title><comments>https://example.test/details/2?sign=secret</comments>
+        <link>https://example.test/get/2</link></item>
+        </channel></rss>"#;
+    let second = r#"<rss><channel>
+        <item><title>B</title><link>https://example.test/get/2</link></item>
+        <item><title>C</title><guid>https://example.test/details/3</guid>
+        <link>https://example.test/get/3</link><newznab:attr name="password" value="0"/></item>
+        </channel></rss>"#;
+    let mut cfg = Config {
+        search_enabled: true,
+        proxy: ProxyConfig {
+            no_proxy: vec!["127.0.0.1".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut handles = vec![];
+    for (i, body) in [first, second].into_iter().enumerate() {
+        let (port, handle) = spawn_delayed_mock(Duration::ZERO, body.to_string()).await;
+        handles.push(handle);
+        cfg.indexers.push(IndexerConfig {
+            id: format!("idx-{i}"),
+            name: format!("idx-{i}"),
+            url: format!("http://127.0.0.1:{port}/api"),
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    let response = search_indexers(&cfg, "sample", None, 10, 2).await;
+    for handle in handles {
+        handle.abort();
+    }
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(response.items.len(), 3);
+    assert_eq!(response.total_available, 124);
+    assert_eq!(
+        response.items[0].details_url,
+        "https://example.test/details/1"
+    );
+    assert!(response.items[0].password);
+    assert!(response.items[1].details_url.is_empty());
+    assert!(!response.items[1].password);
+    assert_eq!(
+        response.items[2].details_url,
+        "https://example.test/details/3"
+    );
+    assert!(!response.items[2].password);
+    assert!(!format!("{response:?}").contains("secret"));
+}
