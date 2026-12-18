@@ -122,6 +122,8 @@ test("switches validate retention and save all fields in one request", async () 
   const app = {
     state: { config: {}, route: { configSection: "switches" } },
     uiField: field, uiSelect: field, uiCheck: field, esc: String, ppOptions: () => "",
+    runFormSave: (_, fn) => fn(),
+    formSaved() {},
     collectFormEntries: () => fields,
     apiRequest: async (...args) => { calls.push(args); return { ok: true }; },
     showToast() {}, refreshActiveView() {},
@@ -2141,4 +2143,47 @@ test("view templates localize visible English sentences", () => {
     const source = read(file).replace(/^\s*\/\/.*$/gm, "");
     assert.deepEqual(source.match(prose) || [], [], file);
   }
+});
+
+function trackDraft(harness, id) {
+  const app = harness.window.NZB_APP;
+  const form = harness.getEl(id);
+  const field = harness.getEl(id + "-input");
+  form.querySelectorAll = (selector) => selector.includes("password") ? [] : [field];
+  app.trackConfigForms({ querySelectorAll: () => [form] });
+  field.value = "draft";
+  form.dispatch("input");
+  return { app, form, field };
+}
+
+test("config edits survive a forced redraw, save independently and clear on identity change", async () => {
+  const h = createWebUiHarness();
+  const { app, form, field } = trackDraft(h, "cfg-general-form");
+  const host = h.getEl("config-content");
+  app.state.route = { tab: "config", configSection: "general" };
+  app.state.config = { misc: {} };
+  app.state.dirtyForms.clear();
+  h.window.NZB_VIEWS_CONFIG.renderConfig();
+  form.dispatch("input");
+  assert.ok(app.state.dirtyForms.has(form));
+  host.innerHTML = "draft";
+  app.state.config.misc.port = 23123;
+  h.window.NZB_VIEWS_CONFIG.renderConfig();
+  assert.equal(host.innerHTML, "draft");
+  field.value = "";
+  form.dispatch("change");
+  assert.equal(app.state.dirtyForms.size, 0);
+  field.value = "new value";
+  form.dispatch("input");
+  const other = trackDraft(h, "cfg-autobackup-form");
+  const saving = app.runFormSave(form, async () => app.formSaved(form));
+  assert.equal(form.inert, true);
+  assert.equal(app.runFormSave(form, () => assert.fail("duplicate write")), saving);
+  await saving;
+  form.dispatch("change");
+  assert.equal(app.state.dirtyForms.size, 1);
+  assert.ok(app.state.dirtyForms.has(other.form));
+  app.clearAllSensitiveState();
+  assert.equal(app.state.dirtyForms.size, 0);
+  assert.equal(host.innerHTML, "");
 });

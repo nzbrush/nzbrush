@@ -66,7 +66,14 @@
     ["from_season_episode", I18N.t("From Season/Episode")],
   ];
 
+  function resetEditors() {
+    creatingSection = editingServerName = editingCatName = editingRssName = editingIndexer = null;
+    lastRenderedSection = lastConfigHash = rssPreviewData = null;
+    editingRssFilters = [];
+  }
+
   function invalidateAndRender() {
+    APP.state.dirtyForms?.clear();
     lastConfigHash = null;
     renderConfig();
   }
@@ -110,14 +117,21 @@
     return res;
   }
 
+  function bindSave(form, save) {
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      return APP.runFormSave(form, () => save(form));
+    });
+  }
+
   function bindMiscForm(formId, { okMsg, restartMsg = "", reloadMeta = false, onSaved }) {
     const form = document.getElementById(formId);
     if (!form) return;
-    form.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
+    bindSave(form, async (submitted) => {
       const entries = APP.collectFormEntries(form);
       const res = await saveMiscPair("batch", JSON.stringify(entries));
       if (!res.ok) return;
+      APP.formSaved(submitted);
       const restartNeeded = !!res.data?.restart_required;
       for (const [k, v] of entries) onSaved?.(k, v);
       if (reloadMeta) await APP.loadSharedMetadata();
@@ -414,12 +428,12 @@
     bindRotate("btn-rot-api", "rotate_api_key", "api_key", I18N.t("New Admin API Key"), true);
     bindRotate("btn-rot-nzb", "rotate_nzb_key", "nzb_key", I18N.t("New Add-Only NZB Key"), false);
 
-    document.getElementById("cfg-weblogin-form").addEventListener("submit", async (ev) => {
-      ev.preventDefault();
+    bindSave(document.getElementById("cfg-weblogin-form"), async (submitted) => {
       const u = document.getElementById("g-webuser").value.trim();
       const p = document.getElementById("g-webpass").value;
       if (!(await saveMiscPair("web_username", u)).ok) return;
       if (p && !(await saveMiscPair("web_password", p)).ok) return;
+      APP.formSaved(submitted);
       APP.showToast(I18N.t("Web login account updated."), "ok");
       await APP.refreshActiveView(true);
     });
@@ -1831,6 +1845,7 @@
     `;
 
     function renderRssRulesList() {
+      rssForm?.dispatchEvent?.(new Event("ruleschanged"));
       const listEl = document.getElementById("rss-rules-list");
       const cntEl = document.getElementById("rss-rules-count");
       if (cntEl) cntEl.textContent = String(editingRssFilters.length);
@@ -1855,9 +1870,8 @@
         { selector: "[data-rf-del]", onClick: (b) => { editingRssFilters.splice(Number(b.dataset.rfDel), 1); renderRssRulesList(); } },
       ]);
     }
-    if (showRssForm) renderRssRulesList();
-
     const rssForm = document.getElementById("cfg-rss-form");
+    if (showRssForm) renderRssRulesList();
     const collectRssParams = () => Object.assign(APP.collectFormParams(rssForm), { filters_json: JSON.stringify(editingRssFilters) });
 
     const runRssPreview = async (params) => {
@@ -2273,8 +2287,7 @@
     });
 
     if (idxForm) {
-      idxForm.addEventListener("submit", async (ev) => {
-        ev.preventDefault();
+      bindSave(idxForm, async (submitted) => {
         const r = await APP.apiRequest("set_indexer", buildIndexerParams(), { method: "POST" });
         if (!r.ok) {
           if (r.httpStatus === 409) {
@@ -2286,6 +2299,7 @@
           }
           return;
         }
+        APP.formSaved(submitted);
         clearIndexerSecretInput();
         creatingSection = null;
         editingIndexer = null;
@@ -2485,11 +2499,15 @@
         onClick: async (btn) => {
           const key = btn.dataset.specSave;
           const input = host.querySelector(`[data-spec-input="${CSS.escape(key)}"]`);
-          const result = await saveMiscPair(key, input ? input.value : "");
-          if (result.ok) {
-            APP.showToast(`${key} · ${I18N.t("Saved")} · ${settingTiming(result.data.effect)}`, "ok");
-            await APP.refreshActiveView(true);
-          }
+          const row = btn.closest("[data-spec-row]");
+          await APP.runFormSave(row, async () => {
+            const result = await saveMiscPair(key, input ? input.value : "");
+            if (result.ok) {
+              APP.formSaved(row);
+              APP.showToast(`${key} · ${I18N.t("Saved")} · ${settingTiming(result.data.effect)}`, "ok");
+              await APP.refreshActiveView(true);
+            }
+          });
         },
       },
       { selector: "[data-spec-reset]", mode: "reset_special", params: (btn) => ({ key: btn.dataset.specReset }), refreshOnError: false, okMsg: (r, btn) => `${I18N.t("Restored default for {key}", { key: btn.dataset.specReset })} · ${settingTiming(r.data.effect)}` },
@@ -2792,12 +2810,14 @@
         ? String((st.sessions || []).length)
         : "";
     const curHash = `${I18N.renderKey()}|${sec}|${lockBanner ? 1 : 0}|${pendingRestart ? 1 : 0}|${pendingRestartFields.join(",")}|${configLocked ? 1 : 0}|${canWriteConfig ? 1 : 0}|${JSON.stringify(cfg)}|${secExtra}`;
-    if (lastRenderedSection === sec && lastConfigHash === curHash) return;
+    if (lastRenderedSection === sec && (APP.state.dirtyForms?.size || lastConfigHash === curHash)) return;
+    APP.state.dirtyForms?.clear();
     lastRenderedSection = sec;
     lastConfigHash = curHash;
 
     (SECTION_RENDERERS[sec] || renderGeneral)(host, cfg, topBanners);
 
+    APP.trackConfigForms?.(host, () => editingRssFilters);
     const restartBtn = document.getElementById("btn-cfg-pending-restart");
     if (restartBtn) {
       restartBtn.addEventListener("click", () => {
@@ -2837,5 +2857,6 @@
 
   window.NZB_VIEWS_CONFIG = {
     renderConfig,
+    resetEditors,
   };
 })();

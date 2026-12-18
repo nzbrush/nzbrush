@@ -700,6 +700,7 @@
     state.lastSyncError = "";
     state.csrfToken = "";
     state.dirtyForms.clear();
+    window.NZB_VIEWS_CONFIG?.resetEditors?.();
 
     if (window.NZB_VIEWS_MAIN && typeof window.NZB_VIEWS_MAIN.resetSensitiveViewState === "function") {
       window.NZB_VIEWS_MAIN.resetSensitiveViewState();
@@ -1098,6 +1099,52 @@
     return `<div class="table-wrap"><table${cls}><thead><tr>${head}</tr></thead><tbody${bid}>${body}</tbody></table></div>`;
   }
 
+  // Keep the live controls (including IME state) in place, never serialize drafts
+  // into history, preferences, localStorage or a separate credentials cache.
+  const pendingSaves = new WeakMap();
+  const baselines = new WeakMap();
+
+  function trackConfigForms(host, rssRules) {
+    for (const form of host.querySelectorAll("form, [data-spec-row]")) {
+      if (baselines.has(form) || !form.querySelector('button[type="submit"], [data-spec-save]') ||
+          ["cfg-sort-preview-form", "cfg-proxy-explain-form"].includes(form.id)) continue;
+      const snapshot = () => JSON.stringify([
+        ...Array.from(form.querySelectorAll("input, select, textarea"), (field) =>
+          [field.id, field.type === "checkbox" || field.type === "radio" ? field.checked : field.value, field.validity?.badInput]),
+        form.id === "cfg-rss-form" ? rssRules() : null,
+      ]);
+      let initial = snapshot();
+      baselines.set(form, () => { initial = snapshot(); });
+      const check = () => {
+        if (form.isConnected === false) return;
+        if (initial !== snapshot()) state.dirtyForms.add(form);
+        else state.dirtyForms.delete(form);
+      };
+      form.addEventListener("input", check);
+      form.addEventListener("change", check);
+      form.addEventListener("ruleschanged", check);
+    }
+  }
+
+  function formSaved(form) {
+    state.dirtyForms.delete(form);
+    if (!baselines.has(form)) return;
+    for (const field of form.querySelectorAll('input[type="password"]')) field.value = "";
+    baselines.get(form)();
+  }
+
+  function runFormSave(form, save) {
+    if (!baselines.has(form)) return save();
+    if (pendingSaves.has(form)) return pendingSaves.get(form);
+    form.inert = true;
+    const task = save().finally(() => {
+      pendingSaves.delete(form);
+      form.inert = false;
+    });
+    pendingSaves.set(form, task);
+    return task;
+  }
+
   function bindPostForm(formOrId, mode, opts = {}) {
     const form = typeof formOrId === "string" ? document.getElementById(formOrId) : formOrId;
     if (!form) return null;
@@ -1105,12 +1152,18 @@
       ev.preventDefault();
       const params = typeof opts.params === "function" ? opts.params(form) : collectFormParams(form);
       if (params === null) return;
-      await postAction(mode, params, {
-        okMsg: typeof opts.okMsg === "function" ? (r) => opts.okMsg(r, params) : opts.okMsg,
-        errMsg: opts.errMsg,
-        refresh: opts.refresh !== false,
-        refreshOnError: opts.refreshOnError !== false,
-        onSuccess: opts.onSuccess ? (r) => opts.onSuccess(r, params) : null,
+      return runFormSave(form, async () => {
+        const result = await postAction(mode, params, {
+          okMsg: typeof opts.okMsg === "function" ? (r) => opts.okMsg(r, params) : opts.okMsg,
+          errMsg: opts.errMsg,
+          refresh: opts.refresh !== false,
+          refreshOnError: !baselines.has(form) && opts.refreshOnError !== false,
+          onSuccess: (r) => {
+            formSaved(form);
+            return opts.onSuccess?.(r, params);
+          },
+        });
+        if (!result.ok) form.showSaveError?.(result);
       });
     });
     return form;
@@ -2527,6 +2580,9 @@
     postAction,
     bindActionButtons,
     bindPostForm,
+    trackConfigForms,
+    runFormSave,
+    formSaved,
     renderPager,
     renderPagePager,
     uiTable,
