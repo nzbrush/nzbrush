@@ -4,6 +4,7 @@ mod auto_backup_restore;
 mod config_and_logging;
 mod migrate;
 mod nonblocking_io;
+mod queue_compat;
 mod queue_upload;
 mod search_cache_and_caps;
 mod secrets_and_backups;
@@ -567,4 +568,33 @@ fn parse_raw_http_json(resp_text: &str) -> (u16, Value) {
     let parsed: Value = serde_json::from_str(json_body)
         .unwrap_or_else(|e| panic!("invalid JSON body ({e}) in: {resp_text}"));
     (code, parsed)
+}
+
+async fn login_web_session(
+    api: &TestApiHarness,
+    username: &str,
+    password: &str,
+) -> (String, String) {
+    let resp = api
+        .raw_post("mode=login")
+        .form(&[("username", username), ("password", password)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let cookie = resp
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|s| {
+            s.split(';')
+                .next()
+                .filter(|p| p.starts_with("nzbrush_session="))
+        })
+        .expect("expected nzbrush_session Set-Cookie")
+        .to_string();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let csrf = body["csrf_token"].as_str().unwrap().to_string();
+    (cookie, csrf)
 }

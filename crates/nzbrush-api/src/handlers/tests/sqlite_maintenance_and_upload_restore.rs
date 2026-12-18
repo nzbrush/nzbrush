@@ -1,4 +1,6 @@
-use super::{sample_nzb, test_history_record, SlowMultipartConn, TestApiHarness};
+use super::{
+    login_web_session, sample_nzb, test_history_record, SlowMultipartConn, TestApiHarness,
+};
 use axum::http::StatusCode;
 use nzbrush_core::config::{InetExposure, ServerConfig};
 use nzbrush_core::state::JobStatus;
@@ -33,35 +35,6 @@ async fn spawn_stalling_nntp_server(release: Arc<Notify>) -> (u16, tokio::task::
         }
     });
     (port, handle)
-}
-
-async fn login_web_session(
-    api: &TestApiHarness,
-    username: &str,
-    password: &str,
-) -> (String, String) {
-    let resp = api
-        .raw_post("mode=login")
-        .form(&[("username", username), ("password", password)])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let cookie = resp
-        .headers()
-        .get_all(axum::http::header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find_map(|s| {
-            s.split(';')
-                .next()
-                .filter(|p| p.starts_with("nzbrush_session="))
-        })
-        .expect("expected nzbrush_session Set-Cookie")
-        .to_string();
-    let body: serde_json::Value = resp.json().await.unwrap();
-    let csrf = body["csrf_token"].as_str().unwrap().to_string();
-    (cookie, csrf)
 }
 
 #[tokio::test]

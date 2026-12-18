@@ -408,6 +408,13 @@ async fn route_api_mode_inner(
         }
         "addlocalfile" => handle_addlocalfile(&engine, &params).await,
         "queue" => handle_queue(engine, params, state.sabconnect_compat).await,
+        "change_cat" | "change_opts" | "change_script" => {
+            // These top-level modes are writes, even if a caller supplies an empty name.
+            // Overwrite any caller action only after normal authorization and CSRF checks.
+            let mut params = params;
+            params.insert("name".into(), mode);
+            handle_queue(engine, params, state.sabconnect_compat).await
+        }
         "get_files" => handle_get_files(engine, params).await,
         "move_nzf_bulk" => handle_move_nzf_bulk(engine, params).await,
         "switch" => handle_switch(engine, params).await,
