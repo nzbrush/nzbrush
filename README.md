@@ -47,7 +47,29 @@ Open **Config → General → HTTPS**. Leave HTTPS off when a reverse proxy term
 - **Manual certificate** reads a PEM certificate chain (leaf first) and a matching unencrypted PEM private key from local files. NZBrush checks for changes each minute. **Reload certificate** applies them immediately. A failed reload keeps the current certificate in service.
 - **Automatic** uses Let's Encrypt. Review the [subscriber agreement](https://letsencrypt.org/repository/) before opting in. The staging CA issues untrusted test certificates. Production and staging have separate account and certificate caches.
 - **HTTP-01** requires public TCP port 80 to reach the configured HTTP port. In Docker, an example mapping is `80:8080` and `443:443`. Ensure that both IPv4 and IPv6 DNS records point to working listeners.
-- **DNS-01** uses Cloudflare. Enter the zone ID and a DNS edit token scoped to that zone over HTTPS or localhost. The token stays in the local SecretStore. NZBrush checks TXT propagation using Cloudflare DNS over HTTPS and deletes only the record it created.
+- **DNS-01** requires access to the authoritative DNS zone. Enter credentials over HTTPS or localhost. NZBrush stores them in the local SecretStore and verifies TXT propagation through Cloudflare DNS over HTTPS. Changing the provider or zone requires new credentials. Use a dedicated validation zone with minimal write permissions, especially when other tools also manage DNS.
+
+### DNS providers
+
+Use the zone name (for example `example.org`) for the final challenge owner, except for Cloudflare, which uses the zone ID. Supply the entire credential set together when rotating keys.
+
+| Provider | Credentials and scope |
+|---|---|
+| Cloudflare | Zone ID and scoped DNS edit token |
+| AWS Route 53 | Public hosted zone ID without prefix, access key ID, secret access key and optional session token. Uses the commercial AWS endpoint and simple TXT records. Temporary credentials must be refreshed before expiry. |
+| AliDNS | AccessKey ID and AccessKey secret for the public DNS API |
+| Tencent Cloud DNSPod | Tencent Cloud SecretId and SecretKey for the default record line |
+| Porkbun | API key and secret API key with API access enabled on the domain |
+| Namecheap | API user, API key and allowlisted public IPv4 address. Use an existing basic zone with A, AAAA, CNAME, TXT, NS or ordinary MX records. Unsupported zones are rejected. |
+| OVHcloud | Region (`eu`, `ca` or `us`), application key, application secret and consumer key with record and zone refresh access |
+| Hetzner | Cloud API token with zone write access |
+| DigitalOcean | API token with domain record access |
+| GoDaddy | Production API key and secret with DNS API access |
+| Google Cloud DNS | Managed zone name and service account JSON with a PKCS#8 RSA key in the zone project |
+| Azure DNS | Public Azure subscription ID, resource group, tenant ID, application client ID and client secret |
+| DuckDNS | Dedicated subdomain such as `home.duckdns.org` and its token. All labels share one TXT slot. |
+
+Namecheap replaces all hosts in the zone. GoDaddy replaces the TXT set at one name. NZBrush reads twice before writing, but neither operation locks out concurrent changes. Avoid simultaneous edits. DuckDNS has no conditional write and recursive DNS answers can be stale. Reserve that subdomain exclusively for validation. Test with the staging CA before issuing a production certificate.
 
 ### Delegating DNS-01 via CNAME
 
@@ -57,7 +79,7 @@ The certificate hostname can use any authoritative DNS host. For example, to iss
 _acme-challenge.nzb.example.org. IN CNAME nzb-proof.example.net.
 ```
 
-Keep `nzb.example.org` as the HTTPS domain. Select DNS-01 and supply the Cloudflare zone ID and DNS edit token for `example.net`. Use a dedicated target you control and keep the CNAME visible in public DNS. Do not put TXT records alongside the CNAME. NZBrush follows up to eight aliases on each challenge, writes the temporary TXT at the final target and checks the proof through the original hostname. Without a CNAME, it writes the TXT directly. Remove the delegation when you stop using the target.
+Keep `nzb.example.org` as the HTTPS domain. Select DNS-01 and select the provider for `example.net` and enter its zone and credentials. Use a dedicated target you control and keep the CNAME visible in public DNS. Do not put TXT records alongside the CNAME. NZBrush follows up to eight aliases on each challenge, writes the temporary TXT at the final target and checks the proof through the original hostname. Without a CNAME, it writes the TXT directly. Remove the delegation when you stop using the target.
 
 When enabled, HTTP serves only `/healthz`, challenge responses and optional redirects. Keep the HTTP and HTTPS ports distinct. For a nonprivileged process use a high port such as 8443. A first issuance failure leaves the management UI unavailable. For recovery set `mode = "off"` under `[https]` in the TOML and restart on a trusted network. Save the private `admin/https/secrets` directory separately when moving servers.
 
