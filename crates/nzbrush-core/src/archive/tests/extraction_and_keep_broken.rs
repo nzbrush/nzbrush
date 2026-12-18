@@ -905,3 +905,70 @@ fn zip_unflagged_unicode_and_cp437_keep_original_member_paths() {
         assert_eq!(std::fs::read(out.join(expected)).unwrap(), b"payload");
     }
 }
+
+#[test]
+fn long_member_paths_and_flat_collisions_across_archives() {
+    let d = tempdir().unwrap();
+    let dir = d.path();
+    let sub = "season".repeat(45);
+    let leaf = format!("{}电影.mkv", "a".repeat(260));
+    let name = format!("{sub}/{leaf}");
+    let entries = [(name.as_str(), b"movie".as_slice())];
+    let path = dir.join("sample.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+    zip.start_file(&name, zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"movie").unwrap();
+    zip.finish().unwrap();
+    let sets = [
+        vec![path],
+        create_7z_volumes(&entries, dir, "test", 0, None, false).unwrap(),
+        create_rar4_volumes(&entries, dir, &["four.rar".into()], None).unwrap(),
+        create_rar5_volumes(&entries, dir, &["five.rar".into()], false, None).unwrap(),
+    ];
+    for (i, vols) in sets.into_iter().enumerate() {
+        let out = dir.join(format!("out{i}"));
+        for flat in [false, true] {
+            let collision = safe_join_extract_path(&out, &name, flat).unwrap();
+            let base = collision.parent().unwrap();
+            assert_eq!(base == out, flat);
+            std::fs::create_dir_all(base).unwrap();
+            std::fs::write(&collision, b"original").unwrap();
+            let result = extract_archive_set(&vols[0], &vols, &out, flat, &[]).unwrap();
+            let ExtractOutcome::Success(report) = result else {
+                panic!("{result:?}")
+            };
+            assert_eq!(report.extracted_files.len(), 1);
+            let file = &report.extracted_files[0];
+            assert_eq!(file.parent(), Some(base));
+            assert_eq!(file.extension().unwrap(), "mkv");
+            assert_eq!(std::fs::read(file).unwrap(), b"movie");
+            assert_eq!(std::fs::read(&collision).unwrap(), b"original");
+        }
+    }
+    assert!(matches!(
+        safe_join_extract_path(dir, &format!("{sub}/../{leaf}"), true),
+        Err(NzbError::SecurityBoundary(_))
+    ));
+}
+
+#[test]
+fn long_multibyte_volume_paths_keep_their_shared_stem() {
+    let root = Path::new("out");
+    let stem = "电影".repeat(135);
+    let fit = |name: &str| {
+        let path = safe_join_extract_path(root, name, false).unwrap();
+        let leaf = path.file_name().unwrap().to_str().unwrap();
+        assert!(leaf.len() <= 255);
+        leaf.to_string()
+    };
+    let one = fit(&format!("{stem}.part01.rar"));
+    let two = fit(&format!("{stem}.part02.rar"));
+    assert_eq!(
+        one.strip_suffix(".part01.rar").unwrap(),
+        two.strip_suffix(".part02.rar").unwrap()
+    );
+    assert_ne!(one, fit(&format!("{stem}B.part01.rar")));
+    let native = format!("{}.mkv", "a".repeat(251));
+    assert_eq!(fit(&native), native);
+}

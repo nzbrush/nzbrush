@@ -279,7 +279,7 @@ fn create_unique_extract_file_raw(
             ExtractCollisionStyle::Underscore => format!("{stem}_{i}{ext}"),
             ExtractCollisionStyle::Parens => format!("{stem}({i}){ext}"),
         };
-        let cand = parent.join(cand_name);
+        let cand = parent.join(fit_member_component(&cand_name).as_ref());
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -299,7 +299,7 @@ fn create_unique_extract_file_raw(
             format!("{stem}({}){ext}", uuid::Uuid::new_v4().simple())
         }
     };
-    let fallback = parent.join(fallback_name);
+    let fallback = parent.join(fit_member_component(&fallback_name).as_ref());
     let f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -763,6 +763,35 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     }
 }
 
+/// Archives made on Windows or macOS can contain names longer than the
+/// 255-byte limit on common Linux filesystems. Preserve valid native names
+/// and keep short compound extensions intact when shortening oversized
+/// components, including generated collision names.
+fn fit_member_component(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.len() <= 255
+        || (cfg!(any(windows, target_os = "macos")) && name.encode_utf16().count() <= 255)
+    {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    // Hash only the stem so members such as .part01.rar / .part02.rar
+    // still have a common base name after extraction.
+    let mut stem = name;
+    for _ in 0..2 {
+        let Some((base, ext)) = stem.rsplit_once('.') else {
+            break;
+        };
+        if ext.len() > 24 {
+            break;
+        }
+        stem = base;
+    }
+    let suffix = &name[stem.len()..];
+    let hash = ring::digest::digest(&ring::digest::SHA256, stem.as_bytes());
+    let tag = hex::encode(&hash.as_ref()[..8]);
+    let cut = stem.floor_char_boundary(255 - 1 - tag.len() - suffix.len());
+    std::borrow::Cow::Owned(format!("{}~{tag}{suffix}", &stem[..cut]))
+}
+
 /// Sanitize and validate an archive member path so it cannot escape `dest_dir`.
 pub fn safe_join_extract_path(dest_dir: &Path, member: &str, flat: bool) -> Result<PathBuf> {
     let normalized = member.replace('\\', "/");
@@ -770,7 +799,15 @@ pub fn safe_join_extract_path(dest_dir: &Path, member: &str, flat: bool) -> Resu
     let mut clean = PathBuf::new();
     for comp in rel.components() {
         match comp {
-            Component::Normal(c) => clean.push(c),
+            Component::Normal(c) => {
+                // `normalized` came from a UTF-8 str; reject invalid components
+                // before any shortening can hide them.
+                let name = c
+                    .to_str()
+                    .filter(|s| !s.contains('\0'))
+                    .ok_or_else(|| NzbError::Archive("Invalid archive member component".into()))?;
+                clean.push(fit_member_component(name).as_ref());
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(NzbError::SecurityBoundary(format!(
