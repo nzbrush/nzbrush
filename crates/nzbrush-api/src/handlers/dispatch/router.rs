@@ -19,7 +19,8 @@ use crate::handlers::history::{
 };
 use crate::handlers::queue::{handle_get_files, handle_move_nzf_bulk, handle_queue, handle_switch};
 use crate::handlers::search::{
-    handle_addurl_download_token, handle_indexer_caps, handle_search_indexers,
+    handle_addurl_download_token, handle_indexer_caps, handle_nzbsearch, handle_search_indexers,
+    NZBSEARCH_TOKEN_PREFIX,
 };
 use crate::handlers::status::{handle_server_stats, handle_status, handle_telemetry_history};
 use crate::handlers::upload::{
@@ -397,12 +398,20 @@ async fn route_api_mode_inner(
         }
         "addfile" => handle_addfile(&engine, &params, uploaded).await,
         "addurl" => {
+            // SAB clients pass the search result's opaque URL back as name.
+            // Resolve it through the same single-use path as the native UI.
             if let Some(tok) = params
                 .get("download_token")
-                .cloned()
+                .map(String::as_str)
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    params
+                        .get("name")?
+                        .trim()
+                        .strip_prefix(NZBSEARCH_TOKEN_PREFIX)
+                })
             {
-                return handle_addurl_download_token(&state, &params, scope, &tok);
+                return handle_addurl_download_token(&state, &params, scope, tok);
             }
             handle_addurl(&engine, &params)
         }
@@ -770,6 +779,7 @@ async fn route_api_mode_inner(
             backups::sqlite_maintenance(engine, &cfg, &client, action).await
         }
         "indexer_caps" => handle_indexer_caps(&state, &cfg, &params).await,
+        "nzbsearch" => handle_nzbsearch(&state, &cfg, &params).await,
         "search_indexers" => handle_search_indexers(&state, &cfg, &params).await,
         _ => {
             if let Some(res) =

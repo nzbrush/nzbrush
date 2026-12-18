@@ -671,3 +671,123 @@ pub(super) async fn handle_indexer_caps(
         }),
     )
 }
+
+pub(super) const NZBSEARCH_TOKEN_PREFIX: &str = "nzbrush-token:";
+
+/// Adapt only the already-sanitized search output. No indexer download URL
+/// should leave the daemon, including when the compatibility response is XML.
+pub(super) async fn handle_nzbsearch(
+    state: &ApiState,
+    cfg: &Config,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    if params
+        .get("name")
+        .is_some_and(|s| s.eq_ignore_ascii_case("caps"))
+    {
+        let (code, caps) = handle_indexer_caps(state, cfg, params).await;
+        if !code.is_success() {
+            return (code, caps);
+        }
+        let categories = category_tree(&caps["categories"]);
+        let indexers: Vec<_> = caps["indexers"].as_array().into_iter().flatten().map(|idx| {
+            // Do not expose configured endpoints, path components or notes.
+            json!({"name":idx["name"],"enable":1,"host":"","api_path":"","api_key":"**********","notes":""})
+        }).collect();
+        return (
+            code,
+            json!({"nzbsearch":{"categories":categories,"indexers":indexers}}),
+        );
+    }
+
+    let mut query = params.clone();
+    if let Some(term) = params.get("search") {
+        query.insert("q".into(), term.trim().into());
+    }
+    let (code, body) = handle_search_indexers(state, cfg, &query).await;
+    if !code.is_success() || body["status"] != true {
+        return (code, body);
+    }
+    let search = &body["search"];
+    let now = jiff::Timestamp::now().as_second();
+    let mut results = Vec::new();
+    for item in search["items"].as_array().into_iter().flatten() {
+        let Some(token) = item["download_token"].as_str().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let age = item["pub_date"]
+            .as_i64()
+            .filter(|t| *t > 0)
+            .map(|t| {
+                let seconds = (now - t).max(0);
+                if seconds >= 86400 {
+                    format!("{}d", seconds / 86400)
+                } else if seconds >= 3600 {
+                    format!("{}h", seconds / 3600)
+                } else {
+                    format!("{}m", seconds / 60)
+                }
+            })
+            .unwrap_or_default();
+        let size = item["size_bytes"].as_u64().unwrap_or_default();
+        results.push(json!({
+            "title":item["title"], "url": format!("{NZBSEARCH_TOKEN_PREFIX}{token}"),
+            "baselink":item["indexer"], "category":item["category"],
+            "size_str": search_size(size),
+            "age":age,"details_url":"","password":false
+        }));
+    }
+    // Upstream totals are not retained by the engine. Report the known lower bound.
+    let total = results.len();
+    (
+        code,
+        json!({"nzbsearch":{
+            "query":query.get("q").map(|s|s.trim()).unwrap_or_default(),
+            "results":results,"total":total,"total_available":total,
+            "errors":search["errors"],"quota_skipped":search["quota_skipped"]
+        }}),
+    )
+}
+
+fn search_size(bytes: u64) -> String {
+    // SAB displays binary units with decimal labels and rounds KiB to whole numbers.
+    let mut size = bytes as f64;
+    let mut unit = "B";
+    for suffix in ["KB", "MB", "GB", "TB", "PB"] {
+        if size < 1024.0 {
+            break;
+        }
+        size /= 1024.0;
+        unit = suffix;
+    }
+    if matches!(unit, "B" | "KB") {
+        format!("{size:.0} {unit}")
+    } else {
+        format!("{size:.1} {unit}")
+    }
+}
+
+fn category_tree(categories: &Value) -> Vec<Value> {
+    let mut roots = Vec::new();
+    let mut children = HashMap::<u64, Vec<Value>>::new();
+    for category in categories.as_array().into_iter().flatten() {
+        let id = |key: &str| category[key].as_str()?.parse::<u64>().ok();
+        let Some(number) = id("id") else { continue };
+        let value = json!({"id":number,"name":category["name"]});
+        if let Some(parent) = id("parent_id") {
+            children.entry(parent).or_default().push(value);
+        } else {
+            roots.push((number, value));
+        }
+    }
+    roots
+        .into_iter()
+        .map(|(number, mut root)| {
+            root["subcats"] = Value::Array(children.remove(&number).unwrap_or_default());
+            root
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod nzbsearch_tests;

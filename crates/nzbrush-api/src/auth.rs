@@ -347,6 +347,7 @@ pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) ->
         | "get_rss"
         | "get_schedules"
         | "search_indexers"
+        | "nzbsearch"
         | "indexer_caps"
         | "orphans"
         | "get_logs"
