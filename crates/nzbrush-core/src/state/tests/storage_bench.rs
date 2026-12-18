@@ -1,4 +1,5 @@
 //! Deterministic SQLite workload. Timings are observations, never test thresholds.
+use super::test_helpers::{nzb_doc, nzb_file};
 use super::*;
 use std::time::Instant;
 
