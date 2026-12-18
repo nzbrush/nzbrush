@@ -1383,5 +1383,8 @@
   "DNS zone": "DNS 영역",
   "(optional)": "(선택 사항)",
   "Clear saved DNS credentials": "저장된 DNS 자격 증명 삭제",
-  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "CNAME 위임 시 최종 대상의 DNS 영역과 자격 증명을 입력하세요."
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "CNAME 위임 시 최종 대상의 DNS 영역과 자격 증명을 입력하세요.",
+  "Enter a whole number.": "정수를 입력하세요.",
+  "Enter a valid email address.": "올바른 이메일 주소를 입력하세요.",
+  "Check the format of this field.": "입력 형식을 확인하세요."
 }

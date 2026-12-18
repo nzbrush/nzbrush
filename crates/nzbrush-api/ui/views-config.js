@@ -75,11 +75,13 @@
   const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
 
   const {
-    loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
+    handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
   } = window.NZB_CONFIG_FIELDS(section => {
     creatingSection = section;
     invalidateAndRender();
   });
+
+  document.addEventListener("invalid", handleInvalid, true);
 
   async function saveMiscPair(keyword, value) {
     const res = await APP.apiRequest("set_config", { section: "misc", keyword, value }, { method: "POST" });

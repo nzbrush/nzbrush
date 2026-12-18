@@ -1383,5 +1383,8 @@
   "DNS zone": "DNS-zone",
   "(optional)": "(optioneel)",
   "Clear saved DNS credentials": "Opgeslagen DNS-inloggegevens wissen",
-  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "Vul bij CNAME-delegatie de DNS-zone en inloggegevens van het uiteindelijke doel in."
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "Vul bij CNAME-delegatie de DNS-zone en inloggegevens van het uiteindelijke doel in.",
+  "Enter a whole number.": "Voer een geheel getal in.",
+  "Enter a valid email address.": "Voer een geldig e-mailadres in.",
+  "Check the format of this field.": "Controleer de opmaak van dit veld."
 }

@@ -1383,5 +1383,8 @@
   "DNS zone": "โซน DNS",
   "(optional)": "(ไม่บังคับ)",
   "Clear saved DNS credentials": "ล้างข้อมูลรับรอง DNS ที่บันทึกไว้",
-  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "หากมอบสิทธิ์ผ่าน CNAME ให้กรอกโซน DNS และข้อมูลรับรองของปลายทางสุดท้าย"
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "หากมอบสิทธิ์ผ่าน CNAME ให้กรอกโซน DNS และข้อมูลรับรองของปลายทางสุดท้าย",
+  "Enter a whole number.": "ป้อนจำนวนเต็ม",
+  "Enter a valid email address.": "ป้อนที่อยู่อีเมลที่ถูกต้อง",
+  "Check the format of this field.": "ตรวจสอบรูปแบบข้อมูลในช่องนี้"
 }

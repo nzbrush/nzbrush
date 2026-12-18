@@ -1383,5 +1383,8 @@
   "DNS zone": "DNS 區域",
   "(optional)": "（選填）",
   "Clear saved DNS credentials": "清除已儲存的 DNS 認證資料",
-  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "若透過 CNAME 委派驗證，請填寫最終目標的 DNS 區域與認證資料。"
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "若透過 CNAME 委派驗證，請填寫最終目標的 DNS 區域與認證資料。",
+  "Enter a whole number.": "請輸入整數。",
+  "Enter a valid email address.": "請輸入有效的電子郵件地址。",
+  "Check the format of this field.": "請檢查輸入格式。"
 }

@@ -1383,5 +1383,8 @@
   "DNS zone": "Зона DNS",
   "(optional)": "(необязательно)",
   "Clear saved DNS credentials": "Удалить сохранённые учётные данные DNS",
-  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "При делегировании через CNAME укажите зону DNS и учётные данные конечного домена."
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "При делегировании через CNAME укажите зону DNS и учётные данные конечного домена.",
+  "Enter a whole number.": "Введите целое число.",
+  "Enter a valid email address.": "Введите корректный адрес электронной почты.",
+  "Check the format of this field.": "Проверьте формат этого поля."
 }

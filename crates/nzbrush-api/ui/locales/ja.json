@@ -1383,5 +1383,8 @@
   "DNS zone": "DNS ゾーン",
   "(optional)": "（任意）",
   "Clear saved DNS credentials": "保存した DNS 認証情報を削除",
-  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "CNAME で委任する場合は、最終参照先の DNS ゾーンと認証情報を入力してください。"
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "CNAME で委任する場合は、最終参照先の DNS ゾーンと認証情報を入力してください。",
+  "Enter a whole number.": "整数を入力してください。",
+  "Enter a valid email address.": "有効なメールアドレスを入力してください。",
+  "Check the format of this field.": "入力形式を確認してください。"
 }

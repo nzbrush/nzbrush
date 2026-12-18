@@ -955,7 +955,11 @@ code.mono {
   overflow-wrap: anywhere;
 }
 
-.config-field-error {
+.config-field-error,
+label.field > span.config-field-error {
+  color: var(--danger-text);
+  font-size: 0.8rem;
+  font-weight: 500;
   display: block;
   overflow-wrap: anywhere;
   text-transform: none;
@@ -3824,6 +3828,8 @@ tr.q-drop-invalid td {
   gap: var(--space);
   align-items: end;
 }
+/* Error text grows downwards without moving the other controls in a row. */
+.tls-grid:has(.config-field-error) { align-items: start; }
 /* Match the line box of the shared select trigger. */
 .tls-grid label.field > input { line-height: 1.25; }
 #tls-credentials { display: contents; }

@@ -135,7 +135,7 @@ test("switches validate retention and save all fields in one request", async () 
   };
   const scope = {
     window: { NZB_APP: app, NZB_I18N: i18n },
-    document: { getElementById: (id) => elements[id], querySelectorAll: () => [] },
+    document: { addEventListener() {}, getElementById: (id) => elements[id], querySelectorAll: () => [] },
   };
   vm.runInNewContext(read("views-config-fields.js"), scope);
   vm.runInNewContext(read("views-config.js"), scope);
@@ -2355,4 +2355,44 @@ test("Back preserves the current config draft on cancellation and allows discard
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(app.state.route.tab, "queue");
   assert.equal(app.state.dirtyForms.size, 0);
+});
+
+test("invalid events suppress browser bubbles and focus only the first field per form", () => {
+  const frames = [], focused = [], form = {};
+  const scope = {
+    window: { NZB_APP: {}, NZB_I18N: { t: k => catalogs.zh[k] || k } },
+    document: { createElement: () => ({ remove() {} }) },
+    requestAnimationFrame: fn => frames.push(fn),
+  };
+  vm.runInNewContext(read("views-config-fields.js"), scope);
+  const { handleInvalid } = scope.window.NZB_CONFIG_FIELDS();
+  function invalid(type, validity) {
+    const attrs = { "aria-describedby": "hint" };
+    const field = {
+      type, form, validity, value: "", dataset: {}, isConnected: true, willValidate: true,
+      validationMessage: "Browser language", closest: () => null, scrollIntoView() {},
+      focus() { focused.push(type); }, after(el) { this.message = el; },
+      getAttribute: k => attrs[k], setAttribute(k, v) { attrs[k] = v; },
+      removeAttribute(k) { delete attrs[k]; }, addEventListener(k, f) { this[k] = f; },
+      removeEventListener(k) { delete this[k]; },
+    };
+    let cancelled = false;
+    handleInvalid({ target: field, preventDefault() { cancelled = true; } });
+    assert.ok(cancelled);
+    assert.equal(attrs["aria-invalid"], "true");
+    assert.ok(attrs["aria-describedby"].startsWith("hint "));
+    return field;
+  }
+  const domain = invalid("text", { valueMissing: true });
+  assert.equal(domain.message.textContent, "必填");
+  assert.equal(invalid("email", { typeMismatch: true }).message.textContent, catalogs.zh["Enter a valid email address."]);
+  assert.equal(invalid("number", { stepMismatch: true }).message.textContent, catalogs.zh["Enter a whole number."]);
+  assert.equal(frames.length, 1);
+  frames[0]();
+  assert.deepEqual(focused, ["text"]);
+  domain.input({ currentTarget: domain });
+  assert.equal(domain.getAttribute("aria-describedby"), "hint");
+  assert.equal(domain.getAttribute("aria-invalid"), undefined);
+  assert.match(read("views-config.js"), /addEventListener\("invalid", handleInvalid, true\)/);
+  assert.match(read("views-config-fields.js"), /bindConfigValidation\(panel\)/);
 });

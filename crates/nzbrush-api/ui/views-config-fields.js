@@ -33,7 +33,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
     message.id = "cfg-error-" + ++errorId;
     message.className = "field-error config-field-error";
     message.textContent = text;
-    target.after(message);
+    // Keep compact input/button rows intact when a message appears.
+    const row = target.closest(".add-url-row, .search-controls");
+    (row || target).after(message);
     target.setAttribute("aria-invalid", "true");
     target.setAttribute("aria-describedby", [target.getAttribute("aria-describedby"), message.id].filter(Boolean).join(" "));
     fieldErrors.set(input, { target, message });
@@ -62,6 +64,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
     const v = input.validity;
     if (v.customError) return input.validationMessage;
     const value = input.value.trim();
+    if (input.type === "number" && (v.badInput || v.stepMismatch)) return I18N.t("Enter a whole number.");
+    if (v.typeMismatch && input.type === "email") return I18N.t("Enter a valid email address.");
+    if (v.typeMismatch && input.type === "url") return I18N.t("Invalid address. Example: {example}", { example: "https://example.org/file.nzb" });
     if (v.valueMissing || (input.required && !value && input.dataset.trim === "1")) return I18N.t("Required");
     if (v.rangeUnderflow) return I18N.t("Minimum: {value}", { value: input.min });
     if (v.rangeOverflow) return I18N.t("Maximum: {value}", { value: input.max });
@@ -75,7 +80,26 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         return I18N.t("Invalid address. Example: {example}", { example: socks ? "socks5://localhost:1080" : "https://example.com" });
       }
     }
-    return input.validationMessage;
+    return v.valid === false ? I18N.t("Check the format of this field.") : "";
+  }
+
+  // Native validation stops submit before form handlers run. Capture invalid
+  // (which does not bubble) for login, search, add jobs and future dynamic forms.
+  const pendingFocus = new WeakSet();
+  function handleInvalid(event) {
+    const input = event.target;
+    const form = input.form;
+    if (!form || !input.willValidate) return;
+    const text = constraintMessage(input);
+    if (!text) return;
+    event.preventDefault();
+    const target = markFieldError(input, text);
+    if (pendingFocus.has(form)) return;
+    pendingFocus.add(form);
+    requestAnimationFrame(() => {
+      pendingFocus.delete(form);
+      revealError(target);
+    });
   }
 
   function bindConfigValidation(host) {
@@ -539,6 +563,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         placeholder: cf ? "" : provider === "duckdns" ? "home.duckdns.org" : "example.org",
       }) + keys.map((key, i) => field("key-" + i, key.endsWith("?") ? key.slice(0, -1) + " " + I18N.t("(optional)") : key,
         { type: "password", autocomplete: "new-password" })).join("");
+      el("zone_id").dataset.trim = "1";
       el("zone_id").setAttribute("aria-describedby", "tls-dns-note");
     };
     const credentials = () => {
@@ -554,6 +579,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
         el(id).querySelectorAll("input,select").forEach((v) => { v.disabled = !show || !permission().canWriteConfig; });
       }
       el("domain").required = mode !== "off";
+      for (const id of ["cert_path", "key_path"]) el(id).required = mode === "manual";
+      for (const id of ["domain", "cert_path", "key_path"]) el(id).dataset.trim = "1";
+      el("port").required = mode !== "off";
       el("port").disabled = mode === "off" || !permission().canWriteConfig;
       el("accept_terms").required = auto;
       el("zone_id").required = auto && dns;
@@ -567,10 +595,12 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
       });
       el("clear_token").disabled = (auto && dns) || !token_set || !permission().canWriteConfig;
       if (auto && dns) el("clear_token").checked = false;
+      for (const input of form.querySelectorAll("input:disabled,select:disabled")) clearFieldError(input);
     };
     if (!permission().canWriteConfig) form.querySelectorAll("select,input,button").forEach((v) => { v.disabled = true; });
     form.addEventListener("input", sync);
     sync();
+    bindConfigValidation(panel);
     APP.trackConfigForms?.(panel);
     async function submit(reload) {
       if (!current() || !permission().canWriteConfig) return;
@@ -604,5 +634,5 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
     if (preview && s.mode !== "off") preview.textContent = "https://" + s.domain + (s.port === 443 ? "" : ":" + s.port) + (m.url_base ? "/" + m.url_base.replace(/^\/+|\/+$/g, "") : "") + "/";
   }
 
-  return { bindConfigValidation, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+  return { bindConfigValidation, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
 };

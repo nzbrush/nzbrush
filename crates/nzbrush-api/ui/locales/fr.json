@@ -1383,5 +1383,8 @@
   "DNS zone": "Zone DNS",
   "(optional)": "(facultatif)",
   "Clear saved DNS credentials": "Effacer les identifiants DNS enregistrés",
-  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "En cas de délégation CNAME, indiquez la zone DNS et les identifiants de la cible finale."
+  "For CNAME delegation, enter the DNS zone and credentials for the final target.": "En cas de délégation CNAME, indiquez la zone DNS et les identifiants de la cible finale.",
+  "Enter a whole number.": "Saisissez un nombre entier.",
+  "Enter a valid email address.": "Saisissez une adresse e-mail valide.",
+  "Check the format of this field.": "Vérifiez le format de ce champ."
 }
