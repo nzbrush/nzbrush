@@ -1,12 +1,14 @@
-use super::queue::api_status_label;
-use super::tests::{sample_nzb, test_history_record, SlowMultipartConn, TestApiHarness};
-use super::upload::append_upload_chunk;
-use super::*;
+use super::super::{sample_nzb, test_history_record, SlowMultipartConn, TestApiHarness};
+use crate::handlers::queue::api_status_label;
+use crate::handlers::upload::{acquire_upload_permit, append_upload_chunk, StreamedUpload};
+use crate::handlers::*;
 use nzbrush_core::config::{
     CategoryConfig, IndexerConfig, InetExposure, NotificationChannel, NotificationChannelKind,
     RssFeedConfig, ServerConfig, TlsVerifyLevel, SECRET_MASK,
 };
 use reqwest::multipart;
+use serde_json::Value;
+use std::time::Duration;
 use tempfile::TempDir;
 
 async fn login_session(
@@ -58,13 +60,13 @@ async fn test_upload_buffer_growth_and_concurrency_permit() {
     assert!(append_upload_chunk(&mut buf, &[1], max_bytes).is_err());
 
     // Verify queued concurrency permit helper enforces MAX_CONCURRENT_UPLOADS and times out.
-    let sem = tokio::sync::Semaphore::new(super::MAX_CONCURRENT_UPLOADS);
+    let sem = tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS);
     let wait = Duration::from_millis(50);
-    let p1 = super::acquire_upload_permit(&sem, wait).await.unwrap();
-    let p2 = super::acquire_upload_permit(&sem, wait).await.unwrap();
-    assert!(super::acquire_upload_permit(&sem, wait).await.is_err());
+    let p1 = acquire_upload_permit(&sem, wait).await.unwrap();
+    let p2 = acquire_upload_permit(&sem, wait).await.unwrap();
+    assert!(acquire_upload_permit(&sem, wait).await.is_err());
     drop(p1);
-    let _p3 = super::acquire_upload_permit(&sem, wait).await.unwrap();
+    let _p3 = acquire_upload_permit(&sem, wait).await.unwrap();
     drop(p2);
 }
 
@@ -272,7 +274,7 @@ fn test_spill_temp_file_uses_admin_upload_tmp_and_cleans_up_on_drop() {
     let upload_tmp_dir = tmp.path().join("admin").join("upload_tmp");
     assert!(!upload_tmp_dir.exists());
 
-    let mut upload = super::StreamedUpload::new();
+    let mut upload = StreamedUpload::new();
     // Stay under 2 MiB threshold -> remains in memory and does not create upload_tmp.
     let half_meg = vec![b'A'; 512 * 1024];
     for _ in 0..4 {
@@ -280,7 +282,7 @@ fn test_spill_temp_file_uses_admin_upload_tmp_and_cleans_up_on_drop() {
             .append(&half_meg, crate::MAX_UPLOAD_FILE_BYTES, &upload_tmp_dir)
             .unwrap();
     }
-    assert!(matches!(upload, super::StreamedUpload::Mem(_)));
+    assert!(matches!(upload, StreamedUpload::Mem(_)));
     assert!(!upload_tmp_dir.exists());
 
     // Cross the 2 MiB spill threshold -> creates temp file inside admin_dir/upload_tmp.
@@ -289,14 +291,14 @@ fn test_spill_temp_file_uses_admin_upload_tmp_and_cleans_up_on_drop() {
         .unwrap();
     assert!(upload_tmp_dir.exists());
     let spilled_path = match &upload {
-        super::StreamedUpload::File { file, len, .. } => {
+        StreamedUpload::File { file, len, .. } => {
             assert_eq!(*len, 2 * 1024 * 1024 + 1024);
             let p = file.path().to_path_buf();
             assert_eq!(p.parent(), Some(upload_tmp_dir.as_path()));
             assert!(p.exists());
             p
         }
-        super::StreamedUpload::Mem(_) => panic!("expected upload to spill to disk past 2 MiB"),
+        StreamedUpload::Mem(_) => panic!("expected upload to spill to disk past 2 MiB"),
     };
 
     // Dropping StreamedUpload deletes the temp file immediately.
@@ -346,7 +348,7 @@ async fn test_nzb_key_stream_pool_cannot_starve_full_api_key_uploads() {
     );
     assert_eq!(
         api.state.upload_stream_semaphore.available_permits(),
-        super::MAX_CONCURRENT_UPLOAD_STREAMS,
+        MAX_CONCURRENT_UPLOAD_STREAMS,
         "full API key stream pool must remain completely untouched by NZB-key uploads"
     );
 
@@ -980,7 +982,7 @@ async fn test_url_base_trailing_slashes_and_ui_security_headers() {
     }
 }
 
-const ALL_SCRIPTS: [&str; 11] = [
+const ALL_SCRIPTS: [&str; 12] = [
     "i18n",
     "core",
     "views-main",
@@ -988,6 +990,7 @@ const ALL_SCRIPTS: [&str; 11] = [
     "views-history",
     "views-search",
     "views-wizard",
+    "views-config-fields",
     "views-config",
     "views-config-providers",
     "views-config-automation",

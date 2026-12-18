@@ -1,4 +1,4 @@
-use super::tests::TestApiHarness;
+use super::super::TestApiHarness;
 use crate::ApiState;
 use axum::{extract::State, http::Uri, routing::any, Router};
 use nzbrush_core::config::{Config, IndexerConfig, SECRET_MASK};

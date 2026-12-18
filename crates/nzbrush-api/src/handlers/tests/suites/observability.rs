@@ -1,4 +1,4 @@
-use super::tests::{test_history_record, TestApiHarness};
+use super::super::{test_history_record, TestApiHarness};
 use crate::metrics::escape_prometheus_label_value;
 use crate::{ApiState, WebSession};
 use nzbrush_core::config::{Config, InetExposure, PostProcessLevel, ServerConfig};

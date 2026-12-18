@@ -10,6 +10,7 @@ mod secrets_and_backups;
 mod secrets_passwords_and_backups;
 mod sqlite_maintenance_and_upload_restore;
 mod sse;
+mod suites;
 
 use crate::{spawn_http_server_with_state, ui::normalize_url_base, ApiState};
 use nzbrush_core::config::{Config, ServerConfig};

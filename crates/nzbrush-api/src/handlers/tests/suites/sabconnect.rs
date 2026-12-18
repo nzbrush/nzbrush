@@ -1,4 +1,4 @@
-use super::tests::{sample_nzb, test_history_record, TestApiHarness};
+use super::super::{sample_nzb, test_history_record, TestApiHarness};
 use nzbrush_core::state::{JobPerfTelemetry, JobStatus};
 use nzbrush_engine::engine::AddJobOptions;
 use serde_json::{json, Value};
@@ -167,7 +167,7 @@ fn sabconnect_speed_with_client_suffix() {
         (1_048_576.0, "1.00 MB/s"),
     ] {
         assert_eq!(
-            format!("{}B/s", super::queue::queue_speed(rate, true)),
+            format!("{}B/s", crate::handlers::queue::queue_speed(rate, true)),
             label
         );
     }
