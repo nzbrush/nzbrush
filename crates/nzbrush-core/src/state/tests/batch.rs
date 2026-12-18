@@ -566,6 +566,7 @@ fn flush_download_progress_batch_short_circuits_unlocked_and_commits_atomically(
             articles_tried: 5,
             articles_success: 4,
             articles_failed: 1,
+            articles_missing: 0,
             last_error: None,
             quota_baseline_bytes: 100,
         },
@@ -578,6 +579,7 @@ fn flush_download_progress_batch_short_circuits_unlocked_and_commits_atomically(
             articles_tried: 2,
             articles_success: 0,
             articles_failed: 2,
+            articles_missing: 0,
             last_error: Some("430 No Such Article".into()),
             quota_baseline_bytes: 0,
         },
@@ -1557,4 +1559,225 @@ fn run_sqlite_maintenance_reports_checkpoint_busy_when_reader_holds_wal_snapshot
     assert!(!clean_report.checkpoint_busy);
     assert_eq!(clean_report.wal_busy_frames, 0);
     assert_eq!(clean_report.after.wal_bytes, 0);
+}
+
+#[test]
+fn inspect_restore_from_reports_live_vs_snapshot_diff_detects_legacy_schema_and_leaves_live_untouched(
+) {
+    let dir = tempdir().unwrap();
+    let live_db = dir.path().join("inspect_live.db");
+    let store = StateStore::open(&live_db).unwrap();
+
+    // Seed snapshot state: 1 queued, 1 paused, 1 fetching (with URL), 1 completed (terminal).
+    let doc_q = nzb_doc(
+        "hash_insp_q",
+        vec![nzb_file("q.rar", "insp-q-seg", 2, 128, 1_700_000_000)],
+    );
+    store
+        .insert_job(
+            &JobRecord::test_new("nzo_snap_queued", dir.path().join("w_q")),
+            &doc_q,
+        )
+        .unwrap();
+
+    let doc_p = nzb_doc(
+        "hash_insp_p",
+        vec![nzb_file("p.rar", "insp-p-seg", 2, 128, 1_700_000_000)],
+    );
+    let mut paused_job = JobRecord::test_new("nzo_snap_paused", dir.path().join("w_p"));
+    paused_job.status = JobStatus::Paused;
+    paused_job.paused = true;
+    store.insert_job(&paused_job, &doc_p).unwrap();
+
+    let mut fetch_job = JobRecord::test_new("nzo_snap_fetch", dir.path().join("w_f"));
+    fetch_job.status = JobStatus::Fetching;
+    store
+        .insert_placeholder_job_with_fetch(&fetch_job, "https://example.test/nzb/ok.nzb", "{}")
+        .unwrap();
+
+    let doc_done = nzb_doc(
+        "hash_insp_done",
+        vec![nzb_file("d.rar", "insp-d-seg", 1, 64, 1_700_000_000)],
+    );
+    let mut done_job = JobRecord::test_new("nzo_snap_done", dir.path().join("w_d"));
+    done_job.status = JobStatus::Completed;
+    done_job.paused = true; // terminal job with stale paused flag must not count as active/paused
+    store.insert_job(&done_job, &doc_done).unwrap();
+
+    let mut h1 = HistoryRecord::test_new("hist_snap_1", "SnapHist1", "Completed");
+    h1.completed = 1_700_100_000;
+    store.upsert_history(&h1).unwrap();
+    let mut h_arch = HistoryRecord::test_new("hist_snap_arch", "SnapArchived", "Completed");
+    h_arch.archived = true;
+    h_arch.completed = 1_700_050_000;
+    store.upsert_history(&h_arch).unwrap();
+
+    store.record_warning("WARNING", "snap warn 1").unwrap();
+    store
+        .upsert_rss_item(&RssItemRecord {
+            feed_name: "feed_a".into(),
+            guid: "guid_1".into(),
+            title: "Item 1".into(),
+            url: "https://example.test/rss/1.nzb".into(),
+            pub_date: 1_700_000_000,
+            size_bytes: 1024,
+            category: "*".into(),
+            status: "Downloaded".into(),
+            nzo_id: None,
+            url_secret_ref: None,
+        })
+        .unwrap();
+    store
+        .upsert_server_stats(&ServerStatsRecord {
+            server_name: "news.example".into(),
+            bytes_total: 4096,
+            bytes_day: 4096,
+            bytes_week: 4096,
+            bytes_month: 4096,
+            articles_tried: 10,
+            articles_success: 10,
+            articles_failed: 0,
+            articles_missing: 0,
+            last_error: None,
+            quota_baseline_bytes: 0,
+        })
+        .unwrap();
+    store.set_auto_backup_last_run(1_775_000_000).unwrap();
+
+    let snap_path = dir.path().join("snapshot_modern.db");
+    store.backup_to(&snap_path).unwrap();
+
+    // Mutate live DB after snapshot: add another queued job, newer history, extra warning,
+    // 2 live indexer API calls, and newer auto_backup_last_run.
+    let doc_live = nzb_doc(
+        "hash_insp_live",
+        vec![nzb_file("l.rar", "insp-l-seg", 1, 64, 1_700_000_000)],
+    );
+    store
+        .insert_job(
+            &JobRecord::test_new("nzo_live_extra", dir.path().join("w_live")),
+            &doc_live,
+        )
+        .unwrap();
+    let mut h2 = HistoryRecord::test_new("hist_live_2", "LiveHist2", "Completed");
+    h2.completed = 1_700_200_000;
+    store.upsert_history(&h2).unwrap();
+    store.record_warning("WARNING", "live warn 2").unwrap();
+    store
+        .try_reserve_indexer_api_call("idx-a", Some(10), 24, "search", 1_775_500_001)
+        .unwrap();
+    store
+        .try_reserve_indexer_api_call("idx-a", Some(10), 24, "grab", 1_775_500_002)
+        .unwrap();
+    store.set_auto_backup_last_run(1_775_500_000).unwrap();
+
+    // 1. Modern snapshot inspection returns exact live vs snapshot diff and preserves live DB.
+    let insp = store.inspect_restore_from(&snap_path).unwrap();
+    assert!(!insp.schema_migration_needed);
+    assert_eq!(insp.snapshot.active_jobs, 3);
+    assert_eq!(insp.snapshot.queued_jobs, 1);
+    assert_eq!(insp.snapshot.paused_jobs, 1);
+    assert_eq!(insp.snapshot.fetching_jobs, 1);
+    assert_eq!(insp.snapshot.history_count, 1);
+    assert_eq!(insp.snapshot.archived_history_count, 1);
+    assert_eq!(insp.snapshot.newest_history_at, Some(1_700_100_000));
+    assert_eq!(insp.snapshot.warnings_count, 1);
+    assert_eq!(insp.snapshot.rss_items_count, 1);
+    assert_eq!(insp.snapshot.server_stats_count, 1);
+    assert_eq!(insp.snapshot.auto_backup_last_run, Some(1_775_000_000));
+    assert_eq!(
+        insp.snapshot_fetching_urls,
+        vec![(
+            "nzo_snap_fetch".to_string(),
+            Some("https://example.test/nzb/ok.nzb".to_string())
+        )]
+    );
+
+    assert_eq!(insp.live.active_jobs, 4);
+    assert_eq!(insp.live.queued_jobs, 2);
+    assert_eq!(insp.live.paused_jobs, 1);
+    assert_eq!(insp.live.fetching_jobs, 1);
+    assert_eq!(insp.live.history_count, 2);
+    assert_eq!(insp.live.archived_history_count, 1);
+    assert_eq!(insp.live.newest_history_at, Some(1_700_200_000));
+    assert_eq!(insp.live.warnings_count, 2);
+    assert_eq!(insp.live.rss_items_count, 1);
+    assert_eq!(insp.live.server_stats_count, 1);
+    assert_eq!(insp.live.auto_backup_last_run, Some(1_775_500_000));
+    assert_eq!(insp.preserved_live_quota_calls, 2);
+
+    // Live DB must still contain live-only mutations and zero leftover staging files.
+    assert!(store.get_job("nzo_live_extra").unwrap().is_some());
+    assert!(store.get_history_item("hist_live_2").unwrap().is_some());
+    let leftover_stages = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".nzbrush-restore-stage-")
+        })
+        .count();
+    assert_eq!(leftover_stages, 0);
+
+    // 2. Legacy snapshot missing `job_payloads` and `state_meta` reports schema_migration_needed=true
+    //    and leaves both the legacy file and live DB untouched.
+    let legacy_path = dir.path().join("legacy_snapshot.db");
+    seed_legacy_sqlite(
+        &legacy_path,
+        &format!(
+            "{LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL}
+             CREATE TABLE job_files (
+                 nzo_id TEXT NOT NULL,
+                 file_index INTEGER NOT NULL,
+                 filename TEXT NOT NULL,
+                 subject TEXT NOT NULL DEFAULT '',
+                 poster TEXT NOT NULL DEFAULT '',
+                 post_date INTEGER NOT NULL DEFAULT 0,
+                 declared_bytes INTEGER NOT NULL DEFAULT 0,
+                 groups_json TEXT NOT NULL DEFAULT '[]',
+                 is_par2 INTEGER NOT NULL DEFAULT 0,
+                 is_par2_recovery INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (nzo_id, file_index)
+             );
+             CREATE TABLE job_segments (
+                 nzo_id TEXT NOT NULL,
+                 file_index INTEGER NOT NULL,
+                 seg_number INTEGER NOT NULL,
+                 message_id TEXT NOT NULL DEFAULT '',
+                 declared_bytes INTEGER NOT NULL DEFAULT 0,
+                 state TEXT NOT NULL DEFAULT 'pending',
+                 offset INTEGER,
+                 decoded_len INTEGER,
+                 crc32 INTEGER,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (nzo_id, file_index, seg_number)
+             );
+             CREATE TABLE history (
+                 nzo_id TEXT PRIMARY KEY,
+                 status TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 bytes INTEGER NOT NULL DEFAULT 0,
+                 completed INTEGER NOT NULL DEFAULT 1700000000,
+                 archived INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE server_stats (server_name TEXT PRIMARY KEY);"
+        ),
+    );
+    let legacy_before = std::fs::read(&legacy_path).unwrap();
+    let legacy_insp = store.inspect_restore_from(&legacy_path).unwrap();
+    assert!(legacy_insp.schema_migration_needed);
+    assert_eq!(legacy_insp.snapshot.active_jobs, 0);
+    assert_eq!(legacy_insp.live.active_jobs, 4);
+    assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_before);
+
+    // 3. Empty and corrupt files fail cleanly without mutating live DB.
+    let empty_path = dir.path().join("empty_preview.db");
+    std::fs::write(&empty_path, []).unwrap();
+    assert!(store.inspect_restore_from(&empty_path).is_err());
+
+    let corrupt_path = dir.path().join("corrupt_preview.db");
+    std::fs::write(&corrupt_path, b"not-a-valid-sqlite-database").unwrap();
+    assert!(store.inspect_restore_from(&corrupt_path).is_err());
+    assert!(store.get_job("nzo_live_extra").unwrap().is_some());
 }

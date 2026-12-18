@@ -499,6 +499,7 @@ impl StateStore {
                     stats.articles_failed as i64,
                     stats.last_error,
                     stats.quota_baseline_bytes as i64,
+                    stats.articles_missing as i64,
                 ])
                 .map_err(db_err)?;
             }
@@ -637,5 +638,55 @@ mod tests {
         );
         drop(tx);
         drop(writer_conn);
+    }
+
+    #[test]
+    fn server_stats_articles_missing_migrates_legacy_db_and_persists() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_stats.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE server_stats (
+                    server_name TEXT PRIMARY KEY,
+                    bytes_total INTEGER NOT NULL DEFAULT 0,
+                    bytes_day INTEGER NOT NULL DEFAULT 0,
+                    bytes_week INTEGER NOT NULL DEFAULT 0,
+                    bytes_month INTEGER NOT NULL DEFAULT 0,
+                    articles_tried INTEGER NOT NULL DEFAULT 0,
+                    articles_success INTEGER NOT NULL DEFAULT 0,
+                    articles_failed INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    quota_baseline_bytes INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO server_stats (
+                    server_name, bytes_total, articles_tried, articles_success, articles_failed
+                ) VALUES ('legacy-srv', 4096, 10, 8, 2);",
+            )
+            .unwrap();
+        }
+
+        let store = StateStore::open(&db_path).unwrap();
+        let loaded = store.list_server_stats().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].server_name, "legacy-srv");
+        assert_eq!(loaded[0].articles_failed, 2);
+        assert_eq!(loaded[0].articles_missing, 0);
+
+        store
+            .upsert_server_stats(&ServerStatsRecord {
+                server_name: "legacy-srv".into(),
+                bytes_total: 8192,
+                articles_tried: 20,
+                articles_success: 15,
+                articles_failed: 5,
+                articles_missing: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        let updated = store.list_server_stats().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].articles_failed, 5);
+        assert_eq!(updated[0].articles_missing, 3);
     }
 }

@@ -87,6 +87,25 @@ impl StateStore {
         Ok(())
     }
 
+    /// Perform a read-only restore preview by validating and migrating `backup_path` inside an
+    /// isolated staging database, then briefly querying the live database via a read connection.
+    /// Never mutates `backup_path` or the live database.
+    pub fn inspect_restore_from(
+        &self,
+        backup_path: &Path,
+    ) -> Result<super::super::backup_scrub::BackupRestoreInspection> {
+        super::super::backup_scrub::inspect_staged_restore(
+            &self.db_path,
+            backup_path,
+            |staging| {
+                Self::init_schema_on_conn(staging, self.secret_store.as_deref())?;
+                Self::reconcile_par2_recovery_flags_on_conn(staging, None)?;
+                Ok(())
+            },
+            || self.read_conn(),
+        )
+    }
+
     /// Persist clean-shutdown file checkpoints and streaming PAR2 snapshot for a job atomically.
     pub fn save_clean_restart_state(
         &self,

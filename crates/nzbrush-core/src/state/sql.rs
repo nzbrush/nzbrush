@@ -326,6 +326,7 @@ pub(super) fn row_to_server_stats(r: &Row<'_>) -> rusqlite::Result<ServerStatsRe
         articles_tried: r.get::<_, i64>(5)? as u64,
         articles_success: r.get::<_, i64>(6)? as u64,
         articles_failed: r.get::<_, i64>(7)? as u64,
+        articles_missing: r.get::<_, Option<i64>>(10)?.unwrap_or(0).max(0) as u64,
         last_error: r.get(8)?,
         quota_baseline_bytes: r.get::<_, i64>(9)? as u64,
     })
@@ -633,8 +634,8 @@ pub(super) const UPSERT_SERVER_STATS_SQL: &str = r#"
     INSERT OR REPLACE INTO server_stats (
         server_name, bytes_total, bytes_day, bytes_week, bytes_month,
         articles_tried, articles_success, articles_failed, last_error,
-        quota_baseline_bytes
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        quota_baseline_bytes, articles_missing
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
 "#;
 
 pub(super) fn update_job_row(conn: &Connection, enc: &EncodedJobProgress<'_>) -> Result<()> {

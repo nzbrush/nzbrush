@@ -7,6 +7,7 @@ use crate::error::{NzbError, Result};
 use crate::logging::{redact_braced_passwords, redact_log_message};
 use crate::secret_store::is_secret_ref;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -652,8 +653,48 @@ const REQUIRED_RESTORE_SCHEMA: &[(&str, &[&str])] = &[
     ("server_stats", &["server_name"]),
 ];
 
+/// Modern tables added in newer NZBrush schema revisions; if any is absent in a read-only
+/// snapshot before staging migration, `schema_migration_needed` is reported as `true`.
+const MODERN_SCHEMA_TABLES: &[&str] = &[
+    "job_payloads",
+    "job_payload_secret_refs",
+    "state_meta",
+    "pending_fetches",
+    "retry_sources",
+    "indexer_api_calls",
+    "app_warnings",
+    "rss_items",
+];
+
+/// Read-only summary of row counts and timestamps inside an NZBrush SQLite state database.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupDbSummary {
+    pub active_jobs: u64,
+    pub queued_jobs: u64,
+    pub paused_jobs: u64,
+    pub fetching_jobs: u64,
+    pub history_count: u64,
+    pub archived_history_count: u64,
+    pub newest_history_at: Option<i64>,
+    pub warnings_count: u64,
+    pub rss_items_count: u64,
+    pub server_stats_count: u64,
+    pub auto_backup_last_run: Option<i64>,
+}
+
+/// Read-only diff inspection comparing the live state database against a validated backup snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRestoreInspection {
+    pub schema_migration_needed: bool,
+    pub live: BackupDbSummary,
+    pub snapshot: BackupDbSummary,
+    pub snapshot_fetching_urls: Vec<(String, Option<String>)>,
+    pub preserved_live_quota_calls: u64,
+}
+
 pub(super) struct StagedRestore {
     pub(super) conn: Connection,
+    pub(super) schema_migration_needed: bool,
     _guard: StagingDbGuard,
 }
 
@@ -826,6 +867,14 @@ where
     verify_sqlite_quick_check(&src, "Backup")?;
     validate_backup_schema(&src)?;
 
+    let mut schema_migration_needed = false;
+    for table in MODERN_SCHEMA_TABLES {
+        if !table_exists(&src, table)? {
+            schema_migration_needed = true;
+            break;
+        }
+    }
+
     let staging_dir = staging_dir_for(db_path);
     let guard = StagingDbGuard::create_in(&staging_dir)?;
     let mut staging = Connection::open(&guard.path).map_err(db_err)?;
@@ -849,7 +898,114 @@ where
 
     Ok(StagedRestore {
         conn: staging,
+        schema_migration_needed,
         _guard: guard,
+    })
+}
+
+fn count_query(conn: &Connection, sql: &str) -> Result<u64> {
+    let count: i64 = conn.query_row(sql, [], |r| r.get(0)).map_err(db_err)?;
+    Ok(count.max(0) as u64)
+}
+
+fn summarize_backup_db(conn: &Connection) -> Result<BackupDbSummary> {
+    let active_jobs = count_query(
+        conn,
+        "SELECT COUNT(*) FROM jobs WHERE status NOT IN ('Completed', 'Failed', 'Deleted')",
+    )?;
+    let queued_jobs = count_query(conn, "SELECT COUNT(*) FROM jobs WHERE status = 'Queued'")?;
+    let paused_jobs = count_query(
+        conn,
+        "SELECT COUNT(*) FROM jobs
+         WHERE status NOT IN ('Completed', 'Failed', 'Deleted')
+           AND (paused != 0 OR status = 'Paused')",
+    )?;
+    let fetching_jobs = count_query(conn, "SELECT COUNT(*) FROM jobs WHERE status = 'Fetching'")?;
+    let history_count = count_query(conn, "SELECT COUNT(*) FROM history WHERE archived = 0")?;
+    let archived_history_count =
+        count_query(conn, "SELECT COUNT(*) FROM history WHERE archived != 0")?;
+    let newest_history_at: Option<i64> = conn
+        .query_row("SELECT MAX(completed) FROM history", [], |r| r.get(0))
+        .map_err(db_err)?;
+    let warnings_count = count_query(conn, "SELECT COUNT(*) FROM app_warnings")?;
+    let rss_items_count = count_query(conn, "SELECT COUNT(*) FROM rss_items")?;
+    let server_stats_count = count_query(conn, "SELECT COUNT(*) FROM server_stats")?;
+    let auto_backup_last_run: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            params![super::AUTO_BACKUP_LAST_RUN_META_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+
+    Ok(BackupDbSummary {
+        active_jobs,
+        queued_jobs,
+        paused_jobs,
+        fetching_jobs,
+        history_count,
+        archived_history_count,
+        newest_history_at,
+        warnings_count,
+        rss_items_count,
+        server_stats_count,
+        auto_backup_last_run,
+    })
+}
+
+fn collect_snapshot_fetching_urls(conn: &Connection) -> Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT j.nzo_id, p.raw_url
+             FROM jobs j
+             LEFT JOIN pending_fetches p ON p.nzo_id = j.nzo_id
+             WHERE j.status = 'Fetching'
+             ORDER BY j.queue_order ASC, j.nzo_id ASC",
+        )
+        .map_err(db_err)?;
+    let iter = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in iter {
+        out.push(row.map_err(db_err)?);
+    }
+    Ok(out)
+}
+
+/// Validate and migrate `backup_path` in an isolated staging database, summarize both the
+/// staged snapshot and the live database read-only, and clean up the staging database without
+/// ever mutating `backup_path` or the live connection.
+pub(super) fn inspect_staged_restore<F, R, G>(
+    db_path: &Path,
+    backup_path: &Path,
+    migrate_staged: F,
+    acquire_live_conn: R,
+) -> Result<BackupRestoreInspection>
+where
+    F: FnOnce(&Connection) -> Result<()>,
+    R: FnOnce() -> G,
+    G: std::ops::Deref<Target = Connection>,
+{
+    let staged = prepare_staged_restore(db_path, backup_path, migrate_staged)?;
+    let schema_migration_needed = staged.schema_migration_needed;
+    let snapshot = summarize_backup_db(&staged.conn)?;
+    let snapshot_fetching_urls = collect_snapshot_fetching_urls(&staged.conn)?;
+    drop(staged);
+
+    let live_conn = acquire_live_conn();
+    let live = summarize_backup_db(&live_conn)?;
+    let preserved_live_quota_calls =
+        count_query(&live_conn, "SELECT COUNT(*) FROM indexer_api_calls")?;
+    drop(live_conn);
+
+    Ok(BackupRestoreInspection {
+        schema_migration_needed,
+        live,
+        snapshot,
+        snapshot_fetching_urls,
+        preserved_live_quota_calls,
     })
 }
 

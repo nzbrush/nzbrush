@@ -1,4 +1,4 @@
-mod backup_scrub;
+pub mod backup_scrub;
 mod batch;
 mod history_page;
 mod jobs;
@@ -299,7 +299,7 @@ pub struct ScriptLogRecord {
     pub finished_at: i64,
 }
 
-/// Server statistics tracking tried/succeeded/failed articles and byte totals.
+/// Server statistics tracking tried/succeeded/failed/missing articles and byte totals.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerStatsRecord {
     pub server_name: String,
@@ -310,6 +310,8 @@ pub struct ServerStatsRecord {
     pub articles_tried: u64,
     pub articles_success: u64,
     pub articles_failed: u64,
+    #[serde(default)]
+    pub articles_missing: u64,
     pub last_error: Option<String>,
     #[serde(default)]
     pub quota_baseline_bytes: u64,
@@ -722,6 +724,7 @@ impl StateStore {
                 articles_tried INTEGER NOT NULL DEFAULT 0,
                 articles_success INTEGER NOT NULL DEFAULT 0,
                 articles_failed INTEGER NOT NULL DEFAULT 0,
+                articles_missing INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
                 quota_baseline_bytes INTEGER NOT NULL DEFAULT 0
             );
@@ -854,7 +857,10 @@ impl StateStore {
         ensure_columns(
             conn,
             "server_stats",
-            &[("quota_baseline_bytes", "INTEGER NOT NULL DEFAULT 0")],
+            &[
+                ("quota_baseline_bytes", "INTEGER NOT NULL DEFAULT 0"),
+                ("articles_missing", "INTEGER NOT NULL DEFAULT 0"),
+            ],
         )?;
         ensure_columns(
             conn,
