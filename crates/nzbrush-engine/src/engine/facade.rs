@@ -98,6 +98,14 @@ impl NzbEngine {
         self.store.upsert_history(rec)
     }
 
+    pub fn mark_history_completed(&self, ids: &[&str]) -> Result<(usize, usize)> {
+        let result = self.store.mark_history_completed(ids)?;
+        if result.0 != 0 {
+            self.notify_queue();
+        }
+        Ok(result)
+    }
+
     pub fn archive_history_item(&self, nzo_id: &str, archived: bool) -> Result<bool> {
         self.store.archive_history_item(nzo_id, archived)
     }

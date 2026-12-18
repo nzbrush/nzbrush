@@ -36,6 +36,17 @@ impl StateStore {
             owned_dirs.insert(j.work_dir.clone());
         }
 
+        // Manual completion leaves the failed download intact. Do not turn it
+        // back into a paused orphan on restart while its history is retained.
+        for work in query_rows(
+            &self.read_conn(),
+            "SELECT j.work_dir FROM jobs j JOIN history h USING(nzo_id)
+             WHERE j.status='Completed' AND j.published=0 AND h.status='Completed'",
+            [],
+            |row| row.get::<_, String>(0),
+        )? {
+            owned_dirs.insert(sql::normalize_work_dir_path(Path::new(&work)));
+        }
         let mut orphans = Vec::new();
         for entry in std::fs::read_dir(download_dir)? {
             let entry = entry?;

@@ -61,6 +61,28 @@ fn handle_history_sync(
     if let Some(action) = params.get("name").map(|s| s.to_ascii_lowercase()) {
         let value = params.get("value").map(|s| s.as_str()).unwrap_or("");
         match action.as_str() {
+            "mark_as_completed" => {
+                let ids: Vec<_> = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                if ids.is_empty() {
+                    return (StatusCode::OK, json!({"status": false}));
+                }
+                return match engine.mark_history_completed(&ids) {
+                    Ok((updated, skipped)) => (
+                        StatusCode::OK,
+                        json!({
+                            "status": skipped == 0, "updated": updated, "skipped": skipped
+                        }),
+                    ),
+                    Err(_) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"status":false, "error":"Failed to update history"}),
+                    ),
+                };
+            }
             "delete" => {
                 let del_files = params
                     .get("del_files")
@@ -639,3 +661,7 @@ pub(super) async fn rerun(engine: &NzbEngine, id: &str) -> (StatusCode, Value) {
         ),
     }
 }
+
+#[cfg(test)]
+#[path = "history_complete_tests.rs"]
+mod history_complete_tests;

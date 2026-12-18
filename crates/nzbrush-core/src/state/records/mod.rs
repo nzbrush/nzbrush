@@ -1,3 +1,4 @@
+mod history_complete;
 mod indexer_quota;
 mod orphan_repair;
 mod persistence;
