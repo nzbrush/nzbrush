@@ -2292,3 +2292,63 @@ test("configuration errors are attached to fields and only the first invalid fie
   form.showSaveError({ data: { keyword: "host" }, stale: true });
   assert.equal(focused, "srv-port");
 });
+
+test("config navigation protects drafts on unload and only leaves after valid, successful saves", async () => {
+  const h = createWebUiHarness();
+  const { app, form } = trackDraft(h, "cfg-server-form");
+  h.window.NZB_VIEWS_MAIN = null;
+  app.state.route = { tab: "config", configSection: "server" };
+  let prevented = 0;
+  const unload = { preventDefault() { prevented++; } };
+  h.fireWindow("beforeunload", unload);
+  assert.equal(prevented, 1);
+  let choice = "stay", arrivals = 0;
+  app.openModal = ({ actions, onClose }) => {
+    if (choice === "stay") onClose();
+    else actions.find(a => a.label === choice).onClick();
+  };
+  const go = () => app.navigate("config", "general", true, () => arrivals++);
+  assert.equal(await go(), false);
+  choice = "Save Changes";
+  form.requestSubmit = () => {}; // invalid, no submit event
+  assert.equal(await go(), false);
+  form.requestSubmit = () => app.runFormSave(form, async () => {}); // failed
+  assert.equal(await go(), false);
+  assert.equal(app.state.route.configSection, "server");
+  assert.equal(arrivals, 0);
+  form.requestSubmit = () => app.runFormSave(form, async () => {
+    await Promise.resolve();
+    app.formSaved(form);
+  });
+  assert.equal(await go(), true);
+  assert.equal(arrivals, 1);
+  assert.equal(app.state.route.configSection, "general");
+  h.fireWindow("beforeunload", unload);
+  assert.equal(prevented, 1);
+  trackDraft(h, "cfg-general-form");
+  choice = "Discard changes";
+  assert.equal(await app.navigate("queue"), true);
+  assert.equal(app.state.dirtyForms.size, 0);
+});
+
+test("Back preserves the current config draft on cancellation and allows discard", async () => {
+  const h = createWebUiHarness();
+  const { app } = trackDraft(h, "cfg-server-form");
+  h.window.NZB_VIEWS_MAIN = null;
+  app.state.route = { tab: "config", configSection: "server" };
+  h.window.location.pathname = "/queue";
+  h.window.history.state = { nzPosition: -1 };
+  let rolledBack;
+  h.window.history.go = delta => { rolledBack = delta; };
+  app.openModal = ({ onClose }) => onClose();
+  h.fireWindow("popstate");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(rolledBack, 1);
+  assert.equal(app.state.route.tab, "config");
+  assert.equal(app.state.dirtyForms.size, 1);
+  app.openModal = ({ actions }) => actions[1].onClick();
+  h.fireWindow("popstate");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.state.route.tab, "queue");
+  assert.equal(app.state.dirtyForms.size, 0);
+});

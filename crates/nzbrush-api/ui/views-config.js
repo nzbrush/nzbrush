@@ -1384,6 +1384,19 @@
 
     APP.trackConfigForms?.(host, () => SECTION_DRAFT_STATE[sec]?.() ?? []);
     bindConfigValidation(host);
+    // Switching to another record replaces the editor without changing routes.
+    host.querySelectorAll(
+      '[data-srv-edit],[data-cat-edit],[data-rss-edit],[data-idx-edit],button[id$="-new"]'
+    ).forEach(btn => btn.addEventListener("click", async ev => {
+      if (!APP.state.dirtyForms?.size) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (!(await APP.confirmDrafts())) return;
+      const selector = btn.id ? "#" + CSS.escape(btn.id) :
+        Array.from(btn.attributes).filter(a => a.name.endsWith("-edit"))
+          .map(a => '[' + a.name + '="' + CSS.escape(a.value) + '"]').join("");
+      if (selector) host.querySelector(selector)?.click();
+    }, true));
     const restartBtn = document.getElementById("btn-cfg-pending-restart");
     if (restartBtn) {
       restartBtn.addEventListener("click", () => {

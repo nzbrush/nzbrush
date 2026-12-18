@@ -699,6 +699,7 @@
     state.lastSyncAt = null;
     state.lastSyncError = "";
     state.csrfToken = "";
+    if (leavingConfig) closeModal(true);
     state.dirtyForms.clear();
     window.NZB_VIEWS_CONFIG?.resetEditors?.();
 
@@ -764,20 +765,83 @@
     return `${BASE}${p}`;
   }
 
-  function navigate(tab, configSection = null, push = true) {
+  // Browser reload/close only supports a native confirmation. SPA navigation
+  // can instead submit through each existing save path, including its validation.
+  window.addEventListener("beforeunload", (ev) => {
+    if (!state.dirtyForms.size) return;
+    ev.preventDefault();
+    ev.returnValue = "";
+  });
+
+  let leavingConfig = false;
+  async function confirmDrafts() {
+    if (leavingConfig) return false;
+    leavingConfig = true;
+    const identity = state.identitySeq;
+    try {
+      const choice = await new Promise(resolve => {
+        const choose = (value) => () => {
+          closeModal();
+          resolve(value);
+          return true;
+        };
+        window.NZB_APP.openModal({
+          title: tr("Unsaved changes"),
+          bodyEl: tr("Save your changes before leaving?"),
+          onClose: () => resolve("stay"),
+          actions: [
+            { label: tr("Keep editing"), className: "secondary" },
+            { label: tr("Discard changes"), className: "secondary danger", onClick: choose("discard") },
+            { label: tr("Save Changes"), className: "primary", onClick: choose("save") },
+          ],
+        });
+      });
+      if (choice === "stay" || identity !== state.identitySeq) return false;
+      for (const form of [...state.dirtyForms]) {
+        if (!state.dirtyForms.has(form)) continue;
+        if (choice === "save" && !pendingSaves.has(form)) {
+          if (form.requestSubmit) form.requestSubmit();
+          else form.querySelector("[data-spec-save]")?.click();
+        }
+        // Invalid fields prevent submit synchronously. Never wait for an event
+        // that won't arrive, or navigate after a failed/partial save.
+        await pendingSaves.get(form);
+        if (identity !== state.identitySeq) return false;
+        if (choice === "save" && state.dirtyForms.has(form)) return false;
+      }
+      if (choice === "discard") state.dirtyForms.clear();
+      return !state.dirtyForms.size;
+    } finally {
+      leavingConfig = false;
+    }
+  }
+
+  let historyPosition = window.history?.state?.nzPosition ?? 0;
+  async function navigate(tab, configSection = null, push = true, onArrive = null) {
     const next = {
       tab,
       configSection: configSection || state.route.configSection || "general",
     };
+    const identity = state.identitySeq;
+    const targetPosition = window.history.state?.nzPosition;
+    if (routeToPath(next) !== routeToPath(state.route) && state.route.tab === "config") {
+      if (leavingConfig || (state.dirtyForms.size && !(await confirmDrafts()))) return false;
+      if (identity !== state.identitySeq) return false;
+      window.NZB_VIEWS_CONFIG?.resetEditors?.();
+      document.getElementById("config-content")?.replaceChildren();
+    }
     state.route = next;
+    if (!push && Number.isInteger(targetPosition)) historyPosition = targetPosition;
     if (push) {
       const targetUrl = routeToPath(next);
       if (window.location.pathname !== targetUrl) {
-        window.history.pushState(next, "", targetUrl);
+        window.history.pushState({ ...next, nzPosition: ++historyPosition }, "", targetUrl);
       }
     }
     updateActivePanels();
-    refreshActiveView(true);
+    await refreshActiveView(true);
+    if (state.route === next && identity === state.identitySeq) onArrive?.();
+    return true;
   }
 
   function updateActivePanels() {
@@ -1822,7 +1886,7 @@
         state.route = { tab: "add", configSection: "general" };
         const addUrl = routeToPath(state.route);
         if (window.location.pathname !== addUrl) {
-          window.history.replaceState(state.route, "", addUrl);
+          window.history.replaceState({ ...state.route, nzPosition: historyPosition }, "", addUrl);
         }
       }
       renderAll();
@@ -1864,7 +1928,9 @@
     if (field && ae.closest("#config-content, #panel-add, #panel-wizard, #status-content")) {
       return true;
     }
-    return state.dirtyForms.size > 0;
+    // renderConfig preserves a dirty editor independently. Do not block the
+    // live status header for the entire time a draft exists.
+    return false;
   }
 
   let isPointerDown = false;
@@ -2484,10 +2550,16 @@
     }
   });
 
-  window.addEventListener("popstate", () => {
-    state.route = parseRouteFromLocation();
-    updateActivePanels();
-    refreshActiveView(true);
+  window.addEventListener("popstate", async () => {
+    // More than one Back/Forward can arrive while the dialog is open.
+    // Restore the previous entry on cancellation without truncating Forward.
+    if (leavingConfig) return;
+    const next = parseRouteFromLocation();
+    await navigate(next.tab, next.configSection, false);
+    const actual = window.history.state?.nzPosition;
+    if (Number.isInteger(actual) && historyPosition !== actual) {
+      window.history.go(historyPosition - actual);
+    }
   });
 
   // Opt-in keyboard shortcuts (strictly ignored when focus is in form fields)
@@ -2580,6 +2652,7 @@
     postAction,
     bindActionButtons,
     bindPostForm,
+    confirmDrafts,
     trackConfigForms,
     runFormSave,
     formSaved,
@@ -2643,6 +2716,7 @@
 
   window.addEventListener("DOMContentLoaded", () => {
     state.route = parseRouteFromLocation();
+    window.history.replaceState({ ...state.route, nzPosition: historyPosition }, "", window.location.href);
     // Intercept nav link clicks for SPA History navigation (still supports Cmd/Ctrl/middle click!)
     document.addEventListener("click", (ev) => {
       const link = ev.target.closest("a[data-nav-tab]");
