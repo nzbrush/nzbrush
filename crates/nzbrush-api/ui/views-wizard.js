@@ -742,7 +742,7 @@
             : wizardStep === 2
             ? `<div class="stack">
                  <form id="wiz-srv-form" class="stack">
-                   <p>${esc(I18N.t("Enter your Usenet provider details and test the connection before saving."))}</p>
+                   <p>${esc(I18N.t("Enter your Usenet server details and test the connection before saving."))}</p>
                    <div class="grid-2">
                      <label class="field"><span>${esc(I18N.t("Name"))}</span><input id="wiz-name" type="text" /></label>
                      <label class="field"><span>${esc(I18N.t("Host (domain or IP)"))}</span><input id="wiz-host" type="text" placeholder="news.example.com" required /></label>
@@ -755,7 +755,7 @@
                    </div>
                    <div id="wiz-test-out" aria-live="polite"></div>
                    <div class="row form-actions">
-                     <button type="submit" class="primary" id="wiz-save-btn">${esc(I18N.t("Save Provider & Finish"))}</button>
+                     <button type="submit" class="primary" id="wiz-save-btn">${esc(I18N.t("Save Server & Finish"))}</button>
                      <button type="button" class="secondary" id="wiz-test-btn">${esc(I18N.t("Test Connection"))}</button>
                      <button type="button" class="secondary" id="wiz-back-2">${esc(I18N.t("Back"))}</button>
                    </div>
@@ -775,7 +775,7 @@
                  )}</span></div>
                  <div class="row">
                    <button type="button" class="primary" id="wiz-go-queue">${esc(I18N.t("Open Queue"))}</button>
-                   <button type="button" class="secondary" id="wiz-go-servers">${esc(I18N.t("Manage Providers"))}</button>
+                   <button type="button" class="secondary" id="wiz-go-servers">${esc(I18N.t("Manage Servers"))}</button>
                  </div>
                </div>`
         }
@@ -847,7 +847,7 @@
         ev.preventDefault();
         const res = await APP.apiRequest("set_server", readWizParams(), { method: "POST" });
         if (!res.ok) {
-          APP.showToast(res.error || I18N.t("Failed to save provider"), "danger", true);
+          APP.showToast(res.error || I18N.t("Failed to save server"), "danger", true);
           return;
         }
         wizardMigrateResult = null;

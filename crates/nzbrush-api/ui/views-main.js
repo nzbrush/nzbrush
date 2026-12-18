@@ -278,7 +278,7 @@
       ? I18N.t("Local Initialization Required")
       : I18N.t(isInvalid ? "authInvalidTitle" : isNetErr ? "authNetworkTitle" : "authRequiredTitle");
     const badgeClass = noCreds || isInvalid || isNetErr ? "danger" : "warn";
-    const statusDetail = st.authError || I18N.t("HTTP 401 — credentials required before loading queue, history, or providers.");
+    const statusDetail = st.authError || I18N.t("HTTP 401 — credentials required before loading queue, history, or servers.");
 
     const sig = `${I18N.renderKey()}|${st.authStatus}|${st.authError}|${info.has_web_login ? 1 : 0}|${noCreds ? 0 : 1}`;
     if (gate.dataset.sig === sig) return;
@@ -362,7 +362,7 @@
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
-      <p class="muted">${esc(I18N.t("Switching identity immediately clears all loaded queue, history, provider, and form data before authenticating with the new key."))}</p>
+      <p class="muted">${esc(I18N.t("Switching identity immediately clears all loaded queue, history, server, and form data before authenticating with the new key."))}</p>
       ${uiField({ id: "switch-key-val", type: "password", label: I18N.t("New API Key or NZB Key"), placeholder: I18N.t("Enter new API key") })}
     `;
     APP.openModal({
@@ -483,7 +483,7 @@
       if (!ed) {
         return `<div class="inline-pw-bar"><button type="button" class="secondary sm inline-pw-open" ${actAttr}="inline-pw" data-id="${esc(id)}">${esc(openLabel)}</button></div>`;
       }
-      return `<div class="inline-pw-form" data-pw-scope="${esc(scope)}" data-id="${esc(id)}"><div class="inline-pw-row"><input type="password" class="inline-pw-input sm" data-pw-input="${esc(pwKey)}" autocomplete="new-password" aria-label="${esc(I18N.t("Archive password"))}" placeholder="${esc(I18N.t("Enter decryption password"))}" value="${esc(ed.draft)}" ${ed.busy ? "disabled" : ""} /><button type="button" class="primary sm" data-pw-act="submit" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(submitLabel)}</button><button type="button" class="secondary sm" data-pw-act="cancel" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(I18N.t("cancel"))}</button></div>${ed.error ? `<div class="field-error" role="alert">${esc(ed.error)}</div>` : ""}</div>`;
+      return `<div class="inline-pw-form" data-pw-scope="${esc(scope)}" data-id="${esc(id)}"><div class="inline-pw-row"><input type="password" class="inline-pw-input sm" data-pw-input="${esc(pwKey)}" autocomplete="new-password" aria-label="${esc(I18N.t("Archive password"))}" placeholder="${esc(I18N.t("Archive password"))}" value="${esc(ed.draft)}" ${ed.busy ? "disabled" : ""} /><button type="button" class="primary sm" data-pw-act="submit" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(submitLabel)}</button><button type="button" class="secondary sm" data-pw-act="cancel" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(I18N.t("cancel"))}</button></div>${ed.error ? `<div class="field-error" role="alert">${esc(ed.error)}</div>` : ""}</div>`;
     }
 
     function captureSelection(tbody) {

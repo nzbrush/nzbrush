@@ -200,7 +200,7 @@
         </div>
       </div>
       <div class="detail-box telemetry-chart-wrap" style="padding:0.5rem;">
-        <svg viewBox="0 0 ${vbW} ${vbH}" role="img" aria-label="${esc(I18N.t("Throughput & Provider Health (15m)"))}" style="width:100%;height:auto;max-height:220px;display:block;">
+        <svg viewBox="0 0 ${vbW} ${vbH}" role="img" aria-label="${esc(I18N.t("Throughput & Server Health (15m)"))}" style="width:100%;height:auto;max-height:220px;display:block;">
           <line x1="${padL}" y1="${topY}" x2="${vbW - padR}" y2="${topY}" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
           <line x1="${padL}" y1="${midY}" x2="${vbW - padR}" y2="${midY}" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
           <line x1="${padL}" y1="${btmY}" x2="${vbW - padR}" y2="${btmY}" stroke="var(--border)" stroke-width="1" />
@@ -259,7 +259,7 @@
       host.innerHTML = `
         <div class="card stack">
           <div class="row-between">
-            <h2>${esc(I18N.t("Throughput & Provider Health (15m)"))}</h2>
+            <h2>${esc(I18N.t("Throughput & Server Health (15m)"))}</h2>
             <span class="muted mono" id="st-telemetry-meta"></span>
           </div>
           <div id="st-pressure-host" class="stack" hidden></div>
@@ -664,14 +664,14 @@
     }
 
     const outModeEl = document.getElementById("st-logs-output-mode");
-    if (outModeEl) outModeEl.textContent = logs.output_mode || "stderr + in-memory ring buffer";
+    if (outModeEl) outModeEl.textContent = logs.output_mode || "—";
     const levelSel = document.getElementById("st-loglevel");
     if (levelSel && document.activeElement !== levelSel) {
       levelSel.value = String(Number(logs.loglevel));
     }
     const logsText = (logs.entries || []).length
       ? logs.entries.map((e) => `${I18N.formatTimestamp(e.time)} [${e.level_name}] (${e.component}) ${e.message}`).join("\n")
-      : "(No runtime log entries recorded at this level yet. Raise level to Debug or perform an action to observe entries.)";
+      : I18N.t("No log entries at this level. Select Debug for more detail.");
     const logsPre = document.getElementById("st-logs-pre");
     if (logsPre && logsText !== lastLogsText) {
       const prevTop = logsPre.scrollTop;

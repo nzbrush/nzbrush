@@ -268,7 +268,7 @@
           ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}
           ${cliOverridden.size > 0 ? `<div class="muted" id="g-cli-override-note">${esc(I18N.t("CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.", { fields: Array.from(cliOverridden).join(", ") }))}</div>` : ""}
           <div class="muted">${esc(I18N.t("Effective reconnect URL after network change:"))} <code class="mono" id="g-reconnect-preview">${esc(reconnectUrl)}</code></div>
-          <div class="row"><button type="submit">${esc(I18N.t("Save General Settings"))}</button></div>
+          <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
         </form>
       </div>
 
@@ -870,15 +870,15 @@
       ${lockBanner}
       <div class="card">
         <div class="row-between">
-          <h2>${esc(I18N.t("NNTP Providers"))} (${servers.length})</h2>
+          <h2>${esc(I18N.configLabel("server"))} (${servers.length})</h2>
           <div class="row">
-            <button type="button" class="primary sm" id="btn-srv-new">${esc(I18N.t("Add Provider"))}</button>
+            <button type="button" class="primary sm" id="btn-srv-new">${esc(I18N.t("Add Server"))}</button>
             ${servers.length ? `<button type="button" class="ghost icon-btn sm" id="btn-srv-more" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen("btn-srv-more")}" aria-label="${esc(I18N.t("More actions"))}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>` : ""}
           </div>
         </div>
         ${uiTable({
-          headers: [I18N.t("Provider"), I18N.t("Host"), I18N.t("Status / Live Conns"), I18N.t("Priority / Policy"), I18N.t("Usage & Articles"), I18N.t("Actions")],
-          emptyText: I18N.t("No NNTP providers configured yet. Use the form below or Setup Wizard to add one."),
+          headers: [I18N.t("Server"), I18N.t("Host"), I18N.t("Status / Live Conns"), I18N.t("Priority / Policy"), I18N.t("Usage & Articles"), I18N.t("Actions")],
+          emptyText: I18N.t("No servers configured."),
           rows: servers.map((sv) => {
             const st = sStats[sv.name] || {};
             const live = liveByName[sv.name] || {};
@@ -899,7 +899,7 @@
             const sn = esc(sv.name);
             return `
               <tr>
-                <td data-label="${esc(I18N.t("Provider"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div>${sv.expire_date ? `<div class="muted mono">${esc(I18N.t("Expiry date"))} ${esc(sv.expire_date)}</div>` : ""}</td>
+                <td data-label="${esc(I18N.t("Server"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div>${sv.expire_date ? `<div class="muted mono">${esc(I18N.t("Expiry date"))} ${esc(sv.expire_date)}</div>` : ""}</td>
                 <td data-label="${esc(I18N.t("Host"))}" class="mono server-host"><span>${esc(sv.host)}<span class="server-port">:${esc(sv.port)}</span></span></td>
                 <td data-label="${esc(I18N.t("Live Conns"))}">
                   <div>${policyTags}</div>
@@ -929,7 +929,7 @@
       ${
         showServerForm
           ? `<div class="card">
-        <h2>${editing ? esc(I18N.t("Edit provider: {name}", { name: serverLabel(editing.name) })) : esc(I18N.t("Add Provider"))}</h2>
+        <h2>${editing ? esc(I18N.t("Edit server: {name}", { name: serverLabel(editing.name) })) : esc(I18N.t("Add Server"))}</h2>
         <p class="muted">${
           editing
             ? I18N.t("Leave credentials blank to keep them. Select Clear to remove them.")
@@ -964,7 +964,7 @@
           </div>
           <div id="srv-test-banner" aria-live="polite"></div>
           <div class="row form-actions">
-            <button type="submit" id="btn-srv-save">${editing ? I18N.t("Save Provider Changes") : I18N.t("Add Provider")}</button>
+            <button type="submit" id="btn-srv-save">${editing ? I18N.t("save") : I18N.t("Add Server")}</button>
             <button type="button" class="secondary" id="btn-srv-test-form">${esc(I18N.t("Test Connection (No Save)"))}</button>
             <button type="button" class="secondary" id="btn-srv-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
           </div>
@@ -1051,7 +1051,7 @@
         params: (btn) => ({ server: btn.dataset.srvReset, scope: "all" }),
         okMsg: (_r, btn) => I18N.t("Statistics cleared for {name}.", { name: serverLabel(btn.dataset.srvReset) }),
       },
-      delBinding("[data-srv-del]", "srvDel", I18N.t("NNTP provider"), "del_server", {
+      delBinding("[data-srv-del]", "srvDel", I18N.t("Server"), "del_server", {
         labelFor: serverLabel,
         onDeleted: (name) => { if (editingServerName === name) editingServerName = null; },
       }),
@@ -1072,14 +1072,14 @@
     if (srvForm) {
       bindPostForm(srvForm, "set_server", {
         params: buildServerParams,
-        errMsg: (r) => r.error || I18N.t("Failed to save provider"),
+        errMsg: (r) => r.error || I18N.t("Failed to save server"),
         refreshOnError: false,
         onSuccess: () => {
           creatingSection = null;
           editingServerName = null;
           lastConfigHash = null;
         },
-        okMsg: (_r, p) => I18N.t("Saved provider “{name}”.", { name: p.display_name }),
+        okMsg: (_r, p) => I18N.t("Saved server “{name}”.", { name: p.display_name }),
       });
     }
   }
@@ -1609,7 +1609,7 @@
           const r = await APP.apiRequest("test_notification", collectNotifyParams(), { method: "POST" });
           const rec = r.data && r.data.record;
           out.innerHTML = r.ok
-            ? `<div class="banner ok"><span>Test (draft) delivered to "${esc(rec.channel)}". Your draft form values are preserved so you can save or adjust them.</span></div>`
+            ? `<div class="banner ok"><span>${esc(I18N.t("Test notification sent to “{name}”", { name: rec.channel }))} · ${esc(I18N.t("Configuration unchanged"))}</span></div>`
             : `<div class="banner danger"><span>${esc(I18N.t("Test (draft) failed"))}: ${esc((rec && rec.error) || r.error)}</span></div>`;
         },
       },
@@ -1656,7 +1656,7 @@
                 <td data-label="${esc(I18N.t("Action"))}">
                   <code>${esc(optionLabel(actions, act.action) || JSON.stringify(act))}</code>
                   ${act.bps != null ? ` (${esc(I18N.formatSpeed(act.bps))})` : ""}${act.server ? ` [${esc(serverNames.get(act.server) || act.server)}]` : ""}${act.category ? ` [${esc(act.category)}]` : ""}
-                  ${missingSrv ? `<div class="field-error">${esc(I18N.t("Provider “{name}” does not exist.", { name: targetSrv }))}</div>` : ""}
+                  ${missingSrv ? `<div class="field-error">${esc(I18N.t("Server “{name}” does not exist.", { name: targetSrv }))}</div>` : ""}
                 </td>
                 <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${s.enabled ? "ok" : ""}">${s.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
                 <td data-label="${esc(I18N.t("Actions"))}" class="col-actions"><button type="button" class="secondary danger sm" data-sch-del="${esc(s.id)}">${esc(I18N.t("delete"))}</button></td>
@@ -2556,6 +2556,12 @@
     bindPostForm("cfg-proxy-form", "set_proxy", { okMsg: I18N.t("Proxy configuration saved.") });
 
     const explainForm = document.getElementById("cfg-proxy-explain-form");
+    const modes = new Map([
+      ["direct", I18N.t("Direct")], ["error", I18N.t("Error")],
+      ["http_connect", "HTTP CONNECT"], ["socks5", "SOCKS5"],
+      ["http_proxy", "HTTP"], ["https_proxy", "HTTPS"], ["env_proxy", I18N.t("System proxy")],
+    ]);
+
     async function runExplain() {
       const r = await APP.apiRequest("proxy_explain", APP.collectFormParams(explainForm));
       const out = document.getElementById("px-explain-out");
@@ -2564,11 +2570,6 @@
         return;
       }
       const rt = r.data.proxy.routes;
-      const modes = new Map([
-        ["direct", I18N.t("Direct")], ["error", I18N.t("Error")],
-        ["http_connect", "HTTP CONNECT"], ["socks5", "SOCKS5"],
-        ["http_proxy", "HTTP"], ["https_proxy", "HTTPS"], ["env_proxy", I18N.t("System proxy")],
-      ]);
       out.innerHTML = uiTable({
         headers: [I18N.t("Subsystem"), I18N.t("Effective Mode"), I18N.t("Proxy"), I18N.t("Reason")],
         rows: [
@@ -2607,9 +2608,11 @@
           out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Probing target URL through effective route..."))}</span></div>`;
           const r = await APP.apiRequest("proxy_test", { target_url: document.getElementById("px-test-url").value.trim() }, { method: "POST" });
           const rt = r.data && r.data.route;
+          const mode = modes.get(rt?.mode) || rt?.mode || I18N.t("Unknown");
+          const route = `<strong>${esc(mode)}</strong>${rt?.proxy_url ? ` (${esc(rt.proxy_url)})` : ""}`;
           out.innerHTML = r.ok
-            ? `<div class="banner ok"><span>Probe HTTP ${esc(r.data.http_status)} in ${esc(r.data.latency_ms)} ms via <strong>${esc(rt.mode)}</strong> (${esc(rt.proxy_url || "direct")})</span></div>`
-            : `<div class="banner danger"><span>${esc(I18N.t("Probe failed"))} (${esc(r.error)}) via <strong>${esc(rt ? rt.mode : "unknown")}</strong> (${esc(rt && rt.proxy_url ? rt.proxy_url : "direct")})</span></div>`;
+            ? `<div class="banner ok"><span>HTTP ${esc(r.data.http_status)} · ${esc(r.data.latency_ms)} ms · ${route}</span></div>`
+            : `<div class="banner danger"><span>${esc(I18N.t("Probe failed"))} (${esc(r.error)}) · ${route}</span></div>`;
         },
       },
     ]);

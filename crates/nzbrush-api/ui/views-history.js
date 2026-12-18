@@ -402,7 +402,7 @@
     wrap.innerHTML = `
       <p>${esc(I18N.t("Retry failed job"))} <strong>${esc(item.name)}</strong> ${esc(I18N.t("with an archive password and/or replacement NZB file."))}</p>
       ${canRepostproc ? uiCheck({ id: "retry-postproc-only", labelHtml: `<strong>${esc(I18N.t("Keep downloaded files and re-run post-processing only"))}</strong>` }) : ""}
-      ${uiField({ id: "retry-pw-input", type: "password", autocomplete: "new-password", label: I18N.t("Archive Password (optional — leave blank to keep existing)"), placeholder: item.password ? I18N.t("Existing password set (leave blank to keep)") : I18N.t("Enter decryption password") })}
+      ${uiField({ id: "retry-pw-input", type: "password", autocomplete: "new-password", label: I18N.t("Archive Password (optional — leave blank to keep existing)"), placeholder: item.password ? I18N.t("Existing password set (leave blank to keep)") : I18N.t("Archive password") })}
       ${uiField({ id: "retry-nzb-file", type: "file", accept: ".nzb,.gz,.bz2,.zip,.rar", label: I18N.t("Replacement NZB File (optional)") })}
       <div id="retry-err" class="field-error" role="alert"></div>
     `;
