@@ -1290,6 +1290,28 @@ async fn live_pressure_and_provider_targets_are_fullstatus_only() {
 }
 
 #[tokio::test]
+async fn sorting_hunch_preview_agrees_with_saved_rule() {
+    let api = TestApiHarness::new(false).await;
+    let rule = [
+        ("name", "Hunch"),
+        ("sort_type", "tv"),
+        ("template", "%G.I<title>/S%0sE%0e.%GI<video_codec>.%ext"),
+        ("min_size_bytes", "0"),
+    ];
+    let sample = [("sample", "River.City.Season.2.Episode.3.Pilot.1080p.x264")];
+    let draft = [rule.as_slice(), sample.as_slice()].concat();
+    let preview = api.post_form_json("mode=preview_sorting", &draft).await;
+    assert_eq!(preview["parsed"]["episode"], 3);
+    assert_eq!(
+        preview["preview_path"].as_str().unwrap().replace('\\', "/"),
+        "River.City/S02E03.H.264.mkv"
+    );
+    api.post_form_json("mode=set_sorting", &rule).await;
+    let saved = api.post_form_json("mode=preview_sorting", &sample).await;
+    assert_eq!(preview["preview_path"], saved["preview_path"]);
+}
+
+#[tokio::test]
 async fn sorting_preview_and_save_agree_on_rename_threshold() {
     let api = TestApiHarness::new(false).await;
     let mut rule = vec![

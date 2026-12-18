@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod metadata;
 mod template;
 
 /// Result of filename/directory sorting & deobfuscation.
@@ -336,7 +337,7 @@ pub fn is_meaningless_single_word(stem: &str, job_name: &str) -> bool {
     if stem.contains([' ', '.', '-', '_', '(', ')', '[', ']']) {
         return false;
     }
-    if parse_media_name(stem).is_some() {
+    if parse_standard_name(stem).is_some() {
         return false;
     }
     // Preserve if the stem already appears as a whole word in the job name (e.g. `bench` in `bench-job`).
@@ -635,6 +636,10 @@ pub enum ParsedMedia {
 }
 
 pub fn parse_media_name(input: &str) -> Option<ParsedMedia> {
+    metadata::Name::new(input).parse()
+}
+
+fn parse_standard_name(input: &str) -> Option<ParsedMedia> {
     static TV_EP_RE: OnceLock<Regex> = OnceLock::new();
     static TV_PACK_RE: OnceLock<Regex> = OnceLock::new();
     static DATE_RE: OnceLock<Regex> = OnceLock::new();
@@ -876,8 +881,8 @@ pub fn plan_file_sort_in_root(
         stem = effective_filename.clone();
     }
 
-    let parsed =
-        std::cell::LazyCell::new(|| template::media_for_sort(&candidate_stem, &effective_filename));
+    let names = metadata::Names::new(&candidate_stem, &effective_filename);
+    let parsed = std::cell::LazyCell::new(|| template::media_for_sort(&names));
 
     for rule in &cfg.sorting {
         // Disc layouts depend on their original directory and filenames.
@@ -895,7 +900,7 @@ pub fn plan_file_sort_in_root(
         if let Some(rendered) = template::render(
             rule,
             parsed.as_ref(),
-            &candidate_stem,
+            &names,
             &stem,
             &ext,
             file_size >= rule.min_size_bytes && !is_auxiliary_stem(&stem),

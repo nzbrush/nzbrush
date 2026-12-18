@@ -1,11 +1,13 @@
-use super::{parse_media_name, ParsedMedia};
+use super::{metadata::Names, ParsedMedia};
 use crate::config::{SortType, SortingRule};
 use regex::Regex;
 use std::sync::LazyLock;
 
 // A pack may contain short episode filenames with a different release name or
 // just an episode marker. Keep the job's show and season for the entire pack.
-pub(super) fn media_for_sort(job: &str, file: &str) -> Option<ParsedMedia> {
+pub(super) fn media_for_sort(names: &Names<'_>) -> Option<ParsedMedia> {
+    let job = names.job.raw;
+    let file = names.file.raw;
     static MULTI: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)^(.+?)[. _-]+(?:s([0-9]{1,2})e|([0-9]{1,2})x)",
@@ -21,7 +23,7 @@ pub(super) fn media_for_sort(job: &str, file: &str) -> Option<ParsedMedia> {
             ep_title: String::new(),
         })
     } else {
-        parse_media_name(job)
+        names.job.parse()
     };
     match parsed {
         Some(ParsedMedia::Tv {
@@ -36,7 +38,7 @@ pub(super) fn media_for_sort(job: &str, file: &str) -> Option<ParsedMedia> {
                 )
                 .unwrap()
             });
-            let (episode, ep_title) = match parse_media_name(file) {
+            let (episode, ep_title) = match names.file.parse() {
                 Some(ParsedMedia::Tv {
                     episode: Some(ep),
                     ep_title,
@@ -54,7 +56,7 @@ pub(super) fn media_for_sort(job: &str, file: &str) -> Option<ParsedMedia> {
                 ep_title,
             })
         }
-        None => parse_media_name(file),
+        None => names.file.parse(),
         _ => parsed,
     }
 }
@@ -62,7 +64,7 @@ pub(super) fn media_for_sort(job: &str, file: &str) -> Option<ParsedMedia> {
 pub(super) fn render(
     rule: &SortingRule,
     parsed: Option<&ParsedMedia>,
-    job: &str,
+    names: &Names<'_>,
     stem: &str,
     ext: &str,
     rename: bool,
@@ -76,6 +78,7 @@ pub(super) fn render(
     ) {
         return None;
     }
+    let job = names.job.raw;
     let mut title = job;
     let date_title;
     let mut ep_title = "";
@@ -126,7 +129,7 @@ pub(super) fn render(
             .unwrap()
     });
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\.?%ext|%(?:[._]?title|s[._]?[nN]|e[._]?n|0?decade|fn|dn|0?[semd]|[yrt])")
+        Regex::new(r"%G[._]?I<[a-zA-Z0-9_]+>|\.?%ext|%(?:[._]?title|s[._]?[nN]|e[._]?n|0?decade|fn|dn|0?[semd]|[yrt])")
             .unwrap()
     });
     let original = if ext.is_empty() {
@@ -160,6 +163,7 @@ pub(super) fn render(
         let rendered = KEY.replace_all(component, |caps: &regex::Captures<'_>| {
             let key = &caps[0];
             match key {
+                k if k.starts_with("%G") => names.expand(k, parsed),
                 "%ext" | ".%ext" if ext.is_empty() => String::new(),
                 "%ext" | ".%ext" => format!(".{ext}"),
                 "%fn"
@@ -205,6 +209,19 @@ pub(super) fn render(
                 _ => key.to_string(),
             }
         });
+        // An absent optional field must not rename a payload to just ".mkv".
+        if !directory_only
+            && component.contains("%G")
+            && rendered
+                .trim()
+                .trim_end_matches(&format!(".{ext}"))
+                .trim_matches([' ', '.', '-', '_'])
+                .is_empty()
+            && component.ends_with("%ext")
+        {
+            parts.push(original.clone());
+            continue;
+        }
         parts.push(if lower.is_some() {
             rendered.to_lowercase()
         } else {
@@ -247,6 +264,65 @@ mod tests {
             .relative_output_path
             .to_string_lossy()
             .replace('\\', "/")
+    }
+
+    #[test]
+    fn hunch_enriches_templates_without_reclassifying_dates_or_plain_numbers() {
+        assert_eq!(plan(SortType::Movie,
+            "%G.I<title>/%G_I<title>-%GI<screen_size>-%GI<source>-%GI<video_codec>-%GI<release_group>.%ext",
+            "The.Matrix.1999.1080p.BluRay.x264-GROUP", "item.mkv", 100),
+            "The.Matrix/The_Matrix-1080p-Blu-ray-H.264-GROUP.mkv");
+        assert_eq!(
+            plan(
+                SortType::Date,
+                "%sn/%GI<episode>/%y-%0m-%0d.%ext",
+                "Show.2024.05.06.Special",
+                "item.mkv",
+                100
+            ),
+            "Show/2024-05-06.mkv"
+        );
+        assert_eq!(
+            plan(
+                SortType::Generic,
+                "%GI<unknown>.%ext",
+                "Test",
+                "original.mkv",
+                100
+            ),
+            "original.mkv"
+        );
+        assert!(crate::sorting::parse_media_name("Example.103.1080p.mkv").is_none());
+    }
+
+    #[test]
+    fn hunch_recovers_separated_episode_and_bracketed_movie_year() {
+        for name in ["Show.Season.2.Episode.3.Pilot", "Show.S02.E03.Pilot"] {
+            assert_eq!(
+                plan(SortType::Tv, "%sn/S%0sE%0e-%en.%ext", name, "clip.mkv", 100),
+                "Show/S02E03-Pilot.mkv"
+            );
+        }
+        assert_eq!(
+            plan(
+                SortType::Movie,
+                "%title (%y).%ext",
+                "Example [2021] 1080p BluRay",
+                "clip.mkv",
+                100
+            ),
+            "Example (2021).mkv"
+        );
+        assert_eq!(
+            plan(
+                SortType::Tv,
+                "%sn/%GI<episode>-%GI<video_codec>.%ext",
+                "Show.S02.Complete",
+                "Show.S02E04.x264.mkv",
+                100
+            ),
+            "Show/4-H.264.mkv"
+        );
     }
 
     #[test]

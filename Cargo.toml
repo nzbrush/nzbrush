@@ -37,6 +37,7 @@ proptest = "1"
 quick-xml = { version = "0.37", features = ["serialize"] }
 rcgen = "0.13"
 regex = "1"
+hunch = { version = "2", default-features = false }
 ring = "0.17"
 wide = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "gzip", "json", "multipart", "socks", "stream"] }

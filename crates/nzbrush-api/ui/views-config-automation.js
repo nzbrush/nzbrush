@@ -203,7 +203,10 @@
           <code>%y</code> (${esc(I18N.t("Year"))}), <code>%0m/%0d</code> (${esc(I18N.t("Date"))}),
           <code>%decade/%0decade</code> (${esc(I18N.t("Decade"))}),
           <code>%fn</code> (${esc(I18N.t("Filename"))}), <code>%dn</code> (${esc(I18N.t("Job Name"))}),
-          <code>.%ext</code> (${esc(I18N.t("Extension"))}).</p>
+          <code>.%ext</code> (${esc(I18N.t("Extension"))}).<br>
+          Hunch · <code>%GI&lt;source&gt;</code> · <code>%GI&lt;video_codec&gt;</code> ·
+          <code>%GI&lt;audio_codec&gt;</code> · <code>%GI&lt;release_group&gt;</code> ·
+          <code>%G.I&lt;title&gt;</code> · <code>%G_I&lt;title&gt;</code></p>
         ${uiTable({
           headers: ["#", I18N.t("Name"), I18N.t("Type"), I18N.t("Categories"), I18N.t("Template"), I18N.t("metricStatus"), I18N.t("Actions")],
           emptyText: I18N.t("No sorting rules configured."),
