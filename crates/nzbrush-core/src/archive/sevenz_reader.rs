@@ -38,11 +38,25 @@ pub(super) fn visit_block<R: Read + Seek>(
 ) -> Result<(), Error> {
     let block = &archive.blocks[index];
     let decoder = BlockDecoder::new(1, index, archive, password, reader);
-    if block.coders.len() != 1 || block.coders[0].encoder_method_id() != [4, 1, 9] {
-        return decoder.for_each_entries(each).map(|_| ());
-    }
-    // Deflate64 is a different bitstream from Deflate. Only map a plain
-    // single-input block when the archive has one packed stream per block.
+    // The library handles the general coder graph but has no Deflate64
+    // decoder. Accept only the two known single-input layouts here.
+    const DEFLATE64: &[u8] = &[4, 1, 9];
+    let mut chain = block.ordered_coder_iter();
+    let aes = match (chain.next(), chain.next()) {
+        (Some((_, codec)), None)
+            if block.coders.len() == 1 && codec.encoder_method_id() == DEFLATE64 =>
+        {
+            None
+        }
+        (Some((_, cipher)), Some((_, codec)))
+            if block.coders.len() == 2
+                && cipher.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256
+                && codec.encoder_method_id() == DEFLATE64 =>
+        {
+            Some(cipher)
+        }
+        _ => return decoder.for_each_entries(each).map(|_| ()),
+    };
     let sizes = archive.pack_sizes();
     if sizes.len() != archive.blocks.len() {
         return Err(Error::UnsupportedCompressionMethod(
@@ -57,8 +71,19 @@ pub(super) fn visit_block<R: Read + Seek>(
     let first = archive.stream_map.block_first_file_index[index];
     let entries = &archive.files[first..first + decoder.entry_count()];
     reader.seek(SeekFrom::Start(start))?;
+    let packed = reader.take(sizes[index]);
+    let input: Box<dyn Read + '_> = if let Some(cipher) = aes {
+        let size = block.get_unpack_size_for_coder(cipher);
+        if !sizes[index].is_multiple_of(16) || size > sizes[index] || sizes[index] - size >= 16 {
+            return Err(error("Invalid 7z AES block length"));
+        }
+        let (key, iv) = aes_material(cipher.properties(), password)?;
+        Box::new(super::rar::AesCbcStreamReader::new(packed, &key, &iv).take(size))
+    } else {
+        Box::new(packed)
+    };
     let mut stream = Checked {
-        inner: deflate64::Deflate64Decoder::new(reader.take(sizes[index])),
+        inner: deflate64::Deflate64Decoder::new(input),
         crc: crc32fast::Hasher::new(),
     };
     let mut total = 0u64;
@@ -135,4 +160,46 @@ pub(super) fn read_archive<R: Read + Seek>(
         return Err(original);
     }
     Ok(archive)
+}
+
+// 7zAES coder properties carry the KDF exponent and the salt and IV lengths.
+// Key derivation covers a single SHA-256 stream of salt, UTF-16LE password
+// and a little-endian counter for each iteration.
+fn aes_material(properties: &[u8], password: &Password) -> Result<([u8; 32], [u8; 16]), Error> {
+    if password.is_empty() {
+        return Err(Error::PasswordRequired);
+    }
+    let &[flags, lengths, ref rest @ ..] = properties else {
+        return Err(error("Truncated 7z AES parameters"));
+    };
+    let power = flags & 63;
+    let salt_len = usize::from((flags >> 7) + (lengths >> 4));
+    let iv_len = usize::from(((flags >> 6) & 1) + (lengths & 15));
+    if rest.len() != salt_len + iv_len {
+        return Err(error("Invalid 7z AES parameters"));
+    }
+    let (salt, nonce) = rest.split_at(salt_len);
+    let mut iv = [0; 16];
+    iv[..iv_len].copy_from_slice(nonce);
+    let mut key = [0; 32];
+    let pw = password.as_slice();
+    if power == 63 {
+        key[..salt_len].copy_from_slice(salt);
+        let n = pw.len().min(key.len() - salt_len);
+        key[salt_len..salt_len + n].copy_from_slice(&pw[..n]);
+    } else {
+        if power > 24 || pw.len() > 2048 {
+            return Err(Error::Unsupported(
+                "7z AES key derivation exceeds limits".into(),
+            ));
+        }
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        for i in 0..(1u64 << power) {
+            digest.update(salt);
+            digest.update(pw);
+            digest.update(&i.to_le_bytes());
+        }
+        key.copy_from_slice(digest.finish().as_ref());
+    }
+    Ok((key, iv))
 }
