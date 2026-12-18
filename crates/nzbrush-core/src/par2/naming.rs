@@ -15,15 +15,39 @@ fn is_non_empty_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Returns `true` if `filename` ends with `.par2` (ASCII case-insensitive) with a non-empty stem.
-pub fn is_par2_filename(filename: &str) -> bool {
-    let lower = filename.trim().to_ascii_lowercase();
-    lower
-        .strip_suffix(".par2")
-        .is_some_and(|stem| !stem.is_empty())
+/// A single ordinal identifies a volume but does not declare any slice count or range.
+/// Accept the legacy .par extension only with this explicit marker, never for a plain PAR1 file.
+fn ordinal_stem(filename: &str) -> Option<&str> {
+    let (stem, ext) = filename.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("par2") && !ext.eq_ignore_ascii_case("par") {
+        return None;
+    }
+    let (base, suffix) = stem.rsplit_once('.')?;
+    let (marker, ordinal) = suffix.split_once('-')?;
+    (!base.is_empty()
+        && marker.eq_ignore_ascii_case("vol")
+        && is_non_empty_ascii_digits(ordinal)
+        && ordinal.parse::<u64>().is_ok())
+    .then_some(base)
 }
 
-/// Strictly parse a PAR2 recovery volume filename.
+/// Recognize PAR2 index and recovery filenames, including single-number volumes.
+pub fn is_par2_filename(filename: &str) -> bool {
+    let name = filename.trim();
+    name.rsplit_once('.').is_some_and(|(base, ext)| {
+        !base.is_empty()
+            && (ext.eq_ignore_ascii_case("par2")
+                || (ext.eq_ignore_ascii_case("par") && ordinal_stem(name).is_some()))
+    })
+}
+
+/// Classify filesystem entries without reading their contents.
+pub fn has_par2_name(path: &std::path::Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| is_par2_filename(&name.to_string_lossy()))
+}
+
+/// Parse a PAR2 recovery volume filename with an explicit slice count or range.
 ///
 /// Accepted forms (case-insensitive `.par2` and `.vol`, leading zeros permitted):
 /// - `<base>.vol<start>+<count>.par2` where `count > 0`
@@ -73,9 +97,9 @@ pub fn parse_par2_volume_spec(filename: &str) -> Option<Par2VolumeSpec> {
     None
 }
 
-/// Returns `true` if `filename` is a valid PAR2 recovery volume (`vol<start>+<count>` or `vol<start>-<end>`).
+/// Includes ordinal-only volumes whose slice count must be read from verified packets.
 pub fn is_par2_recovery_filename(filename: &str) -> bool {
-    parse_par2_volume_spec(filename).is_some()
+    parse_par2_volume_spec(filename).is_some() || ordinal_stem(filename.trim()).is_some()
 }
 
 /// Returns the declared recovery slice count for a valid PAR2 recovery volume filename.
@@ -83,13 +107,15 @@ pub fn par2_volume_slice_count(filename: &str) -> Option<usize> {
     parse_par2_volume_spec(filename).map(|spec| spec.slice_count)
 }
 
-/// Extract the normalized base stem of any `.par2` filename, stripping `.par2` and any
-/// valid recovery `.vol<start>+<count>` or `.vol<start>-<end>` suffix.
+/// Extract the normalized base stem of PAR2 indexes and all recognized volume forms.
 pub fn par2_base_stem(filename: &str) -> Option<String> {
     if let Some(spec) = parse_par2_volume_spec(filename) {
         return Some(spec.base_stem);
     }
     let lower = filename.trim().to_ascii_lowercase();
+    if let Some(base) = ordinal_stem(&lower) {
+        return Some(base.to_owned());
+    }
     let without_ext = lower.strip_suffix(".par2")?;
     (!without_ext.is_empty()).then(|| without_ext.to_string())
 }
@@ -102,7 +128,7 @@ pub(crate) fn split_dedup_stem_and_suffix(leaf: &str) -> (&str, &str) {
     if is_par2_recovery_filename(leaf) {
         let trimmed_end = leaf.trim_end();
         let lower_ascii = trimmed_end.to_ascii_lowercase();
-        if let Some(without_par2) = lower_ascii.strip_suffix(".par2") {
+        if let Some((without_par2, _)) = lower_ascii.rsplit_once('.') {
             if let Some(vol_pos) = without_par2.rfind(".vol") {
                 if vol_pos > 0 {
                     return (&leaf[..vol_pos], &leaf[vol_pos..]);

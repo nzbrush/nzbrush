@@ -97,7 +97,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
             .file_name()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if lower.ends_with(".par2") {
+        if nzbrush_core::par2::is_par2_filename(&lower) {
             let parent = f.parent().unwrap_or(unpack_staging).to_path_buf();
             par2_by_dir.entry(parent).or_default().push(f);
         }

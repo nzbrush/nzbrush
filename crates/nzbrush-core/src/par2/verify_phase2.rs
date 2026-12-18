@@ -109,7 +109,7 @@ fn enumerate_extra_files(
                 }
             }
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("par2") || ext.eq_ignore_ascii_case("rev") {
+                if super::has_par2_name(&path) || ext.eq_ignore_ascii_case("rev") {
                     continue;
                 }
             }

@@ -296,11 +296,7 @@ pub(super) async fn load_discovered_par2_sets(par2_paths: Vec<PathBuf>) -> Resul
         let mut heuristic_par2_paths = Vec::new();
         let mut has_any_non_par2_ext = false;
         for p in &par2_paths {
-            if !p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("par2"))
-            {
+            if !nzbrush_core::par2::has_par2_name(p) {
                 has_any_non_par2_ext = true;
             }
             if is_primary_par2_file_path(p) {

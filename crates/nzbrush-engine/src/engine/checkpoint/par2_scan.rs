@@ -19,10 +19,7 @@ pub(in crate::engine) fn file_has_par2_recovery_slices_intact(
     path: &Path,
     is_intact: bool,
 ) -> bool {
-    let has_par2_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("par2"));
+    let has_par2_ext = nzbrush_core::par2::has_par2_name(path);
     file_has_par2_recovery_slices_with_scan(path, has_par2_ext, !is_intact)
 }
 

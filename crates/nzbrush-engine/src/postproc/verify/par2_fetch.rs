@@ -216,11 +216,9 @@ pub(super) async fn fetch_par2_recovery_volumes<F: Par2VolumeFetcher>(
             for p in &disk_par2_paths {
                 insert_normalized_path(par2_detected_paths, p.clone());
             }
-            let has_non_ext_par2 = disk_par2_paths.iter().any(|p| {
-                !p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("par2"))
-            });
+            let has_non_ext_par2 = disk_par2_paths
+                .iter()
+                .any(|p| !nzbrush_core::par2::has_par2_name(p));
             if missing_ifsc_before || has_non_ext_par2 {
                 let reloaded = load_discovered_par2_sets(disk_par2_paths).await?;
                 if let Some(fresh_set) = reloaded.sets.get(&sid).cloned() {
@@ -345,12 +343,7 @@ pub(super) fn collect_obfuscated_par2_allowances(
             .collect();
         let obf_sources: Vec<&&Par2SourceFileInfo> = active_sources
             .iter()
-            .filter(|src| {
-                !src.path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("par2"))
-            })
+            .filter(|src| !nzbrush_core::par2::has_par2_name(&src.path))
             .collect();
         if obf_sources.is_empty() {
             continue;

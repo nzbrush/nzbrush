@@ -1,6 +1,7 @@
 mod auth_and_backup_limits;
 #[path = "../common/mod.rs"]
 mod common;
+mod ordinal_volumes;
 mod par2_alias_prefix_safety;
 
 use common::{assert_job_completed_file_sha, EngineTestHarness};
@@ -130,6 +131,8 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
     for (label, vol_name) in [
         ("plus", "proof.vol00+02.par2"),
         ("range", "proof.vol00-02.par2"),
+        ("ordinal", "proof.vol-01.par"),
+        ("ordinal_par2", "proof.vol-01.par2"),
         ("range_upper_zero", "proof.VOL0000-0002.PAR2"),
     ] {
         let files: Vec<(&str, &[u8])> = vec![

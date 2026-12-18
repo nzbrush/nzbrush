@@ -96,10 +96,7 @@ pub(super) fn count_par2_sets_in_dir(work_dir: &Path) -> usize {
         if !p.is_file() {
             continue;
         }
-        let is_par2 = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("par2"));
+        let is_par2 = nzbrush_core::par2::has_par2_name(&p);
         if !is_par2 {
             continue;
         }

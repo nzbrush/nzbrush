@@ -97,7 +97,7 @@ fn is_sfv_auxiliary_file(
 ) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".sfv")
-        || lower.ends_with(".par2")
+        || nzbrush_core::par2::is_par2_filename(&lower)
         || nzbrush_core::rar_recovery::is_rar_rev_file(path)
         || (has_non_aux_data_file
             && nzbrush_core::par2::is_quick_check_ignored_file(name, quick_check_ext_ignore))
@@ -590,7 +590,7 @@ pub(in crate::postproc) fn verify_sfv_files(
             let fname_norm = fname.replace('\\', "/");
             if nzbrush_core::rar_recovery::is_rar_rev_file(Path::new(&fname_norm))
                 || (has_non_aux_data_file
-                    && (fname_norm.to_ascii_lowercase().ends_with(".par2")
+                    && (nzbrush_core::par2::is_par2_filename(&fname_norm)
                         || nzbrush_core::par2::is_quick_check_ignored_file(
                             &fname_norm,
                             quick_check_ext_ignore,

@@ -235,9 +235,7 @@ pub(super) async fn run_sfv_fallback(
                 .file_name()
                 .map(|s| s.to_string_lossy())
                 .unwrap_or_default();
-            !p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("par2"))
+            !nzbrush_core::par2::has_par2_name(p)
                 && !is_rar_rev_file(p)
                 && !is_quick_check_ignored_file(&name, &cfg.quick_check_ext_ignore)
         })

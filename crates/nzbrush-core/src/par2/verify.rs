@@ -121,11 +121,7 @@ pub fn refresh_recovery_slices(
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file() {
-                let is_par2 = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("par2"))
-                    .unwrap_or(false);
+                let is_par2 = super::has_par2_name(&path);
                 if is_par2 {
                     par2_paths.push(path);
                 }

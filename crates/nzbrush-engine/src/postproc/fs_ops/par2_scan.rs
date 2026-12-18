@@ -1088,7 +1088,7 @@ pub(crate) fn is_primary_par2_file_path(path: &Path) -> bool {
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if lower.ends_with(".par2") {
+    if nzbrush_core::par2::is_par2_filename(&lower) {
         return true;
     }
     if has_known_non_par2_extension(&lower) {
@@ -1112,7 +1112,7 @@ pub(crate) fn is_par2_file_path(path: &Path) -> bool {
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if lower.ends_with(".par2") {
+    if nzbrush_core::par2::is_par2_filename(&lower) {
         return true;
     }
     if has_known_non_par2_extension(&lower) {

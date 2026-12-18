@@ -38,7 +38,7 @@ impl NzbEngine {
     pub(super) fn verified_non_par2_in_memory(af: &ActiveFileState) -> bool {
         !af.file.is_par2
             && !af.detected_par2_payload
-            && !af.file.filename.to_ascii_lowercase().ends_with(".par2")
+            && !nzbrush_core::par2::is_par2_filename(&af.file.filename)
             && NzbEngine::assembler_has_flushed_verified_prefix(&af.assembler)
             && af
                 .assembler

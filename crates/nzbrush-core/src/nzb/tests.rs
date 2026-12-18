@@ -327,7 +327,10 @@ fn test_strict_par2_volume_parser_plus_range_and_edge_cases() {
         ".vol0-1.par2",
         "proof.vol+1.par2",
         "proof.vol0+.par2",
-        "proof.vol-1.par2",
+        "proof.vol-.par2",
+        "proof.vol--1.par2",
+        ".vol-1.par",
+        "proof.vol-1abc.par2",
         "proof.vol0-.par2",
         "proof.vol1+2-3.par2",
         "proof.vol1-2+3.par2",
@@ -346,6 +349,20 @@ fn test_strict_par2_volume_parser_plus_range_and_edge_cases() {
         );
         assert!(!is_par2_recovery_filename(bad));
     }
+
+    for name in ["Proof.vol-1.par2", "proof.vol-01.par", "PROOF.VOL-009.PAR2"] {
+        assert!(is_par2_filename(name));
+        assert!(is_par2_recovery_filename(name));
+        assert_eq!(par2_volume_slice_count(name), None);
+        assert_eq!(par2_base_stem(name).as_deref(), Some("proof"));
+        let (stem, suffix) = crate::par2::split_dedup_stem_and_suffix(name);
+        assert_eq!(stem.to_ascii_lowercase(), "proof");
+        assert_eq!(
+            par2_base_stem(&format!("{stem}.1{suffix}")).as_deref(),
+            Some("proof.1")
+        );
+    }
+    assert!(!is_par2_filename("proof.par"));
 
     // Base stem consistency between index, plus volume, and range volume
     assert_eq!(par2_base_stem("Show-Name.PAR2"), Some("show-name".into()));
