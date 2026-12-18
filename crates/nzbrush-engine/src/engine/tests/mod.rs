@@ -3,6 +3,7 @@ use nzbrush_core::config::{NotificationChannel, NotificationChannelKind};
 use nzbrush_core::yenc::encode_yenc;
 
 mod async_disk_writer;
+mod download_admission_lookahead;
 mod download_budget_db_and_finalize;
 mod file_admission;
 mod ingest_categories;
