@@ -83,7 +83,6 @@
   "Pause": "Pausieren",
   "Resume": "Fortsetzen",
   "Pause for": "Pausieren für",
-  "Cancel pause timer": "Pausen-Timer abbrechen",
   "Pause post-processing": "Nachbearbeitung pausieren",
   "Resume post-processing": "Nachbearbeitung fortsetzen",
   "Scan watch folder now": "Überwachungsordner jetzt durchsuchen",
@@ -263,7 +262,6 @@
   "never synced": "nie synchronisiert",
   "Refresh every {n} seconds": "Alle {n} Sekunden aktualisieren",
   "manual refresh": "manuelle Aktualisierung",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "Zeitgesteuerter Pausen-Timer abgebrochen (Warteschlange bleibt bis zur Fortsetzung pausiert).",
   "Watch folder scan completed.": "Überwachungsordner-Scan abgeschlossen.",
   "RSS poll completed.": "RSS-Abruf abgeschlossen.",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — Zugangsdaten erforderlich, bevor Warteschlange, Verlauf oder Anbieter geladen werden können.",
@@ -431,7 +429,6 @@
   "Back": "Zurück",
   "Test Connection": "Verbindung testen",
   "Save Provider & Finish": "Anbieter speichern & abschließen",
-  "Setup complete! Your provider has been saved and verified.": "Einrichtung abgeschlossen! Ihr Anbieter wurde gespeichert und überprüft.",
   "Open Queue": "Warteschlange öffnen",
   "Manage Providers": "Anbieter verwalten",
   "Failed to save provider": "Anbieter konnte nicht gespeichert werden",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "Alle Websitzungen werden beendet. Zur Anmeldung benötigen Sie den Admin-API-Schlüssel.",
   "This cannot be undone.": "Dies kann nicht rückgängig gemacht werden.",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "Die gespeicherten Proxy-Einstellungen werden entfernt. Neue Verbindungen können direkt zum Ziel führen.",
-  "System proxy": "Systemproxy"
+  "System proxy": "Systemproxy",
+  "Setup complete. Server settings saved.": "Einrichtung abgeschlossen. Servereinstellungen gespeichert.",
+  "Cancel automatic resume": "Automatisches Fortsetzen abbrechen",
+  "Automatic resume cancelled. The queue is still paused.": "Automatisches Fortsetzen abgebrochen. Die Warteschlange bleibt angehalten."
 }

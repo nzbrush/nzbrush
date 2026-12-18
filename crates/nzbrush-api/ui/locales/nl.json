@@ -83,7 +83,6 @@
   "Pause": "Pauzeren",
   "Resume": "Hervatten",
   "Pause for": "Pauzeren voor",
-  "Cancel pause timer": "Pauzetimer annuleren",
   "Pause post-processing": "Nabewerking pauzeren",
   "Resume post-processing": "Nabewerking hervatten",
   "Scan watch folder now": "Bewaakte map nu scannen",
@@ -263,7 +262,6 @@
   "never synced": "nooit gesynchroniseerd",
   "Refresh every {n} seconds": "Elke {n} seconden vernieuwen",
   "manual refresh": "handmatig vernieuwen",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "Pauzetimer geannuleerd (wachtrij blijft gepauzeerd tot deze wordt hervat).",
   "Watch folder scan completed.": "Scan van bewaakte map voltooid.",
   "RSS poll completed.": "Ophalen van RSS voltooid.",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — inloggegevens vereist voordat wachtrij, geschiedenis of providers geladen kunnen worden.",
@@ -431,7 +429,6 @@
   "Back": "Terug",
   "Test Connection": "Verbinding testen",
   "Save Provider & Finish": "Provider opslaan en voltooien",
-  "Setup complete! Your provider has been saved and verified.": "Installatie voltooid! Je provider is opgeslagen en geverifieerd.",
   "Open Queue": "Wachtrij openen",
   "Manage Providers": "Providers beheren",
   "Failed to save provider": "Opslaan van provider mislukt",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "Alle websessies worden beëindigd. U hebt de API-sleutel van de beheerder nodig om in te loggen.",
   "This cannot be undone.": "Dit kan niet ongedaan worden gemaakt.",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "De opgeslagen proxyinstellingen worden verwijderd. Nieuwe verbindingen kunnen rechtstreeks naar de bestemming gaan.",
-  "System proxy": "Systeemproxy"
+  "System proxy": "Systeemproxy",
+  "Setup complete. Server settings saved.": "Installatie voltooid. Serverinstellingen opgeslagen.",
+  "Cancel automatic resume": "Automatisch hervatten annuleren",
+  "Automatic resume cancelled. The queue is still paused.": "Automatisch hervatten geannuleerd. De wachtrij blijft gepauzeerd."
 }

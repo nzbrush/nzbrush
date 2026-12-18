@@ -83,7 +83,6 @@
   "Pause": "Пауза",
   "Resume": "Продолжить",
   "Pause for": "Пауза на",
-  "Cancel pause timer": "Отменить таймер паузы",
   "Pause post-processing": "Приостановить постобработку",
   "Resume post-processing": "Возобновить постобработку",
   "Scan watch folder now": "Очистить папку смотрения сейчас",
@@ -263,7 +262,6 @@
   "never synced": "Никогда не синхронизировалось",
   "Refresh every {n} seconds": "Обновлять каждые {n} секунд",
   "manual refresh": "Ручной перезапуск",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "Таймер паузы отменён (очередь остаётся приостановлена до возобновления).",
   "Watch folder scan completed.": "Сканирование папки наблюдения завершено.",
   "RSS poll completed.": "Проверка RSS завершена.",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — требуется аутентификация перед загрузкой очереди, истории или поставщиков.",
@@ -431,7 +429,6 @@
   "Back": "Назад",
   "Test Connection": "Проверить соединение",
   "Save Provider & Finish": "Сохранить поставщика и завершить",
-  "Setup complete! Your provider has been saved and verified.": "Настройка завершена! Ваш поставщик сохранён и подтверждён.",
   "Open Queue": "Очередь",
   "Manage Providers": "Управление поставщиками",
   "Failed to save provider": "Ошибка сохранения поставщика",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "Все веб-сеансы завершатся. Для входа потребуется ключ API администратора.",
   "This cannot be undone.": "Это действие нельзя отменить.",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "Сохранённые настройки прокси будут удалены. Новые соединения могут устанавливаться напрямую.",
-  "System proxy": "Системный прокси"
+  "System proxy": "Системный прокси",
+  "Setup complete. Server settings saved.": "Настройка завершена. Параметры сервера сохранены.",
+  "Cancel automatic resume": "Отменить автоматическое возобновление",
+  "Automatic resume cancelled. The queue is still paused.": "Автоматическое возобновление отменено. Очередь остаётся на паузе."
 }

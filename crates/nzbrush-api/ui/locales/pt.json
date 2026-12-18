@@ -83,7 +83,6 @@
   "Pause": "Pausar",
   "Resume": "Retomar",
   "Pause for": "Pausar por",
-  "Cancel pause timer": "Cancelar temporizador de pausa",
   "Pause post-processing": "Pausar pós-processamento",
   "Resume post-processing": "Retomar pós-processamento",
   "Scan watch folder now": "Verificar pasta monitorada agora",
@@ -263,7 +262,6 @@
   "never synced": "nunca sincronizado",
   "Refresh every {n} seconds": "Atualizar a cada {n} segundos",
   "manual refresh": "atualização manual",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "Temporizador de pausa cancelado (a fila permanece pausada até ser retomada).",
   "Watch folder scan completed.": "Verificação da pasta monitorada concluída.",
   "RSS poll completed.": "Consulta RSS concluída.",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — credenciais necessárias antes de carregar fila, histórico ou provedores.",
@@ -431,7 +429,6 @@
   "Back": "Voltar",
   "Test Connection": "Testar conexão",
   "Save Provider & Finish": "Salvar provedor e concluir",
-  "Setup complete! Your provider has been saved and verified.": "Configuração concluída! Seu provedor foi salvo e verificado.",
   "Open Queue": "Abrir fila",
   "Manage Providers": "Gerenciar provedores",
   "Failed to save provider": "Falha ao salvar provedor",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "Todas as sessões web serão encerradas. Precisará da chave API de administrador para iniciar sessão.",
   "This cannot be undone.": "Esta ação não pode ser anulada.",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "As definições deste proxy serão removidas. As novas ligações poderão ser diretas.",
-  "System proxy": "Proxy do sistema"
+  "System proxy": "Proxy do sistema",
+  "Setup complete. Server settings saved.": "Configuração concluída. Configurações do servidor salvas.",
+  "Cancel automatic resume": "Cancelar retomada automática",
+  "Automatic resume cancelled. The queue is still paused.": "Retomada automática cancelada. A fila continua pausada."
 }

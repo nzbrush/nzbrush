@@ -98,7 +98,7 @@
     pauseDownloads: "Pause",
     resumeDownloads: "Resume",
     pauseFor: "Pause for",
-    cancelTimer: "Cancel pause timer",
+    cancelTimer: "Cancel automatic resume",
     pausePp: "Pause post-processing",
     resumePp: "Resume post-processing",
     scanWatch: "Scan watch folder now",

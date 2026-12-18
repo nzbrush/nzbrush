@@ -254,7 +254,7 @@
       { label: `${I18N.t("pauseFor")}…`, onSelect: (t) => openTimedPauseModal(t) },
       timed && {
         label: I18N.t("cancelTimer"),
-        onSelect: () => postAndRefresh("queue", { name: "cancel_timed_pause" }, I18N.t("Timed pause timer cancelled (queue remains paused until resumed).")),
+        onSelect: () => postAndRefresh("queue", { name: "cancel_timed_pause" }, I18N.t("Automatic resume cancelled. The queue is still paused.")),
       },
       q.pp_paused
         ? { label: I18N.t("resumePp"), onSelect: () => postAndRefresh("resume_pp") }

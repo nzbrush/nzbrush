@@ -83,7 +83,6 @@
   "Pause": "일시 중단",
   "Resume": "재개",
   "Pause for": "일시 중지",
-  "Cancel pause timer": "일시 중단 타이머 취소",
   "Pause post-processing": "후처리 일시 중지",
   "Resume post-processing": "후처리 재개",
   "Scan watch folder now": "모니터 폴더 스캔",
@@ -263,7 +262,6 @@
   "never synced": "결코 동기화되지 않음",
   "Refresh every {n} seconds": "{n}초마다 새로고침",
   "manual refresh": "수동 새로고침",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "타임 기반 일시 중단 타이머가 취소됨 (큐는 재시작까지 일시 중단 상태 유지됨).",
   "Watch folder scan completed.": "모니터 폴더 스캔 완료.",
   "RSS poll completed.": "RSS 스캔 완료.",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — 큐, 이력, 또는 제공자 로드 전에 인증 정보가 필요함.",
@@ -431,7 +429,6 @@
   "Back": "뒤로",
   "Test Connection": "연결 테스트",
   "Save Provider & Finish": "제공자 저장 및 완료",
-  "Setup complete! Your provider has been saved and verified.": "설정 완료! 제공자가 저장되고 확인되었습니다.",
   "Open Queue": "대기열 열기",
   "Manage Providers": "제공자 관리",
   "Failed to save provider": "제공자 저장에 실패했습니다",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "모든 웹 세션이 종료됩니다. 로그인하려면 관리자 API 키가 필요합니다.",
   "This cannot be undone.": "이 작업은 되돌릴 수 없습니다.",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "저장된 프록시 설정을 삭제합니다. 새 연결은 대상에 직접 연결될 수 있습니다.",
-  "System proxy": "시스템 프록시"
+  "System proxy": "시스템 프록시",
+  "Setup complete. Server settings saved.": "설정이 완료되었습니다. 서버 설정을 저장했습니다.",
+  "Cancel automatic resume": "자동 재개 취소",
+  "Automatic resume cancelled. The queue is still paused.": "자동 재개를 취소했습니다. 대기열은 일시 정지 상태입니다."
 }

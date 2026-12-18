@@ -83,7 +83,6 @@
   "Pause": "暂停",
   "Resume": "继续",
   "Pause for": "暂停一段时间",
-  "Cancel pause timer": "取消定时暂停",
   "Pause post-processing": "暂停后处理",
   "Resume post-processing": "恢复后处理",
   "Scan watch folder now": "立即扫描监控目录",
@@ -263,7 +262,6 @@
   "never synced": "从未同步",
   "Refresh every {n} seconds": "每 {n} 秒刷新",
   "manual refresh": "手动刷新",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "已取消定时恢复。队列将保持暂停，直到手动恢复。",
   "Watch folder scan completed.": "监控目录扫描完成。",
   "RSS poll completed.": "RSS 检查完成。",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — 需要凭据才能加载队列、历史记录或服务商。",
@@ -431,7 +429,6 @@
   "Back": "返回",
   "Test Connection": "测试连接",
   "Save Provider & Finish": "保存服务商并完成",
-  "Setup complete! Your provider has been saved and verified.": "配置完成！已保存并验证服务商。",
   "Open Queue": "打开队列",
   "Manage Providers": "管理服务商",
   "Failed to save provider": "保存服务商失败",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "所有网页会话都将退出。之后需使用管理员 API 密钥登录。",
   "This cannot be undone.": "此操作无法撤销。",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "将清除已保存的代理设置，新连接可能改为直连。",
-  "System proxy": "系统代理"
+  "System proxy": "系统代理",
+  "Setup complete. Server settings saved.": "设置完成，已保存服务器配置。",
+  "Cancel automatic resume": "取消自动继续",
+  "Automatic resume cancelled. The queue is still paused.": "已取消自动继续，队列仍处于暂停状态。"
 }

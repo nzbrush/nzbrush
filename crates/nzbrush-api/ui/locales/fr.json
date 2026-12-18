@@ -83,7 +83,6 @@
   "Pause": "Pause",
   "Resume": "Reprendre",
   "Pause for": "Mettre en pause pendant",
-  "Cancel pause timer": "Annuler le minuteur de pause",
   "Pause post-processing": "Mettre le post-traitement en pause",
   "Resume post-processing": "Reprendre le post-traitement",
   "Scan watch folder now": "Analyser le dossier surveillé maintenant",
@@ -263,7 +262,6 @@
   "never synced": "jamais synchronisé",
   "Refresh every {n} seconds": "Actualiser toutes les {n} secondes",
   "manual refresh": "actualisation manuelle",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "Minuteur de pause annulé (la file d'attente reste en pause jusqu'à reprise manuelle).",
   "Watch folder scan completed.": "Analyse du dossier surveillé terminée.",
   "RSS poll completed.": "Interrogation RSS terminée.",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — identifiants requis avant de charger la file d'attente, l'historique ou les fournisseurs.",
@@ -431,7 +429,6 @@
   "Back": "Retour",
   "Test Connection": "Tester la connexion",
   "Save Provider & Finish": "Enregistrer le fournisseur et terminer",
-  "Setup complete! Your provider has been saved and verified.": "Configuration terminée ! Votre fournisseur a été enregistré et vérifié.",
   "Open Queue": "Ouvrir la file d'attente",
   "Manage Providers": "Gérer les fournisseurs",
   "Failed to save provider": "Impossible d'enregistrer le fournisseur",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "Toutes les sessions web seront fermées. La clé API d’administration sera nécessaire pour se connecter.",
   "This cannot be undone.": "Cette action est irréversible.",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "Les paramètres de ce proxy seront supprimés. Les nouvelles connexions pourront être directes.",
-  "System proxy": "Proxy système"
+  "System proxy": "Proxy système",
+  "Setup complete. Server settings saved.": "Configuration terminée. Paramètres du serveur enregistrés.",
+  "Cancel automatic resume": "Annuler la reprise automatique",
+  "Automatic resume cancelled. The queue is still paused.": "Reprise automatique annulée. La file reste en pause."
 }

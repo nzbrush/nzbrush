@@ -83,7 +83,6 @@
   "Pause": "Pausa",
   "Resume": "Riprendi",
   "Pause for": "Metti in pausa per",
-  "Cancel pause timer": "Annulla timer di pausa",
   "Pause post-processing": "Metti in pausa post-elaborazione",
   "Resume post-processing": "Riprendi post-elaborazione",
   "Scan watch folder now": "Scansiona ora la cartella monitorata",
@@ -263,7 +262,6 @@
   "never synced": "mai sincronizzato",
   "Refresh every {n} seconds": "Aggiorna ogni {n} secondi",
   "manual refresh": "aggiornamento manuale",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "Timer di pausa temporizzata annullato (la coda rimane in pausa finché non viene ripresa).",
   "Watch folder scan completed.": "Scansione della cartella monitorata completata.",
   "RSS poll completed.": "Controllo feed RSS completato.",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — credenziali richieste prima di caricare coda, cronologia o provider.",
@@ -431,7 +429,6 @@
   "Back": "Indietro",
   "Test Connection": "Testa connessione",
   "Save Provider & Finish": "Salva provider e termina",
-  "Setup complete! Your provider has been saved and verified.": "Configurazione completata! Il provider è stato salvato e verificato.",
   "Open Queue": "Apri Coda",
   "Manage Providers": "Gestisci provider",
   "Failed to save provider": "Impossibile salvare il provider",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "Tutte le sessioni web verranno chiuse. Per accedere servirà la chiave API di amministrazione.",
   "This cannot be undone.": "L’operazione è irreversibile.",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "Le impostazioni di questo proxy verranno rimosse. Le nuove connessioni potrebbero essere dirette.",
-  "System proxy": "Proxy di sistema"
+  "System proxy": "Proxy di sistema",
+  "Setup complete. Server settings saved.": "Configurazione completata. Impostazioni del server salvate.",
+  "Cancel automatic resume": "Annulla ripresa automatica",
+  "Automatic resume cancelled. The queue is still paused.": "Ripresa automatica annullata. La coda resta in pausa."
 }

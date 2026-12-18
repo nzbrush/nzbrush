@@ -83,7 +83,6 @@
   "Pause": "หยุดชั่วคราว",
   "Resume": "ทำต่อ",
   "Pause for": "หยุดชั่วคราวเป็นเวลา",
-  "Cancel pause timer": "ยกเลิกตัวจับเวลาหยุดชั่วคราว",
   "Pause post-processing": "หยุดการประมวลผลหลังดาวน์โหลดชั่วคราว",
   "Resume post-processing": "ดำเนินการประมวลผลหลังดาวน์โหลดต่อ",
   "Scan watch folder now": "สแกนโฟลเดอร์เฝ้าดูทันที",
@@ -263,7 +262,6 @@
   "never synced": "ยังไม่เคยซิงก์",
   "Refresh every {n} seconds": "รีเฟรชทุก {n} วินาที",
   "manual refresh": "รีเฟรชด้วยตนเอง",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "ยกเลิกตัวจับเวลาหยุดชั่วคราวแล้ว (คิวจะยังคงหยุดอยู่จนกว่าจะกดทำต่อ)",
   "Watch folder scan completed.": "สแกนโฟลเดอร์เฝ้าดูเสร็จสิ้นแล้ว",
   "RSS poll completed.": "ดึงข้อมูล RSS เสร็จสิ้นแล้ว",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — ต้องระบุข้อมูลรับรองก่อนโหลดคิว ประวัติ หรือผู้ให้บริการ",
@@ -431,7 +429,6 @@
   "Back": "ย้อนกลับ",
   "Test Connection": "ทดสอบการเชื่อมต่อ",
   "Save Provider & Finish": "บันทึกผู้ให้บริการและเสร็จสิ้น",
-  "Setup complete! Your provider has been saved and verified.": "ตั้งค่าเสร็จสมบูรณ์! บันทึกและตรวจสอบผู้ให้บริการของคุณเรียบร้อยแล้ว",
   "Open Queue": "เปิดหน้าคิว",
   "Manage Providers": "จัดการผู้ให้บริการ",
   "Failed to save provider": "บันทึกผู้ให้บริการไม่สำเร็จ",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "เซสชันเว็บทั้งหมดจะสิ้นสุดลง ต้องใช้คีย์ API ของผู้ดูแลระบบเพื่อเข้าสู่ระบบ",
   "This cannot be undone.": "การดำเนินการนี้ยกเลิกไม่ได้",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "การตั้งค่าพร็อกซีที่บันทึกไว้จะถูกลบ การเชื่อมต่อใหม่อาจเชื่อมต่อโดยตรง",
-  "System proxy": "พร็อกซีระบบ"
+  "System proxy": "พร็อกซีระบบ",
+  "Setup complete. Server settings saved.": "ตั้งค่าเสร็จแล้ว บันทึกการตั้งค่าเซิร์ฟเวอร์แล้ว",
+  "Cancel automatic resume": "ยกเลิกการทำงานต่ออัตโนมัติ",
+  "Automatic resume cancelled. The queue is still paused.": "ยกเลิกการทำงานต่ออัตโนมัติแล้ว คิวยังคงหยุดชั่วคราว"
 }

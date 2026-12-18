@@ -83,7 +83,6 @@
   "Pause": "一時停止",
   "Resume": "再開",
   "Pause for": "一時停止（秒）",
-  "Cancel pause timer": "一時停止タイマーをキャンセル",
   "Pause post-processing": "後処理を一時停止",
   "Resume post-processing": "後処理を再開",
   "Scan watch folder now": "ワッチフォルダを現在スキャン",
@@ -263,7 +262,6 @@
   "never synced": "一度も同期されていません",
   "Refresh every {n} seconds": "{n}秒ごとにリフレッシュ",
   "manual refresh": "手動リフレッシュ",
-  "Timed pause timer cancelled (queue remains paused until resumed).": "時間付き一時停止タイマーがキャンセルされました（キューは再開されるまで一時停止のままです）。",
   "Watch folder scan completed.": "ワッチフォルダスキャンが完了しました。",
   "RSS poll completed.": "RSSポールが完了しました。",
   "HTTP 401 — credentials required before loading queue, history, or providers.": "HTTP 401 — キャッシュを読み込む前に認証情報が必要です（キュー、履歴、またはプロバイダーの表示に）。",
@@ -431,7 +429,6 @@
   "Back": "戻る",
   "Test Connection": "接続テスト",
   "Save Provider & Finish": "提供者を保存して終了",
-  "Setup complete! Your provider has been saved and verified.": "設定が完了しました！提供元が保存され、検証されました。",
   "Open Queue": "キューを開く",
   "Manage Providers": "提供元を管理",
   "Failed to save provider": "提供元の保存に失敗しました",
@@ -1327,5 +1324,8 @@
   "This will sign out all web sessions. You will need the admin API key to sign in.": "すべての Web セッションを終了します。ログインには管理者 API キーが必要です。",
   "This cannot be undone.": "この操作は取り消せません。",
   "This removes the saved proxy settings. New connections may go directly to the destination.": "保存したプロキシ設定を削除します。新しい接続は宛先に直接接続する場合があります。",
-  "System proxy": "システムプロキシ"
+  "System proxy": "システムプロキシ",
+  "Setup complete. Server settings saved.": "セットアップが完了し、サーバー設定を保存しました。",
+  "Cancel automatic resume": "自動再開を取り消す",
+  "Automatic resume cancelled. The queue is still paused.": "自動再開を取り消しました。キューは一時停止中です。"
 }

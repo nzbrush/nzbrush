@@ -341,7 +341,6 @@
 
   let lastWizardRenderKey = null;
   let wizardStep = 1;
-  let wizardTestResult = null;
   let wizardMigrateOpen = false;
   let wizardMigratePendingFile = null;
   let wizardMigrateFileSeq = 0;
@@ -694,7 +693,6 @@
     const prefs = window.NZB_PREFS.get();
     const wizKey = JSON.stringify({
       step: wizardStep,
-      test: wizardTestResult,
       lang: I18N.renderKey(),
       theme: prefs.theme,
       skin: prefs.skin,
@@ -755,7 +753,7 @@
                      <label class="field"><span>TLS</span><select id="wiz-ssl"><option value="1">${esc(I18N.t("Enabled (TLS)"))}</option><option value="0">${esc(I18N.t("Plain"))}</option></select></label>
                      <label class="field"><span>${esc(I18N.t("Cert Verification"))}</span><select id="wiz-verify"><option value="2">${esc(I18N.t("Medium (Chain + Hostname)"))}</option><option value="3">${esc(I18N.t("Strict"))}</option><option value="1">${esc(I18N.t("Minimal"))}</option><option value="0">${esc(I18N.t("Disabled"))}</option></select></label>
                    </div>
-                   <div id="wiz-test-out">${wizardTestResult ? `<div class="banner ${wizardTestResult.ok ? "ok" : "danger"}"><span>[${esc(wizardTestResult.category)}] ${esc(wizardTestResult.message)}</span></div>` : ""}</div>
+                   <div id="wiz-test-out" aria-live="polite"></div>
                    <div class="row form-actions">
                      <button type="submit" class="primary" id="wiz-save-btn">${esc(I18N.t("Save Provider & Finish"))}</button>
                      <button type="button" class="secondary" id="wiz-test-btn">${esc(I18N.t("Test Connection"))}</button>
@@ -773,7 +771,7 @@
                          sorting: wizardMigrateResult.sorting || 0,
                          switches: wizardMigrateResult.switches || 0,
                        })
-                     : I18N.t("Setup complete! Your provider has been saved and verified.")
+                     : I18N.t("Setup complete. Server settings saved.")
                  )}</span></div>
                  <div class="row">
                    <button type="button" class="primary" id="wiz-go-queue">${esc(I18N.t("Open Queue"))}</button>
@@ -822,16 +820,30 @@
         ssl: document.getElementById("wiz-ssl").value,
         ssl_verify: document.getElementById("wiz-verify").value,
       });
+      const form = document.getElementById("wiz-srv-form");
+      const out = document.getElementById("wiz-test-out");
+      let revision = 0;
+      const invalidateTest = () => {
+        revision++;
+        out.textContent = "";
+      };
+      form.addEventListener("input", invalidateTest);
+      form.addEventListener("change", invalidateTest);
       document.getElementById("wiz-test-btn").addEventListener("click", async (ev) => {
         const btn = ev.currentTarget;
         btn.disabled = true;
-        const res = await APP.apiRequest("test_server", readWizParams(), { method: "POST" });
-        wizardTestResult = (res.data && res.data.result) || { ok: false, category: "error", message: res.error };
-        const out = document.getElementById("wiz-test-out");
-        if (out) out.innerHTML = `<div class="banner ${wizardTestResult.ok ? "ok" : "danger"}"><span>[${esc(wizardTestResult.category)}] ${esc(wizardTestResult.message)}</span></div>`;
-        btn.disabled = false;
+        invalidateTest();
+        const testedRevision = revision;
+        try {
+          const res = await APP.apiRequest("test_server", readWizParams(), { method: "POST" });
+          if (res.stale || revision !== testedRevision || !out.isConnected) return;
+          const result = res.data?.result || { ok: false, category: "error", message: res.error };
+          out.innerHTML = `<div class="banner ${result.ok ? "ok" : "danger"}"><span>[${esc(result.category)}] ${esc(result.message)}</span></div>`;
+        } finally {
+          btn.disabled = false;
+        }
       });
-      document.getElementById("wiz-srv-form").addEventListener("submit", async (ev) => {
+      form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         const res = await APP.apiRequest("set_server", readWizParams(), { method: "POST" });
         if (!res.ok) {
@@ -860,7 +872,6 @@
     }
     resetWizardMigrationState();
     wizardStep = 1;
-    wizardTestResult = null;
   });
 
   SHARED.registerView({
