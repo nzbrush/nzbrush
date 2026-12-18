@@ -1,5 +1,7 @@
+mod legacy;
 use crate::error::{NzbError, Result};
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+pub(super) use legacy::Legacy;
 use ring::{digest, hmac};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};

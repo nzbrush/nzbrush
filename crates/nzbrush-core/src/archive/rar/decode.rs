@@ -711,6 +711,27 @@ struct DerivedRar5FileKeys {
     pw_verified: bool,
 }
 
+fn uses_legacy_cipher(spec: &RarFileStreamSpec<'_>) -> bool {
+    !spec.is_rar5
+        && spec.encrypted
+        && matches!(spec.unp_ver, 13 | 15)
+        && spec.rar4_salt.is_none()
+        && spec.confirmed_rar350_mode.is_none()
+}
+
+fn legacy_keys(
+    spec: &RarFileStreamSpec<'_>,
+    password: Option<&str>,
+) -> std::result::Result<Option<super::crypto::Legacy>, RarDecodeFailure> {
+    if !uses_legacy_cipher(spec) {
+        return Ok(None);
+    }
+    let pw = password
+        .filter(|p| !p.is_empty())
+        .ok_or(RarDecodeFailure::WrongPassword)?;
+    Ok(Some(super::crypto::Legacy::new(spec.unp_ver, pw)))
+}
+
 fn derive_rar5_file_keys(
     spec: &RarFileStreamSpec<'_>,
     password: Option<&str>,
@@ -718,7 +739,7 @@ fn derive_rar5_file_keys(
     cancel: Option<&AtomicBool>,
     state: &mut RarArchiveDecoderState,
 ) -> std::result::Result<DerivedRar5FileKeys, RarDecodeFailure> {
-    if !spec.encrypted {
+    if !spec.encrypted || uses_legacy_cipher(spec) {
         return Ok(DerivedRar5FileKeys {
             aes_key_iv: None,
             hash_key: None,
@@ -863,7 +884,8 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
 
     let enable_blake2sp = spec.expected_blake2sp.is_some();
 
-    if !spec.is_rar5 && spec.encrypted {
+    let legacy = legacy_keys(spec, password)?;
+    if !spec.is_rar5 && spec.encrypted && legacy.is_none() {
         let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
         let (modes, effective_rar350) = rar4_modes_to_try(pw, spec, state);
         let rar4_pw_verified = effective_rar350.is_some() || password_confirmed;
@@ -965,7 +987,16 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
     let chunk_reader =
         MultiVolumeChunkReader::with_evict_read_pages(slices.to_vec(), !treat_err_as_wrong_pw);
     let disk_fault = chunk_reader.disk_fault_handle();
-    let decode_res = if let Some((ref key, ref iv)) = rar5_aes_key_iv {
+    let decode_res = if let Some(cipher) = legacy {
+        decode_reader_into_writer(
+            cipher.reader(CancellableReader::new(chunk_reader, cancel)),
+            spec,
+            treat_err_as_wrong_pw,
+            state,
+            &mut writer,
+            cancel,
+        )
+    } else if let Some((ref key, ref iv)) = rar5_aes_key_iv {
         let reader = AesCbcStreamReader::new(CancellableReader::new(chunk_reader, cancel), key, iv);
         decode_reader_into_writer(
             reader,
@@ -989,7 +1020,7 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
         rar5_hash_key.as_ref(),
         treat_err_as_wrong_pw,
         keep_broken && !treat_err_as_wrong_pw,
-        "RAR5 decode error on encrypted stream",
+        "RAR decode error on encrypted stream",
         cancel,
     )?;
     if !spec.unp_unknown
@@ -1019,7 +1050,8 @@ pub(in crate::archive) fn decode_rar_file_payload_spec(
         (stream_spec.unpacked_size as usize).min(64 * 1024 * 1024)
     };
 
-    if !stream_spec.is_rar5 && stream_spec.encrypted {
+    let legacy = legacy_keys(&stream_spec, password)?;
+    if !stream_spec.is_rar5 && stream_spec.encrypted && legacy.is_none() {
         let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
         let modes: &[bool] = if pw.encode_utf16().count() >= 28 {
             &[true, false]
@@ -1068,7 +1100,16 @@ pub(in crate::archive) fn decode_rar_file_payload_spec(
     let treat_err_as_wrong_pw = stream_spec.encrypted;
     let mut writer =
         CrcCountingWriter::new(Vec::with_capacity(cap), &stream_spec, false, None, None);
-    let decode_res = if let Some((ref key, ref iv)) = rar5_aes_key_iv {
+    let decode_res = if let Some(cipher) = legacy {
+        decode_reader_into_writer(
+            cipher.reader(Cursor::new(raw_packed)),
+            &stream_spec,
+            treat_err_as_wrong_pw,
+            state,
+            &mut writer,
+            None,
+        )
+    } else if let Some((ref key, ref iv)) = rar5_aes_key_iv {
         let reader = AesCbcStreamReader::new(Cursor::new(raw_packed), key, iv);
         decode_reader_into_writer(
             reader,
@@ -1097,7 +1138,7 @@ pub(in crate::archive) fn decode_rar_file_payload_spec(
         rar5_hash_key.as_ref(),
         treat_err_as_wrong_pw,
         false,
-        "RAR5 decode error on encrypted stream",
+        "RAR decode error on encrypted stream",
         None,
     )
 }
