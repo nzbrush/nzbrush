@@ -113,7 +113,7 @@ test("switches validate retention and save all fields in one request", async () 
   const input = { value: "all", setCustomValidity(msg) { this.error = msg; }, addEventListener(_, fn) { this.update = fn; } };
   const form = { addEventListener(_, fn) { this.submit = fn; } };
   const preview = {};
-  const elements = { "panel-config": {}, "config-content": {}, "sw-hret": input,
+  const elements = { "panel-config": {}, "config-content": { querySelectorAll: () => [] }, "sw-hret": input,
     "sw-hret-preview": preview, "cfg-switches-form": form };
   const field = ({ param, value, selected, checked }) => {
     fields.push([param, String(value ?? selected ?? Number(!!checked))]);
@@ -2186,4 +2186,52 @@ test("config edits survive a forced redraw, save independently and clear on iden
   app.clearAllSensitiveState();
   assert.equal(app.state.dirtyForms.size, 0);
   assert.equal(host.innerHTML, "");
+});
+
+test("configuration errors are attached to fields and only the first invalid field gets focus", () => {
+  let focused;
+  const field = (id, param, value) => ({
+    id, dataset: { param, trim: "1" }, value, required: true, willValidate: true,
+    isConnected: true, validity: {}, validationMessage: "", attrs: { "aria-describedby": "hint" },
+    closest: () => null, scrollIntoView() {}, focus() { focused = id; },
+    getAttribute(key) { return this.attrs[key]; }, setAttribute(key, val) { this.attrs[key] = val; },
+    removeAttribute(key) { delete this.attrs[key]; }, after(el) { this.message = el; },
+    addEventListener(key, fn) { this[key] = fn; }, removeEventListener(key) { delete this[key]; },
+  });
+  const host = field("srv-host", "host", "   ");
+  const port = field("srv-port", "port", "70000");
+  port.validity.rangeOverflow = true;
+  port.max = "65535";
+  const proxy = field("px-http", "http_proxy", "htp://localhost:8080");
+  const form = {
+    isConnected: true, querySelectorAll: () => [host, port, proxy],
+    addEventListener(key, fn, capture) { if (capture) this[key] = fn; },
+  };
+  const scope = {
+    window: { NZB_APP: {}, NZB_I18N: i18n }, URL,
+    document: { createElement: () => ({ remove() {} }) },
+  };
+  vm.runInNewContext(read("views-config.js").replace("window.NZB_VIEWS_CONFIG = {",
+    "window.NZB_VIEWS_CONFIG = { bindConfigValidation,"), scope);
+  scope.window.NZB_VIEWS_CONFIG.bindConfigValidation({ querySelectorAll: () => [form] });
+  let blocked = false;
+  form.submit({ preventDefault() {}, stopImmediatePropagation() { blocked = true; } });
+  assert.equal(blocked, true);
+  assert.equal(focused, "srv-host");
+  assert.equal(host.attrs["aria-invalid"], "true");
+  assert.match(port.message.textContent, /65535/);
+  assert.match(proxy.message.textContent, /https:/);
+  host.value = "news.example";
+  host.input({ currentTarget: host });
+  assert.deepEqual(host.attrs, { "aria-describedby": "hint" });
+  port.validity.rangeOverflow = false;
+  port.value = "563";
+  proxy.value = "http://[::1]:8080";
+  form.submit({});
+  assert.equal(port.attrs["aria-invalid"], undefined);
+  form.showSaveError({ data: { keyword: "port" }, error: "<invalid>" });
+  assert.equal(focused, "srv-port");
+  assert.equal(port.message.textContent, "<invalid>");
+  form.showSaveError({ data: { keyword: "host" }, stale: true });
+  assert.equal(focused, "srv-port");
 });

@@ -114,6 +114,111 @@
   const confirmProxyRemoval = btn => confirmChange(btn,
     I18N.t("This removes the saved proxy settings. New connections may go directly to the destination."));
 
+  // Use the browser's constraints, but keep all feedback visible after focus moves.
+  const fieldErrors = new WeakMap();
+  let errorId = 0;
+
+  function clearFieldError(input) {
+    const previous = fieldErrors.get(input);
+    if (!previous) return;
+    const { target, message } = previous;
+    const ids = (target.getAttribute("aria-describedby") || "").split(/\s+/).filter(id => id && id !== message.id);
+    if (ids.length) target.setAttribute("aria-describedby", ids.join(" "));
+    else target.removeAttribute("aria-describedby");
+    target.removeAttribute("aria-invalid");
+    message.remove();
+    input.removeEventListener("input", clearOnEdit);
+    input.removeEventListener("change", clearOnEdit);
+    fieldErrors.delete(input);
+  }
+
+  function clearOnEdit(ev) {
+    clearFieldError(ev.currentTarget);
+  }
+
+  function markFieldError(input, text) {
+    clearFieldError(input);
+    const target = input._selectTrigger || input;
+    const message = document.createElement("span");
+    message.id = "cfg-error-" + ++errorId;
+    message.className = "field-error config-field-error";
+    message.textContent = text;
+    target.after(message);
+    target.setAttribute("aria-invalid", "true");
+    target.setAttribute("aria-describedby", [target.getAttribute("aria-describedby"), message.id].filter(Boolean).join(" "));
+    fieldErrors.set(input, { target, message });
+    input.addEventListener("input", clearOnEdit);
+    input.addEventListener("change", clearOnEdit);
+    return target;
+  }
+
+  function revealError(target) {
+    if (!target?.isConnected || target.closest("[hidden]")) return;
+    for (let parent = target.parentElement; parent; parent = parent.parentElement) {
+      if (parent.tagName === "DETAILS") parent.open = true;
+    }
+    const focus = () => {
+      if (!target.isConnected) return;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center", inline: "nearest" });
+    };
+    // runFormSave releases inert in its finally handler.
+    if (target.closest("[inert]")) requestAnimationFrame(focus);
+    else focus();
+  }
+
+  function constraintMessage(input) {
+    if (!input.willValidate || input.closest("[hidden]")) return "";
+    const v = input.validity;
+    if (v.customError) return input.validationMessage;
+    const value = input.value.trim();
+    if (v.valueMissing || (input.required && !value && input.dataset.trim === "1")) return I18N.t("Required");
+    if (v.rangeUnderflow) return I18N.t("Minimum: {value}", { value: input.min });
+    if (v.rangeOverflow) return I18N.t("Maximum: {value}", { value: input.max });
+    const socks = input.id === "px-socks5";
+    if (value && (socks || ["px-http", "px-https", "idx-url", "px-test-url"].includes(input.id))) {
+      let url;
+      try { url = new URL(value); } catch { /* Invalid address */ }
+      const schemes = socks ? ["socks5:", "socks5h:"] : ["http:", "https:"];
+      if (!url?.hostname || !schemes.includes(url.protocol) || url.port === "0" || !/^[a-z0-9]+:\/\/[^/]/i.test(value)
+          || (socks && (url.search || url.hash || (url.pathname && url.pathname !== "/")))) {
+        return I18N.t("Invalid address. Example: {example}", { example: socks ? "socks5://localhost:1080" : "https://example.com" });
+      }
+    }
+    return input.validationMessage;
+  }
+
+  function bindConfigValidation(host) {
+    host.querySelectorAll("form").forEach(form => {
+      form.noValidate = true;
+      const fields = () => Array.from(form.querySelectorAll("input, select, textarea"));
+      form.addEventListener("submit", ev => {
+        let first;
+        for (const input of fields()) {
+          clearFieldError(input);
+          const text = constraintMessage(input);
+          if (text) {
+            const target = markFieldError(input, text);
+            first ||= target;
+          }
+        }
+        if (first) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          revealError(first);
+        }
+      }, true);
+
+      form.showSaveError = result => {
+        if (!form.isConnected || result.stale) return;
+        const keyword = result.data?.keyword || result.data?.field;
+        if (!keyword) return; // Generic failures stay in the form's notification.
+        const input = fields().find(el => el.dataset.param === keyword && !el.disabled);
+        if (input) revealError(markFieldError(input, result.error || I18N.t("Error")));
+      };
+    });
+  }
+
   async function saveMiscPair(keyword, value) {
     const res = await APP.apiRequest("set_config", { section: "misc", keyword, value }, { method: "POST" });
     if (!res.ok) APP.showToast(I18N.t("Failed to save {key}: {error}", { key: res.data?.keyword || keyword, error: res.error }), "danger", true);
@@ -133,7 +238,7 @@
     bindSave(form, async (submitted) => {
       const entries = APP.collectFormEntries(form);
       const res = await saveMiscPair("batch", JSON.stringify(entries));
-      if (!res.ok) return;
+      if (!res.ok) return form.showSaveError(res);
       APP.formSaved(submitted);
       const restartNeeded = !!res.data?.restart_required;
       for (const [k, v] of entries) onSaved?.(k, v);
@@ -2310,6 +2415,7 @@
             APP.showToast(I18N.t("Indexer was modified elsewhere. Refresh and try again."), "danger", true);
             await APP.refreshActiveView(true);
           } else {
+            idxForm.showSaveError(r);
             APP.showToast(r.error || I18N.t("Failed to save indexer"), "danger", true);
           }
           return;
@@ -2526,7 +2632,11 @@
           const input = host.querySelector(`[data-spec-input="${CSS.escape(key)}"]`);
           const row = btn.closest("[data-spec-row]");
           await APP.runFormSave(row, async () => {
+            if (input) clearFieldError(input);
             const result = await saveMiscPair(key, input ? input.value : "");
+            if (!result.ok && input?.isConnected && !result.stale) {
+              revealError(markFieldError(input, result.error || I18N.t("Error")));
+            }
             if (result.ok) {
               APP.formSaved(row);
               APP.showToast(`${key} · ${I18N.t("Saved")} · ${settingTiming(result.data.effect)}`, "ok");
@@ -2844,6 +2954,7 @@
     (SECTION_RENDERERS[sec] || renderGeneral)(host, cfg, topBanners);
 
     APP.trackConfigForms?.(host, () => editingRssFilters);
+    bindConfigValidation(host);
     const restartBtn = document.getElementById("btn-cfg-pending-restart");
     if (restartBtn) {
       restartBtn.addEventListener("click", () => {
