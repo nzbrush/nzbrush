@@ -726,6 +726,9 @@ fn apply_misc_setting(
         "port" => {
             if let Ok(p) = value.trim().parse::<u16>() {
                 if p > 0 {
+                    if c.https.mode != nzbrush_core::config::HttpsMode::Off && p == c.https.port {
+                        return bad_request("HTTP and HTTPS require distinct ports");
+                    }
                     c.port = p;
                     return misc_ok("port", p);
                 }

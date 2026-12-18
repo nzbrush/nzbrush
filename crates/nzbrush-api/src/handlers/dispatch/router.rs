@@ -177,7 +177,12 @@ pub(super) async fn dispatch_api(
         return auth_error_response(&params, &client, code, err_msg);
     }
 
-    if !is_post && matches!(mode.as_str(), "migrate_preview" | "migrate_apply") {
+    if !is_post
+        && matches!(
+            mode.as_str(),
+            "migrate_preview" | "migrate_apply" | "set_https" | "reload_https"
+        )
+    {
         emit_api_audit_log(
             api_logging,
             &mode,
@@ -188,7 +193,11 @@ pub(super) async fn dispatch_api(
             &params,
             &client,
             StatusCode::METHOD_NOT_ALLOWED,
-            "Migration endpoints require HTTP POST",
+            if mode.starts_with("migrate_") {
+                "Migration endpoints require HTTP POST"
+            } else {
+                "HTTPS settings require HTTP POST"
+            },
         );
     }
 
@@ -762,6 +771,9 @@ async fn route_api_mode_inner(
                 json!({ "status": false, "error": e.to_string() }),
             ),
         },
+        "https_status" | "set_https" | "reload_https" => {
+            crate::https::handle(state, &mode, params).await
+        }
         "auto_backup_status" => backups::auto_backup_status(engine, &cfg, &client).await,
         "run_auto_backup" => backups::run_auto_backup(engine, &cfg, &client).await,
         "restore_auto_backup" => {

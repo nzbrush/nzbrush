@@ -2,6 +2,7 @@ pub mod auth;
 pub mod format;
 pub mod handlers;
 pub mod host;
+mod https;
 pub mod metrics;
 pub mod search_cache;
 pub mod search_tokens;
@@ -52,6 +53,7 @@ pub struct WebSession {
 
 /// Shared auxiliary runtime stores grouped behind one `Arc` to keep [`ApiState`] compact.
 pub struct ApiAuxState {
+    pub(crate) https: https::Runtime,
     pub indexer_caps_cache: Mutex<crate::search_cache::IndexerCapsCache>,
     /// Per-client-IP login failure tracking `(consecutive_failures, last_failure_unix_ts)`.
     pub login_failures: Mutex<HashMap<IpAddr, (u32, i64)>>,
@@ -100,6 +102,7 @@ impl ApiState {
             search_tokens: Arc::new(Mutex::new(crate::search_tokens::SearchTokenStore::new())),
             search_cache: Arc::new(Mutex::new(crate::search_cache::SearchResultCache::new())),
             aux: Arc::new(ApiAuxState {
+                https: Default::default(),
                 indexer_caps_cache: Mutex::new(crate::search_cache::IndexerCapsCache::new()),
                 login_failures: Mutex::new(HashMap::new()),
             }),
@@ -268,6 +271,10 @@ pub async fn spawn_http_server_with_state(
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    https::retire_tokens(&state);
+    if state.engine.startup_https.mode != nzbrush_core::config::HttpsMode::Off {
+        return https::start(state, listener).await;
+    }
     let engine = state.engine.clone();
     let router = build_router_with_state(state);
     let handle = tokio::spawn(async move {

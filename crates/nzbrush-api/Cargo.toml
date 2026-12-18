@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "service", "tokio"] }
+instant-acme = { version = "0.8.6", features = ["rcgen"] }
+rustls.workspace = true
+rustls-pemfile.workspace = true
+tokio-rustls.workspace = true
+x509-parser = "0.18"
+reqwest.workspace = true
 axum.workspace = true
 futures.workspace = true
 jiff.workspace = true
@@ -21,5 +29,5 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-reqwest.workspace = true
+rcgen.workspace = true
 flate2.workspace = true

@@ -1,0 +1,285 @@
+use super::*;
+use axum::http::Method;
+use nzbrush_core::config::Config;
+use nzbrush_engine::engine::NzbEngine;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+fn config(tmp: &TempDir) -> Config {
+    nzbrush_engine::http_client::ensure_rustls_crypto_provider();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.https.domain = "localhost".into();
+    cfg
+}
+fn api(tmp: &TempDir, cfg: Config) -> ApiState {
+    let path = tmp.path().join("test.toml");
+    cfg.save_toml(&path).unwrap();
+    ApiState::new(NzbEngine::with_config_path(cfg, path).unwrap())
+}
+fn cert(c: &HttpsConfig) -> reqwest::Client {
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec![c.domain.clone()]).unwrap();
+    std::fs::write(&c.cert_path, cert.pem()).unwrap();
+    std::fs::write(&c.key_path, key_pair.serialize_pem()).unwrap();
+    reqwest::Client::builder()
+        .no_proxy()
+        .resolve("localhost", SocketAddr::from(([127, 0, 0, 1], c.port)))
+        .add_root_certificate(reqwest::Certificate::from_pem(cert.pem().as_bytes()).unwrap())
+        .build()
+        .unwrap()
+}
+#[tokio::test]
+async fn manual_tls_redirect_health_reload_and_failed_rotation() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = config(&tmp);
+    let c = &mut cfg.https;
+    c.mode = HttpsMode::Manual;
+    c.port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    c.cert_path = tmp.path().join("chain.pem").display().to_string();
+    c.key_path = tmp.path().join("key.pem").display().to_string();
+    let first = cert(c);
+    let base = format!("https://localhost:{}", c.port);
+    let state = api(&tmp, cfg.clone());
+    let (addr, handle) = crate::spawn_http_server_with_state(state.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    assert_eq!(
+        http.get(format!("http://{addr}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let r = http
+        .get(format!("http://{addr}/api?mode=version"))
+        .header("Host", "wrong.invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 307);
+    assert_eq!(r.headers()["location"], format!("{base}/api?mode=version"));
+    let url = format!("{base}/api?mode=reload_https");
+    assert_eq!(
+        first
+            .get(&url)
+            .header("X-Api-Key", "test-api-key")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        405
+    );
+    assert!(!first.post(&url).send().await.unwrap().status().is_success());
+    let reload = || first.post(&url).header("X-Api-Key", "test-api-key").send();
+    std::fs::write(&cfg.https.key_path, "damaged").unwrap();
+    assert_eq!(reload().await.unwrap().status(), 400);
+    let second = cert(&cfg.https);
+    assert_eq!(reload().await.unwrap().status(), 200);
+    assert_eq!(
+        second
+            .get(format!("{base}/api?mode=https_status"))
+            .header("X-Api-Key", "test-api-key")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["active_mode"],
+        "manual"
+    );
+    state.engine.request_shutdown();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn acme_http_proof_order_and_saved_account() {
+    use hyper_util::client::legacy::Client;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = config(&tmp);
+    cfg.https.domain = "test.invalid".into();
+    cfg.https.mode = HttpsMode::Automatic;
+    cfg.https.accept_terms = true;
+    let state = api(&tmp, cfg);
+    let storage = store(&state).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public_addr = public.local_addr().unwrap();
+    let router = plain_router(state.clone());
+    let challenge_srv = tokio::spawn(async move { axum::serve(public, router).await.unwrap() });
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server=Router::new().fallback(move|uri:Uri,method:Method|{let done=done.clone();async move{
+        let url=|name:&str|format!("http://{addr}/{name}");
+        let mut status=200;
+        let mut location=url("order");
+        let order=|status:&str|json!({"status":status,"authorizations":[url("authz")],"finalize":url("finalize"),"certificate":url("cert")});
+        let body=match uri.path(){
+            "/dir"=>json!({"newNonce":url("nonce"),"newAccount":url("account"),"newOrder":url("new")}),
+            "/nonce"=>{assert_eq!(method,Method::HEAD);json!({})},
+            "/account"=>{status=201;location=url("account/1");json!({"status":"valid"})},
+            "/new"=>{status=201;order("pending")},
+            "/authz"=>json!({"status":"pending","identifier":{"type":"dns","value":"test.invalid"},"challenges":[{"type":"http-01","status":"pending","token":"testtoken","url":url("ready")}]}),
+            "/ready"=>{
+                let proof=reqwest::Client::builder().no_proxy().build().unwrap().get(format!("http://{public_addr}/.well-known/acme-challenge/testtoken")).send().await.unwrap().text().await.unwrap();
+                assert!(proof.starts_with("testtoken."));
+                json!({"type":"http-01","status":"valid","token":"testtoken","url":url("ready")})
+            },
+            "/order"=>order(if done.load(std::sync::atomic::Ordering::SeqCst){"valid"}else{"ready"}),
+            "/finalize"=>{done.store(true,std::sync::atomic::Ordering::SeqCst);order("valid")},
+            "/cert"=>return "simulated certificate".into_response(),
+            other=>panic!("Unexpected ACME request {other}"),
+        };
+        (StatusCode::from_u16(status).unwrap(),[("replay-nonce","nonce".to_owned()),("location",location)],axum::Json(body)).into_response()
+    }});
+    let server = tokio::spawn(async move { axum::serve(l, server).await.unwrap() });
+    let builder = instant_acme::Account::builder_with_http(Box::new(
+        Client::builder(TokioExecutor::new()).build_http(),
+    ));
+    let bundle = acme::provision(&state, &storage, &format!("http://{addr}/dir"), builder)
+        .await
+        .unwrap();
+    assert_eq!(bundle.chain, "simulated certificate");
+    assert!(bundle.parse("test.invalid").is_err());
+    assert!(storage.get_secret("sec:account-false-").unwrap().is_some());
+    server.abort();
+    challenge_srv.abort();
+}
+
+#[tokio::test]
+async fn dns_token_is_private_and_only_created_record_is_deleted() {
+    let tmp = TempDir::new().unwrap();
+    let state = api(&tmp, config(&tmp));
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let input = json!({"port":port,"mode":"automatic","domain":"test.invalid","challenge":"dns-01","zone_id":"a".repeat(32),"accept_terms":true});
+    let params = [
+        ("settings".into(), input.to_string()),
+        ("token".into(), "mock-token".into()),
+    ]
+    .into_iter()
+    .collect();
+    let (status, body) = handle(state.clone(), "set_https", params).await;
+    assert_eq!(status, 200, "{body}");
+    let cfg = state.engine.config_snapshot().https;
+    assert!(state.engine.pending_restart_fields().contains(&"https"));
+    let (_, data) = handle(state.clone(), "https_status", Default::default()).await;
+    assert_eq!(data["token_set"], true);
+    assert!(!data.to_string().contains(&cfg.token_id));
+    assert!(!std::fs::read_to_string(tmp.path().join("test.toml"))
+        .unwrap()
+        .contains("mock-token"));
+    let storage = store(&state).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let router=Router::new().fallback(|uri:Uri,method:Method,h:axum::http::HeaderMap,body:String|async move{
+        assert_eq!(h["authorization"],"Bearer mock-token");
+        let id="b".repeat(32);
+        let api=format!("/zones/{}/dns_records","a".repeat(32));
+        if method==Method::POST{
+            assert_eq!(uri.path(),api);
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(),json!({"name":"_acme-challenge.test.invalid","content":"proof","ttl":60,"type":"TXT"}));
+        }else{
+            assert_eq!(method,Method::DELETE);
+            assert_eq!(uri.path(),format!("{api}/{id}"));
+        }
+        axum::Json(json!({"success":true,"result":{"id":id}}))
+    });
+    let server = tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    dns::create(&storage, &cfg, "proof", &base).await.unwrap();
+    dns::remove(&storage, &cfg, &base).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn automatic_restart_uses_cached_certificate_and_retires_only_stale_tokens() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = config(&tmp);
+    let c = &mut cfg.https;
+    c.domain = "cache.invalid".into();
+    c.mode = HttpsMode::Automatic;
+    c.accept_terms = true;
+    c.port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    c.token_id = "c".repeat(32);
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec![c.domain.clone()]).unwrap();
+    let bundle = Bundle {
+        chain: cert.pem(),
+        key: key_pair.serialize_pem(),
+    };
+    let parsed = bundle.parse(&c.domain).unwrap();
+    assert!(parsed.renew_at > now() && parsed.renew_at < parsed.expires);
+    assert!(bundle.parse("another.invalid").is_err());
+    let storage = SecretStore::open(&cfg.admin_dir.join("https")).unwrap();
+    storage
+        .put_secret_at(
+            &acme::cache_key(c),
+            &serde_json::to_string(&bundle).unwrap(),
+        )
+        .unwrap();
+    let live = format!("sec:token-{}", c.token_id);
+    storage.put_secret_at(&live, "active").unwrap();
+    storage.put_secret_at("sec:token-old", "retired").unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve(&c.domain, SocketAddr::from(([127, 0, 0, 1], c.port)))
+        .add_root_certificate(reqwest::Certificate::from_pem(bundle.chain.as_bytes()).unwrap())
+        .build()
+        .unwrap();
+    let url = format!("https://{}:{}/healthz", c.domain, c.port);
+    let state = api(&tmp, cfg);
+    let (_, handle) = crate::spawn_http_server_with_state(state.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    assert_eq!(client.get(url).send().await.unwrap().status(), 200);
+    let s = store(&state).unwrap();
+    assert!(s.get_secret("sec:token-old").unwrap().is_none());
+    assert_eq!(s.get_secret(&live).unwrap().as_deref(), Some("active"));
+    state.engine.request_shutdown();
+    handle.await.unwrap();
+}
+
+#[test]
+fn invalid_listener_and_acme_settings_fail_closed() {
+    let mut c = HttpsConfig {
+        mode: HttpsMode::Automatic,
+        domain: "example.invalid".into(),
+        ..Default::default()
+    };
+    assert!(c.validate(80).is_err());
+    c.accept_terms = true;
+    assert!(c.validate(80).is_ok());
+    assert!(c.validate(443).is_err());
+    for name in [
+        "https://test.invalid",
+        "example.invalid/path",
+        "a@b.invalid",
+        "127.0.0.1",
+        "localhost",
+    ] {
+        c.domain = name.into();
+        assert!(c.validate(80).is_err());
+    }
+    c.domain = "valid.example".into();
+    c.challenge = nzbrush_core::config::Challenge::Dns;
+    assert!(c.validate(80).is_err());
+}

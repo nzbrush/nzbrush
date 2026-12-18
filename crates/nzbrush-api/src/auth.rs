@@ -305,6 +305,8 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "del_indexer"
             | "test_indexer"
             | "set_proxy"
+            | "set_https"
+            | "reload_https"
             | "proxy_test"
             | "set_special"
             | "reset_special"
@@ -359,6 +361,7 @@ pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) ->
         | "rss_items"
         | "notification_records"
         | "auto_backup_status"
+        | "https_status"
         | "browse"
         | "browse_dir" => true,
         "queue" | "history" | "sessions" => params
@@ -652,7 +655,10 @@ pub(crate) fn authorize_api_action(
                 // subjects it to config_lock below.
                 if (is_config_write_mode(mode) && !is_config_pause(mode, name))
                     || (mode == "sessions" && name.is_some_and(|s| !s.trim().is_empty()))
-                    || matches!(mode, "revoke_session" | "preview_backup_restore")
+                    || matches!(
+                        mode,
+                        "revoke_session" | "preview_backup_restore" | "https_status"
+                    )
                 {
                     return Err("External configuration modification denied");
                 }
