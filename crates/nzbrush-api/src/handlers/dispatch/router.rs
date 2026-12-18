@@ -329,7 +329,9 @@ async fn route_api_mode_inner(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|ua| ua.split_once('/'))
                 .is_some_and(|(app, version)| {
-                    (app.eq_ignore_ascii_case("Sonarr") || app.eq_ignore_ascii_case("Radarr"))
+                    ["Sonarr", "Radarr", "Lidarr", "Readarr", "Prowlarr"]
+                        .iter()
+                        .any(|name| app.eq_ignore_ascii_case(name))
                         && version.starts_with(|c: char| c.is_ascii_digit())
                 });
             let body = if arr_client {
