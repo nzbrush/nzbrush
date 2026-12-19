@@ -1545,5 +1545,6 @@
   "Skip existing files": "Bestaande bestanden overslaan",
   "Overwrite existing files permanently": "Bestaande bestanden definitief overschrijven",
   "Fail the job": "Taak als mislukt markeren",
-  "When output names conflict": "Bij conflicterende uitvoernamen"
+  "When output names conflict": "Bij conflicterende uitvoernamen",
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Extra vertrouwde CA-certificaten voor uitgaande HTTPS (PEM, geen privésleutels)"
 }

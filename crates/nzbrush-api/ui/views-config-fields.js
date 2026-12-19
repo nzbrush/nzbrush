@@ -196,6 +196,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-selftest_path", "selftest_path", "Public speed test file path (at least 64 KiB)"],
       ["g-ssdp_broadcast_interval", "ssdp_broadcast_interval", "SSDP interval (1–600 seconds)"],
       ["g-frame_ancestors", "frame_ancestors", "Trusted HTTPS origins allowed to embed this interface"],
+      ["g-https_ca_pem", "https_ca_pem", "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)"],
       ["g-xff", "xff_trusted_hosts", "Trusted proxy hosts and CIDR ranges"],
       ["g-prefixes", "script_env_prefixes", "Script environment variable prefixes"],
       ["g-lang", "language", "Default UI Language"],

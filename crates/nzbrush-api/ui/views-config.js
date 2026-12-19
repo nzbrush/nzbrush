@@ -273,6 +273,10 @@
         </form>
       </div>
 
+      ${m.https_ca_pem != null ? `<form id="cfg-ca-form" class="card stack">
+        ${uiField({id:"g-https_ca_pem",param:"https_ca_pem",type:"textarea",trim:true,label:I18N.t("Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)"),value:m.https_ca_pem,placeholder:"-----BEGIN CERTIFICATE-----"})}
+        <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
+      </form>` : ""}
       <div class="card stack" id="cfg-https">HTTPS · ${esc(I18N.t("Loading..."))}</div>
       <div class="grid-2">
         <div class="card stack">
@@ -394,6 +398,7 @@
     document.getElementById("g-follow-language")?.addEventListener("click", followLanguage);
     void loadHttps(m, getBackupWritePerm, invalidateHash);
     bindNetworkTest(m, getBackupWritePerm);
+    if (m.https_ca_pem != null) bindMiscForm("cfg-ca-form", {okMsg:"General settings saved."});
     bindMiscForm("cfg-general-form", {
       onSaved(key, value) {
         // The form posts every field, including an unchanged server default.

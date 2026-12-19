@@ -1545,5 +1545,6 @@
   "Skip existing files": "ข้ามไฟล์ที่มีอยู่",
   "Overwrite existing files permanently": "เขียนทับไฟล์ที่มีอยู่ถาวร",
   "Fail the job": "ทำเครื่องหมายงานว่าล้มเหลว",
-  "When output names conflict": "เมื่อชื่อผลลัพธ์ซ้ำกัน"
+  "When output names conflict": "เมื่อชื่อผลลัพธ์ซ้ำกัน",
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "ใบรับรอง CA เพิ่มเติมสำหรับ HTTPS ขาออก (PEM ห้ามวางคีย์ส่วนตัว)"
 }

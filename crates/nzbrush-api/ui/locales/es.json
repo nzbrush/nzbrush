@@ -1545,5 +1545,6 @@
   "Skip existing files": "Omitir archivos existentes",
   "Overwrite existing files permanently": "Sobrescribir archivos existentes de forma permanente",
   "Fail the job": "Marcar tarea como fallida",
-  "When output names conflict": "Si coinciden los nombres de salida"
+  "When output names conflict": "Si coinciden los nombres de salida",
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Certificados CA adicionales para HTTPS saliente (PEM, sin claves privadas)"
 }

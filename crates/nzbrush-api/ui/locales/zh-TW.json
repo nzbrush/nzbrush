@@ -1545,5 +1545,6 @@
   "Skip existing files": "略過現有檔案",
   "Overwrite existing files permanently": "永久覆寫現有檔案",
   "Fail the job": "將任務標記為失敗",
-  "When output names conflict": "輸出名稱衝突時"
+  "When output names conflict": "輸出名稱衝突時",
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "對外 HTTPS 額外信任的 CA 憑證（PEM 格式，請勿貼上私鑰）"
 }

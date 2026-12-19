@@ -1545,5 +1545,6 @@
   "Skip existing files": "既存ファイルをスキップ",
   "Overwrite existing files permanently": "既存ファイルを上書き（元に戻せません）",
   "Fail the job": "ジョブを失敗にする",
-  "When output names conflict": "出力名が重複した場合"
+  "When output names conflict": "出力名が重複した場合",
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "送信 HTTPS 用の追加信頼 CA 証明書（PEM、秘密鍵は不可）"
 }

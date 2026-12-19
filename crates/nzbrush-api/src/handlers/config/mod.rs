@@ -268,6 +268,7 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
                 "frame_ancestors",
                 "ipv6_staging",
                 "selftest_path",
+                "https_ca_pem",
                 "selftest_host",
             ]
             .iter()
@@ -543,6 +544,16 @@ fn apply_misc_setting(
             }
             c.selftest_path = v.into();
             return misc_ok("selftest_path", v);
+        }
+        "https_ca_pem" => {
+            let pem = value.trim();
+            if pem != c.proxy.https_ca_pem {
+                if let Err(err) = nzbrush_core::config::validate_https_ca_pem(pem) {
+                    return bad_request(err);
+                }
+                c.proxy.https_ca_pem = pem.into();
+            }
+            return misc_ok("https_ca_configured", !pem.is_empty());
         }
         "backup_dir" => {
             let v = value.trim();

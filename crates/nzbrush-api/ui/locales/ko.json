@@ -1545,5 +1545,6 @@
   "Skip existing files": "기존 파일 건너뛰기",
   "Overwrite existing files permanently": "기존 파일 영구 덮어쓰기",
   "Fail the job": "작업 실패 처리",
-  "When output names conflict": "출력 이름 충돌 시"
+  "When output names conflict": "출력 이름 충돌 시",
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "아웃바운드 HTTPS 추가 신뢰 CA 인증서 (PEM, 개인 키 제외)"
 }

@@ -1545,5 +1545,6 @@
   "Skip existing files": "Vorhandene Dateien überspringen",
   "Overwrite existing files permanently": "Vorhandene Dateien unwiderruflich überschreiben",
   "Fail the job": "Auftrag als fehlgeschlagen markieren",
-  "When output names conflict": "Bei Namenskonflikten im Ziel"
+  "When output names conflict": "Bei Namenskonflikten im Ziel",
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Zusätzliche CA-Zertifikate für ausgehendes HTTPS (PEM, keine privaten Schlüssel)"
 }

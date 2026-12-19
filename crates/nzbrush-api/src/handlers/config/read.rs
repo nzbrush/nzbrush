@@ -658,6 +658,9 @@ pub(in super::super) fn handle_get_config(
             if matches_kw("selftest_path") {
                 misc.insert("selftest_path".into(), json!(cfg.selftest_path));
             }
+            if matches_kw("https_ca_pem") {
+                misc.insert("https_ca_pem".into(), json!(cfg.proxy.https_ca_pem));
+            }
             if matches_kw("backup_dir") {
                 misc.insert("backup_dir".into(), json!(opt_path_str(&cfg.backup_dir)));
             }

@@ -720,6 +720,8 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
     }
 
     engine.update_config(|cfg| {
+        // Proxy form saves must not overwrite an independently updated trust bundle.
+        next_proxy.https_ca_pem = std::mem::take(&mut cfg.proxy.https_ca_pem);
         cfg.proxy = next_proxy;
     });
 
