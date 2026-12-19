@@ -141,7 +141,13 @@ pub async fn api_post_handler(
         if let Some((_, ref csrf_tok)) = session_info {
             if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
             {
-                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                return auth_error_response(
+                    cfg.api_warnings.then_some(&engine),
+                    &params,
+                    &client,
+                    StatusCode::FORBIDDEN,
+                    msg,
+                );
             }
         }
         let mut authenticated = if session_authed {
@@ -149,14 +155,28 @@ pub async fn api_post_handler(
         } else {
             match validate_early_request_auth(&cfg, &params, &headers, &client) {
                 Ok(is_authed) => is_authed,
-                Err((code, msg)) => return auth_error_response(&params, &client, code, msg),
+                Err((code, msg)) => {
+                    return auth_error_response(
+                        cfg.api_warnings.then_some(&engine),
+                        &params,
+                        &client,
+                        code,
+                        msg,
+                    )
+                }
             }
         };
         if authenticated && is_backup_upload_mode(&params) {
             if let Err(msg) =
                 authorize_api_call(&cfg, "restore_uploaded_backup", KeyScope::ApiKey, &client)
             {
-                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                return auth_error_response(
+                    cfg.api_warnings.then_some(&engine),
+                    &params,
+                    &client,
+                    StatusCode::FORBIDDEN,
+                    msg,
+                );
             }
         }
 
@@ -231,6 +251,7 @@ pub async fn api_post_handler(
                         Ok(()) => KeyScope::ApiKey,
                         Err(msg) => {
                             return auth_error_response(
+                                cfg.api_warnings.then_some(&engine),
                                 &params,
                                 &client,
                                 StatusCode::FORBIDDEN,
@@ -242,7 +263,13 @@ pub async fn api_post_handler(
                     match authorize_file_upload(&cfg, &params, &headers, &client) {
                         Ok(scope) => scope,
                         Err((code, msg)) => {
-                            return auth_error_response(&params, &client, code, msg)
+                            return auth_error_response(
+                                cfg.api_warnings.then_some(&engine),
+                                &params,
+                                &client,
+                                code,
+                                msg,
+                            )
                         }
                     }
                 };
@@ -519,7 +546,15 @@ pub async fn api_post_handler(
         let client = resolve_client_access(&cfg, peer, &headers);
         let early_authed = match validate_early_request_auth(&cfg, &params, &headers, &client) {
             Ok(ok) => ok,
-            Err((code, msg)) => return auth_error_response(&params, &client, code, msg),
+            Err((code, msg)) => {
+                return auth_error_response(
+                    cfg.api_warnings.then_some(&engine),
+                    &params,
+                    &client,
+                    code,
+                    msg,
+                )
+            }
         };
         let session_authed_migrate = if !early_authed && is_migrate_mode(&params) {
             let mode_l = params
@@ -530,10 +565,22 @@ pub async fn api_post_handler(
                 if let Err(msg) =
                     verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
                 {
-                    return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                    return auth_error_response(
+                        cfg.api_warnings.then_some(&engine),
+                        &params,
+                        &client,
+                        StatusCode::FORBIDDEN,
+                        msg,
+                    );
                 }
                 if let Err(msg) = authorize_api_call(&cfg, &mode_l, KeyScope::ApiKey, &client) {
-                    return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                    return auth_error_response(
+                        cfg.api_warnings.then_some(&engine),
+                        &params,
+                        &client,
+                        StatusCode::FORBIDDEN,
+                        msg,
+                    );
                 }
                 true
             } else {
@@ -600,18 +647,37 @@ pub async fn api_post_handler(
         if has_explicit_key {
             if let Err((code, msg)) = validate_early_request_auth(&cfg, &params, &headers, &client)
             {
-                return auth_error_response(&params, &client, code, msg);
+                return auth_error_response(
+                    cfg.api_warnings.then_some(&engine),
+                    &params,
+                    &client,
+                    code,
+                    msg,
+                );
             }
         } else if let Some((_, ref csrf_tok)) = resolve_session_scope(&state, &cfg, &headers) {
             if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
             {
-                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                return auth_error_response(
+                    cfg.api_warnings.then_some(&engine),
+                    &params,
+                    &client,
+                    StatusCode::FORBIDDEN,
+                    msg,
+                );
             }
             if let Err(msg) = authorize_api_call(&cfg, &mode_l, KeyScope::ApiKey, &client) {
-                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                return auth_error_response(
+                    cfg.api_warnings.then_some(&engine),
+                    &params,
+                    &client,
+                    StatusCode::FORBIDDEN,
+                    msg,
+                );
             }
         } else {
             return auth_error_response(
+                cfg.api_warnings.then_some(&engine),
                 &params,
                 &client,
                 StatusCode::UNAUTHORIZED,

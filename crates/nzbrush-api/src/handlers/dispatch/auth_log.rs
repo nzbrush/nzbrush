@@ -222,7 +222,28 @@ pub(super) fn emit_api_audit_log(enabled: bool, mode: &str, status: StatusCode, 
     }
 }
 
+fn record_api_warning(
+    warnings: Option<&std::sync::Arc<nzbrush_engine::engine::NzbEngine>>,
+    ip: std::net::IpAddr,
+    code: StatusCode,
+) {
+    // Reuse the existing per-IP/global budget. Never pass caller-controlled
+    // request parameters, headers or error strings into durable warnings.
+    if let Some(engine) =
+        warnings.filter(|_| code == StatusCode::UNAUTHORIZED || code == StatusCode::FORBIDDEN)
+    {
+        let engine = engine.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let _ = engine.record_warning(
+                "WARNING",
+                &format!("API access denied for {ip} (HTTP {})", code.as_u16()),
+            );
+        });
+    }
+}
 pub(super) fn auth_error_response(
+    warnings: Option<&std::sync::Arc<nzbrush_engine::engine::NzbEngine>>,
     params: &HashMap<String, String>,
     client: &ClientAccess,
     code: StatusCode,
@@ -238,6 +259,7 @@ pub(super) fn auth_error_response(
             per_ip_suppressed_prior,
             global_suppressed_prior,
         } => {
+            record_api_warning(warnings, client.effective_ip, code);
             if global_suppressed_prior > 0 {
                 tracing::warn!(
                     component = "api",
@@ -312,4 +334,32 @@ pub(super) fn auth_error_response(
         }),
     };
     format_api_response(code, output_fmt, payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn rejected_api_warning_omits_caller_supplied_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = nzbrush_core::config::Config::with_base_dir(dir.path());
+        let engine = nzbrush_engine::engine::NzbEngine::new(cfg).unwrap();
+        let ip = "192.0.2.105".parse().unwrap();
+        record_api_warning(None, ip, StatusCode::UNAUTHORIZED);
+        record_api_warning(Some(&engine), ip, StatusCode::METHOD_NOT_ALLOWED);
+        record_api_warning(Some(&engine), ip, StatusCode::UNAUTHORIZED);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while engine.list_warnings().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let items = engine.list_warnings().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].text,
+            "API access denied for 192.0.2.105 (HTTP 401)"
+        );
+    }
 }

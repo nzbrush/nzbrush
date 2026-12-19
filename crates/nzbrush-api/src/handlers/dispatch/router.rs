@@ -105,6 +105,7 @@ pub(super) async fn dispatch_api(
                 req_start,
             );
             return auth_error_response(
+                cfg.api_warnings.then_some(&engine),
                 &params,
                 &client,
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -126,6 +127,7 @@ pub(super) async fn dispatch_api(
                     req_start,
                 );
                 return auth_error_response(
+                    cfg.api_warnings.then_some(&engine),
                     &params,
                     &client,
                     StatusCode::METHOD_NOT_ALLOWED,
@@ -135,7 +137,13 @@ pub(super) async fn dispatch_api(
             if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
             {
                 emit_api_audit_log(api_logging, &mode, StatusCode::FORBIDDEN, req_start);
-                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+                return auth_error_response(
+                    cfg.api_warnings.then_some(&engine),
+                    &params,
+                    &client,
+                    StatusCode::FORBIDDEN,
+                    msg,
+                );
             }
         }
         let (st, payload, cookie) = web_api::handle_logout(&state, &headers, &client);
@@ -154,6 +162,7 @@ pub(super) async fn dispatch_api(
                 req_start,
             );
             return auth_error_response(
+                cfg.api_warnings.then_some(&engine),
                 &params,
                 &client,
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -163,7 +172,13 @@ pub(super) async fn dispatch_api(
         let csrf_tok = session_csrf.as_deref().unwrap_or("");
         if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy) {
             emit_api_audit_log(api_logging, &mode, StatusCode::FORBIDDEN, req_start);
-            return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
+            return auth_error_response(
+                cfg.api_warnings.then_some(&engine),
+                &params,
+                &client,
+                StatusCode::FORBIDDEN,
+                msg,
+            );
         }
     }
 
@@ -175,7 +190,13 @@ pub(super) async fn dispatch_api(
             auth_failure_status(scope)
         };
         emit_api_audit_log(api_logging, &mode, code, req_start);
-        return auth_error_response(&params, &client, code, err_msg);
+        return auth_error_response(
+            cfg.api_warnings.then_some(&engine),
+            &params,
+            &client,
+            code,
+            err_msg,
+        );
     }
 
     if !is_post
@@ -191,6 +212,7 @@ pub(super) async fn dispatch_api(
             req_start,
         );
         return auth_error_response(
+            cfg.api_warnings.then_some(&engine),
             &params,
             &client,
             StatusCode::METHOD_NOT_ALLOWED,
@@ -223,7 +245,13 @@ pub(super) async fn dispatch_api(
             } else {
                 "Auto-backup actions require HTTP POST"
             };
-            return auth_error_response(&params, &client, StatusCode::METHOD_NOT_ALLOWED, err_msg);
+            return auth_error_response(
+                cfg.api_warnings.then_some(&engine),
+                &params,
+                &client,
+                StatusCode::METHOD_NOT_ALLOWED,
+                err_msg,
+            );
         }
         if mode == "download_auto_backup" {
             let response = backups::download_auto_backup(
@@ -246,6 +274,7 @@ pub(super) async fn dispatch_api(
                 req_start,
             );
             return auth_error_response(
+                cfg.api_warnings.then_some(&engine),
                 &params,
                 &client,
                 StatusCode::METHOD_NOT_ALLOWED,
