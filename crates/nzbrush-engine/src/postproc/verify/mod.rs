@@ -470,7 +470,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                     {
                         let start = Instant::now();
                         if let Some((idx, bytes)) =
-                            fetcher.recover_original(&set, &vrep, cancel).await
+                            fetcher.recover_original(&set, &vrep, cancel).await?
                         {
                             let f = &mut vrep.files[idx];
                             let repaired = f.damaged_slices.len();

@@ -993,17 +993,38 @@ impl EnginePar2Fetcher {
     }
 }
 
+fn replay_pause(
+    result: &nzbrush_nntp::BatchFetchOutcome,
+    last_resort: bool,
+) -> Option<Par2FetchPause> {
+    if !last_resort || result.results.first().is_some_and(|r| r.is_ok()) {
+        return None;
+    }
+    result
+        .required_failure
+        .clone()
+        .map(Par2FetchPause::RequiredServer)
+        .or_else(|| {
+            result
+                .temporary_unavailable
+                .clone()
+                .map(Par2FetchPause::TemporaryLimit)
+        })
+        .or_else(|| result.auth_failure.clone().map(Par2FetchPause::AuthFailure))
+}
+
 impl Par2VolumeFetcher for EnginePar2Fetcher {
     async fn recover_original(
         &self,
         set: &nzbrush_core::par2::Par2Set,
         report: &nzbrush_core::par2::Par2VerifyReport,
         cancel: &Arc<AtomicBool>,
-    ) -> Option<(usize, u64)> {
+    ) -> Result<Option<(usize, u64)>> {
         if self.shutdown_requested.load(Ordering::Acquire) {
-            return None;
+            return Err(NzbError::Cancelled);
         }
-        super::original_article::recover(
+        let mut pause = None;
+        let recovered = super::original_article::recover(
             &self.store,
             &self.pool,
             &self.cfg,
@@ -1012,8 +1033,17 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             set,
             report,
             cancel,
+            |result, last_resort| {
+                self.push_provider_warnings(&result.provider_warnings);
+                pause = replay_pause(result, last_resort);
+            },
         )
-        .await
+        .await;
+        if let Some(reason) = pause {
+            *self.paused_outcome.lock() = Some(reason);
+            return Err(NzbError::Cancelled);
+        }
+        Ok(recovered)
     }
 
     async fn fetch_recovery_volumes(
@@ -1467,4 +1497,49 @@ fn collect_existing_verified_exponents(work_dir: &Path, target_set_id: [u8; 16])
     let mut set = empty_par2_set_for_id(target_set_id);
     let _ = nzbrush_core::par2::load_recovery_slices_from_files(&mut set, &paths);
     set.recovery_slices.into_keys().collect()
+}
+
+#[test]
+fn replay_pauses_only_when_provider_failure_blocks_the_last_route() {
+    let mut result = nzbrush_nntp::BatchFetchOutcome {
+        results: vec![Err(nzbrush_nntp::NntpError::ArticleNotFound)],
+        required_failure: None,
+        temporary_unavailable: None,
+        auth_failure: Some(ProviderAuthFailure {
+            server_name: "test".into(),
+            reason: "auth".into(),
+        }),
+        provider_warnings: vec![],
+        quota_alerts: vec![],
+    };
+    assert!(replay_pause(&result, false).is_none());
+    assert!(matches!(
+        replay_pause(&result, true),
+        Some(Par2FetchPause::AuthFailure(_))
+    ));
+    result.temporary_unavailable = Some(TemporaryProviderUnavailable {
+        server_name: "test".into(),
+        reason: "quota".into(),
+        retry_after_secs: 10,
+        manual_resume_required: false,
+        scope: ProviderWaitScope::GlobalQueue,
+        wave_id: 0,
+        from_active_backoff: false,
+        success_epoch_at_failure: 0,
+        single_retry_only: false,
+    });
+    assert!(matches!(
+        replay_pause(&result, true),
+        Some(Par2FetchPause::TemporaryLimit(_))
+    ));
+    result.required_failure = Some(RequiredServerFailure {
+        server_name: "test".into(),
+        reason: "required".into(),
+    });
+    assert!(matches!(
+        replay_pause(&result, true),
+        Some(Par2FetchPause::RequiredServer(_))
+    ));
+    result.results[0] = Ok(("test".into(), vec![]));
+    assert!(replay_pause(&result, true).is_none());
 }

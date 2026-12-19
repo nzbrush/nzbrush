@@ -145,8 +145,8 @@ pub trait Par2VolumeFetcher {
         _set: &nzbrush_core::par2::Par2Set,
         _report: &Par2VerifyReport,
         _cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Option<(usize, u64)> {
-        None
+    ) -> Result<Option<(usize, u64)>> {
+        Ok(None)
     }
 
     /// Fetch up to `needed_slices` worth of undownloaded PAR2 recovery volumes belonging to `target_set_id`.

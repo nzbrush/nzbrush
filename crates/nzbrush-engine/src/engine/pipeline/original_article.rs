@@ -16,6 +16,11 @@ struct Estimate {
     completion: f64,
 }
 impl Estimate {
+    fn timeout(&self, bytes: u64) -> Duration {
+        let seconds = 5. + 2. * (self.latency + bytes as f64 / self.wire_bps);
+        Duration::from_secs_f64(seconds.clamp(10., 60.))
+    }
+
     fn prefer_original(
         &self,
         source: u64,
@@ -159,6 +164,7 @@ pub(super) async fn recover(
     set: &Par2Set,
     report: &Par2VerifyReport,
     cancel: &Arc<AtomicBool>,
+    on_fetch: impl FnOnce(&nzbrush_nntp::BatchFetchOutcome, bool),
 ) -> Option<(usize, u64)> {
     let i = report
         .files
@@ -209,18 +215,19 @@ pub(super) async fn recover(
         .iter()
         .filter_map(|id| set.files.get(id))
         .fold(0u64, |v, f| v.saturating_add(f.length));
-    let extra = if shortage > 0
+    let last_resort = shortage > 0
         && !files
             .iter()
-            .any(|r| r.is_par2_recovery && !r.deleted && !r.completed)
-    {
+            .any(|r| r.is_par2_recovery && !r.deleted && !r.completed);
+    let extra = if last_resort {
         u64::MAX
     } else {
         set.slice_size.saturating_mul(shortage as u64)
     };
     let bytes = s.decoded_len?;
     let offset = s.offset?;
-    if !Estimate::live(pool, cfg).prefer_original(
+    let estimate = Estimate::live(pool, cfg);
+    if !estimate.prefer_original(
         bytes,
         desc.length,
         total,
@@ -237,13 +244,14 @@ pub(super) async fn recover(
         rec.article_date(),
     );
     let result = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(4), fetch) => result.ok()?,
+        result = tokio::time::timeout(estimate.timeout(bytes), fetch) => result.ok()?,
         _ = async {
             while !cancel.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         } => return None,
     };
+    on_fetch(&result, last_resort);
     let (_, raw) = result.results.into_iter().next()?.ok()?;
     let path = root.join(&desc.filename);
     let stop = cancel.clone();
@@ -277,7 +285,12 @@ mod tests {
             completion: 0.98,
         };
         assert!(!m.prefer_original(MIB, 10 * MIB, 300 * MIB, 1, 0));
+        m.wire_bps = MIB as f64;
+        assert!(m.timeout(4 * MIB) > Duration::from_secs(12));
+        m.wire_bps = 1.;
+        assert_eq!(m.timeout(4 * MIB), Duration::from_secs(60));
         m.wire_bps = 30e6;
+        assert_eq!(m.timeout(MIB), Duration::from_secs(10));
         assert!(m.prefer_original(MIB, 10 * MIB, 300 * MIB, 1, 0));
         assert!(!m.prefer_original(MIB, 10 * MIB, 10 * MIB, 1, 0));
         assert!(m.prefer_original(MIB, 10 * MIB, 10 * MIB, 1, 32 * MIB));
@@ -316,6 +329,7 @@ mod tests {
             set,
             &report,
             &Arc::new(AtomicBool::new(false)),
+            |_, last| assert!(last),
         )
         .await;
         assert_eq!(result, Some((0, 65536)), "{report:?}");
