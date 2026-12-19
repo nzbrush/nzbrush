@@ -190,6 +190,10 @@ impl ProviderRuntime {
         self.config.lock().name == name
     }
 
+    pub(super) fn limit_penalties(&self, enabled: bool) {
+        self.health.limit_penalties(enabled);
+    }
+
     pub(super) fn sync_tuning(&self, settings: &nzbrush_core::config::Config) {
         let mut current = self.config.lock();
         let Some(raw) = settings.servers.iter().find(|s| s.name == current.name) else {

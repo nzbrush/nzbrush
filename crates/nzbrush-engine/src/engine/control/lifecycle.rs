@@ -294,6 +294,7 @@ impl NzbEngine {
             cfg.bandwidth_limit_bps,
             &persisted_stats,
         ));
+        pool.sync_tuning(&cfg);
         let limiter = Arc::new(ResourceLimiter::new(
             cfg.article_cache_limit_bytes,
             cfg.max_inflight_articles,

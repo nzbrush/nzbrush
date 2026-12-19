@@ -17,6 +17,7 @@ pub(super) struct ActiveLimitBackoff {
 }
 
 struct HealthInner {
+    no_penalties: bool,
     consecutive_failures: usize,
     backoff_until: Option<Instant>,
     in_limit_backoff: bool,
@@ -91,6 +92,7 @@ impl ProviderHealth {
             clean_healthy: AtomicBool::new(is_clean),
             success_epoch: AtomicU64::new(0),
             inner: Mutex::new(HealthInner {
+                no_penalties: false,
                 consecutive_failures: 0,
                 backoff_until: None,
                 in_limit_backoff: false,
@@ -111,6 +113,16 @@ impl ProviderHealth {
     #[inline]
     pub(super) fn is_clean_healthy(&self) -> bool {
         self.clean_healthy.load(Ordering::Acquire)
+    }
+
+    pub(super) fn limit_penalties(&self, enabled: bool) {
+        let mut inner = self.inner.lock();
+        inner.no_penalties = enabled;
+        if enabled {
+            let cap = Instant::now() + Duration::from_secs(60);
+            inner.backoff_until = inner.backoff_until.map(|t| t.min(cap));
+            inner.auth_backoff_until = inner.auth_backoff_until.map(|t| t.min(cap));
+        }
     }
 
     pub(super) fn remaining_backoff(&self) -> Option<Duration> {
@@ -403,6 +415,11 @@ impl ProviderHealth {
         inner.limit_wave_escalated = false;
         inner.consecutive_failures += 1;
         let cooldown = compute_backoff(inner.consecutive_failures);
+        let cooldown = if inner.no_penalties {
+            cooldown.min(Duration::from_secs(60))
+        } else {
+            cooldown
+        };
         inner.backoff_until = Some(now + cooldown);
         cooldown
     }
@@ -436,6 +453,11 @@ impl ProviderHealth {
             step_base
                 .saturating_mul(1u64 << shift)
                 .min(MAX_PROVIDER_LIMIT_PAUSE_SECS)
+        };
+        let secs = if inner.no_penalties {
+            secs.min(60)
+        } else {
+            secs
         };
         let manual = round > MAX_AUTO_RETRY_LIMIT_ROUNDS;
         let target_until = now + Duration::from_secs(secs);
@@ -523,7 +545,11 @@ impl ProviderHealth {
                 let mult = 3u32.saturating_pow(round.saturating_sub(1).min(3) as u32);
                 let cooldown = auth_backoff_base
                     .saturating_mul(mult)
-                    .min(BACKUP_AUTH_BACKOFF_MAX);
+                    .min(if inner.no_penalties {
+                        Duration::from_secs(60)
+                    } else {
+                        BACKUP_AUTH_BACKOFF_MAX
+                    });
                 inner.auth_backoff_until = Some(now + cooldown);
             }
         } else {
@@ -551,5 +577,41 @@ impl ProviderHealth {
             let cooldown = Duration::from_secs((inner.consecutive_failures as u64 * 5).min(60));
             inner.backoff_until = Some(Instant::now() + cooldown);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_minute_ceiling_applies_to_auth_and_connection_limit_but_never_releases_quota() {
+        let health = ProviderHealth::new(None);
+        let base = Duration::from_secs(300);
+        health.on_auth_failure("auth".into(), true, base);
+        assert!(
+            health.inner.lock().auth_backoff_until.unwrap()
+                > Instant::now() + Duration::from_secs(60)
+        );
+        health.limit_penalties(true);
+        assert!(
+            health.inner.lock().auth_backoff_until.unwrap()
+                <= Instant::now() + Duration::from_secs(60)
+        );
+        health.on_command_success();
+        assert_eq!(
+            health
+                .on_connection_limit("limit".into(), |_| base)
+                .as_secs(),
+            60
+        );
+        assert_eq!(
+            health
+                .escalate_limit_pause(base, base, ProviderWaitScope::GlobalQueue, |d| d.as_secs())
+                .0,
+            60
+        );
+        health.on_quota_exceeded("quota".into());
+        health.limit_penalties(true);
+        assert!(health.inner.lock().remote_quota_exhausted);
     }
 }

@@ -7,6 +7,7 @@ use super::{
 use crate::protocol::NntpError;
 use nzbrush_core::config::{redact_urls_in_text, ServerConfig};
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -585,7 +586,11 @@ impl ProviderPool {
             TemporaryProviderUnavailable {
                 server_name,
                 reason: snap.reason,
-                retry_after_secs: secs,
+                retry_after_secs: if self.no_penalties.load(Ordering::Acquire) {
+                    secs.min(60)
+                } else {
+                    secs
+                },
                 manual_resume_required: scope == ProviderWaitScope::GlobalQueue
                     && snap.round > MAX_AUTO_RETRY_LIMIT_ROUNDS,
                 scope,

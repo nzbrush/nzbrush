@@ -694,6 +694,7 @@ pub struct ProviderPool {
     speed_meter: Arc<SpeedMeter>,
     connection_limit_backoff_base: Arc<Mutex<Duration>>,
     auth_retry_backoff_base: Arc<Mutex<Duration>>,
+    no_penalties: Arc<AtomicBool>,
     last_expiry_warn_day: Mutex<HashMap<String, String>>,
 }
 
@@ -738,6 +739,7 @@ impl ProviderPool {
             connection_limit_backoff_base: Arc::new(Mutex::new(
                 DEFAULT_CONNECTION_LIMIT_BACKOFF_BASE,
             )),
+            no_penalties: Arc::new(AtomicBool::new(false)),
             auth_retry_backoff_base: Arc::new(Mutex::new(DEFAULT_BACKUP_AUTH_BACKOFF_BASE)),
             last_expiry_warn_day: Mutex::new(HashMap::new()),
         }
@@ -759,6 +761,7 @@ impl ProviderPool {
             total_retries: AtomicU64::new(0),
             speed_meter: Arc::clone(&self.speed_meter),
             connection_limit_backoff_base: Arc::clone(&self.connection_limit_backoff_base),
+            no_penalties: self.no_penalties.clone(),
             auth_retry_backoff_base: Arc::clone(&self.auth_retry_backoff_base),
             last_expiry_warn_day: Mutex::new(HashMap::new()),
         })
@@ -793,7 +796,15 @@ impl ProviderPool {
     }
 
     pub fn sync_tuning(&self, settings: &nzbrush_core::config::Config) {
-        for provider in self.providers.lock().iter() {
+        let providers = self.providers.lock();
+        let changed = self
+            .no_penalties
+            .swap(settings.no_penalties, Ordering::AcqRel)
+            != settings.no_penalties;
+        for provider in providers.iter() {
+            if changed {
+                provider.limit_penalties(settings.no_penalties);
+            }
             provider.sync_tuning(settings);
         }
     }
@@ -933,11 +944,9 @@ impl ProviderPool {
             if let Some(existing) = guard.iter().find(|p| p.matches_name(&cfg.name)) {
                 existing.replace_config_and_reset_with_default_depth(cfg, default_depth);
             } else {
-                guard.push(Arc::new(ProviderRuntime::new_with_default_depth(
-                    cfg,
-                    None,
-                    default_depth,
-                )));
+                let runtime = ProviderRuntime::new_with_default_depth(cfg, None, default_depth);
+                runtime.limit_penalties(self.no_penalties.load(Ordering::Acquire));
+                guard.push(Arc::new(runtime));
             }
         }
         self.last_expiry_warn_day.lock().remove(&srv_name);
