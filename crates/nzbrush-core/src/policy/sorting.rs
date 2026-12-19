@@ -42,6 +42,15 @@ pub fn is_obfuscated_filename(stem: &str) -> bool {
     is_hex || mixed_random
 }
 
+fn ignore_deobfuscation(ext: &str, cfg: &Config) -> bool {
+    !ext.is_empty()
+        && cfg.ext_rename_ignore.iter().any(|item| {
+            item.trim()
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case(ext)
+        })
+}
+
 fn is_archive_or_aux_extension(ext: &str) -> bool {
     let lower = ext.to_ascii_lowercase();
     if matches!(
@@ -473,7 +482,7 @@ pub fn select_deobfuscation_target(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        if is_archive_or_aux_file(path, &ext) {
+        if ignore_deobfuscation(&ext, cfg) || is_archive_or_aux_file(path, &ext) {
             continue;
         }
         let is_obf = is_obfuscated_filename(&stem);
@@ -828,6 +837,7 @@ pub fn plan_file_sort_in_root(
     };
 
     if cfg.deobfuscate_final_filenames
+        && !ignore_deobfuscation(&ext, cfg)
         && !skip_deobfuscate
         && !raw_trimmed_job.is_empty()
         && !candidate_stem.is_empty()
@@ -1187,6 +1197,32 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[test]
+    fn extension_ignore_blocks_automatic_deobfuscation_but_not_explicit_sorting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("abcdef0123456789.CUSTOM");
+        std::fs::write(&file, b"test").unwrap();
+        let inputs = [(dir.path().to_owned(), file.clone())];
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.deobfuscate_final_filenames = true;
+        assert!(select_deobfuscation_target("Known.Name", &inputs, false, &cfg).is_some());
+        cfg.ext_rename_ignore = vec![" .custom ".into()];
+        assert!(select_deobfuscation_target("Known.Name", &inputs, false, &cfg).is_none());
+        assert!(!plan_file_sort("Known.Name", "", &file, 4, &cfg).deobfuscated);
+        cfg.sorting.push(crate::config::SortingRule {
+            name: "test".into(),
+            enabled: true,
+            sort_type: crate::config::SortType::Generic,
+            categories: vec![],
+            template: "Sorted.%ext".into(),
+            min_size_bytes: 0,
+            multipart_label: String::new(),
+        });
+        assert_eq!(
+            plan_file_sort("Known.Name", "", &file, 4, &cfg).relative_output_path,
+            Path::new("Sorted.CUSTOM")
+        );
+    }
     #[test]
     fn test_single_file_deobfuscation_renaming_and_guards() {
         let dir = tempdir().unwrap();
