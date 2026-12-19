@@ -56,6 +56,20 @@ fn redact_urls_in_text_redacts_api_query_param_in_error_text() {
 }
 
 #[test]
+fn quick_verify_alias_preserves_existing_defaults_and_canonical_toml() {
+    let legacy: Config = toml::from_str("").unwrap();
+    assert!(legacy.par2_streaming_verify);
+    assert!(!legacy.direct_decode);
+    for key in ["par2_quick_verify", "par2_streaming_verify"] {
+        let cfg: Config = toml::from_str(&format!("{key} = false")).unwrap();
+        assert!(!cfg.par2_streaming_verify);
+        let written = toml::to_string(&cfg).unwrap();
+        assert!(!written.contains("par2_quick_verify"));
+        assert!(written.contains("par2_streaming_verify = false"));
+    }
+}
+
+#[test]
 fn auto_backup_config_defaults_and_backward_compat() {
     // Legacy TOML without [auto_backup] loads cleanly with defaults.
     let legacy: Config = toml::from_str(

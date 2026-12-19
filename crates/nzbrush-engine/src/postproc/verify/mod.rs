@@ -87,6 +87,9 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
     stages: &mut Vec<StageLogEntry>,
     script_ctx: &mut PostProcScriptContext,
 ) -> Result<VerifyStageOutcome> {
+    // A pending handoff can predate a settings change. When quick verification
+    // is off, even a fully populated download cache must not bypass disk reads.
+    let streaming_par2 = streaming_par2.filter(|_| cfg.par2_streaming_verify);
     let mut state = VerifyRepairState::default();
     if job.pp_level.as_i32() < PostProcessLevel::Repair.as_i32() {
         return Ok(VerifyStageOutcome::Continue(Box::new(state)));

@@ -256,8 +256,8 @@ impl NzbEngine {
 
         let (mut streaming_par2, from_in_memory_cache) =
             match self.clean_par2_cache.lock().remove(&job.nzo_id) {
-                Some(sv) => (sv, true),
-                None => (StreamingPar2Verifier::default(), false),
+                Some(sv) if cfg.par2_streaming_verify => (sv, true),
+                _ => (StreamingPar2Verifier::default(), false),
             };
         streaming_par2.register_job_filenames(
             all_files

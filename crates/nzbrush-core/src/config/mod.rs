@@ -1386,6 +1386,7 @@ pub struct Config {
 
     // Post-processing settings
     pub default_pp: PostProcessLevel,
+    #[serde(alias = "par2_quick_verify")]
     pub par2_streaming_verify: bool,
     /// When true, require full MD5 + CRC32 verification on every PAR2 slice instead of
     /// CRC32-first quick verification for intact expected-size files.

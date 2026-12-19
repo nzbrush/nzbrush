@@ -700,3 +700,33 @@ async fn phase2_streaming_cache_reuse_single_and_multi_set_e2e() {
         }
     }
 }
+
+#[tokio::test]
+async fn disabled_quick_verify_discards_completed_download_cache_before_postprocessing() {
+    use nzbrush_core::par2::{create_par2_set, load_par2_files, StreamingPar2Verifier};
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = vec![0x41; 128 * 1024];
+    for quick in [true, false] {
+        let tag = format!("quick-{quick}");
+        let files = ["content.bin", "release.par2"];
+        let mut h = PostProcTestHarness::new(&tmp.path().join(&tag), &tag, &files);
+        h.no_deobfuscate();
+        let data = h.write_work_file(files[0], &payload);
+        let par2 = create_par2_set(&[data], h.work_dir(), "release", 8192, &[]).unwrap();
+        h.mark_all_completed(&files);
+        let mut sv = StreamingPar2Verifier::default();
+        for set in load_par2_files(&par2).unwrap().values() {
+            sv.register_set(set);
+        }
+        sv.feed_contiguous_range(files[0], 0, &payload, payload.len() as u64);
+        h.cfg.par2_streaming_verify = quick;
+        let result = h.streaming_par2(Arc::new(sv)).run_ok().await;
+        let PostProcResult::Completed { par2_verify, .. } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(par2_verify[0].files[0].verified_without_reread, quick);
+        if !quick {
+            assert!(par2_verify[0].disk_reread_bytes >= payload.len() as u64);
+        }
+    }
+}
