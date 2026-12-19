@@ -4,6 +4,7 @@
 
 mod discovery;
 mod tray;
+pub use tray::https_ui_url;
 
 use anyhow::Result;
 use nzbrush_api::{spawn_http_server_with_state, ApiState};

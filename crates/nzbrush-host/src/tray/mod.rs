@@ -9,13 +9,25 @@ pub(super) struct Tray {
     https: Option<(String, u16)>,
 }
 
+/// Browser target for an interactive launch with a configured HTTPS listener.
+pub fn https_ui_url(cfg: &Config, addr: SocketAddr) -> Option<String> {
+    if cfg.https.mode == HttpsMode::Off || cfg.https.port == 0 {
+        return None;
+    }
+    Tray::endpoint(cfg).url(addr)
+}
+
 impl Tray {
     pub(super) fn from_config(cfg: &Config) -> Option<Self> {
-        cfg.tray_icon.then(|| Self {
+        cfg.tray_icon.then(|| Self::endpoint(cfg))
+    }
+
+    fn endpoint(cfg: &Config) -> Self {
+        Self {
             base: nzbrush_api::ui::normalize_url_base(&cfg.url_base),
             https: (cfg.https.mode != HttpsMode::Off)
                 .then(|| (cfg.https.domain.clone(), cfg.https.port)),
-        })
+        }
     }
 
     fn url(self, mut address: SocketAddr) -> Option<String> {

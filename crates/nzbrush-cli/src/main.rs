@@ -304,10 +304,13 @@ fn open_local_ui(running: &nzbrush_host::Running) {
     if !cfg.auto_browser {
         return;
     }
-    let Some(url) = running
-        .http_addr
-        .and_then(|addr| local_ui_url(addr, &cfg.url_base))
-    else {
+    let Some(url) = running.http_addr.and_then(|addr| {
+        if cfg.https.mode == nzbrush_core::config::HttpsMode::Off {
+            local_ui_url(addr, &cfg.url_base)
+        } else {
+            nzbrush_host::https_ui_url(&cfg, addr)
+        }
+    }) else {
         return;
     };
     tokio::task::spawn_blocking(move || {
@@ -330,6 +333,23 @@ fn open_local_ui(running: &nzbrush_host::Running) {
             tracing::warn!("Could not open local Web UI");
         }
     });
+}
+
+#[test]
+fn browser_prefers_configured_https_without_tray_or_redirect() {
+    let mut cfg = Config::default();
+    cfg.https.mode = nzbrush_core::config::HttpsMode::Manual;
+    cfg.https.domain = "rush.example.org".into();
+    cfg.https.port = 9443;
+    cfg.https.redirect_http = false;
+    cfg.url_base = "/test/".into();
+    let addr = "127.0.0.1:8080".parse().unwrap();
+    assert_eq!(
+        nzbrush_host::https_ui_url(&cfg, addr).as_deref(),
+        Some("https://rush.example.org:9443/test/")
+    );
+    cfg.https.domain.clear();
+    assert!(nzbrush_host::https_ui_url(&cfg, addr).is_none());
 }
 
 #[test]
