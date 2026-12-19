@@ -1489,5 +1489,7 @@
   "Most progress first": "Größter Fortschritt zuerst",
   "Least remaining data first": "Geringste Restmenge zuerst",
   "Allow only listed extensions (files without an extension are allowed)": "Nur aufgeführte Endungen und Dateien ohne Endung zulassen",
-  "Action for disallowed extensions": "Aktion bei unzulässigen Endungen"
+  "Action for disallowed extensions": "Aktion bei unzulässigen Endungen",
+  "Unix permissions for completed downloads (blank to inherit)": "Unix-Rechte nach Abschluss (leer zum Vererben)",
+  "Log folder (blank for default)": "Protokollordner (leer für Standard)"
 }

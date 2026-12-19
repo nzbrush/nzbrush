@@ -1489,5 +1489,7 @@
   "Most progress first": "Сначала с наибольшим прогрессом",
   "Least remaining data first": "Сначала с наименьшим остатком",
   "Allow only listed extensions (files without an extension are allowed)": "Разрешать только указанные расширения и файлы без расширения",
-  "Action for disallowed extensions": "Действие для запрещённых расширений"
+  "Action for disallowed extensions": "Действие для запрещённых расширений",
+  "Unix permissions for completed downloads (blank to inherit)": "Права Unix после загрузки (пусто — наследовать)",
+  "Log folder (blank for default)": "Папка журналов (пусто — по умолчанию)"
 }

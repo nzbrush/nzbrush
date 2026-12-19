@@ -283,6 +283,13 @@ pub fn import_legacy_ini_with_context(
             },
         ),
         bool_setting!("unwanted_extensions_mode", extension_allowlist),
+        ("permissions", "permissions", false, |v, c| {
+            if !v.is_empty() && crate::config::parse_publish_permissions(v).is_none() {
+                return MiscOutcome::Warning("Invalid permissions".into());
+            }
+            c.permissions = v.into();
+            MiscOutcome::Applied
+        }),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

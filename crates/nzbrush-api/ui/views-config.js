@@ -875,6 +875,7 @@
     const fields = [
       ["f-download", "download_dir", I18N.t("Temporary Download Folder (download_dir)"), m.download_dir || ""],
       ["f-complete", "complete_dir", I18N.t("Completed Download Folder (complete_dir)"), m.complete_dir || ""],
+      ["f-log", "log_dir", I18N.t("Log folder (blank for default)"), m.log_dir || ""],
       ["f-admin", "admin_dir", I18N.t("Admin / State Folder (admin_dir)"), m.admin_dir || ""],
       ["f-watch", "dirscan_dir", I18N.t("Watched Folder (watch_dir)"), m.dirscan_dir || ""],
       ["f-script", "script_dir", I18N.t("Scripts Folder (script_dir)"), m.script_dir || ""],
@@ -891,7 +892,7 @@
             .map(
               ([id, key, label, val, noBrowse]) => `
             <div class="row" style="align-items:flex-end;">
-              ${uiField({ id, param: key, trim: true, label: `${label} · ${settingTiming(key === "admin_dir" ? "restart" : key === "dirscan_dir" ? "next_cycle" : "next_use")}`, value: val, style: "flex:1;min-width:220px;" })}
+              ${uiField({ id, param: key, trim: true, label: `${label} · ${settingTiming(key === "admin_dir" || key === "log_dir" ? "restart" : key === "dirscan_dir" ? "next_cycle" : "next_use")}`, value: val, style: "flex:1;min-width:220px;" })}
               ${noBrowse ? "" : `<button type="button" class="secondary" data-browse-for="${id}">${esc(I18N.t("Browse"))}</button>`}
             </div>`
             )
@@ -902,6 +903,7 @@
             ${uiCheck({ id: "f-fulldisk_autoresume", param: "fulldisk_autoresume", checked: !!m.fulldisk_autoresume, label: I18N.t("Resume disk-paused jobs when space is available") })}
             ${uiCheck({ id: "f-wait_for_dfolder", param: "wait_for_dfolder", checked: !!m.wait_for_dfolder, label: I18N.t("Wait for the download folder at startup instead of creating it") })}
             ${uiField({ id: "f-wait_ext_drive", param: "wait_ext_drive", trim: true, type: "number", min: 1, max: 60, label: I18N.t("Destination drive attempts (once per second)"), value: m.wait_ext_drive ?? 5 })}
+            ${uiField({ id: "f-permissions", param: "permissions", trim: true, label: I18N.t("Unix permissions for completed downloads (blank to inherit)"), value: m.permissions || "", placeholder: "0775" })}
             ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, label: `${I18N.t("Watch Scan Interval (seconds)")} · ${settingTiming("next_cycle")}`, value: m.watch_dir_scan_secs || 5 })}
             ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: listLabel(I18N.t("Allowed root directories"), "hot"), value: (m.allowed_root_dirs || []).join(", ") })}
           </div>

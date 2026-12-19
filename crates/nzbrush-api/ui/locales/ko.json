@@ -1489,5 +1489,7 @@
   "Most progress first": "진행률 높은 순",
   "Least remaining data first": "남은 용량 적은 순",
   "Allow only listed extensions (files without an extension are allowed)": "목록에 있는 확장자만 허용 (확장자 없는 파일 허용)",
-  "Action for disallowed extensions": "허용되지 않는 확장자 처리"
+  "Action for disallowed extensions": "허용되지 않는 확장자 처리",
+  "Unix permissions for completed downloads (blank to inherit)": "완료된 다운로드의 Unix 권한 (비우면 상속)",
+  "Log folder (blank for default)": "로그 폴더 (비우면 기본값)"
 }

@@ -1489,5 +1489,7 @@
   "Most progress first": "Maior progresso primeiro",
   "Least remaining data first": "Menos dados restantes primeiro",
   "Allow only listed extensions (files without an extension are allowed)": "Permitir apenas as extensões listadas e arquivos sem extensão",
-  "Action for disallowed extensions": "Ação para extensões não permitidas"
+  "Action for disallowed extensions": "Ação para extensões não permitidas",
+  "Unix permissions for completed downloads (blank to inherit)": "Permissões Unix após conclusão (em branco para herdar)",
+  "Log folder (blank for default)": "Pasta de logs (em branco para padrão)"
 }

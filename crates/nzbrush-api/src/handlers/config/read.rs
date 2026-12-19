@@ -87,6 +87,7 @@ fn build_misc_config_map(
     json_map! {
         "download_dir": cfg.download_dir.to_string_lossy(),
         "complete_dir": cfg.complete_dir.to_string_lossy(),
+        "log_dir": opt_path_str(&cfg.logging.log_dir),
         "admin_dir": cfg.admin_dir.to_string_lossy(),
         "script_dir": opt_path_str(&cfg.script_dir),
         "dirscan_dir": opt_path_str(&cfg.watch_dir),
@@ -110,6 +111,7 @@ fn build_misc_config_map(
         "enable_tsjoin": cfg.enable_tsjoin,
         "auto_sort": cfg.auto_sort,
         "extension_allowlist": cfg.extension_allowlist,
+        "permissions": cfg.permissions,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

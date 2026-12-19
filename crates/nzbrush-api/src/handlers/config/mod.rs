@@ -430,6 +430,11 @@ fn apply_misc_setting(
 
     match keyword {
         // --- Boolean settings ---
+        "log_dir" => {
+            let path = value.trim();
+            c.logging.log_dir = (!path.is_empty()).then(|| PathBuf::from(path));
+            return misc_ok("log_dir", path);
+        }
         "quota_day" => {
             c.quota_day = value.trim().to_owned();
             return misc_ok("quota_day", &c.quota_day);
@@ -465,6 +470,14 @@ fn apply_misc_setting(
             return misc_ok("auto_sort", mode);
         }
         "extension_allowlist" => misc_bool!(extension_allowlist),
+        "permissions" => {
+            let v = value.trim();
+            if !v.is_empty() && nzbrush_core::config::parse_publish_permissions(v).is_none() {
+                return bad_request("Invalid permissions");
+            }
+            c.permissions = v.into();
+            return misc_ok("permissions", v);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

@@ -1489,5 +1489,7 @@
   "Most progress first": "คืบหน้ามากที่สุดก่อน",
   "Least remaining data first": "เหลือข้อมูลน้อยที่สุดก่อน",
   "Allow only listed extensions (files without an extension are allowed)": "อนุญาตเฉพาะนามสกุลที่ระบุและไฟล์ที่ไม่มีนามสกุล",
-  "Action for disallowed extensions": "การดำเนินการเมื่อนามสกุลไม่ได้รับอนุญาต"
+  "Action for disallowed extensions": "การดำเนินการเมื่อนามสกุลไม่ได้รับอนุญาต",
+  "Unix permissions for completed downloads (blank to inherit)": "สิทธิ์ Unix เมื่อเสร็จ (เว้นว่างเพื่อสืบทอด)",
+  "Log folder (blank for default)": "โฟลเดอร์บันทึก (เว้นว่างเพื่อใช้ค่าเริ่มต้น)"
 }

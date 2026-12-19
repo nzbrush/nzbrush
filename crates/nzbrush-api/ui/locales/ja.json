@@ -1489,5 +1489,7 @@
   "Most progress first": "進捗が多い順",
   "Least remaining data first": "残り容量が少ない順",
   "Allow only listed extensions (files without an extension are allowed)": "指定した拡張子のみ許可（拡張子なしも許可）",
-  "Action for disallowed extensions": "禁止された拡張子の処理"
+  "Action for disallowed extensions": "禁止された拡張子の処理",
+  "Unix permissions for completed downloads (blank to inherit)": "完了後の Unix 権限（空欄で継承）",
+  "Log folder (blank for default)": "ログフォルダー（空欄で既定）"
 }

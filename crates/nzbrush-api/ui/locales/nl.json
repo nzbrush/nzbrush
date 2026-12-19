@@ -1489,5 +1489,7 @@
   "Most progress first": "Meeste voortgang eerst",
   "Least remaining data first": "Minste resterende gegevens eerst",
   "Allow only listed extensions (files without an extension are allowed)": "Alleen vermelde extensies en bestanden zonder extensie toestaan",
-  "Action for disallowed extensions": "Actie bij niet-toegestane extensies"
+  "Action for disallowed extensions": "Actie bij niet-toegestane extensies",
+  "Unix permissions for completed downloads (blank to inherit)": "Unix-rechten na voltooiing (leeg voor overnemen)",
+  "Log folder (blank for default)": "Logmap (leeg voor standaard)"
 }
