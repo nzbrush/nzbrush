@@ -196,7 +196,6 @@ fn build_misc_config_map(
         "end_queue_script": cfg.end_queue_script.as_deref().unwrap_or("None"),
         "script_env_prefixes": cfg.script_env_prefixes,
         "inet_exposure": cfg.inet_exposure as u8,
-        "xff_trusted_hosts": cfg.xff_trusted_hosts,
         "api_key": mask_secret(&cfg.api_key),
         "nzb_key": mask_secret(&cfg.nzb_key),
         "web_username": cfg.web_username,
@@ -628,6 +627,9 @@ pub(in super::super) fn handle_get_config(
 
     if local {
         if let Some(Value::Object(misc)) = root.get_mut("misc") {
+            if matches_kw("xff_trusted_hosts") {
+                misc.insert("xff_trusted_hosts".into(), json!(cfg.xff_trusted_hosts));
+            }
             if matches_kw("local_ranges") {
                 misc.insert("local_ranges".into(), json!(cfg.local_ranges));
             }

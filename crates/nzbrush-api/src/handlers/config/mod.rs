@@ -260,6 +260,7 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
         && settings.iter().any(|(key, _)| {
             [
                 "backup_dir",
+                "xff_trusted_hosts",
                 "local_ranges",
                 "host_whitelist",
                 "enable_broadcast",

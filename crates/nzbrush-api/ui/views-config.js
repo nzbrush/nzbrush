@@ -248,7 +248,7 @@
             ${m.selftest_path != null ? uiField({ id: "g-selftest_path", param: "selftest_path", label: I18N.t("Public speed test file path (at least 64 KiB)"), trim:true, value:m.selftest_path, placeholder:"/test.bin" }) : ""}
             ${m.ssdp_broadcast_interval != null ? uiField({ type:"number", min:1, max:600, value:m.ssdp_broadcast_interval, id:"g-ssdp_broadcast_interval", param:"ssdp_broadcast_interval", label:I18N.t("SSDP interval (1–600 seconds)") }) : ""}
             ${m.frame_ancestors ? uiField({ id: "g-frame_ancestors", param: "frame_ancestors", label: listLabel(I18N.t("Trusted HTTPS origins allowed to embed this interface")), trim:true, value:m.frame_ancestors.join(", "), placeholder:"https://dashboard.example.org" }) : ""}
-            ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges"), "hot"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
+            ${m.xff_trusted_hosts != null ? uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges"), "hot"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" }) : ""}
             ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: listLabel(I18N.t("Script environment variable prefixes"), "next_use"), value: (m.script_env_prefixes || []).join(", ") })}
             <div class="stack">
               ${uiSelect({ id: "g-lang", param: "language", label: I18N.t("Default UI Language"), options: APP.LANG_OPTIONS, selected: I18N.normalize(m.language) })}

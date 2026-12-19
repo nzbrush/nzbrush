@@ -820,6 +820,22 @@ async fn backup_error_responses_carry_stable_codes_and_zero_server_paths_p3_02()
         .await
         .unwrap();
     assert!(config["config"]["misc"].is_object());
+    assert!(config["config"]["misc"].get("xff_trusted_hosts").is_none());
+    for (key, value) in [
+        ("xff_trusted_hosts", ""),
+        ("batch", r#"[["xff_trusted_hosts",""]]"#),
+    ] {
+        let response = api
+            .raw_post(&format!(
+                "mode=set_config&section=misc&keyword={key}&apikey=test-api-key"
+            ))
+            .header("x-forwarded-for", "203.0.113.42")
+            .form(&[("value", value)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
     assert!(config["config"]["misc"].get("backup_dir").is_none());
     let update = api
         .raw_post("mode=set_config&section=misc&keyword=batch&apikey=test-api-key")
