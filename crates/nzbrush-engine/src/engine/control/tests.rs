@@ -364,3 +364,21 @@ fn nonpersistent_queue_script_is_not_rearmed_on_daemon_restart() {
     let loaded = NzbEngine::with_config_path(cfg, temp.path().join("nzbrush.toml")).unwrap();
     assert!(loaded.config_snapshot().end_queue_script.is_none());
 }
+
+#[test]
+fn helpful_warnings_are_opt_in_and_do_not_disclose_password_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.password_file = Some(dir.path().join("private-passwords"));
+    cfg.nzb_backup_dir = cfg.watch_dir.clone();
+    let engine = NzbEngine::new(cfg.clone()).unwrap();
+    assert!(engine.list_warnings().unwrap().is_empty());
+    drop(engine);
+    cfg.helpful_warnings = true;
+    let engine = NzbEngine::new(cfg).unwrap();
+    let warnings = engine.list_warnings().unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings
+        .iter()
+        .all(|w| !w.text.contains("private-passwords")));
+}

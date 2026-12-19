@@ -281,6 +281,12 @@ impl NzbEngine {
             tracing::warn!(component = "config", "{w}");
             let _ = store.record_warning("WARNING", w);
         }
+        if cfg.helpful_warnings {
+            for warning in startup_advice(&cfg) {
+                tracing::warn!(component = "config", "{warning}");
+                let _ = store.record_warning("WARNING", warning);
+            }
+        }
         let persisted_stats = store.list_server_stats().unwrap_or_default();
         let pool = Arc::new(ProviderPool::new(
             cfg.servers
@@ -583,4 +589,31 @@ impl NzbEngine {
             _ => {}
         }
     }
+}
+
+/// Advisory checks only. Never open special files or log configured paths.
+fn startup_advice(cfg: &Config) -> Vec<&'static str> {
+    let mut advice = Vec::new();
+    if let Some(path) = &cfg.password_file {
+        match path.metadata() {
+            Ok(meta) if meta.is_file() => {
+                if meta.len() > 1024 * 1024 {
+                    advice.push("The password file exceeds 1 MiB. Large password lists can slow archive processing.");
+                } else if meta.len() == 0 {
+                    advice.push("The configured password file is empty.");
+                }
+            }
+            _ => advice.push(
+                "The configured password file is missing, inaccessible or not a regular file.",
+            ),
+        }
+    }
+    if let (Some(watch), Some(backup)) = (&cfg.watch_dir, &cfg.nzb_backup_dir) {
+        if let (Ok(watch), Ok(backup)) = (watch.canonicalize(), backup.canonicalize()) {
+            if backup.starts_with(watch) {
+                advice.push("The NZB backup directory is inside the watch directory. Backups may be queued again.");
+            }
+        }
+    }
+    advice
 }
