@@ -205,6 +205,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-check_new_rel", "check_new_rel", "Check GitHub for new NZBrush releases daily"],
       ["g-enable_broadcast", "enable_broadcast", "Announce the Web UI over SSDP (bind a private IPv4 address)"],
       ["g-keep_awake", "keep_awake", "Prevent automatic sleep during downloads and post-processing (macOS and Windows)"],
+      ["g-verify_xff_header", "verify_xff_header", "Use client IPs forwarded by trusted proxies"],
       ["g-lock", "config_lock", "Prevent configuration changes via the API or Web UI"],
       ["g-webuser", "web_username", "Web Username"],
       ["g-webpass", "web_password", "Web Password"],

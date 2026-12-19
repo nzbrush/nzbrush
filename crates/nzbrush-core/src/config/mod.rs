@@ -1316,6 +1316,7 @@ pub struct Config {
     pub history_retention: String,
     pub config_lock: bool,
     pub inet_exposure: InetExposure,
+    pub verify_xff_header: bool,
     /// Client IPs/CIDRs considered local in addition to loopback. Empty uses private ranges.
     #[serde(default, deserialize_with = "deserialize_local_ranges")]
     pub local_ranges: Vec<String>,
@@ -1528,6 +1529,7 @@ impl Default for Config {
             history_retention: "all".to_string(),
             config_lock: false,
             inet_exposure: InetExposure::FullWeb,
+            verify_xff_header: true,
             local_ranges: Vec::new(),
             host_whitelist: Vec::new(),
             selftest_host: String::new(),

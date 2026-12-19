@@ -1528,5 +1528,6 @@
   "HTTPS test host (save first, bypasses proxies)": "HTTPS 테스트 호스트 (먼저 저장, 프록시 우회)",
   "Announce the Web UI over SSDP (bind a private IPv4 address)": "SSDP로 웹 UI 알림 (사설 IPv4 주소 바인딩 필요)",
   "SSDP interval (1–600 seconds)": "SSDP 알림 간격 (1~600초)",
-  "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "다운로드 및 후처리 중 자동 절전 방지 (macOS 및 Windows)"
+  "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "다운로드 및 후처리 중 자동 절전 방지 (macOS 및 Windows)",
+  "Use client IPs forwarded by trusted proxies": "신뢰하는 프록시가 전달한 클라이언트 IP 사용"
 }

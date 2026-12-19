@@ -944,6 +944,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
     entries.extend([
         ("auto_sort", "remaining asc"),
         ("ssdp_broadcast_interval", "38"),
+        ("verify_xff_header", "0"),
         ("selftest_host", "ip.example.org"),
         ("local_ranges", "127.0.0.1, 10.2.0.0/16"),
         ("quota_day", "7 19:30"),
@@ -975,6 +976,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
         );
         assert_eq!(after["config"]["misc"][k], disk[k], "{k}");
     }
+    assert!(!saved.verify_xff_header);
     assert_eq!(saved.ssdp_broadcast_interval, 38);
     assert_eq!(saved.local_ranges, ["127.0.0.1", "10.2.0.0/16"]);
     assert_eq!(saved.rss_odd_titles, ["example.org"]);

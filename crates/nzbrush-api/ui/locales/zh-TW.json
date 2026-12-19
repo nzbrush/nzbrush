@@ -1528,5 +1528,6 @@
   "HTTPS test host (save first, bypasses proxies)": "HTTPS 自我檢測網域（先儲存，測試時略過代理）",
   "Announce the Web UI over SSDP (bind a private IPv4 address)": "透過 SSDP 公告網頁介面（需綁定特定私有 IPv4 位址）",
   "SSDP interval (1–600 seconds)": "SSDP 公告間隔（1–600 秒）",
-  "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "下載或後處理期間防止系統自動休眠（macOS 和 Windows）"
+  "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "下載或後處理期間防止系統自動休眠（macOS 和 Windows）",
+  "Use client IPs forwarded by trusted proxies": "使用信任代理轉送的用戶端 IP"
 }

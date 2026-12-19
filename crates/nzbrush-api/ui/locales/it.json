@@ -1528,5 +1528,6 @@
   "HTTPS test host (save first, bypasses proxies)": "Host di prova HTTPS (prima salva, senza proxy)",
   "Announce the Web UI over SSDP (bind a private IPv4 address)": "Annuncia la pagina Web tramite SSDP (richiede un indirizzo IPv4 privato specifico)",
   "SSDP interval (1–600 seconds)": "Intervallo SSDP (1–600 secondi)",
-  "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "Evita la sospensione durante download e post-elaborazione (macOS e Windows)"
+  "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "Evita la sospensione durante download e post-elaborazione (macOS e Windows)",
+  "Use client IPs forwarded by trusted proxies": "Usa gli IP client inoltrati dai proxy attendibili"
 }

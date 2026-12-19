@@ -637,6 +637,9 @@ pub(in super::super) fn handle_get_config(
                     json!(cfg.ssdp_broadcast_interval),
                 );
             }
+            if matches_kw("verify_xff_header") {
+                misc.insert("verify_xff_header".into(), json!(cfg.verify_xff_header));
+            }
             if matches_kw("backup_dir") {
                 misc.insert("backup_dir".into(), json!(opt_path_str(&cfg.backup_dir)));
             }

@@ -120,11 +120,15 @@ pub fn resolve_client_access(
         .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
 
     let trusted_proxy = is_trusted_proxy(peer_ip, &cfg.xff_trusted_hosts);
-    let resolution = if trusted_proxy {
-        resolve_xff_client_ip(headers, &cfg.xff_trusted_hosts)
-    } else {
-        XffResolution::None
-    };
+    // Ignoring forwarded IPs must never promote proxied requests to local admins.
+    let resolution =
+        if trusted_proxy && !cfg.verify_xff_header && headers.contains_key("x-forwarded-for") {
+            XffResolution::Malformed
+        } else if trusted_proxy {
+            resolve_xff_client_ip(headers, &cfg.xff_trusted_hosts)
+        } else {
+            XffResolution::None
+        };
 
     let (effective_ip, via_trusted_proxy, is_local) = match resolution {
         XffResolution::None => (peer_ip, false, is_local_client(peer_ip, &cfg.local_ranges)),
@@ -991,6 +995,11 @@ mod tests {
         let local = resolve_client_access(&cfg, peer, &headers);
         assert!(local.is_local);
         assert!(authorize_api_call(&cfg, "queue", KeyScope::None, &local).is_err());
+        cfg.verify_xff_header = false;
+        cfg.local_ranges.clear();
+        let ignored = resolve_client_access(&cfg, peer, &headers);
+        assert_eq!(ignored.effective_ip, peer.unwrap().ip());
+        assert!(!ignored.is_local);
         for invalid in ["*", "::/0", "0.0.0.0/0", "10.0.0.1/33", "10.0.0.1/", ""] {
             assert!(nzbrush_core::config::validate_local_range_entry(invalid).is_err());
         }

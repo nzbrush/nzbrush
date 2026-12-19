@@ -264,6 +264,7 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
                 "host_whitelist",
                 "enable_broadcast",
                 "ssdp_broadcast_interval",
+                "verify_xff_header",
                 "selftest_host",
             ]
             .iter()
@@ -514,6 +515,7 @@ fn apply_misc_setting(
             c.ssdp_broadcast_interval = v;
             return misc_ok("ssdp_broadcast_interval", v);
         }
+        "verify_xff_header" => misc_bool!(verify_xff_header),
         "backup_dir" => {
             let v = value.trim();
             if !v.is_empty() && !std::path::Path::new(v).is_absolute() {
