@@ -1484,5 +1484,8 @@
   "Wait for the download folder at startup instead of creating it": "รอโฟลเดอร์ดาวน์โหลดเมื่อเริ่มระบบโดยไม่สร้างใหม่",
   "Destination drive attempts (once per second)": "จำนวนครั้งที่ลองเข้าถึงดิสก์ปลายทาง (ทุกวินาที)",
   "Join numbered file parts": "รวมส่วนไฟล์ที่มีหมายเลข",
-  "Join split MPEG-TS files": "รวมไฟล์ MPEG-TS ที่แบ่งส่วน"
+  "Join split MPEG-TS files": "รวมไฟล์ MPEG-TS ที่แบ่งส่วน",
+  "Sort within each priority when adding jobs": "เรียงงานภายในแต่ละระดับความสำคัญเมื่อเพิ่มงาน",
+  "Most progress first": "คืบหน้ามากที่สุดก่อน",
+  "Least remaining data first": "เหลือข้อมูลน้อยที่สุดก่อน"
 }

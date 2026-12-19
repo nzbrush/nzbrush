@@ -249,6 +249,13 @@ pub fn import_legacy_ini_with_context(
         }),
         bool_setting!("enable_filejoin", enable_filejoin),
         bool_setting!("enable_tsjoin", enable_tsjoin),
+        ("auto_sort", "auto_sort", false, |v, c| {
+            if !crate::config::valid_auto_sort(v.trim()) {
+                return MiscOutcome::Warning("Invalid auto_sort".into());
+            }
+            c.auto_sort = v.trim().into();
+            MiscOutcome::Applied
+        }),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

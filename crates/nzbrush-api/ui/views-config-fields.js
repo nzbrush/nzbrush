@@ -233,6 +233,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["sw-retries", "max_art_tries", "Max Article Retries"],
       ["sw-max_url_retries", "max_url_retries", "NZB URL retries"],
       ["sw-propdelay", "propagation_delay", "Wait after posting (minutes)"],
+      ["sw-auto_sort", "auto_sort", "Sort within each priority when adding jobs"],
       ["sw-size_limit", "size_limit", "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"],
       ["sw-prescript", "pre_script", "Pre-Queue Script"],
       ["sw-endscript", "end_queue_script", "End-of-Queue Script"],

@@ -1484,5 +1484,8 @@
   "Wait for the download folder at startup instead of creating it": "시작 시 다운로드 폴더를 만들지 않고 대기",
   "Destination drive attempts (once per second)": "대상 드라이브 접근 시도 횟수 (매초 1회)",
   "Join numbered file parts": "번호가 매겨진 분할 파일 합치기",
-  "Join split MPEG-TS files": "분할 MPEG-TS 파일 합치기"
+  "Join split MPEG-TS files": "분할 MPEG-TS 파일 합치기",
+  "Sort within each priority when adding jobs": "추가 시 같은 우선순위 내에서 정렬",
+  "Most progress first": "진행률 높은 순",
+  "Least remaining data first": "남은 용량 적은 순"
 }

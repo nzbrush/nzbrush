@@ -1484,5 +1484,8 @@
   "Wait for the download folder at startup instead of creating it": "Bij opstarten op downloadmap wachten zonder deze aan te maken",
   "Destination drive attempts (once per second)": "Pogingen voor doelschijf (één per seconde)",
   "Join numbered file parts": "Genummerde delen samenvoegen",
-  "Join split MPEG-TS files": "MPEG-TS-segmenten samenvoegen"
+  "Join split MPEG-TS files": "MPEG-TS-segmenten samenvoegen",
+  "Sort within each priority when adding jobs": "Bij toevoegen binnen elke prioriteit sorteren",
+  "Most progress first": "Meeste voortgang eerst",
+  "Least remaining data first": "Minste resterende gegevens eerst"
 }

@@ -1484,5 +1484,8 @@
   "Wait for the download folder at startup instead of creating it": "All’avvio attendi la cartella di download senza crearla",
   "Destination drive attempts (once per second)": "Tentativi di accesso alla destinazione (uno al secondo)",
   "Join numbered file parts": "Unisci parti numerate",
-  "Join split MPEG-TS files": "Unisci segmenti MPEG-TS"
+  "Join split MPEG-TS files": "Unisci segmenti MPEG-TS",
+  "Sort within each priority when adding jobs": "Ordina per livello di priorità all’aggiunta",
+  "Most progress first": "Prima i più avanzati",
+  "Least remaining data first": "Prima quelli con meno dati rimanenti"
 }

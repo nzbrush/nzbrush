@@ -1597,6 +1597,20 @@ pub fn pipeline_depth_bounds(raw_base: usize, configured_max: usize) -> (usize, 
     }
 }
 
+pub fn valid_auto_sort(mode: &str) -> bool {
+    matches!(
+        mode,
+        "" | "remaining asc"
+            | "remaining_bytes asc"
+            | "avg_age desc"
+            | "avg_age asc"
+            | "name asc"
+            | "name desc"
+            | "size asc"
+            | "size desc"
+    )
+}
+
 impl Config {
     /// Resolve a runtime copy only. Never persist inherited settings as overrides.
     pub fn runtime_server(&self, mut server: ServerConfig) -> ServerConfig {

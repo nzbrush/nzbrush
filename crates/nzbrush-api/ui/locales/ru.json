@@ -1484,5 +1484,8 @@
   "Wait for the download folder at startup instead of creating it": "При запуске ждать папку загрузки, не создавая её",
   "Destination drive attempts (once per second)": "Попытки доступа к целевому диску (раз в секунду)",
   "Join numbered file parts": "Объединять нумерованные части файлов",
-  "Join split MPEG-TS files": "Объединять части MPEG-TS"
+  "Join split MPEG-TS files": "Объединять части MPEG-TS",
+  "Sort within each priority when adding jobs": "Сортировка внутри приоритета при добавлении",
+  "Most progress first": "Сначала с наибольшим прогрессом",
+  "Least remaining data first": "Сначала с наименьшим остатком"
 }

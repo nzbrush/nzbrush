@@ -1484,5 +1484,8 @@
   "Wait for the download folder at startup instead of creating it": "起動時にダウンロード先を作成せず利用可能になるまで待つ",
   "Destination drive attempts (once per second)": "保存先への試行回数（毎秒1回）",
   "Join numbered file parts": "連番の分割ファイルを結合",
-  "Join split MPEG-TS files": "分割 MPEG-TS ファイルを結合"
+  "Join split MPEG-TS files": "分割 MPEG-TS ファイルを結合",
+  "Sort within each priority when adding jobs": "追加時に同じ優先度のジョブを並べ替え",
+  "Most progress first": "進捗が多い順",
+  "Least remaining data first": "残り容量が少ない順"
 }

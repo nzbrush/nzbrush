@@ -967,6 +967,7 @@
               ${uiField({ id: "sw-retries", param: "max_art_tries", type: "number", min: 1, label: `${I18N.t("Max Article Retries")} · ${settingTiming("next_use")}`, value: m.max_art_tries ?? 3 })}
               ${uiField({ id: "sw-max_url_retries", param: "max_url_retries", type: "number", min: 0, max: 255, label: I18N.t("NZB URL retries"), value: m.max_url_retries ?? 2 })}
               ${uiField({ id: "sw-propdelay", param: "propagation_delay", type: "number", min: 0, label: I18N.t("Wait after posting (minutes)"), value: m.propagation_delay ?? 0 })}
+              ${uiSelect({ id: "sw-auto_sort", param: "auto_sort", label: I18N.t("Sort within each priority when adding jobs"), options: [["", I18N.t("Off")], ["remaining asc", I18N.t("Most progress first")], ["remaining_bytes asc", I18N.t("Least remaining data first")], ["avg_age desc", I18N.t("Post age, oldest first")], ["avg_age asc", I18N.t("Post age, newest first")], ["name asc", I18N.t("Name, A → Z")], ["name desc", I18N.t("Name, Z → A")], ["size asc", I18N.t("Size, smallest first")], ["size desc", I18N.t("Size, largest first")]], selected: m.auto_sort || "" })}
               ${uiField({ id: "sw-size_limit", param: "size_limit", trim: true, label: I18N.t("Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"), value: m.size_limit ?? 0 })}
             </div>
           </div>

@@ -446,6 +446,14 @@ fn apply_misc_setting(
         }
         "enable_filejoin" => misc_bool!(enable_filejoin),
         "enable_tsjoin" => misc_bool!(enable_tsjoin),
+        "auto_sort" => {
+            let mode = value.trim();
+            if !nzbrush_core::config::valid_auto_sort(mode) {
+                return bad_request("Invalid auto_sort");
+            }
+            c.auto_sort = mode.into();
+            return misc_ok("auto_sort", mode);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),
