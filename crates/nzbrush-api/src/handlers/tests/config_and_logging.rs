@@ -1431,9 +1431,11 @@ async fn special_performance_settings_and_provider_overrides() {
     assert_eq!(resolved().max_pipeline_depth, 7);
     let resp = api
         .post_json(&format!(
-            "{server}&adaptive_pipeline=inherit&adaptive_connections=inherit&max_pipeline_depth=0"
+            "{server}&adaptive_pipeline=Inherit&adaptive_connections=%20INHERIT%20&max_pipeline_depth=0"
         ))
         .await;
+    assert_eq!(resp["status"], true);
+    assert!(resp["server"]["adaptive_connections"].is_null());
     assert!(resp["server"]["adaptive_pipeline"].is_null());
     assert!(!resolved().adaptive_pipeline);
     assert_eq!(resolved().adaptive_connections, Some(false));

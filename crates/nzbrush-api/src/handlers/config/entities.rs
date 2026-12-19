@@ -22,7 +22,7 @@ fn invalid_tuning(params: &HashMap<String, String>) -> Option<(StatusCode, Value
         let ok = if key == "max_pipeline_depth" {
             raw.trim().parse::<usize>().is_ok_and(|n| n <= 64)
         } else {
-            raw == "inherit" || parse_bool_opt(Some(raw)).is_some()
+            raw.trim().eq_ignore_ascii_case("inherit") || parse_bool_opt(Some(raw)).is_some()
         };
         if !ok {
             return Some(super::bad_request(format!("Invalid {key}")));
