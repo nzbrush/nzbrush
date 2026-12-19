@@ -202,6 +202,8 @@ pub(super) type VolumeHook = Arc<dyn Fn(usize) + Send + Sync>;
 pub(super) type EngineFedLog = Arc<Mutex<Vec<(String, usize)>>>;
 
 pub(super) struct WorkerShared {
+    pub(super) gate: std::sync::OnceLock<Arc<crate::unpack_io::Gate>>,
+    pub(super) draining: AtomicBool,
     pub(super) pending_file_aborts: Mutex<Vec<(String, String)>>,
     pub(super) has_pending_file_aborts: AtomicBool,
     pub(super) stop_immediately: AtomicBool,
@@ -229,6 +231,8 @@ pub(super) struct WorkerShared {
 impl WorkerShared {
     pub(super) fn new() -> Self {
         Self {
+            gate: Default::default(),
+            draining: AtomicBool::new(false),
             pending_file_aborts: Mutex::new(Vec::new()),
             has_pending_file_aborts: AtomicBool::new(false),
             stop_immediately: AtomicBool::new(false),
@@ -436,6 +440,10 @@ pub(super) fn run_direct_unpack_worker(
                 if let Some(hook) = shared.test_engine_before_volume.lock().clone() {
                     hook(order_idx);
                 }
+                let _turn = path
+                    .as_ref()
+                    .and_then(|_| shared.gate.get())
+                    .and_then(|g| g.enter(&shared.stop_immediately, &shared.draining));
                 apply_pending_aborts(&shared, &nzo_id, &mut du_opt, &mut du_tracker);
                 if shared.stop_immediately.load(Ordering::Acquire) {
                     if path.is_some() {

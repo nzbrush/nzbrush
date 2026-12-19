@@ -356,6 +356,15 @@ impl DirectUnpackSession {
         }
     }
 
+    pub(super) fn schedule_on(&self, cfg: &Config) {
+        if let Some(worker) = &self.worker {
+            let _ = worker
+                .shared
+                .gate
+                .set(crate::unpack_io::Gate::for_config(cfg));
+        }
+    }
+
     pub(in crate::engine::download) fn is_enabled(&self) -> bool {
         self.worker.is_some()
     }
@@ -769,6 +778,9 @@ impl DirectUnpackSession {
     where
         F: FnMut() -> DirectUnpackDrainPoll,
     {
+        if let Some(w) = &self.worker {
+            w.shared.draining.store(true, Ordering::Release);
+        }
         self.drain_ready();
 
         match poll_interrupt() {
