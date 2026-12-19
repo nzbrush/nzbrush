@@ -1323,6 +1323,7 @@ pub struct Config {
     // Download & performance settings
     pub start_paused: bool,
     pub preserve_paused_state: bool,
+    pub pause_on_post_processing: bool,
     pub rss_filenames: bool,
     pub max_url_retries: u8,
     pub size_limit: u64,
@@ -1469,6 +1470,7 @@ impl Default for Config {
             servers: Vec::new(),
             start_paused: false,
             preserve_paused_state: false,
+            pause_on_post_processing: false,
             rss_filenames: false,
             max_url_retries: 2,
             size_limit: 0,

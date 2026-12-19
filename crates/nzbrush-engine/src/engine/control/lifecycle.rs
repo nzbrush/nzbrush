@@ -283,6 +283,7 @@ impl NzbEngine {
         let initial_log_level = cfg.logging.clamped_log_level();
         let start_paused = cfg.start_paused;
         let preserve = cfg.preserve_paused_state;
+        let pause_on_post_processing = cfg.pause_on_post_processing;
         let startup_host = cfg.host.trim().to_string();
         let startup_port = cfg.port;
         let startup_https = cfg.https.clone();
@@ -335,6 +336,7 @@ impl NzbEngine {
             next_postproc_claim_token: AtomicU64::new(1),
             publish_lock: Arc::new(Mutex::new(())),
             postproc_cancel: Mutex::new(HashMap::new()),
+            pause_on_post_processing: AtomicBool::new(pause_on_post_processing),
             preserve_paused_state: AtomicBool::new(preserve),
             global_paused: AtomicBool::new(false),
             pp_paused: AtomicBool::new(false),

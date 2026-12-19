@@ -73,14 +73,15 @@ impl NzbEngine {
         // Claiming and releasing a PP slot changes the History row ("Queued" waiting vs. a
         // running stage) without necessarily writing the job, so bump the update marker on
         // both edges. Declared before `_guard` so it drops after the claim is released.
-        struct HistoryUpdateOnDrop<'a>(&'a StateStore);
+        struct HistoryUpdateOnDrop<'a>(&'a StateStore, &'a tokio::sync::Notify);
         impl Drop for HistoryUpdateOnDrop<'_> {
             fn drop(&mut self) {
                 let _ = self.0.bump_history_update();
+                self.1.notify_waiters();
             }
         }
         let _ = self.store.bump_history_update();
-        let _history_update = HistoryUpdateOnDrop(&self.store);
+        let _history_update = HistoryUpdateOnDrop(&self.store, &self.queue_notify);
         let _guard = ActiveJobGuard {
             set: &self.active_postproc_ids,
             nzo_id: job.nzo_id.clone(),
@@ -88,6 +89,9 @@ impl NzbEngine {
         let _pp_worker_guard =
             ActiveWorkerGuard::enter(&self.active_postproc_workers, &self.flush_done_notify);
 
+        if self.postproc_holds_downloads() {
+            self.stop_active_streams_global();
+        }
         let handoff = self.pending_postproc.lock().remove(&job.nzo_id);
         // After a restart the handoff is gone; a clean shutdown saved its PAR2 state.
         let restored = handoff

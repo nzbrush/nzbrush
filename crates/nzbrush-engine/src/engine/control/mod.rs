@@ -38,7 +38,12 @@ impl NzbEngine {
         }
     }
 
-    fn stop_active_streams_global(&self) {
+    pub(super) fn postproc_holds_downloads(&self) -> bool {
+        self.pause_on_post_processing.load(Ordering::Acquire)
+            && self.active_postproc_workers.load(Ordering::SeqCst) != 0
+    }
+
+    pub(super) fn stop_active_streams_global(&self) {
         let streams = self.active_streams.lock();
         for entry in streams.iter() {
             if !entry.is_force {
@@ -80,7 +85,7 @@ impl NzbEngine {
     ) {
         let is_force = new_priority == Priority::Force;
         let new_cat_lower = new_category.map(str::to_ascii_lowercase);
-        let global_paused = self.is_global_paused();
+        let global_paused = self.is_global_paused() || self.postproc_holds_downloads();
         let has_paused_cats = !self.paused_categories.is_empty();
         let should_stop = new_priority == Priority::Paused
             || (!is_force
@@ -752,7 +757,7 @@ impl NzbEngine {
         if self.is_quota_paused() || self.paused_jobs.contains(&job.nzo_id) {
             return true;
         }
-        let global_paused = self.is_global_paused();
+        let global_paused = self.is_global_paused() || self.postproc_holds_downloads();
         let has_paused_cats = !self.paused_categories.is_empty();
         if !global_paused && !has_paused_cats {
             return false;

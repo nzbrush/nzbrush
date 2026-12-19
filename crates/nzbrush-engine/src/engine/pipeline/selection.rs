@@ -163,7 +163,7 @@ impl NzbEngine {
         } else {
             self.prune_propagation_post_date_state(&jobs);
         }
-        let global_paused = self.is_global_paused();
+        let global_paused = self.is_global_paused() || self.postproc_holds_downloads();
         let paused_cats = self.paused_categories.lock().clone();
         let active_dl = self.active_download_ids.lock().clone();
         let active_pp = self.active_postproc_ids.lock().clone();

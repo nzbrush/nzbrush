@@ -579,6 +579,7 @@ pub struct NzbEngine {
     /// (see [`PostProcCancel`]).
     postproc_cancel: Mutex<HashMap<String, (u64, PostProcCancel)>>,
 
+    pause_on_post_processing: AtomicBool,
     preserve_paused_state: AtomicBool,
     global_paused: AtomicBool,
     pp_paused: AtomicBool,
@@ -862,6 +863,8 @@ impl NzbEngine {
         if AuthExposureSnapshot::from_config(cfg) != *prev_auth {
             self.auth_epoch.fetch_add(1, Ordering::SeqCst);
         }
+        self.pause_on_post_processing
+            .store(cfg.pause_on_post_processing, Ordering::Release);
         self.update_quota_locked(cfg, Timestamp::now(), 0, false, true);
         if cfg.bandwidth_max_bps != prev_max {
             if let Some(pct) = cfg.speedlimit_percent {

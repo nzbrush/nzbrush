@@ -262,3 +262,26 @@ async fn remember_manual_and_timed_pause_across_restarts_only_when_enabled() {
     assert!(!NzbEngine::new(cfg).unwrap().is_global_paused());
     drop(dir);
 }
+
+#[tokio::test]
+async fn postproc_holds_ordinary_downloads_until_both_lanes_exit() {
+    let (dir, engine) = build_test_engine();
+    let job = insert_test_job(&engine, dir.path(), "item", "movies", Priority::Normal);
+    let enter =
+        || ActiveWorkerGuard::enter(&engine.active_postproc_workers, &engine.flush_done_notify);
+    let first = enter();
+    let second = enter();
+    assert!(!engine.should_pause_download(&job));
+    engine.update_config(|c| c.pause_on_post_processing = true);
+    assert!(engine.should_pause_download(&job));
+    assert!(engine.select_next_downloadable_job().unwrap().is_none());
+    drop(first);
+    assert!(engine.should_pause_download(&job));
+    drop(second);
+    assert!(!engine.should_pause_download(&job));
+    assert!(engine.select_next_downloadable_job().unwrap().is_some());
+    let third = enter();
+    engine.pause_global(None).await;
+    drop(third);
+    assert!(engine.should_pause_download(&job));
+}
