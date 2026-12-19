@@ -386,7 +386,12 @@ impl NzbEngine {
                 ready_to_finalize,
                 completed_finalizations,
                 admission_policy,
-            } = match disk_coord.poll_step(&mut active_files, &cfg, open_handles_cap) {
+            } = match disk_coord.poll_step(
+                &mut active_files,
+                &cfg,
+                open_handles_cap,
+                du_session.queued_backlog(),
+            ) {
                 Ok(step) => step,
                 Err(err_out) => {
                     control.request_abort();

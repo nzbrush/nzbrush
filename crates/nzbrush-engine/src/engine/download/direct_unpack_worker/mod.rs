@@ -410,7 +410,6 @@ impl DirectUnpackSession {
         self.is_enabled().then_some(self.next_du_order)
     }
 
-    #[cfg(test)]
     pub(in crate::engine) fn queued_backlog(&self) -> (usize, u64) {
         match self.worker.as_ref() {
             Some(w) => (

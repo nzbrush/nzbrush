@@ -21,6 +21,15 @@ pub(super) struct FileAdmissionPolicy {
 }
 
 impl FileAdmissionPolicy {
+    /// Only narrow future admissions during a slow write-pressure episode.
+    /// Keep a full NNTP window available while reducing the distance between
+    /// writing a large volume and reading its warm pages for DirectUnpack.
+    pub(super) fn limit_for_unpack(&mut self, (volumes, bytes): (usize, u64)) {
+        if self.max_draining_files > 0 && volumes >= 2 && bytes >= 256 * 1024 * 1024 {
+            self.max_active_files = self.max_active_files.min(4);
+        }
+    }
+
     #[inline]
     pub(super) fn max_total_files(self) -> usize {
         self.max_active_files
@@ -472,5 +481,25 @@ mod tests {
             classify_starvation_phase(true, true, false, false, true, false),
             StarvationPhase::TailDrain
         );
+    }
+}
+
+#[test]
+fn slow_writer_only_narrows_large_rotational_backlogs() {
+    for (draining, active, vols, mib, expected) in [
+        (10, 6, 1, 512, 6),
+        (10, 6, 4, 16, 6),
+        (10, 6, 2, 300, 4),
+        (0, 32, 4, 900, 32),
+        (10, 2, 4, 900, 2),
+    ] {
+        let mut p = FileAdmissionPolicy {
+            max_active_files: active,
+            max_draining_files: draining,
+            open_handles_cap: active,
+        };
+        p.limit_for_unpack((vols, mib * 1024 * 1024));
+        assert_eq!(p.max_active_files, expected);
+        assert!(p.max_total_files() <= active);
     }
 }

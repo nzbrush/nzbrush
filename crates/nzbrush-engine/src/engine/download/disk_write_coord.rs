@@ -132,6 +132,7 @@ pub(super) struct DiskWriteCoordinator {
     bp_high_bytes: usize,
     bp_low_bytes: usize,
     downstream_bp_active: bool,
+    slow_writer: bool,
     gate: Arc<crate::unpack_io::Gate>,
     saw_downstream_backpressure: bool,
     deferred_flushes: VecDeque<DeferredFileFlush>,
@@ -195,6 +196,7 @@ impl DiskWriteCoordinator {
             bp_high_bytes,
             bp_low_bytes,
             downstream_bp_active: false,
+            slow_writer: false,
             gate: crate::unpack_io::Gate::for_config(cfg),
             saw_downstream_backpressure: false,
             deferred_flushes: VecDeque::new(),
@@ -257,6 +259,7 @@ impl DiskWriteCoordinator {
         active_files: &mut HashMap<usize, ActiveFileState>,
         cfg: &Config,
         open_handles_capacity: usize,
+        unpack_backlog: (usize, u64),
     ) -> std::result::Result<DiskPollStep, DownloadPhaseOutcome> {
         self.drain_deferred_flushes(active_files);
         self.observe_active_file_count(active_files.len());
@@ -265,7 +268,10 @@ impl DiskWriteCoordinator {
         }
         let ready_to_finalize = self.ready_finalize_files.drain(..).collect();
         let completed_finalizations = self.completed_finalize_files.drain(..).collect();
-        let admission_policy = self.admission_policy(cfg, open_handles_capacity);
+        let mut admission_policy = self.admission_policy(cfg, open_handles_capacity);
+        if self.downstream_bp_active && self.slow_writer {
+            admission_policy.limit_for_unpack(unpack_backlog);
+        }
         Ok(DiskPollStep {
             ready_to_finalize,
             completed_finalizations,
@@ -335,6 +341,13 @@ impl DiskWriteCoordinator {
             self.peak_queued_bytes = self.queued_bytes;
         }
         if !self.downstream_bp_active && self.queued_bytes >= self.bp_high_bytes {
+            // Sample once on crossing the high watermark, not per article.
+            self.slow_writer = self.write_latency_monitor.current_profile()
+                == nzbrush_core::storage::ResolvedStorageProfile::Hdd
+                && self
+                    .write_latency_monitor
+                    .p95_latency()
+                    .is_some_and(|p| p >= Duration::from_millis(25));
             self.downstream_bp_active = true;
             self.saw_downstream_backpressure = true;
             self.pool.writer_backpressure(true);
