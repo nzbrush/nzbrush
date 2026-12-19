@@ -302,6 +302,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["sw-propdelay", "propagation_delay", "Wait after posting (minutes)"],
       ["sw-auto_sort", "auto_sort", "Sort within each priority when adding jobs"],
       ["sw-max_foldername_length", "max_foldername_length", "Maximum folder name length (characters)"],
+      ["sw-nice", "nice", "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)"],
+      ["sw-ionice", "ionice", "Post-processing I/O priority (0 = highest, 7 = lowest)"],
       ["sw-par2_file_threads", "par2_file_threads", "PAR2 file verification threads (0 = inherit)"],
       ["sw-direct_unpack_threads", "direct_unpack_threads", "Concurrent Direct Unpack sessions (0 = inherit)"],
       ["sw-outgoing_nntp_ip", "outgoing_nntp_ip", "Local IP for NNTP connections (blank for automatic)"],
@@ -410,6 +412,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
         ? special.map(({ key, description }) => [null, key, description || key])
         : SEARCH_FIELDS[section];
       for (const [id, key, source] of fields) {
+        if (key === "nice" && APP.state.config?.misc?.postproc_priority_supported === false) continue;
+        if (key === "ionice" && APP.state.config?.misc?.postproc_priority_supported === false) continue;
         if (key === "keep_awake" && APP.state.config?.misc?.keep_awake_supported === false) continue;
         const labels = languages.map(l => I18N.settingLabel(source, l));
         const needle = normalize(key + " " + labels.join(" "));

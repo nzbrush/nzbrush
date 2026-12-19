@@ -1531,5 +1531,7 @@
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "Automatische slaapstand voorkomen bij downloaden en nabewerken (macOS en Windows)",
   "Use client IPs forwarded by trusted proxies": "Client-IP’s van vertrouwde proxy’s gebruiken",
   "Trusted HTTPS origins allowed to embed this interface": "Vertrouwde HTTPS-bronnen die de interface mogen insluiten",
-  "Quota reset time zone (IANA)": "Tijdzone voor quotumherstel (IANA)"
+  "Quota reset time zone (IANA)": "Tijdzone voor quotumherstel (IANA)",
+  "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "Nice-verhoging voor nabewerking (0 overnemen, 19 laagste prioriteit)",
+  "Post-processing I/O priority (0 = highest, 7 = lowest)": "I/O-prioriteit nabewerking (0 hoogst, 7 laagst)"
 }

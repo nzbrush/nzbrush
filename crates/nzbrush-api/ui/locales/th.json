@@ -1531,5 +1531,7 @@
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "ป้องกันการพักเครื่องอัตโนมัติระหว่างดาวน์โหลดและประมวลผล (macOS และ Windows)",
   "Use client IPs forwarded by trusted proxies": "ใช้ IP ไคลเอนต์ที่ส่งต่อโดยพร็อกซีที่เชื่อถือได้",
   "Trusted HTTPS origins allowed to embed this interface": "ต้นทาง HTTPS ที่เชื่อถือได้ซึ่งฝังหน้าจอนี้ได้",
-  "Quota reset time zone (IANA)": "เขตเวลารีเซ็ตโควตา (IANA)"
+  "Quota reset time zone (IANA)": "เขตเวลารีเซ็ตโควตา (IANA)",
+  "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "เพิ่มค่า nice ของ CPU หลังดาวน์โหลด (0 สืบทอด, 19 ลำดับต่ำสุด)",
+  "Post-processing I/O priority (0 = highest, 7 = lowest)": "ลำดับ I/O หลังดาวน์โหลด (0 สูงสุด, 7 ต่ำสุด)"
 }

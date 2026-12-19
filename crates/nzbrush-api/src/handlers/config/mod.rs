@@ -666,6 +666,21 @@ fn apply_misc_setting(
         "helpful_warnings" => misc_bool!(helpful_warnings),
         "check_new_rel" => misc_bool!(check_new_rel),
         "keep_awake" => misc_bool!(keep_awake),
+        "nice" => {
+            let Some(v) = value.trim().parse::<u8>().ok().filter(|v| *v <= 19) else {
+                return bad_request("Expected nice 0..19");
+            };
+            c.nice = v;
+            return misc_ok("nice", v);
+        }
+        "ionice" => {
+            let v = value.trim().to_ascii_lowercase();
+            if !nzbrush_core::config::valid_ionice(&v) {
+                return bad_request("Invalid ionice");
+            }
+            c.ionice = v;
+            return misc_ok("ionice", &c.ionice);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

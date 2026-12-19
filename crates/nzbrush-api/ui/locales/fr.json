@@ -1531,5 +1531,7 @@
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "Empêcher la mise en veille pendant le téléchargement et le post-traitement (macOS et Windows)",
   "Use client IPs forwarded by trusted proxies": "Utiliser les IP clientes transmises par les proxys de confiance",
   "Trusted HTTPS origins allowed to embed this interface": "Origines HTTPS de confiance autorisées à intégrer cette interface",
-  "Quota reset time zone (IANA)": "Fuseau de réinitialisation du quota (IANA)"
+  "Quota reset time zone (IANA)": "Fuseau de réinitialisation du quota (IANA)",
+  "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "Incrément nice du post-traitement (0 hérité, 19 priorité minimale)",
+  "Post-processing I/O priority (0 = highest, 7 = lowest)": "Priorité E/S du post-traitement (0 maximale, 7 minimale)"
 }

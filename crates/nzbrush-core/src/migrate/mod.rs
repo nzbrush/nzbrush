@@ -461,6 +461,31 @@ pub fn import_legacy_ini_with_context(
         ),
         bool_setting!("helpful_warnings", helpful_warnings),
         bool_setting!("keep_awake", keep_awake),
+        ("nice", "nice", true, |v, c| {
+            if let Some(n) = v.trim().parse::<u8>().ok().filter(|x| *x <= 19) {
+                c.nice = n;
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Warning("Invalid nice".into())
+            }
+        }),
+        ("ionice", "ionice", true, |v, c| {
+            let input = v.trim().to_ascii_lowercase();
+            let value = match input.as_str() {
+                "-c3" | "-c 3" => "idle",
+                s => s
+                    .strip_prefix("-c2 -n")
+                    .or_else(|| s.strip_prefix("-c 2 -n"))
+                    .unwrap_or(s)
+                    .trim(),
+            };
+            if crate::config::valid_ionice(value) {
+                c.ionice = value.to_owned();
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Warning("Invalid ionice".into())
+            }
+        }),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

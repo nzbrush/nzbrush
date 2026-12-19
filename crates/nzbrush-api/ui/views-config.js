@@ -951,6 +951,8 @@
             ${checks(ppChecks)}
             <div class="grid-2">
               ${uiField({ id: "sw-max_foldername_length", param: "max_foldername_length", trim: true, type: "number", min: 1, max: 245, label: I18N.t("Maximum folder name length (characters)"), value: m.max_foldername_length ?? 245 })}
+              ${m.postproc_priority_supported ? uiField({ id: "sw-nice", param: "nice", label: I18N.t("Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)"), type:"number", min:0, max:19, value:m.nice ?? 0 }) : ""}
+              ${m.postproc_priority_supported ? uiSelect({ id: "sw-ionice", param: "ionice", label: I18N.t("Post-processing I/O priority (0 = highest, 7 = lowest)"), options:[["",I18N.t("Inherit")], ...Array.from({length:8},(_,i)=>[String(i),String(i)]), ["idle",I18N.t("Idle")]], selected:m.ionice || "" }) : ""}
               ${uiField({ id: "sw-par2_file_threads", param: "par2_file_threads", trim: true, type: "number", min: 0, max: 64, label: I18N.t("PAR2 file verification threads (0 = inherit)"), value: m.par2_file_threads ?? 0 })}
               ${uiField({ id: "sw-direct_unpack_threads", param: "direct_unpack_threads", trim: true, type: "number", min: 0, max: 4, label: I18N.t("Concurrent Direct Unpack sessions (0 = inherit)"), value: m.direct_unpack_threads ?? 0 })}
               ${uiSelect({ id: "sw-prescript", param: "pre_script", label: I18N.t("Pre-Queue Script"), options: I18N.scriptOptions(scripts), selected: m.pre_script || "None" })}

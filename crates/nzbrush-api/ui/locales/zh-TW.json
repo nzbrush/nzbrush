@@ -1531,5 +1531,7 @@
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "下載或後處理期間防止系統自動休眠（macOS 和 Windows）",
   "Use client IPs forwarded by trusted proxies": "使用信任代理轉送的用戶端 IP",
   "Trusted HTTPS origins allowed to embed this interface": "允許嵌入本介面的信任 HTTPS 來源",
-  "Quota reset time zone (IANA)": "配額重設時區（IANA）"
+  "Quota reset time zone (IANA)": "配額重設時區（IANA）",
+  "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "後處理 CPU 降低優先順序幅度（0 繼承，19 最低）",
+  "Post-processing I/O priority (0 = highest, 7 = lowest)": "後處理 I/O 優先順序（0 最高，7 最低）"
 }

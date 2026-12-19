@@ -1531,5 +1531,7 @@
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "다운로드 및 후처리 중 자동 절전 방지 (macOS 및 Windows)",
   "Use client IPs forwarded by trusted proxies": "신뢰하는 프록시가 전달한 클라이언트 IP 사용",
   "Trusted HTTPS origins allowed to embed this interface": "이 UI를 삽입할 수 있는 신뢰된 HTTPS 출처",
-  "Quota reset time zone (IANA)": "할당량 초기화 시간대 (IANA)"
+  "Quota reset time zone (IANA)": "할당량 초기화 시간대 (IANA)",
+  "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "후처리 CPU nice 증가량 (0 상속, 19 최저)",
+  "Post-processing I/O priority (0 = highest, 7 = lowest)": "후처리 I/O 우선순위 (0 최고, 7 최저)"
 }
