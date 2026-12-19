@@ -261,6 +261,35 @@ fn build_switch_plan(
     imported_keys: &HashSet<String>,
 ) -> Vec<SwitchPlanItem> {
     let mut plan = Vec::new();
+    macro_rules! include_switch {
+        ($field:ident) => {
+            push_switch_plan_item(
+                &mut plan,
+                imported_keys,
+                stringify!($field),
+                json!(live_cfg.$field),
+                json!(parsed_cfg.$field),
+            );
+        };
+    }
+    include_switch!(start_paused);
+    include_switch!(rss_filenames);
+    include_switch!(max_url_retries);
+    include_switch!(size_limit);
+    include_switch!(replace_underscores);
+    include_switch!(enable_all_par);
+    include_switch!(new_nzb_on_failure);
+    include_switch!(direct_write);
+    include_switch!(replace_spaces);
+    include_switch!(replace_dots);
+    include_switch!(allow_incomplete_nzb);
+    include_switch!(fail_hopeless_jobs);
+    include_switch!(sfv_check);
+    include_switch!(script_can_fail);
+    include_switch!(deobfuscate_final_filenames);
+    include_switch!(disconnect_on_empty_queue);
+    include_switch!(only_process_verified);
+    include_switch!(replace_illegal);
     push_switch_plan_item(
         &mut plan,
         imported_keys,
@@ -335,6 +364,32 @@ fn apply_switch_plan(
     let mut applied = 0usize;
     for item in plan {
         match item.name {
+            "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
+            "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
+            "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,
+            "size_limit" => candidate.size_limit = parsed_cfg.size_limit,
+            "replace_underscores" => candidate.replace_underscores = parsed_cfg.replace_underscores,
+            "enable_all_par" => candidate.enable_all_par = parsed_cfg.enable_all_par,
+            "new_nzb_on_failure" => candidate.new_nzb_on_failure = parsed_cfg.new_nzb_on_failure,
+            "direct_write" => candidate.direct_write = parsed_cfg.direct_write,
+            "replace_spaces" => candidate.replace_spaces = parsed_cfg.replace_spaces,
+            "replace_dots" => candidate.replace_dots = parsed_cfg.replace_dots,
+            "allow_incomplete_nzb" => {
+                candidate.allow_incomplete_nzb = parsed_cfg.allow_incomplete_nzb
+            }
+            "fail_hopeless_jobs" => candidate.fail_hopeless_jobs = parsed_cfg.fail_hopeless_jobs,
+            "sfv_check" => candidate.sfv_check = parsed_cfg.sfv_check,
+            "script_can_fail" => candidate.script_can_fail = parsed_cfg.script_can_fail,
+            "deobfuscate_final_filenames" => {
+                candidate.deobfuscate_final_filenames = parsed_cfg.deobfuscate_final_filenames
+            }
+            "disconnect_on_empty_queue" => {
+                candidate.disconnect_on_empty_queue = parsed_cfg.disconnect_on_empty_queue
+            }
+            "only_process_verified" => {
+                candidate.only_process_verified = parsed_cfg.only_process_verified
+            }
+            "replace_illegal" => candidate.replace_illegal = parsed_cfg.replace_illegal,
             "direct_unpack" => candidate.direct_unpack = parsed_cfg.direct_unpack,
             "flat_unpack" => candidate.flat_unpack = parsed_cfg.flat_unpack,
             "recursive_unpack" => candidate.recursive_unpack = parsed_cfg.recursive_unpack,

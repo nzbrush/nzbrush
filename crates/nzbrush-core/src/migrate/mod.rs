@@ -156,6 +156,40 @@ pub fn import_legacy_ini_with_context(
         Warning(String),
     }
     type MiscSetter = fn(&str, &mut Config) -> MiscOutcome;
+    macro_rules! bool_setting {
+        ($key:literal, $field:ident) => {
+            (
+                $key,
+                stringify!($field),
+                true,
+                (|v: &str, c: &mut Config| {
+                    c.$field = match v.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "on" | "yes" => true,
+                        "0" | "false" | "off" | "no" => false,
+                        _ => return MiscOutcome::Skipped,
+                    };
+                    MiscOutcome::Applied
+                }) as MiscSetter,
+            )
+        };
+    }
+    macro_rules! size_setting {
+        ($key:literal, $field:ident) => {
+            (
+                $key,
+                stringify!($field),
+                true,
+                (|v: &str, c: &mut Config| {
+                    if let Some(bytes) = parse_size_or_bps_strict(v) {
+                        c.$field = bytes;
+                        MiscOutcome::Applied
+                    } else {
+                        MiscOutcome::Warning(format!("Invalid {}; keeping existing value", $key))
+                    }
+                }) as MiscSetter,
+            )
+        };
+    }
     for (ini_key, report_key, require_non_empty, setter) in [
         (
             "download_dir",
@@ -185,6 +219,32 @@ pub fn import_legacy_ini_with_context(
         ("port", "port", false, |v, c| {
             if let Ok(p) = v.parse::<u16>() {
                 c.port = p;
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Skipped
+            }
+        }),
+        bool_setting!("start_paused", start_paused),
+        bool_setting!("rss_filenames", rss_filenames),
+        bool_setting!("replace_underscores", replace_underscores),
+        bool_setting!("enable_all_par", enable_all_par),
+        bool_setting!("new_nzb_on_failure", new_nzb_on_failure),
+        bool_setting!("direct_write", direct_write),
+        bool_setting!("replace_spaces", replace_spaces),
+        bool_setting!("replace_dots", replace_dots),
+        bool_setting!("fail_hopeless_jobs", fail_hopeless_jobs),
+        bool_setting!("sfv_check", sfv_check),
+        bool_setting!("script_can_fail", script_can_fail),
+        bool_setting!("deobfuscate_final_filenames", deobfuscate_final_filenames),
+        bool_setting!("auto_disconnect", disconnect_on_empty_queue),
+        bool_setting!("safe_postproc", only_process_verified),
+        bool_setting!("sanitize_safe", replace_illegal),
+        size_setting!("download_free", min_free_space_bytes),
+        size_setting!("complete_free", complete_free),
+        size_setting!("size_limit", size_limit),
+        ("max_url_retries", "max_url_retries", true, |v, c| {
+            if let Ok(n) = v.trim().parse() {
+                c.max_url_retries = n;
                 MiscOutcome::Applied
             } else {
                 MiscOutcome::Skipped

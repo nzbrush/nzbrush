@@ -979,3 +979,31 @@ fn test_quota_and_bandwidth_strict_ini_import_and_warnings() {
         .any(|k| k == "bandwidth_max_bps"));
     assert!(rep_bw.warnings.iter().any(|w| w.contains("bandwidth_max")));
 }
+
+#[test]
+fn import_download_switches_and_disk_limits() {
+    let ini = "[misc]
+start_paused = 1
+rss_filenames = 1
+max_url_retries = 0
+size_limit = 4.5G
+download_free = 2G
+complete_free = 500M
+replace_underscores = 1
+auto_disconnect = 0
+enable_all_par = 1
+direct_write = 0
+new_nzb_on_failure = 1";
+    let (cfg, report) = super::import_legacy_ini(ini, "data".into()).unwrap();
+    assert_eq!(cfg.size_limit, 4608 << 20);
+    assert_eq!(cfg.complete_free, 500 << 20);
+    assert_eq!(cfg.min_free_space_bytes, 2 << 30);
+    assert_eq!(cfg.max_url_retries, 0);
+    assert!(cfg.start_paused && cfg.rss_filenames && cfg.replace_underscores);
+    assert!(!cfg.disconnect_on_empty_queue && !cfg.direct_write);
+    assert!(cfg.enable_all_par && cfg.new_nzb_on_failure);
+    assert!(report
+        .imported_keys
+        .iter()
+        .any(|k| k == "disconnect_on_empty_queue"));
+}
