@@ -1,3 +1,4 @@
+mod backup_names;
 mod sources;
 mod url_fetch;
 
@@ -656,7 +657,7 @@ impl NzbEngine {
         let mut dup_audit: Option<DupAudit> = None;
         if fail_immediately.is_none() && rerun_from.is_none() {
             let dup_decision = check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
-            match dup_decision {
+            match backup_names::check(&cfg, entry_name, dup_decision) {
                 DupDecision::Unique => {}
                 DupDecision::Duplicate {
                     action,
@@ -950,11 +951,7 @@ impl NzbEngine {
         // Persist original NZB into work_dir & nzb_backup_dir for orphan recovery
         let nzb_xml = nzb.to_xml();
         let _ = std::fs::write(work_dir.join("__nzbrush_job.nzb"), &nzb_xml);
-        if let Some(ref bdir) = cfg.nzb_backup_dir {
-            let _ = std::fs::create_dir_all(bdir);
-            let _ = std::fs::write(bdir.join(format!("{nzo_id}.nzb")), &nzb_xml);
-        }
-
+        backup_names::write(&cfg, entry_name, &nzo_id, &nzb_xml);
         if placeholder.is_none() && rerun_from.is_none() {
             self.store
                 .enqueue_sorted(&job, &nzb, None, &cfg.auto_sort)?;
