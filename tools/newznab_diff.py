@@ -32,6 +32,10 @@ CASES = {
     "gzip": gzip.compress(CAPS),
     "redirect": CAPS,
     "rss": b'<rss version="2.0"><channel><title>Fixture</title></channel></rss>',
+    "challenge": b"<html>fake-local-key</html>",
+    "login": b'<html><form><input type="password"></form></html>',
+    "captcha": b'<html><div class="g-recaptcha"></div></html>',
+    "blocked": b"<html>Access denied</html>",
     "html": b"<html><body>Login</body></html>",
     "empty": b"",
     "truncated": b"<caps><limits",
@@ -58,14 +62,21 @@ class Fixture(BaseHTTPRequestHandler):
             code = 404
         elif case == "redirect" and url.path == "/api":
             code = 302
-        self.send_response(code)
+        if case in ("challenge", "blocked"):
+            code = 403
+        self.send_response_only(code)
+        self.send_header("Server", "nginx/fake-local-key")
+        self.send_header("Set-Cookie", "mock=fake-local-key")
+        if case == "challenge":
+            self.send_header("cf-mitigated", "challenge")
+            self.send_header("cf-ray", "fake-local-key")
         if code == 302:
             self.send_header("Location", "/caps")
         if case == "gzip":
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "text/html" if case == "html" else "application/xml")
         self.end_headers()
-        if code == 200:
+        if code in (200, 403):
             self.wfile.write(CASES[case])
 
 
@@ -90,14 +101,16 @@ def test(port, url, sab):
             raise RuntimeError("Fixture secret echoed")
         result = json.loads(raw)
         if sab:
-            return result["value"]["result"], "-"
-        return result["status"], result.get("diagnostics", {}).get("stage", "-")
+            return result["value"]["result"], "-", {}
+        diag = result["diagnostics"]
+        return result["status"], diag["stage"], diag["connection"]
     finally:
         client.close()
 
 
 def compare(port, sab_port):
     expected = {
+        "challenge": "http", "blocked": "http", "login": "html", "captcha": "html",
         "base": "http", "rss": "feed", "html": "html", "empty": "parse",
         "truncated": "parse", "api-error": "newznab", "401": "http", "403": "http", "429": "http",
     }
@@ -115,12 +128,22 @@ def compare(port, sab_port):
                     if case == "subpath":
                         base += "/site"
                     root = case in ("base", "root-api") or (sab and case != "explicit-api")
-                    ok, stage = test(target, base if root else base + "/api", sab)
+                    ok, stage, info = test(target, base if root else base + "/api", sab)
                     paths = ",".join(f"{path}:{mode}" for path, mode, _ in server.seen)
                     print(case, "SAB" if sab else "NZBrush", paths, ok, stage, flush=True)
                     if not server.seen or server.seen[0][1:] != ("caps", True):
                         raise RuntimeError("Expected t=caps with synthetic key")
                     if not sab:
+                        hints = {"challenge": "challenge", "blocked": "denied", "login": "login",
+                                 "captcha": "captcha", "html": "html"}
+                        if (info["page_hint"] != hints.get(case)
+                                or info["server_hint"] != ("Cloudflare" if case == "challenge" else "nginx")
+                                or info["redirects"] != int(case == "redirect")
+                                or info["path_changed"] != (case == "redirect")
+                                or info["path"] != ("custom" if case == "subpath" else server.seen[0][0])
+                                or info["route"] != "direct" or not info["has_api_key"]
+                                or not info["user_agent"].startswith("NZBrush/")):
+                            failures.append(case + " diagnostics")
                         wanted = expected.get(case, "caps")
                         if (stage != wanted or ok != (wanted in ("caps", "feed"))
                                 or len(server.seen) != (2 if case == "redirect" else 1)):

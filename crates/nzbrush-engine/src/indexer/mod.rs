@@ -1,3 +1,4 @@
+mod diagnostics;
 use crate::http_client::{
     parse_retry_after_header, read_bounded_response_text, send_http_get_scheduled_detailed,
 };
@@ -101,6 +102,8 @@ pub struct IndexerTestDiagnostics {
     pub http_status: Option<u16>,
     pub decoded_bytes: Option<usize>,
     pub api_code: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<diagnostics::Connection>,
 }
 
 /// Outcome of testing an indexer configuration.
@@ -1181,6 +1184,7 @@ async fn fetch_indexer_xml_scheduled(
     };
     if let Some(t) = trace.as_deref_mut() {
         t.stage = TestStage::Request;
+        t.connection = Some(diagnostics::Connection::new(&url, effective_proxy));
     }
     let mut guarded = send_http_get_scheduled_detailed(
         effective_proxy,
@@ -1201,6 +1205,9 @@ async fn fetch_indexer_xml_scheduled(
     if let Some(t) = trace.as_deref_mut() {
         t.stage = TestStage::Http;
         t.http_status = Some(code);
+        if let Some(info) = t.connection.as_mut() {
+            info.observe(&guarded, effective_proxy);
+        }
     }
     let headers = guarded.response.headers().clone();
 
@@ -1217,9 +1224,14 @@ async fn fetch_indexer_xml_scheduled(
     }
     if code == 401 || code == 403 {
         let permit = guarded.permit.take();
-        drop(guarded);
         if let Some(p) = permit {
             p.finish_auth_failed(auth_scope.as_ref(), format!("HTTP {status}"));
+        }
+        if let Some(info) = trace.and_then(|t| t.connection.as_mut()) {
+            info.inspect_denial(&mut guarded.response).await;
+            if code == 403 {
+                return Err(format!("Access denied (HTTP {status})"));
+            }
         }
         return Err(format!("Authentication failed (HTTP {status})"));
     }
@@ -1245,6 +1257,9 @@ async fn fetch_indexer_xml_scheduled(
 
     if let Some(t) = trace.as_deref_mut() {
         t.decoded_bytes = Some(body.len());
+        if let Some(info) = t.connection.as_mut() {
+            info.classify(body.as_bytes());
+        }
     }
     if let Some(api_err) = detect_newznab_xml_error(&body) {
         if let Some(t) = trace {

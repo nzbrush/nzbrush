@@ -121,6 +121,7 @@ pub struct GuardedHttpResponse {
     pub response: reqwest::Response,
     pub final_url: Url,
     pub redirect_count: usize,
+    pub path_changed: bool,
     pub permit: Option<OriginPermitGuard>,
 }
 
@@ -661,6 +662,7 @@ where
     let mut visited = HashSet::new();
     visited.insert(normalize_url_for_cycle(&current_url));
     let mut redirect_count = 0usize;
+    let mut path_changed = false;
     let mut current_origin = initial_origin.clone();
 
     loop {
@@ -731,6 +733,7 @@ where
                 response: resp,
                 final_url: current_url,
                 redirect_count,
+                path_changed,
                 permit,
             });
         }
@@ -740,6 +743,7 @@ where
                 response: resp,
                 final_url: current_url,
                 redirect_count,
+                path_changed,
                 permit,
             });
         };
@@ -783,6 +787,7 @@ where
         drop(resp);
         drop(permit);
 
+        path_changed |= current_url.path() != next_url.path();
         current_url = next_url;
         current_origin = next_origin;
     }
