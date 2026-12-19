@@ -1492,5 +1492,8 @@
   "Action for disallowed extensions": "Действие для запрещённых расширений",
   "Unix permissions for completed downloads (blank to inherit)": "Права Unix после загрузки (пусто — наследовать)",
   "Log folder (blank for default)": "Папка журналов (пусто — по умолчанию)",
-  "Private backup folder (absolute path, Unix mode 0700)": "Закрытая папка резервных копий (абсолютный путь, Unix 0700)"
+  "Private backup folder (absolute path, Unix mode 0700)": "Закрытая папка резервных копий (абсолютный путь, Unix 0700)",
+  "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "Разрешить первый PROPER, REAL или REPACK при умной проверке",
+  "Warn when a duplicate is paused or rejected": "Предупреждать о приостановке или отклонении дубликата",
+  "Check NZB backup filenames for duplicates": "Искать дубликаты по именам резервных копий NZB"
 }

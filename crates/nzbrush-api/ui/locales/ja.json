@@ -1492,5 +1492,8 @@
   "Action for disallowed extensions": "禁止された拡張子の処理",
   "Unix permissions for completed downloads (blank to inherit)": "完了後の Unix 権限（空欄で継承）",
   "Log folder (blank for default)": "ログフォルダー（空欄で既定）",
-  "Private backup folder (absolute path, Unix mode 0700)": "専用バックアップ先（絶対パス、Unix 権限 0700）"
+  "Private backup folder (absolute path, Unix mode 0700)": "専用バックアップ先（絶対パス、Unix 権限 0700）",
+  "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "スマート重複チェックで最初の PROPER、REAL、REPACK を許可",
+  "Warn when a duplicate is paused or rejected": "重複ジョブを一時停止または拒否したら警告",
+  "Check NZB backup filenames for duplicates": "NZB バックアップ名も重複チェック"
 }

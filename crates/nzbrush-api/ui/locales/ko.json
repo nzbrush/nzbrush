@@ -1492,5 +1492,8 @@
   "Action for disallowed extensions": "허용되지 않는 확장자 처리",
   "Unix permissions for completed downloads (blank to inherit)": "완료된 다운로드의 Unix 권한 (비우면 상속)",
   "Log folder (blank for default)": "로그 폴더 (비우면 기본값)",
-  "Private backup folder (absolute path, Unix mode 0700)": "전용 백업 폴더 (절대 경로, Unix 권한 0700)"
+  "Private backup folder (absolute path, Unix mode 0700)": "전용 백업 폴더 (절대 경로, Unix 권한 0700)",
+  "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "스마트 중복 검사 시 첫 PROPER, REAL 또는 REPACK 허용",
+  "Warn when a duplicate is paused or rejected": "중복 작업 일시 정지 또는 거부 시 경고",
+  "Check NZB backup filenames for duplicates": "NZB 백업 파일명으로 중복 검사"
 }

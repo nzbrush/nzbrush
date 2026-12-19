@@ -1492,5 +1492,8 @@
   "Action for disallowed extensions": "Actie bij niet-toegestane extensies",
   "Unix permissions for completed downloads (blank to inherit)": "Unix-rechten na voltooiing (leeg voor overnemen)",
   "Log folder (blank for default)": "Logmap (leeg voor standaard)",
-  "Private backup folder (absolute path, Unix mode 0700)": "Privéback-upmap (absoluut pad, Unix 0700)"
+  "Private backup folder (absolute path, Unix mode 0700)": "Privéback-upmap (absoluut pad, Unix 0700)",
+  "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "Eerste PROPER, REAL of REPACK bij slimme controle toestaan",
+  "Warn when a duplicate is paused or rejected": "Waarschuwen bij gepauzeerde of geweigerde duplicaten",
+  "Check NZB backup filenames for duplicates": "NZB-back-upnamen op duplicaten controleren"
 }

@@ -1492,5 +1492,8 @@
   "Action for disallowed extensions": "Aktion bei unzulässigen Endungen",
   "Unix permissions for completed downloads (blank to inherit)": "Unix-Rechte nach Abschluss (leer zum Vererben)",
   "Log folder (blank for default)": "Protokollordner (leer für Standard)",
-  "Private backup folder (absolute path, Unix mode 0700)": "Privater Sicherungsordner (absoluter Pfad, Unix 0700)"
+  "Private backup folder (absolute path, Unix mode 0700)": "Privater Sicherungsordner (absoluter Pfad, Unix 0700)",
+  "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "Erstes PROPER-, REAL- oder REPACK-Release bei intelligenter Prüfung zulassen",
+  "Warn when a duplicate is paused or rejected": "Bei pausierten oder abgelehnten Duplikaten warnen",
+  "Check NZB backup filenames for duplicates": "NZB-Sicherungsnamen auf Duplikate prüfen"
 }

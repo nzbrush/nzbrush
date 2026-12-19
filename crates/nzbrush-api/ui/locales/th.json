@@ -1492,5 +1492,8 @@
   "Action for disallowed extensions": "การดำเนินการเมื่อนามสกุลไม่ได้รับอนุญาต",
   "Unix permissions for completed downloads (blank to inherit)": "สิทธิ์ Unix เมื่อเสร็จ (เว้นว่างเพื่อสืบทอด)",
   "Log folder (blank for default)": "โฟลเดอร์บันทึก (เว้นว่างเพื่อใช้ค่าเริ่มต้น)",
-  "Private backup folder (absolute path, Unix mode 0700)": "โฟลเดอร์สำรองส่วนตัว (พาธเต็ม สิทธิ์ Unix 0700)"
+  "Private backup folder (absolute path, Unix mode 0700)": "โฟลเดอร์สำรองส่วนตัว (พาธเต็ม สิทธิ์ Unix 0700)",
+  "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "อนุญาต PROPER, REAL หรือ REPACK ครั้งแรกในการตรวจซ้ำอัจฉริยะ",
+  "Warn when a duplicate is paused or rejected": "เตือนเมื่อพักหรือปฏิเสธงานซ้ำ",
+  "Check NZB backup filenames for duplicates": "ตรวจงานซ้ำจากชื่อไฟล์สำรอง NZB"
 }

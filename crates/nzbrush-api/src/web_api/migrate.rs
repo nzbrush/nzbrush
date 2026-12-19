@@ -291,6 +291,9 @@ fn build_switch_plan(
     include_switch!(unwanted_extensions_mode);
     include_switch!(extension_allowlist);
     include_switch!(permissions);
+    include_switch!(dupes_propercheck);
+    include_switch!(warn_dupl_jobs);
+    include_switch!(backup_for_duplicates);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -412,6 +415,11 @@ fn apply_switch_plan(
             }
             "extension_allowlist" => candidate.extension_allowlist = parsed_cfg.extension_allowlist,
             "permissions" => candidate.permissions = parsed_cfg.permissions.clone(),
+            "dupes_propercheck" => candidate.dupes_propercheck = parsed_cfg.dupes_propercheck,
+            "warn_dupl_jobs" => candidate.warn_dupl_jobs = parsed_cfg.warn_dupl_jobs,
+            "backup_for_duplicates" => {
+                candidate.backup_for_duplicates = parsed_cfg.backup_for_duplicates
+            }
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

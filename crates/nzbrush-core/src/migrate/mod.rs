@@ -290,6 +290,9 @@ pub fn import_legacy_ini_with_context(
             c.permissions = v.into();
             MiscOutcome::Applied
         }),
+        bool_setting!("dupes_propercheck", dupes_propercheck),
+        bool_setting!("warn_dupl_jobs", warn_dupl_jobs),
+        bool_setting!("backup_for_duplicates", backup_for_duplicates),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

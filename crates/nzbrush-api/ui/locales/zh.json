@@ -1492,5 +1492,8 @@
   "Action for disallowed extensions": "遇到不允许的扩展名时",
   "Unix permissions for completed downloads (blank to inherit)": "完成文件的 Unix 权限（留空继承）",
   "Log folder (blank for default)": "日志目录（留空使用默认值）",
-  "Private backup folder (absolute path, Unix mode 0700)": "专用备份目录（绝对路径，Unix 权限 0700）"
+  "Private backup folder (absolute path, Unix mode 0700)": "专用备份目录（绝对路径，Unix 权限 0700）",
+  "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "智能查重时放行首个修正版（PROPER、REAL、REPACK）",
+  "Warn when a duplicate is paused or rejected": "暂停或拒绝重复任务时发出警告",
+  "Check NZB backup filenames for duplicates": "查重时检查 NZB 备份文件名"
 }

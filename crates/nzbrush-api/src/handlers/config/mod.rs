@@ -500,6 +500,9 @@ fn apply_misc_setting(
             c.permissions = v.into();
             return misc_ok("permissions", v);
         }
+        "dupes_propercheck" => misc_bool!(dupes_propercheck),
+        "warn_dupl_jobs" => misc_bool!(warn_dupl_jobs),
+        "backup_for_duplicates" => misc_bool!(backup_for_duplicates),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),
