@@ -1527,5 +1527,6 @@
   "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "Crea copias automáticas de la configuración TOML y la base SQLite sin datos sensibles y elimina copias antiguas.",
   "HTTPS test host (save first, bypasses proxies)": "Host de prueba HTTPS (guarda primero, sin proxy)",
   "Announce the Web UI over SSDP (bind a private IPv4 address)": "Anunciar la interfaz por SSDP (requiere una IPv4 privada específica)",
-  "SSDP interval (1–600 seconds)": "Intervalo SSDP (1–600 segundos)"
+  "SSDP interval (1–600 seconds)": "Intervalo SSDP (1–600 segundos)",
+  "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "Evitar la suspensión automática durante descargas y posprocesamiento (macOS y Windows)"
 }

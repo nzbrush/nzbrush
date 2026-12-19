@@ -460,6 +460,7 @@ pub fn import_legacy_ini_with_context(
             },
         ),
         bool_setting!("helpful_warnings", helpful_warnings),
+        bool_setting!("keep_awake", keep_awake),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

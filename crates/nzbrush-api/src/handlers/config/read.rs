@@ -134,6 +134,8 @@ fn build_misc_config_map(
         "api_warnings": cfg.api_warnings,
         "helpful_warnings": cfg.helpful_warnings,
         "check_new_rel": cfg.check_new_rel,
+        "keep_awake_supported": cfg!(any(target_os="macos",windows)),
+        "keep_awake": cfg.keep_awake,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

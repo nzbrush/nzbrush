@@ -204,6 +204,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-helpful_warnings", "helpful_warnings", "Check password files and folder conflicts at startup"],
       ["g-check_new_rel", "check_new_rel", "Check GitHub for new NZBrush releases daily"],
       ["g-enable_broadcast", "enable_broadcast", "Announce the Web UI over SSDP (bind a private IPv4 address)"],
+      ["g-keep_awake", "keep_awake", "Prevent automatic sleep during downloads and post-processing (macOS and Windows)"],
       ["g-lock", "config_lock", "Prevent configuration changes via the API or Web UI"],
       ["g-webuser", "web_username", "Web Username"],
       ["g-webpass", "web_password", "Web Password"],
@@ -406,6 +407,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
         ? special.map(({ key, description }) => [null, key, description || key])
         : SEARCH_FIELDS[section];
       for (const [id, key, source] of fields) {
+        if (key === "keep_awake" && APP.state.config?.misc?.keep_awake_supported === false) continue;
         const labels = languages.map(l => I18N.settingLabel(source, l));
         const needle = normalize(key + " " + labels.join(" "));
         const haystack = needle + " " + normalize(titles.join(" "));

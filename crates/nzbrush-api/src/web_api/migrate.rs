@@ -333,6 +333,7 @@ fn build_switch_plan(
     include_switch!(ipv6_hosting);
     include_switch!(api_warnings);
     include_switch!(helpful_warnings);
+    include_switch!(keep_awake);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -508,6 +509,7 @@ fn apply_switch_plan(
             "ipv6_hosting" => candidate.ipv6_hosting = parsed_cfg.ipv6_hosting,
             "api_warnings" => candidate.api_warnings = parsed_cfg.api_warnings,
             "helpful_warnings" => candidate.helpful_warnings = parsed_cfg.helpful_warnings,
+            "keep_awake" => candidate.keep_awake = parsed_cfg.keep_awake,
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

@@ -640,6 +640,7 @@ fn apply_misc_setting(
         "api_warnings" => misc_bool!(api_warnings),
         "helpful_warnings" => misc_bool!(helpful_warnings),
         "check_new_rel" => misc_bool!(check_new_rel),
+        "keep_awake" => misc_bool!(keep_awake),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

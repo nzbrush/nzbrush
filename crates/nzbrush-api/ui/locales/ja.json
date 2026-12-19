@@ -1527,5 +1527,6 @@
   "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "機密情報を除いた TOML 設定と SQLite データベースを自動でバックアップし、古いバックアップを整理します。",
   "HTTPS test host (save first, bypasses proxies)": "HTTPS テスト用ホスト（先に保存、プロキシを経由しません）",
   "Announce the Web UI over SSDP (bind a private IPv4 address)": "SSDP で Web UI を通知（プライベート IPv4 アドレスへのバインドが必要）",
-  "SSDP interval (1–600 seconds)": "SSDP 通知間隔（1～600 秒）"
+  "SSDP interval (1–600 seconds)": "SSDP 通知間隔（1～600 秒）",
+  "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "ダウンロード・後処理中の自動スリープを防止（macOS、Windows）"
 }
