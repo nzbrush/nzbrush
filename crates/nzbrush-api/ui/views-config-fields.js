@@ -193,6 +193,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-local_ranges", "local_ranges", "Local IPs or CIDRs (replaces private network defaults)"],
       ["g-host_whitelist", "host_whitelist", "Allowed hosts (include your current host, omit ports)"],
       ["g-selftest", "selftest_host", "HTTPS test host (save first, bypasses proxies)"],
+      ["g-selftest_path", "selftest_path", "Public speed test file path (at least 64 KiB)"],
       ["g-ssdp_broadcast_interval", "ssdp_broadcast_interval", "SSDP interval (1–600 seconds)"],
       ["g-frame_ancestors", "frame_ancestors", "Trusted HTTPS origins allowed to embed this interface"],
       ["g-xff", "xff_trusted_hosts", "Trusted proxy hosts and CIDR ranges"],
@@ -207,6 +208,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-enable_broadcast", "enable_broadcast", "Announce the Web UI over SSDP / Bonjour (bind a private IPv4 address)"],
       ["g-keep_awake", "keep_awake", "Prevent automatic sleep during downloads and post-processing (macOS and Windows)"],
       ["g-verify_xff_header", "verify_xff_header", "Use client IPs forwarded by trusted proxies"],
+      ["g-ipv6_staging", "ipv6_staging", "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"],
       ["g-lock", "config_lock", "Prevent configuration changes via the API or Web UI"],
       ["g-webuser", "web_username", "Web Username"],
       ["g-webpass", "web_password", "Web Password"],
@@ -586,6 +588,48 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     box.dataset.language = I18N.renderKey();
   }
 
+  function bindNetworkTest(m, getBackupWritePerm) {
+    const testHost = m.selftest_host != null && document.getElementById("g-selftest");
+    const checkIp = document.getElementById("g-test-ip");
+    if (testHost && checkIp) {
+      const output = document.getElementById("g-test-address");
+      const speed = document.getElementById("g-speed");
+      const path = document.getElementById("g-selftest_path");
+      const enabled = document.getElementById("g-ipv6_staging");
+      let pending = null;
+      const syncCheck = () => {
+        checkIp.disabled = !!pending || !getBackupWritePerm().canWriteConfig ||
+          !m.selftest_host || testHost.value.trim().toLowerCase() !== m.selftest_host;
+        checkIp.textContent = I18N.t(pending === checkIp ? "Testing…" : "Test Connection");
+        if (speed) {
+          speed.disabled = checkIp.disabled || !enabled?.checked || path?.value.trim() !== m.selftest_path;
+          speed.textContent = I18N.t(pending === speed ? "Testing…" : "Test speed");
+        }
+      };
+      syncCheck();
+      for (const field of [testHost, path, enabled]) field?.addEventListener("input", () => { output.textContent = ""; syncCheck(); });
+      for (const button of [checkIp, speed]) button?.addEventListener("click", async () => {
+        if (button.disabled) return;
+        const bandwidth = button === speed;
+        const identity = APP.getIdentitySeq();
+        const target = m.selftest_host;
+        pending = button;
+        syncCheck();
+        output.textContent = "";
+        try {
+          const r = await APP.apiRequest("network_selftest", { bandwidth: bandwidth ? "1" : "0" }, {method:"POST"});
+          if (identity !== APP.getIdentitySeq() || target !== testHost.value.trim().toLowerCase()) return;
+          if (bandwidth && (!enabled.checked || path.value.trim() !== m.selftest_path)) return;
+          const format = p => p ? [p.ip, bandwidth && (p.bytes_per_sec == null ? "—" : I18N.formatBytes(p.bytes_per_sec) + "/s"), "HTTP " + p.http, p.elapsed_ms + " ms"].filter(Boolean).join(" · ") : "—";
+          output.textContent = r.ok ? "IPv4 " + format(r.data.ipv4) + " / IPv6 " + format(r.data.ipv6) : I18N.t("Failed");
+        } finally {
+          pending = null;
+          syncCheck();
+        }
+      });
+    }
+  }
+
   async function loadHttps(m, permission, invalidateHash) {
     const { uiField, uiSelect, uiCheck } = APP;
     const panel = document.getElementById("cfg-https");
@@ -812,5 +856,5 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     loadDir(currentPath);
   }
 
-  return { bindConfigValidation, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+  return { bindConfigValidation, bindNetworkTest, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
 };

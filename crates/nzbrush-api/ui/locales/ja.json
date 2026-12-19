@@ -1535,5 +1535,8 @@
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "後処理の CPU nice 加算値（0 継承、19 最低）",
   "Post-processing I/O priority (0 = highest, 7 = lowest)": "後処理の I/O 優先度（0 最高、7 最低）",
   "Skip archiving by default when deleting history": "履歴削除時は既定でアーカイブを省略",
-  "Archive entries and keep files": "履歴をアーカイブしてファイルを保持"
+  "Archive entries and keep files": "履歴をアーカイブしてファイルを保持",
+  "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "直接速度テストを許可（IPv4 と IPv6 各最大 16 MiB）",
+  "Public speed test file path (at least 64 KiB)": "公開テストファイルのパス（64 KiB 以上）",
+  "Test speed": "速度テスト"
 }

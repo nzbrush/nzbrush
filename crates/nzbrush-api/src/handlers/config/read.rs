@@ -648,6 +648,12 @@ pub(in super::super) fn handle_get_config(
             if matches_kw("frame_ancestors") {
                 misc.insert("frame_ancestors".into(), json!(cfg.frame_ancestors));
             }
+            if matches_kw("ipv6_staging") {
+                misc.insert("ipv6_staging".into(), json!(cfg.ipv6_staging));
+            }
+            if matches_kw("selftest_path") {
+                misc.insert("selftest_path".into(), json!(cfg.selftest_path));
+            }
             if matches_kw("backup_dir") {
                 misc.insert("backup_dir".into(), json!(opt_path_str(&cfg.backup_dir)));
             }

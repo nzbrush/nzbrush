@@ -1535,5 +1535,8 @@
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "เพิ่มค่า nice ของ CPU หลังดาวน์โหลด (0 สืบทอด, 19 ลำดับต่ำสุด)",
   "Post-processing I/O priority (0 = highest, 7 = lowest)": "ลำดับ I/O หลังดาวน์โหลด (0 สูงสุด, 7 ต่ำสุด)",
   "Skip archiving by default when deleting history": "ข้ามการเก็บถาวรโดยค่าเริ่มต้นเมื่อลบประวัติ",
-  "Archive entries and keep files": "เก็บรายการถาวรและเก็บไฟล์ไว้"
+  "Archive entries and keep files": "เก็บรายการถาวรและเก็บไฟล์ไว้",
+  "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "อนุญาตการวัดความเร็วโดยตรง (IPv4 และ IPv6 ไม่เกินอย่างละ 16 MiB)",
+  "Public speed test file path (at least 64 KiB)": "พาธไฟล์ทดสอบสาธารณะ (อย่างน้อย 64 KiB)",
+  "Test speed": "ทดสอบความเร็ว"
 }

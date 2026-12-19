@@ -1535,5 +1535,8 @@
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "Добавка nice при обработке (0 наследовать, 19 низший приоритет)",
   "Post-processing I/O priority (0 = highest, 7 = lowest)": "Приоритет ввода-вывода при обработке (0 высший, 7 низший)",
   "Skip archiving by default when deleting history": "По умолчанию удалять историю без архивации",
-  "Archive entries and keep files": "Архивировать записи и сохранить файлы"
+  "Archive entries and keep files": "Архивировать записи и сохранить файлы",
+  "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "Разрешить прямой тест скорости (до 16 МиБ по IPv4 и IPv6 отдельно)",
+  "Public speed test file path (at least 64 KiB)": "Путь к публичному файлу теста (от 64 КиБ)",
+  "Test speed": "Измерить скорость"
 }

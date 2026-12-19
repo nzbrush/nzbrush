@@ -1535,5 +1535,8 @@
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "Nice-verhoging voor nabewerking (0 overnemen, 19 laagste prioriteit)",
   "Post-processing I/O priority (0 = highest, 7 = lowest)": "I/O-prioriteit nabewerking (0 hoogst, 7 laagst)",
   "Skip archiving by default when deleting history": "Standaard niet archiveren bij het verwijderen van geschiedenis",
-  "Archive entries and keep files": "Items archiveren en bestanden behouden"
+  "Archive entries and keep files": "Items archiveren en bestanden behouden",
+  "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "Directe snelheidstests toestaan (max. 16 MiB per protocol, IPv4 en IPv6)",
+  "Public speed test file path (at least 64 KiB)": "Pad naar openbaar testbestand (min. 64 KiB)",
+  "Test speed": "Snelheid meten"
 }

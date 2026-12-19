@@ -1535,5 +1535,8 @@
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "후처리 CPU nice 증가량 (0 상속, 19 최저)",
   "Post-processing I/O priority (0 = highest, 7 = lowest)": "후처리 I/O 우선순위 (0 최고, 7 최저)",
   "Skip archiving by default when deleting history": "기록 삭제 시 기본적으로 보관 건너뛰기",
-  "Archive entries and keep files": "기록을 보관하고 파일 유지"
+  "Archive entries and keep files": "기록을 보관하고 파일 유지",
+  "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "직접 속도 측정 허용 (IPv4 및 IPv6 각 최대 16 MiB)",
+  "Public speed test file path (at least 64 KiB)": "공개 속도 측정 파일 경로 (최소 64 KiB)",
+  "Test speed": "속도 측정"
 }

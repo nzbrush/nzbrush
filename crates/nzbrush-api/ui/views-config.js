@@ -68,7 +68,7 @@
   const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
 
   const {
-    queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
+    bindNetworkTest, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
   } = window.NZB_CONFIG_FIELDS(section => {
     creatingSection = section;
     invalidateAndRender();
@@ -240,8 +240,9 @@
             ${m.host_whitelist ? uiField({ id: "g-host_whitelist", param: "host_whitelist", trim: true, label: listLabel(I18N.t("Allowed hosts (include your current host, omit ports)"), "hot"), value: m.host_whitelist.join(", ") }) : ""}
             ${m.selftest_host != null ? `<div class="stack">
               ${uiField({id:"g-selftest",param:"selftest_host",trim:true,label:I18N.t("HTTPS test host (save first, bypasses proxies)"),value:m.selftest_host,placeholder:"ip.example.org"})}
-              <div class="row"><button type="button" class="secondary sm" id="g-test-ip">${esc(I18N.t("Test Connection"))}</button><output id="g-test-address"></output></div>
+              <div class="row"><button type="button" class="secondary sm" id="g-test-ip">${esc(I18N.t("Test Connection"))}</button>${m.ipv6_staging ? `<button type="button" class="secondary sm" id="g-speed">${esc(I18N.t("Test speed"))}</button>` : ""}<output id="g-test-address"></output></div>
             </div>` : ""}
+            ${m.selftest_path != null ? uiField({ id: "g-selftest_path", param: "selftest_path", label: I18N.t("Public speed test file path (at least 64 KiB)"), trim:true, value:m.selftest_path, placeholder:"/test.bin" }) : ""}
             ${m.ssdp_broadcast_interval != null ? uiField({ type:"number", min:1, max:600, value:m.ssdp_broadcast_interval, id:"g-ssdp_broadcast_interval", param:"ssdp_broadcast_interval", label:I18N.t("SSDP interval (1–600 seconds)") }) : ""}
             ${m.frame_ancestors ? uiField({ id: "g-frame_ancestors", param: "frame_ancestors", label: listLabel(I18N.t("Trusted HTTPS origins allowed to embed this interface")), trim:true, value:m.frame_ancestors.join(", "), placeholder:"https://dashboard.example.org" }) : ""}
             ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges"), "hot"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
@@ -260,6 +261,7 @@
           ${m.enable_broadcast != null ? uiCheck({ checked:!!m.enable_broadcast, id:"g-enable_broadcast", param:"enable_broadcast", label:I18N.t("Announce the Web UI over SSDP / Bonjour (bind a private IPv4 address)") }) : ""}
           ${m.keep_awake_supported ? uiCheck({ id: "g-keep_awake", param: "keep_awake", checked: !!m.keep_awake, label: I18N.t("Prevent automatic sleep during downloads and post-processing (macOS and Windows)") }) : ""}
           ${m.verify_xff_header != null ? uiCheck({ id: "g-verify_xff_header", param: "verify_xff_header", label: I18N.t("Use client IPs forwarded by trusted proxies"), checked: !!m.verify_xff_header }) : ""}
+          ${m.ipv6_staging != null ? uiCheck({ id: "g-ipv6_staging", param: "ipv6_staging", label: I18N.t("Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"), checked:!!m.ipv6_staging }) : ""}
           ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}
           ${cliOverridden.size > 0 ? `<div class="muted" id="g-cli-override-note">${esc(I18N.t("CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.", { fields: Array.from(cliOverridden).join(", ") }))}</div>` : ""}
           <div class="muted">${esc(I18N.t("Effective reconnect URL after network change:"))} <code class="mono" id="g-reconnect-preview">${esc(reconnectUrl)}</code></div>
@@ -387,36 +389,7 @@
     };
     document.getElementById("g-follow-language")?.addEventListener("click", followLanguage);
     void loadHttps(m, getBackupWritePerm, invalidateHash);
-    const testHost = m.selftest_host != null && document.getElementById("g-selftest");
-    const checkIp = document.getElementById("g-test-ip");
-    if (testHost && checkIp) {
-      const output = document.getElementById("g-test-address");
-      let pending = false;
-      const syncCheck = () => {
-        checkIp.disabled = pending || !getBackupWritePerm().canWriteConfig ||
-          !m.selftest_host || testHost.value.trim().toLowerCase() !== m.selftest_host;
-        checkIp.textContent = I18N.t(pending ? "Testing…" : "Test Connection");
-      };
-      syncCheck();
-      testHost.addEventListener("input", () => { output.textContent = ""; syncCheck(); });
-      checkIp.addEventListener("click", async () => {
-        if (checkIp.disabled) return;
-        const identity = APP.getIdentitySeq();
-        const target = m.selftest_host;
-        pending = true;
-        syncCheck();
-        output.textContent = "";
-        try {
-          const r = await APP.apiRequest("network_selftest", {}, {method:"POST"});
-          if (identity !== APP.getIdentitySeq() || target !== testHost.value.trim().toLowerCase()) return;
-          const format = p => p ? [p.ip, "HTTP " + p.http, p.elapsed_ms + " ms"].filter(Boolean).join(" · ") : "—";
-          output.textContent = r.ok ? "IPv4 " + format(r.data.ipv4) + " / IPv6 " + format(r.data.ipv6) : I18N.t("Failed");
-        } finally {
-          pending = false;
-          syncCheck();
-        }
-      });
-    }
+    bindNetworkTest(m, getBackupWritePerm);
     bindMiscForm("cfg-general-form", {
       onSaved(key, value) {
         // The form posts every field, including an unchanged server default.

@@ -266,6 +266,8 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
                 "ssdp_broadcast_interval",
                 "verify_xff_header",
                 "frame_ancestors",
+                "ipv6_staging",
+                "selftest_path",
                 "selftest_host",
             ]
             .iter()
@@ -530,6 +532,15 @@ fn apply_misc_setting(
             };
             c.frame_ancestors = origins;
             return misc_ok("frame_ancestors", &c.frame_ancestors);
+        }
+        "ipv6_staging" => misc_bool!(ipv6_staging),
+        "selftest_path" => {
+            let v = value.trim();
+            if !crate::web_api::network_test::valid_path(v) {
+                return bad_request("Expected a public file path without query or credentials");
+            }
+            c.selftest_path = v.into();
+            return misc_ok("selftest_path", v);
         }
         "backup_dir" => {
             let v = value.trim();

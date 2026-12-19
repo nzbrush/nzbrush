@@ -1535,5 +1535,8 @@
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "Incrément nice du post-traitement (0 hérité, 19 priorité minimale)",
   "Post-processing I/O priority (0 = highest, 7 = lowest)": "Priorité E/S du post-traitement (0 maximale, 7 minimale)",
   "Skip archiving by default when deleting history": "Ignorer l’archivage par défaut lors de la suppression de l’historique",
-  "Archive entries and keep files": "Archiver les entrées et conserver les fichiers"
+  "Archive entries and keep files": "Archiver les entrées et conserver les fichiers",
+  "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "Autoriser les tests de débit directs (16 Mio max. par protocole IPv4 et IPv6)",
+  "Public speed test file path (at least 64 KiB)": "Chemin du fichier de test public (64 Kio minimum)",
+  "Test speed": "Tester le débit"
 }
