@@ -565,7 +565,7 @@ pub(super) async fn run_extract_or_cleanup_staging(
     cancel: &Arc<AtomicBool>,
 ) -> Result<ExtractOutcome> {
     match run_extract_in_blocking(
-        crate::unpack_io::Gate::for_config(cfg),
+        crate::unpack_io::Extraction::new(cfg, unpack_staging),
         arch,
         all_files,
         dest_dir,

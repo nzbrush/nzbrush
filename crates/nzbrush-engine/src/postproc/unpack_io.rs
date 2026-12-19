@@ -8,13 +8,14 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, LazyLock, Weak,
     },
     time::{Duration, Instant},
 };
 
-static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<Gate>>>> = LazyLock::new(Default::default);
+type RootGates = HashMap<(PathBuf, PathBuf), Weak<Gate>>;
+static GATES: LazyLock<Mutex<RootGates>> = LazyLock::new(Default::default);
 
 #[derive(Default)]
 struct State {
@@ -25,7 +26,7 @@ struct State {
     last_priority: bool,
 }
 pub(crate) struct Gate {
-    limit: usize,
+    limit: AtomicUsize,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -41,24 +42,48 @@ impl Drop for Turn {
 }
 impl Gate {
     pub(crate) fn for_config(cfg: &Config) -> Arc<Self> {
-        let key = &cfg.download_dir;
-        if let Some(g) = GATES.lock().get(key).and_then(Weak::upgrade) {
+        Self::for_root(cfg, &cfg.download_dir)
+    }
+    fn for_root(cfg: &Config, key: &std::path::Path) -> Arc<Self> {
+        let roots = (cfg.download_dir.clone(), key.to_owned());
+        if let Some(g) = GATES.lock().get(&roots).and_then(Weak::upgrade) {
             return g;
         }
         let hdd = detect_storage_io_profile(key, cfg.storage_io_profile).profile
             == ResolvedStorageProfile::Hdd;
         let mut gates = GATES.lock();
         gates.retain(|_, v| v.strong_count() > 0);
-        if let Some(g) = gates.get(key).and_then(Weak::upgrade) {
+        if let Some(g) = gates.get(&roots).and_then(Weak::upgrade) {
             return g;
         }
         let g = Arc::new(Self::new(if hdd { 1 } else { 2 }));
-        gates.insert(key.clone(), Arc::downgrade(&g));
+        gates.insert(roots, Arc::downgrade(&g));
         g
     }
+    pub(crate) fn refresh(cfg: &Config) {
+        let active: Vec<_> = GATES
+            .lock()
+            .iter()
+            .filter(|((source, _), _)| source == &cfg.download_dir)
+            .filter_map(|((_, path), g)| Some((path.clone(), g.upgrade()?)))
+            .collect();
+        for (path, g) in active {
+            let profile = detect_storage_io_profile(&path, cfg.storage_io_profile);
+            g.limit.store(
+                if profile.profile == ResolvedStorageProfile::Hdd {
+                    1
+                } else {
+                    2
+                },
+                Ordering::Release,
+            );
+            g.changed.notify_all();
+        }
+    }
+
     fn new(limit: usize) -> Self {
         Self {
-            limit,
+            limit: AtomicUsize::new(limit),
             state: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -100,9 +125,10 @@ impl Gate {
             // Give a congested writer a head start, never let continuous writes
             // starve a volume. Already-running extraction is never suspended.
             let busy = s.writers > 0;
-            let limit = if busy { 1 } else { self.limit };
+            let configured = self.limit.load(Ordering::Acquire);
+            let limit = if busy { 1 } else { configured };
             let yielding = busy
-                && start.elapsed() < Duration::from_millis(if self.limit == 1 { 120 } else { 30 });
+                && start.elapsed() < Duration::from_millis(if configured == 1 { 120 } else { 30 });
             if s.running < limit && chosen == i && !yielding {
                 s.waiting.remove(i);
                 s.last_priority = i != 0;
@@ -111,7 +137,7 @@ impl Gate {
                 if start.elapsed() >= Duration::from_millis(50) {
                     tracing::debug!(
                         wait_ms = start.elapsed().as_millis() as u64,
-                        limit = self.limit,
+                        limit,
                         "Unpack slot granted"
                     );
                 }
@@ -122,9 +148,65 @@ impl Gate {
     }
 }
 
+/// Always account for reading the download disk. Remote staging additionally
+/// shares the destination directory's budget. Use one lock order across jobs.
+#[derive(Clone)]
+pub(crate) struct Extraction(Vec<Arc<Gate>>);
+impl Extraction {
+    pub(crate) fn new(cfg: &Config, staging: &std::path::Path) -> Self {
+        let mut gates = vec![Gate::for_config(cfg)];
+        if let Some(remote) = staging.ancestors().find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".nzbrush_unpack_"))
+        }) {
+            if let Some(base) = remote.parent() {
+                gates.push(Gate::for_root(cfg, base));
+                gates.sort_unstable_by_key(Arc::as_ptr);
+                gates.dedup_by(|a, b| Arc::ptr_eq(a, b));
+            }
+        }
+        Self(gates)
+    }
+
+    pub(crate) fn enter(&self, stop: &AtomicBool) -> Option<Vec<Turn>> {
+        let normal = AtomicBool::new(false);
+        self.0.iter().map(|g| g.enter(stop, &normal)).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_output_shares_destination_slots_and_live_profile_changes() {
+        use nzbrush_core::config::StorageIoProfile;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            download_dir: tmp.path().join("source"),
+            storage_io_profile: StorageIoProfile::Ssd,
+            ..Default::default()
+        };
+        let remote = tmp.path().join("other/.nzbrush_unpack_job");
+        let a = Extraction::new(&cfg, &remote);
+        let b = Extraction::new(&cfg, &remote.with_file_name(".nzbrush_unpack_job2"));
+        assert_eq!(a.0.len(), 2);
+        assert!(a.0.iter().zip(&b.0).all(|(x, y)| Arc::ptr_eq(x, y)));
+        let g = Gate::for_config(&cfg);
+        assert_eq!(g.limit.load(Ordering::Acquire), 2);
+        cfg.storage_io_profile = StorageIoProfile::Hdd;
+        Gate::refresh(&cfg);
+        assert!(a
+            .0
+            .iter()
+            .all(|gate| gate.limit.load(Ordering::Acquire) == 1));
+        let no = AtomicBool::new(false);
+        let turns = a.enter(&no).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert!(b.enter(&AtomicBool::new(true)).is_none());
+        drop(turns);
+        assert!(a.0.iter().all(|g| g.state.lock().running == 0));
+    }
+
     #[test]
     fn two_writers_do_not_clear_one_anothers_pressure() {
         let g = Arc::new(Gate::new(2));

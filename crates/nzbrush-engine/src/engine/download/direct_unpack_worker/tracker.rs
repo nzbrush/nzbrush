@@ -440,10 +440,27 @@ pub(super) fn run_direct_unpack_worker(
                 if let Some(hook) = shared.test_engine_before_volume.lock().clone() {
                     hook(order_idx);
                 }
-                let _turn = path
-                    .as_ref()
-                    .and_then(|_| shared.gate.get())
-                    .and_then(|g| g.enter(&shared.stop_immediately, &shared.draining));
+                apply_pending_aborts(&shared, &nzo_id, &mut du_opt, &mut du_tracker);
+                let ready = path.as_ref().zip(du_opt.as_ref()).is_some_and(|(p, du)| {
+                    !du.is_globally_aborted()
+                        && du.can_accept_volume(p)
+                        && matches!(
+                            nzbrush_core::archive::detect_archive_format(p),
+                            Some(
+                                nzbrush_core::archive::ArchiveFormat::Rar4
+                                    | nzbrush_core::archive::ArchiveFormat::Rar5
+                            )
+                        )
+                });
+                let _turn = if ready {
+                    shared
+                        .gate
+                        .get()
+                        .and_then(|g| g.enter(&shared.stop_immediately, &shared.draining))
+                } else {
+                    None
+                };
+                // A file can be poisoned while queued behind another job.
                 apply_pending_aborts(&shared, &nzo_id, &mut du_opt, &mut du_tracker);
                 if shared.stop_immediately.load(Ordering::Acquire) {
                     if path.is_some() {
@@ -455,35 +472,17 @@ pub(super) fn run_direct_unpack_worker(
                 worker_next_du_order = order_idx + 1;
                 let has_path = path.is_some();
                 if let (Some(fpath), Some(du)) = (path, du_opt.as_mut()) {
-                    if !du.is_globally_aborted() {
+                    if ready && !du.is_globally_aborted() && du.can_accept_volume(&fpath) {
                         let unpack_started = Instant::now();
-                        let active_set_match = du.can_accept_active_volume(&fpath);
-                        let can_start_new = !active_set_match && du.can_start_new_set_for(&fpath);
-                        if active_set_match || can_start_new {
-                            let is_rar = nzbrush_core::archive::detect_archive_format(&fpath)
-                                .map(|f| {
-                                    matches!(
-                                        f,
-                                        nzbrush_core::archive::ArchiveFormat::Rar4
-                                            | nzbrush_core::archive::ArchiveFormat::Rar5
-                                    )
-                                })
-                                .unwrap_or(false);
-                            if is_rar
-                                && !du.is_globally_aborted()
-                                && (active_set_match || is_first_rar_volume(&fpath))
-                            {
-                                #[cfg(test)]
-                                {
-                                    shared.test_fed_orders.lock().push(order_idx);
-                                    if let Some(log) = shared.test_engine_fed_log.lock().clone() {
-                                        log.lock().push((nzo_id.clone(), order_idx));
-                                    }
-                                }
-                                let _ = du.feed_volume(&fpath);
-                                shared.record_active_unpack(unpack_started.elapsed());
+                        #[cfg(test)]
+                        {
+                            shared.test_fed_orders.lock().push(order_idx);
+                            if let Some(log) = shared.test_engine_fed_log.lock().clone() {
+                                log.lock().push((nzo_id.clone(), order_idx));
                             }
                         }
+                        let _ = du.feed_volume(&fpath);
+                        shared.record_active_unpack(unpack_started.elapsed());
                     }
                 }
                 if has_path {

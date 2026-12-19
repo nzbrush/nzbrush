@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 async fn run_extract_into_slot_blocking(
+    gate: crate::unpack_io::Extraction,
     arch: &Path,
     all_files: &[PathBuf],
     slot_dir: &Path,
@@ -33,6 +34,7 @@ async fn run_extract_into_slot_blocking(
     let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || {
         let _enter = span.enter();
+        let _turn = gate.enter(&cancel_c).ok_or(NzbError::Cancelled)?;
         extract_archive_set_into_slot(
             &arch_c,
             &files_c,
@@ -166,6 +168,7 @@ pub(super) async fn unpack_outer_archives_parallel(
         &ctx.job.work_dir,
         ctx.cfg.storage_io_profile,
     );
+    let gate = crate::unpack_io::Extraction::new(ctx.cfg, ctx.unpack_staging);
     let slot_guard = ParallelSlotDirsGuard::new(ctx.unpack_staging, first_archives.len());
     let extract_opts = ExtractOptions {
         flat: ctx.cfg.flat_unpack,
@@ -198,6 +201,7 @@ pub(super) async fn unpack_outer_archives_parallel(
         let next_idx_w = Arc::clone(&next_idx);
         let stop_w = Arc::clone(&stop_scheduling);
         let cancel_w = Arc::clone(ctx.cancel);
+        let gate_w = gate.clone();
         let span = tracing::Span::current();
 
         handles.push(tokio::task::spawn_blocking(move || {
@@ -209,6 +213,12 @@ pub(super) async fn unpack_outer_archives_parallel(
                 }
                 let idx = next_idx_w.fetch_add(1, Ordering::Relaxed);
                 if idx >= archives_w.len() {
+                    break;
+                }
+                let Some(_turn) = gate_w.enter(&cancel_w) else {
+                    break;
+                };
+                if stop_w.load(Ordering::Acquire) {
                     break;
                 }
                 let arch = &archives_w[idx];
@@ -313,6 +323,7 @@ pub(super) async fn unpack_outer_archives_parallel(
                     let rar = matches!(fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
                     let start = Instant::now();
                     let (o, desired) = match run_extract_into_slot_blocking(
+                        gate.clone(),
                         arch,
                         work_files,
                         slot_dir,
@@ -410,6 +421,7 @@ pub(super) async fn unpack_outer_archives_parallel(
                 *work_files = list_non_meta_files(&ctx.job.work_dir)?;
                 let retry_start = Instant::now();
                 let (retried_outcome, retried_desired) = match run_extract_into_slot_blocking(
+                    gate.clone(),
                     arch,
                     work_files,
                     slot_dir,

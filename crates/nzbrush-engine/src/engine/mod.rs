@@ -57,9 +57,7 @@ use checkpoint::CleanFileResumeState;
 use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::tz::Offset;
 use jiff::Timestamp;
-use nzbrush_core::archive::{
-    is_first_rar_volume, resolve_password_candidates, DirectUnpacker, ExtractReport,
-};
+use nzbrush_core::archive::{resolve_password_candidates, DirectUnpacker, ExtractReport};
 use nzbrush_core::category::{resolve_category, CategoryInputs};
 use nzbrush_core::config::normalize_loaded_indexers;
 use nzbrush_core::config::{
@@ -1000,6 +998,9 @@ impl NzbEngine {
 
         let proxy_changed = {
             let mut live = self.config.lock();
+            if live.storage_io_profile != candidate.storage_io_profile {
+                crate::unpack_io::Gate::refresh(&candidate);
+            }
             *live = candidate;
             self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut live)
         };
@@ -1020,7 +1021,11 @@ impl NzbEngine {
             let prev_max = cfg.bandwidth_max_bps;
             let prev_proxy = cfg.proxy.clone();
             let prev_auth = AuthExposureSnapshot::from_config(&cfg);
+            let old_profile = cfg.storage_io_profile;
             f(&mut cfg);
+            if old_profile != cfg.storage_io_profile {
+                crate::unpack_io::Gate::refresh(&cfg);
+            }
             let changed =
                 self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut cfg);
             (changed, cfg.clone())
