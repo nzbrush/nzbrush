@@ -128,6 +128,23 @@ test("no hardcoded English data-label selectors remain in base or theme CSS", ()
   }
 });
 
+test("tables respond to their own width, keeping selection and card actions together", () => {
+  const css = stripCssComments(readUi("styles.css"));
+  assert.match(css, /\.table-wrap\s*\{[^}]*container: nz-table \/ inline-size/);
+  const narrow = css.split("@container nz-table (max-width: 48rem)").slice(1)
+    .map(block => block.split(/\n\}/)[0]).join("\n");
+  for (const selector of [
+    "table.kv-table", "table.responsive-cards thead", "thead th:has(.page-select-label)",
+    "td.col-actions", "#queue-body tr[data-nzo-id]", "#search-body td:last-child",
+    "tr.detail-row", "td:has(> [data-spec-input])",
+  ]) assert.ok(narrow.includes(selector), selector);
+  assert.match(css, /@container nz-table \(width > 48rem\)\s*\{\s*#panel-search \.col-check/);
+  const medium = css.split("@container nz-table (48rem < width < 60rem)")[1].split(/\n\}/)[0];
+  for (const selector of ["#panel-config", "#panel-status", "th:nth-child(5)", ".server-host", "#st-servers-host", "attr(data-label)"]) {
+    assert.ok(medium.includes(selector), selector);
+  }
+});
+
 test("styles.css defines language-neutral responsive card, breakpoint, and anti-overflow rules", () => {
   const css = stripCssComments(readUi("styles.css"));
   for (const needle of [

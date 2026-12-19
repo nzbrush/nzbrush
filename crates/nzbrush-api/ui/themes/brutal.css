@@ -531,6 +531,13 @@
     box-shadow: none;
     background: transparent;
   }
+  [data-ui="brutal"] .segmented,
+  [data-ui="brutal"] .segmented .seg-btn {
+    border-radius: var(--radius-sm);
+  }
+}
+
+@container nz-table (max-width: 48rem) {
   [data-ui="brutal"] table.responsive-cards tr {
     background: var(--surface);
     box-shadow: 3px 3px 0 var(--ink);
@@ -541,9 +548,5 @@
   [data-ui="brutal"] table.responsive-cards tr.detail-row {
     background: transparent;
     box-shadow: none;
-  }
-  [data-ui="brutal"] .segmented,
-  [data-ui="brutal"] .segmented .seg-btn {
-    border-radius: var(--radius-sm);
   }
 }

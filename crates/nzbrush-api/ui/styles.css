@@ -892,6 +892,15 @@ strong {
   min-width: 0;
 }
 
+.card h2,
+#g-follow-language,
+:is(#panel-config, #panel-status) .detail-box :is(.row, .row-between) > button:not(.plain) {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .row-between {
   display: flex;
   flex-wrap: wrap;
@@ -929,11 +938,7 @@ td.server-host .server-port {
   white-space: nowrap;
 }
 
-@media (min-width: 641px) {
-  table:has(td.server-host) th {
-    white-space: normal;
-  }
-
+@container nz-table (width >= 60rem) {
   td.server-policy {
     min-width: 8em;
   }
@@ -1461,7 +1466,13 @@ button.job-toggle {
 #special-body [data-spec-input] { width: 100%; min-width: 0; }
 #special-body [data-spec-effective]:empty { display: none; }
 #special-body [data-spec-effective] { color: var(--accent); }
-@media (min-width: 1050px) {
+#special-body .col-actions button {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#special-body .pill { white-space: normal; overflow-wrap: anywhere; }
+@container nz-table (width >= 60rem) {
   #special-body table { table-layout: fixed; }
   #special-body table th:first-child { width: 30%; }
   #special-body table th:nth-child(2) { width: 17%; }
@@ -1561,10 +1572,21 @@ button.job-toggle {
 /* ------------------------------------------------------------- tables -- */
 
 .table-wrap {
+  container: nz-table / inline-size;
+  min-width: 0;
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   border-radius: var(--table-radius, 0);
+}
+
+.table-wrap table.responsive-cards th {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@container nz-table (width > 48rem) {
+  table.responsive-cards td.col-job,
+  .queue-table td:nth-child(2) { min-width: 12ch; }
 }
 
 table {
@@ -2596,16 +2618,55 @@ pre.log-box {
   .control-spacer {
     display: none;
   }
+}
 
-  .col-hide-sm {
-    display: none;
+/* Dense settings and live diagnostics need more room than a simple list.
+   Keep their titles, labels and actions together at intermediate widths. */
+@container nz-table (48rem < width < 60rem) {
+  :is(#panel-config, #panel-status) table.responsive-cards:has(th:nth-child(5)) {
+    display: block;
+
+    & thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    & tbody { display: block; }
+    & tr {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: .75rem 1rem;
+      padding: 1rem;
+      border-block-end: var(--border-w) solid var(--border);
+    }
+    & td {
+      min-width: 0;
+      width: auto;
+      overflow-wrap: anywhere;
+      padding: 0;
+      border: none;
+      white-space: normal;
+    }
+    & td:not(.col-job, .col-actions, .cell-empty, [colspan])::before {
+      content: attr(data-label);
+      display: block;
+      font-size: var(--label-size);
+      color: var(--muted);
+      margin-block-end: .25rem;
+    }
+    & :is(td.col-job, td.col-actions, td[colspan], td.server-host, #st-servers-host td.field-error) { grid-column: 1 / -1; }
+    & .cell-empty { display: none; }
+    & .action-group { justify-content: flex-end; }
+    & .pill { white-space: normal; overflow-wrap: anywhere; }
+    & td.col-actions button { white-space: normal; overflow-wrap: anywhere; }
   }
+}
 
-  .table-wrap {
-    overflow-x: visible;
-  }
-
-  /* Key-value diagnostics table stacks label over value on phones. */
+/* The table's own space excludes the sidebar, settings navigation and card padding. */
+@container nz-table (max-width: 48rem) {
+  /* Stack diagnostic labels when the table occupies a narrow column. */
   table.kv-table,
   table.kv-table tbody,
   table.kv-table tr,
@@ -2722,6 +2783,15 @@ pre.log-box {
     display: none;
   }
 
+  table.responsive-cards td:has(> [data-spec-input]) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  #special-body td:has(> [data-spec-input]) > :is(input, .select-trigger) {
+    flex: none;
+    width: 100%;
+  }
+
   /* Language-independent card header cell (works across all 13 locales). */
   table.responsive-cards td.col-job,
   table.responsive-cards td.job-title,
@@ -2782,8 +2852,13 @@ pre.log-box {
     padding-inline-end: 2.35rem;
   }
 
-  table.responsive-cards .q-drag-handle {
-    display: none;
+  @media (max-width: 640px) {
+    table.responsive-cards .q-drag-handle { display: none; }
+  }
+  @media (width > 640px) {
+    table.responsive-cards td:has(> input.q-select) + td { padding-inline-end: 4.75rem; }
+    table.responsive-cards td.col-hide-sm:not(.hide-col) { display: flex; }
+    #queue-body td.q-extra-col { grid-column: 1 / -1; grid-row: 5; }
   }
 
   .inline-pw-input {
@@ -2879,7 +2954,9 @@ pre.log-box {
   table.responsive-cards tr:has(> td[colspan]):not(.detail-row) > td::before {
     content: none;
   }
+}
 
+@media (max-width: 640px) {
   /* History 4-way segmented control wraps cleanly into a balanced 2x2 grid. */
   #panel-history .segmented {
     display: grid;
@@ -3251,7 +3328,7 @@ tr.q-drop-invalid,
 tr.q-drop-invalid td {
   cursor: not-allowed;
 }
-@media (min-width: 641px) {
+@container nz-table (width > 48rem) {
   .queue-table thead th:first-child,
   .queue-table tbody td:first-child:not([colspan]) {
     width: 1%;
@@ -3267,9 +3344,9 @@ tr.q-drop-invalid td {
   #queue-select-all-page {
     vertical-align: middle;
   }
-  .queue-table th.col-stage { width: 8.5rem; }
-  .queue-table th.col-cat { width: 7rem; }
-  .queue-table th.col-progress { width: clamp(13rem, 19vw, 16.5rem); }
+  .queue-table th.col-stage { width: clamp(6rem, 12cqi, 8.5rem); }
+  .queue-table th.col-cat { width: clamp(4rem, 9cqi, 7rem); }
+  .queue-table th.col-progress { width: clamp(11rem, 22cqi, 16.5rem); }
   .queue-table th.col-eta { width: 5.5rem; }
 }
 
@@ -3420,7 +3497,7 @@ tr.q-drop-invalid td {
   -webkit-user-select: none;
 }
 
-@media (min-width: 641px) {
+@container nz-table (width > 48rem) {
   #panel-search .col-check {
     width: 2.25rem;
     text-align: center;
@@ -3508,7 +3585,9 @@ tr.q-drop-invalid td {
   .search-batch-actions > button {
     flex: 1 1 auto;
   }
+}
 
+@container nz-table (max-width: 48rem) {
   /* Search results cards: thumbnail + full title header, visible metadata, full-width queue CTA. */
   .search-title-cell {
     align-items: flex-start;
@@ -3546,7 +3625,9 @@ tr.q-drop-invalid td {
     width: 100%;
     min-height: 42px;
   }
+}
 
+@media (max-width: 640px) {
   .form-actions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3783,7 +3864,7 @@ tr.q-drop-invalid td {
 }
 
 .page-select-label, button.batch-more { display: none; }
-@media (max-width: 640px) {
+@container nz-table (max-width: 48rem) {
   /* Keep the real checkbox and its indeterminate state out of the clipped header. */
   table.responsive-cards:has(.page-select-label) thead {
     position: static;
@@ -3816,7 +3897,9 @@ tr.q-drop-invalid td {
     flex: 1;
     cursor: pointer;
   }
+}
 
+@media (max-width: 640px) {
   .card:has(.batch-more) { -webkit-backdrop-filter: none; backdrop-filter: none; }
   #queue-selection-bar, #history-selection-bar {
     position: fixed;
@@ -3854,13 +3937,13 @@ tr.q-drop-invalid td {
 }
 .queue-empty strong { font-size: 1.15rem; }
 .queue-empty .row { justify-content: center; margin-top: 1rem; }
-@media (max-width: 640px) {
+@container nz-table (max-width: 48rem) {
   #queue-body td.queue-empty { display: block; }
 }
 
 .queue-table .q-extra-col { color: var(--muted); font-size: 0.85rem; }
 
-@media (max-width: 640px) {
+@container nz-table (max-width: 48rem) {
   /* Keep title and password actions full-width. Pair the stage with the category,
      then give the transfer summary the whole row, regardless of language. */
   #queue-body tr[data-nzo-id] {
@@ -3882,7 +3965,7 @@ tr.q-drop-invalid td {
   #queue-body td:nth-child(5) > .muted { flex: none; }
   #queue-body td:nth-child(3) { justify-content: flex-start; }
   #queue-body td:nth-child(4) {
-    max-width: 36vw;
+    max-width: 36cqi;
     color: var(--muted);
     justify-content: flex-end;
   }
@@ -3900,6 +3983,8 @@ tr.q-drop-invalid td {
   #queue-body td:nth-child(5) .muted:not([title]) { grid-column: 1 / -1; }
   #queue-body td:nth-child(5) { gap: 0.16rem; }
   #queue-body td:nth-child(5) .muted { font-size: 0.8rem; }
+}
+@media (max-width: 640px) {
   #panel-queue > .card { gap: 0.45rem; }
 }
 

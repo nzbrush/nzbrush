@@ -537,14 +537,17 @@
   [data-ui="phosphor"] button.icon-btn:not(.plain) {
     padding: 0;
   }
+  [data-ui="phosphor"] .card > h2:first-child,
+  [data-ui="phosphor"] .card > .row-between:first-child > h2 {
+    overflow-wrap: break-word;
+  }
+}
+
+@container nz-table (max-width: 48rem) {
   [data-ui="phosphor"] tbody tr.selected-row td:first-child {
     box-shadow: none;
   }
   [data-ui="phosphor"] table.responsive-cards tbody tr.selected-row {
     box-shadow: inset 3px 0 0 var(--accent);
-  }
-  [data-ui="phosphor"] .card > h2:first-child,
-  [data-ui="phosphor"] .card > .row-between:first-child > h2 {
-    overflow-wrap: break-word;
   }
 }
