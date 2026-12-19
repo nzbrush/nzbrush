@@ -257,7 +257,7 @@
           ${uiCheck({ id: "g-api_warnings", param: "api_warnings", checked: !!m.api_warnings, label: I18N.t("Warn about unauthorized API access") })}
           ${uiCheck({ id: "g-helpful_warnings", param: "helpful_warnings", checked: !!m.helpful_warnings, label: I18N.t("Check password files and folder conflicts at startup") })}
           ${uiCheck({ id: "g-check_new_rel", param: "check_new_rel", checked: !!m.check_new_rel, label: I18N.t("Check GitHub for new NZBrush releases daily") })}
-          ${m.enable_broadcast != null ? uiCheck({ checked:!!m.enable_broadcast, id:"g-enable_broadcast", param:"enable_broadcast", label:I18N.t("Announce the Web UI over SSDP (bind a private IPv4 address)") }) : ""}
+          ${m.enable_broadcast != null ? uiCheck({ checked:!!m.enable_broadcast, id:"g-enable_broadcast", param:"enable_broadcast", label:I18N.t("Announce the Web UI over SSDP / Bonjour (bind a private IPv4 address)") }) : ""}
           ${m.keep_awake_supported ? uiCheck({ id: "g-keep_awake", param: "keep_awake", checked: !!m.keep_awake, label: I18N.t("Prevent automatic sleep during downloads and post-processing (macOS and Windows)") }) : ""}
           ${m.verify_xff_header != null ? uiCheck({ id: "g-verify_xff_header", param: "verify_xff_header", label: I18N.t("Use client IPs forwarded by trusted proxies"), checked: !!m.verify_xff_header }) : ""}
           ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}

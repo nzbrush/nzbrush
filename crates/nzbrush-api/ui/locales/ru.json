@@ -1526,7 +1526,7 @@
   "Allowed hosts (include your current host, omit ports)": "Разрешённые хосты (включая текущий, без портов)",
   "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "Автоматически сохраняет конфигурацию TOML и базу SQLite без конфиденциальных данных и удаляет устаревшие копии.",
   "HTTPS test host (save first, bypasses proxies)": "Хост проверки HTTPS (сначала сохраните, без прокси)",
-  "Announce the Web UI over SSDP (bind a private IPv4 address)": "Объявлять веб-интерфейс через SSDP (нужна привязка к частному IPv4)",
+  "Announce the Web UI over SSDP / Bonjour (bind a private IPv4 address)": "Объявлять веб-интерфейс через SSDP / Bonjour (нужна привязка к частному IPv4)",
   "SSDP interval (1–600 seconds)": "Интервал SSDP (1–600 секунд)",
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "Запретить автоматический сон во время загрузки и обработки (macOS и Windows)",
   "Use client IPs forwarded by trusted proxies": "Учитывать IP клиента от доверенных прокси",
