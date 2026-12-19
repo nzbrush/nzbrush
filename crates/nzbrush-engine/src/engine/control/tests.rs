@@ -8,6 +8,20 @@ const SAMPLE_NZB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </file>
 </nzb>"#;
 
+#[test]
+fn wait_for_dfolder_does_not_create_a_missing_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.wait_for_dfolder = true;
+    let dir = cfg.download_dir.clone();
+    assert!(cfg.ensure_dirs().is_err());
+    let worker = std::thread::spawn(move || NzbEngine::new(cfg));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!dir.exists());
+    std::fs::create_dir_all(dir).unwrap();
+    worker.join().unwrap().unwrap();
+}
+
 fn build_test_engine() -> (tempfile::TempDir, Arc<NzbEngine>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cfg = Config::with_base_dir(dir.path());

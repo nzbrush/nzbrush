@@ -1330,6 +1330,7 @@ pub struct Config {
     pub size_limit: u64,
     pub replace_underscores: bool,
     pub enable_all_par: bool,
+    pub wait_for_dfolder: bool,
     pub complete_free: u64,
     pub allow_incomplete_nzb: bool,
     pub new_nzb_on_failure: bool,
@@ -1478,6 +1479,7 @@ impl Default for Config {
             size_limit: 0,
             replace_underscores: false,
             enable_all_par: false,
+            wait_for_dfolder: false,
             complete_free: 0,
             allow_incomplete_nzb: false,
             new_nzb_on_failure: false,
@@ -1690,7 +1692,11 @@ impl Config {
     }
 
     pub fn ensure_dirs(&self) -> crate::error::Result<()> {
-        std::fs::create_dir_all(&self.download_dir)?;
+        if self.wait_for_dfolder {
+            std::fs::read_dir(&self.download_dir)?;
+        } else {
+            std::fs::create_dir_all(&self.download_dir)?;
+        }
         std::fs::create_dir_all(&self.complete_dir)?;
         std::fs::create_dir_all(&self.admin_dir)?;
         if let Some(ref d) = self.nzb_backup_dir {
