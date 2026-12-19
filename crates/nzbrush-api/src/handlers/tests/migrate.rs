@@ -689,3 +689,58 @@ async fn test_migrate_invalid_quota_preserves_existing_and_valid_units_apply() {
         assert_eq!(api.engine.config_snapshot().quota_size_bytes, expected);
     }
 }
+
+#[tokio::test]
+async fn test_migrate_switches_preserve_missing_disk_thresholds_and_invalid_actions() {
+    use nzbrush_core::config::{DupAction, EncryptedArchivePolicy};
+    let api = harness_with_config(|cfg| {
+        cfg.complete_free = 777;
+        cfg.no_series_dupes = DupAction::Tag;
+        cfg.pre_check = true;
+    })
+    .await;
+    let ini = "[misc]\ndownload_free=1.5G\ndirscan_speed=7\npropagation_delay=45\nno_dupes=1\nno_smart_dupes=2\npause_on_pwrar=1\nignore_samples=1\npar2_threads=4\nno_series_dupes=9\npre_check=invalid\npre_script=unsafe\ninet_exposure=5";
+    let preview = api
+        .post_form_json("mode=migrate_preview", &[("ini_text", ini)])
+        .await;
+    let switches = preview["switches"].as_array().unwrap();
+    assert_eq!(switches.len(), 8);
+    assert!(switches
+        .iter()
+        .any(|s| s["name"] == "min_free_space_bytes" && s["incoming"] == 1536 << 20));
+    let apply = api
+        .post_form_json(
+            "mode=migrate_apply",
+            &[("ini_text", ini), ("import_switches", "1")],
+        )
+        .await;
+    assert_eq!(apply["imported"]["switches"], 8);
+    let cfg = api.engine.config_snapshot();
+    assert_eq!(cfg.complete_free, 777);
+    assert_eq!(cfg.min_free_space_bytes, 1536 << 20);
+    assert_eq!(cfg.no_series_dupes, DupAction::Tag);
+    assert!(cfg.pre_check);
+    assert_eq!(cfg.no_dupes, DupAction::Ignore);
+    assert_eq!(cfg.no_smart_dupes, DupAction::Pause);
+    assert_eq!(cfg.pause_on_pwrar, EncryptedArchivePolicy::Pause);
+    assert_eq!(
+        (
+            cfg.watch_dir_scan_secs,
+            cfg.propagation_delay_mins,
+            cfg.ignore_samples,
+            cfg.par2_threads
+        ),
+        (7, 45, 1, 4)
+    );
+    let ini = "[misc]\ndownload_free=bogus\ncomplete_free=512M";
+    let apply = api
+        .post_form_json(
+            "mode=migrate_apply",
+            &[("ini_text", ini), ("import_switches", "1")],
+        )
+        .await;
+    assert_eq!(apply["imported"]["switches"], 1);
+    let cfg = api.engine.config_snapshot();
+    assert_eq!(cfg.min_free_space_bytes, 1536 << 20);
+    assert_eq!(cfg.complete_free, 512 << 20);
+}

@@ -156,6 +156,22 @@ pub fn import_legacy_ini_with_context(
         Warning(String),
     }
     type MiscSetter = fn(&str, &mut Config) -> MiscOutcome;
+    macro_rules! parsed_setting {
+        ($key:literal, $field:ident, $parse:expr) => {
+            (
+                $key,
+                stringify!($field),
+                true,
+                (|v: &str, c: &mut Config| {
+                    let Some(parsed) = ($parse)(v.trim()) else {
+                        return MiscOutcome::Warning(concat!("Invalid ", $key).into());
+                    };
+                    c.$field = parsed;
+                    MiscOutcome::Applied
+                }) as MiscSetter,
+            )
+        };
+    }
     macro_rules! bool_setting {
         ($key:literal, $field:ident) => {
             (
@@ -419,29 +435,36 @@ pub fn import_legacy_ini_with_context(
                 MiscOutcome::Skipped
             }
         }),
-        ("direct_unpack", "direct_unpack", false, |v, c| {
-            c.direct_unpack = parse_ini_bool(v);
-            MiscOutcome::Applied
+        bool_setting!("direct_unpack", direct_unpack),
+        bool_setting!("flat_unpack", flat_unpack),
+        bool_setting!("enable_recursive", recursive_unpack),
+        bool_setting!("recursive_unpack", recursive_unpack),
+        bool_setting!("pre_check", pre_check),
+        bool_setting!("top_only", top_only),
+        parsed_setting!("no_dupes", no_dupes, parse_dup_action),
+        parsed_setting!("no_smart_dupes", no_smart_dupes, parse_dup_action),
+        parsed_setting!("no_series_dupes", no_series_dupes, parse_dup_action),
+        parsed_setting!("pause_on_pwrar", pause_on_pwrar, |v| {
+            use crate::config::EncryptedArchivePolicy;
+            match v {
+                "0" => Some(EncryptedArchivePolicy::Ignore),
+                "1" => Some(EncryptedArchivePolicy::Pause),
+                "2" => Some(EncryptedArchivePolicy::Abort),
+                _ => None,
+            }
         }),
-        ("flat_unpack", "flat_unpack", false, |v, c| {
-            c.flat_unpack = parse_ini_bool(v);
-            MiscOutcome::Applied
+        parsed_setting!("ignore_samples", ignore_samples, |v| match v {
+            "0" => Some(0),
+            "1" => Some(1),
+            "2" => Some(2),
+            _ => None,
         }),
-        ("enable_recursive", "recursive_unpack", false, |v, c| {
-            c.recursive_unpack = parse_ini_bool(v);
-            MiscOutcome::Applied
+        parsed_setting!("propagation_delay", propagation_delay_mins, parse_minutes),
+        parsed_setting!("dirscan_speed", watch_dir_scan_secs, |v: &str| {
+            v.parse::<u32>().ok().filter(|n| *n > 0).map(u64::from)
         }),
-        ("recursive_unpack", "recursive_unpack", false, |v, c| {
-            c.recursive_unpack = parse_ini_bool(v);
-            MiscOutcome::Applied
-        }),
-        ("pre_check", "pre_check", false, |v, c| {
-            c.pre_check = parse_ini_bool(v);
-            MiscOutcome::Applied
-        }),
-        ("top_only", "top_only", false, |v, c| {
-            c.top_only = parse_ini_bool(v);
-            MiscOutcome::Applied
+        parsed_setting!("par2_threads", par2_threads, |v: &str| {
+            v.parse::<usize>().ok().filter(|n| *n <= 64)
         }),
         ("max_art_tries", "max_art_tries", false, |v, c| {
             if let Ok(n) = v.trim().parse::<u32>() {
@@ -456,9 +479,9 @@ pub fn import_legacy_ini_with_context(
                 c.history_retention = policy.to_string();
                 MiscOutcome::Applied
             } else {
-                MiscOutcome::Warning(format!(
-                    "Invalid history_retention value '{v}'; keeping existing setting"
-                ))
+                MiscOutcome::Warning(
+                    "Invalid history_retention value; keeping existing setting".into(),
+                )
             }
         }),
         ("quota_period", "quota_period", false, |v, c| {
@@ -466,9 +489,7 @@ pub fn import_legacy_ini_with_context(
                 c.quota_period = period;
                 MiscOutcome::Applied
             } else {
-                MiscOutcome::Warning(format!(
-                    "Invalid quota_period value '{v}'; keeping existing setting"
-                ))
+                MiscOutcome::Warning("Invalid quota_period value; keeping existing setting".into())
             }
         }),
         ("quota_day", "quota_day", false, |v, c| {
@@ -483,9 +504,7 @@ pub fn import_legacy_ini_with_context(
                 c.quota_size_bytes = bytes;
                 MiscOutcome::Applied
             } else {
-                MiscOutcome::Warning(format!(
-                    "Invalid quota_size value '{v}'; keeping existing setting"
-                ))
+                MiscOutcome::Warning("Invalid quota_size value; keeping existing setting".into())
             }
         }),
         ("quota_size_bytes", "quota_size", true, |v, c| {
@@ -493,20 +512,12 @@ pub fn import_legacy_ini_with_context(
                 c.quota_size_bytes = bytes;
                 MiscOutcome::Applied
             } else {
-                MiscOutcome::Warning(format!(
-                    "Invalid quota_size_bytes value '{v}'; keeping existing setting"
-                ))
+                MiscOutcome::Warning(
+                    "Invalid quota_size_bytes value; keeping existing setting".into(),
+                )
             }
         }),
-        (
-            "allow_incomplete_nzb",
-            "allow_incomplete_nzb",
-            false,
-            |v, c| {
-                c.allow_incomplete_nzb = parse_ini_bool(v);
-                MiscOutcome::Applied
-            },
-        ),
+        bool_setting!("allow_incomplete_nzb", allow_incomplete_nzb),
         ("rss_rate", "rss_rate_mins", false, |v, c| {
             if let Ok(r) = v.parse::<u64>() {
                 c.rss_rate_mins = r.max(1);
@@ -520,9 +531,7 @@ pub fn import_legacy_ini_with_context(
                 c.bandwidth_max_bps = bps;
                 MiscOutcome::Applied
             } else {
-                MiscOutcome::Warning(format!(
-                    "Invalid bandwidth_max value '{v}'; keeping existing setting"
-                ))
+                MiscOutcome::Warning("Invalid bandwidth_max value; keeping existing setting".into())
             }
         }),
         ("bandwidth_perc", "speedlimit_percent", false, |v, c| {
@@ -1389,6 +1398,22 @@ fn parse_legacy_sort_type(raw: &str) -> SortType {
         }
     }
     SortType::Generic
+}
+
+fn parse_minutes(raw: &str) -> Option<u64> {
+    raw.parse::<u32>().ok().map(u64::from)
+}
+
+fn parse_dup_action(raw: &str) -> Option<crate::config::DupAction> {
+    use crate::config::DupAction;
+    match raw {
+        "0" => Some(DupAction::Off),
+        "1" => Some(DupAction::Ignore),
+        "2" => Some(DupAction::Pause),
+        "3" => Some(DupAction::Fail),
+        "4" => Some(DupAction::Tag),
+        _ => None,
+    }
 }
 
 fn parse_legacy_quota_period(raw: &str) -> Option<QuotaPeriod> {

@@ -1024,3 +1024,38 @@ fn extension_mode_and_action_are_distinct() {
         .iter()
         .any(|k| k == "extension_allowlist"));
 }
+
+#[test]
+fn import_legacy_switches_preserves_enum_codes_and_rejects_bad_values() {
+    use crate::config::{DupAction, EncryptedArchivePolicy};
+    for (code, expected) in [
+        (0, DupAction::Off),
+        (1, DupAction::Ignore),
+        (2, DupAction::Pause),
+        (3, DupAction::Fail),
+        (4, DupAction::Tag),
+    ] {
+        let ini = format!("[misc]\nno_dupes={code}\nno_smart_dupes={code}\nno_series_dupes={code}");
+        let (cfg, report) = import_legacy_ini(&ini, "data".into()).unwrap();
+        assert_eq!(
+            [cfg.no_dupes, cfg.no_smart_dupes, cfg.no_series_dupes],
+            [expected; 3]
+        );
+        assert_eq!(report.imported_keys.len(), 3);
+    }
+    let (cfg, report) = import_legacy_ini("[misc]\npause_on_pwrar=2\nignore_samples=1\npropagation_delay=42\ndirscan_speed=15\npar2_threads=4", "data".into()).unwrap();
+    assert_eq!(cfg.pause_on_pwrar, EncryptedArchivePolicy::Abort);
+    assert_eq!(
+        (
+            cfg.ignore_samples,
+            cfg.propagation_delay_mins,
+            cfg.watch_dir_scan_secs,
+            cfg.par2_threads
+        ),
+        (1, 42, 15, 4)
+    );
+    assert_eq!(report.imported_keys.len(), 5);
+    let (_, report) = import_legacy_ini("[misc]\nno_dupes=5\nno_smart_dupes=-1\npause_on_pwrar=3\nignore_samples=3\npropagation_delay=-5\ndirscan_speed=0\npar2_threads=99999999999\nquota_period=SENTINEL\nflat_unpack=bogus\npre_check=\nallow_incomplete_nzb=oops", "data".into()).unwrap();
+    assert!(report.imported_keys.is_empty());
+    assert!(!report.warnings.join(" ").contains("SENTINEL"));
+}

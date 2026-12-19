@@ -272,6 +272,16 @@ fn build_switch_plan(
             );
         };
     }
+    include_switch!(min_free_space_bytes);
+    include_switch!(complete_free);
+    include_switch!(watch_dir_scan_secs);
+    include_switch!(propagation_delay_mins);
+    include_switch!(par2_threads);
+    include_switch!(no_dupes);
+    include_switch!(no_smart_dupes);
+    include_switch!(no_series_dupes);
+    include_switch!(pause_on_pwrar);
+    include_switch!(ignore_samples);
     include_switch!(quota_day);
     include_switch!(preserve_paused_state);
     include_switch!(pause_on_post_processing);
@@ -406,6 +416,20 @@ fn apply_switch_plan(
     let mut applied = 0usize;
     for item in plan {
         match item.name {
+            "min_free_space_bytes" => {
+                candidate.min_free_space_bytes = parsed_cfg.min_free_space_bytes
+            }
+            "complete_free" => candidate.complete_free = parsed_cfg.complete_free,
+            "watch_dir_scan_secs" => candidate.watch_dir_scan_secs = parsed_cfg.watch_dir_scan_secs,
+            "propagation_delay_mins" => {
+                candidate.propagation_delay_mins = parsed_cfg.propagation_delay_mins
+            }
+            "par2_threads" => candidate.par2_threads = parsed_cfg.par2_threads,
+            "no_dupes" => candidate.no_dupes = parsed_cfg.no_dupes,
+            "no_smart_dupes" => candidate.no_smart_dupes = parsed_cfg.no_smart_dupes,
+            "no_series_dupes" => candidate.no_series_dupes = parsed_cfg.no_series_dupes,
+            "pause_on_pwrar" => candidate.pause_on_pwrar = parsed_cfg.pause_on_pwrar,
+            "ignore_samples" => candidate.ignore_samples = parsed_cfg.ignore_samples,
             "quota_day" => candidate.quota_day = parsed_cfg.quota_day.clone(),
             "preserve_paused_state" => {
                 candidate.preserve_paused_state = parsed_cfg.preserve_paused_state
