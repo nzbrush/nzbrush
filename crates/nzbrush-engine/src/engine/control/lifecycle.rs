@@ -281,6 +281,7 @@ impl NzbEngine {
         let initial_open_handles = cfg.max_open_file_handles.max(4);
         let open_handles_sem = Arc::new(Semaphore::new(initial_open_handles));
         let initial_log_level = cfg.logging.clamped_log_level();
+        let start_paused = cfg.start_paused;
         let startup_host = cfg.host.trim().to_string();
         let startup_port = cfg.port;
         let startup_https = cfg.https.clone();
@@ -431,6 +432,10 @@ impl NzbEngine {
             engine.apply_sync_schedule_action(&act);
         }
 
+        // Explicit startup pause takes precedence over a past scheduled resume.
+        if start_paused {
+            engine.global_paused.store(true, Ordering::SeqCst);
+        }
         Ok(engine)
     }
 

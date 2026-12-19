@@ -644,7 +644,12 @@ impl NzbEngine {
 
         // An explicit rerun intentionally matches History. The insert below
         // still rejects an identical active download, even for concurrent requests.
-        let mut paused = report.recovered_incomplete
+        let oversized = cfg.size_limit > 0 && nzb.total_declared_bytes() > cfg.size_limit;
+        if oversized {
+            priority = Priority::Low;
+        }
+        let mut paused = oversized
+            || report.recovered_incomplete
             || priority == Priority::Paused
             || placeholder.map(|ph| ph.paused).unwrap_or(false);
         let mut duplicate_of: Option<String> = None;
@@ -1251,6 +1256,25 @@ mod tests {
     <segments><segment bytes="128" number="1">seg1@example.com</segment></segments>
   </file>
 </nzb>"#
+    }
+
+    #[tokio::test]
+    async fn startup_pause_and_size_limit_are_enforced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.start_paused = true;
+        cfg.size_limit = 127;
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        assert!(engine.is_global_paused());
+        let add = engine
+            .add_nzb_bytes("test.nzb", minimal_nzb_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
+        assert!(job.paused);
+        assert_eq!(job.priority, Priority::Low);
+        assert_eq!(job.status, JobStatus::Paused);
     }
 
     #[test]

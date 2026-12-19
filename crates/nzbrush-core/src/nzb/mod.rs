@@ -92,7 +92,10 @@ pub use crate::par2::{
 
 impl NzbFile {
     pub fn declared_bytes(&self) -> u64 {
-        self.segments.iter().map(|s| s.bytes).sum()
+        self.segments
+            .iter()
+            .map(|s| s.bytes)
+            .fold(0, u64::saturating_add)
     }
 
     pub fn is_par2(&self) -> bool {
@@ -115,7 +118,10 @@ pub struct NzbDocument {
 
 impl NzbDocument {
     pub fn total_declared_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.declared_bytes()).sum()
+        self.files
+            .iter()
+            .map(|f| f.declared_bytes())
+            .fold(0, u64::saturating_add)
     }
 
     pub fn total_segments(&self) -> usize {

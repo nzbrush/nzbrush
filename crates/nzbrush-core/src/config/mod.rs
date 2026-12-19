@@ -1302,6 +1302,8 @@ pub struct Config {
     pub servers: Vec<ServerConfig>,
 
     // Download & performance settings
+    pub start_paused: bool,
+    pub size_limit: u64,
     pub allow_incomplete_nzb: bool,
     pub new_nzb_on_failure: bool,
     pub articles_per_request: usize,
@@ -1439,6 +1441,8 @@ impl Default for Config {
             https: HttpsConfig::default(),
             auto_backup: AutoBackupConfig::default(),
             servers: Vec::new(),
+            start_paused: false,
+            size_limit: 0,
             allow_incomplete_nzb: false,
             new_nzb_on_failure: false,
             articles_per_request: 2,
