@@ -336,19 +336,32 @@ impl DiskWriteCoordinator {
         id
     }
 
+    fn refresh_writer_pressure(&mut self) {
+        self.slow_writer = self.downstream_bp_active
+            && self.write_latency_monitor.current_profile()
+                == nzbrush_core::storage::ResolvedStorageProfile::Hdd
+            && self
+                .write_latency_monitor
+                .p95_latency()
+                .is_some_and(|p| p >= Duration::from_millis(25));
+    }
+
+    fn observe_write_completion(&mut self, elapsed: Duration, bytes: usize) {
+        self.write_latency_monitor.observe_batch(elapsed, bytes);
+        // The first high-water transition can precede the first slow sample
+        // or an Auto -> HDD promotion. No waiting for a second transition.
+        if self.downstream_bp_active {
+            self.refresh_writer_pressure();
+        }
+    }
+
     fn update_backpressure_after_enqueue(&mut self) {
         if self.queued_bytes > self.peak_queued_bytes {
             self.peak_queued_bytes = self.queued_bytes;
         }
         if !self.downstream_bp_active && self.queued_bytes >= self.bp_high_bytes {
-            // Sample once on crossing the high watermark, not per article.
-            self.slow_writer = self.write_latency_monitor.current_profile()
-                == nzbrush_core::storage::ResolvedStorageProfile::Hdd
-                && self
-                    .write_latency_monitor
-                    .p95_latency()
-                    .is_some_and(|p| p >= Duration::from_millis(25));
             self.downstream_bp_active = true;
+            self.refresh_writer_pressure();
             self.saw_downstream_backpressure = true;
             self.pool.writer_backpressure(true);
             self.gate.writer_pressure(true);
@@ -364,6 +377,7 @@ impl DiskWriteCoordinator {
     fn reset_backpressure(&mut self) {
         if self.downstream_bp_active {
             self.downstream_bp_active = false;
+            self.slow_writer = false;
             self.pool.writer_backpressure(false);
             self.gate.writer_pressure(false);
         }
@@ -701,8 +715,7 @@ impl DiskWriteCoordinator {
                 self.pending_batches = self.pending_batches.saturating_sub(1);
                 self.queued_bytes = self.queued_bytes.saturating_sub(queued_bytes);
                 self.update_backpressure_after_drain();
-                self.write_latency_monitor
-                    .observe_batch(elapsed, queued_bytes);
+                self.observe_write_completion(elapsed, queued_bytes);
                 telemetry.record(TelemetryEvent::WriteSeg(elapsed));
                 if write_ops > 0 {
                     telemetry.record(TelemetryEvent::DiskWriteOp(elapsed));
@@ -804,8 +817,7 @@ impl DiskWriteCoordinator {
                     self.pending_batches = self.pending_batches.saturating_sub(1);
                     self.queued_bytes = self.queued_bytes.saturating_sub(queued_bytes);
                     self.update_backpressure_after_drain();
-                    self.write_latency_monitor
-                        .observe_batch(elapsed, queued_bytes);
+                    self.observe_write_completion(elapsed, queued_bytes);
                     telemetry.record(TelemetryEvent::WriteSeg(elapsed));
                     if write_ops > 0 {
                         telemetry.record(TelemetryEvent::DiskWriteOp(elapsed));
@@ -1091,8 +1103,7 @@ impl DiskWriteCoordinator {
                 } => {
                     self.pending_batches = self.pending_batches.saturating_sub(1);
                     self.queued_bytes = self.queued_bytes.saturating_sub(queued_bytes);
-                    self.write_latency_monitor
-                        .observe_batch(elapsed, queued_bytes);
+                    self.observe_write_completion(elapsed, queued_bytes);
                     telemetry.record(TelemetryEvent::WriteSeg(elapsed));
                     if write_ops > 0 {
                         telemetry.record(TelemetryEvent::DiskWriteOp(elapsed));
@@ -1181,8 +1192,7 @@ impl DiskWriteCoordinator {
                 elapsed,
             } = ev
             {
-                self.write_latency_monitor
-                    .observe_batch(elapsed, queued_bytes);
+                self.observe_write_completion(elapsed, queued_bytes);
                 telemetry.record(TelemetryEvent::WriteSeg(elapsed));
                 if write_ops > 0 {
                     telemetry.record(TelemetryEvent::DiskWriteOp(elapsed));
@@ -1216,4 +1226,49 @@ fn clone_err(err: &NzbError) -> NzbError {
         NzbError::DiskFull(msg) => NzbError::DiskFull(msg.clone()),
         other => NzbError::Storage(other.to_string()),
     }
+}
+
+#[tokio::test]
+async fn sustained_pressure_updates_admission_after_auto_promotion() {
+    use nzbrush_core::config::StorageIoProfile;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = Config::with_base_dir(tmp.path());
+    let engine = NzbEngine::new(cfg.clone()).unwrap();
+    let limits = DownloadPipelineLimits {
+        work_cap: 16,
+        result_cap: 16,
+        inflight_byte_budget: 32 << 20,
+        ready_queue_cap: 16,
+    };
+    let budget = AsyncDecodeBudget::new(limits.inflight_byte_budget);
+    let mut writer = DiskWriteCoordinator::spawn(
+        "slow",
+        tmp.path(),
+        &cfg,
+        limits,
+        engine.pool.clone(),
+        budget.budget().clone(),
+        engine.limiter.metrics.clone(),
+        engine.faults.storage_fault_probe(),
+    )
+    .unwrap();
+    writer.write_latency_monitor =
+        AdaptiveWriteLatencyMonitor::new(StorageIoProfile::Auto, ResolvedStorageProfile::Ssd);
+    writer.queued_bytes = writer.bp_high_bytes;
+    writer.update_backpressure_after_enqueue();
+    assert!(!writer.slow_writer);
+    for _ in 0..32 {
+        writer.observe_write_completion(Duration::from_millis(100), 1 << 20);
+    }
+    let policy = |w: &mut DiskWriteCoordinator| {
+        w.poll_step(&mut HashMap::new(), &cfg, 32, (3, 750_000_000))
+            .unwrap_or_else(|_| panic!("unexpected disk error"))
+            .admission_policy
+            .max_active_files
+    };
+    assert_eq!(policy(&mut writer), 4);
+    writer.queued_bytes = 0;
+    writer.update_backpressure_after_drain();
+    assert!(!writer.slow_writer);
+    assert_eq!(policy(&mut writer), 6);
 }
