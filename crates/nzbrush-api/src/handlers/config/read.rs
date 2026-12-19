@@ -95,6 +95,7 @@ fn build_misc_config_map(
         "host": effective_host,
         "port": effective_port,
         "url_base": cfg.url_base,
+        "quota_timezone":cfg.quota_timezone,
         "quota_day": cfg.quota_day,
         "preserve_paused_state": cfg.preserve_paused_state,
         "pause_on_post_processing": cfg.pause_on_post_processing,

@@ -23,7 +23,7 @@ axum = { version = "0.7", features = ["multipart", "macros"] }
 base64 = "0.22"
 bytes = "1"
 bzip2 = { version = "0.5", features = ["static"] }
-jiff = { version = "1", default-features = false, features = ["std", "serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

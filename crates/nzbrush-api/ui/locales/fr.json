@@ -1475,7 +1475,7 @@
   "Replace underscores with spaces": "Remplacer les tirets bas par des espaces",
   "NZB URL retries": "Nouvelles tentatives par URL NZB",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Suspendre les tâches plus volumineuses en priorité basse (ex. 4.7G, 0 désactive)",
-  "Quota reset day (1 = Monday, optional HH:MM UTC)": "Jour de remise à zéro du quota (1 = lundi, HH:MM UTC facultatif)",
+  "Quota reset day (1 = Monday, optional HH:MM)": "Jour de remise à zéro du quota (1 = lundi, HH:MM facultatif)",
   "Manual reset": "Réinitialisation manuelle",
   "Remember pause state across restarts": "Conserver la pause au redémarrage",
   "Pause downloads during post-processing (except Force)": "Suspendre les téléchargements pendant le post-traitement (sauf ceux forcés)",
@@ -1530,5 +1530,6 @@
   "SSDP interval (1–600 seconds)": "Intervalle SSDP (1 à 600 secondes)",
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "Empêcher la mise en veille pendant le téléchargement et le post-traitement (macOS et Windows)",
   "Use client IPs forwarded by trusted proxies": "Utiliser les IP clientes transmises par les proxys de confiance",
-  "Trusted HTTPS origins allowed to embed this interface": "Origines HTTPS de confiance autorisées à intégrer cette interface"
+  "Trusted HTTPS origins allowed to embed this interface": "Origines HTTPS de confiance autorisées à intégrer cette interface",
+  "Quota reset time zone (IANA)": "Fuseau de réinitialisation du quota (IANA)"
 }

@@ -1475,7 +1475,7 @@
   "Replace underscores with spaces": "將底線替換為空格",
   "NZB URL retries": "NZB 連結重試次數",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "超過此大小的工作將暫停並設為低優先順序（如 4.7G，0 表示不限）",
-  "Quota reset day (1 = Monday, optional HH:MM UTC)": "配額重設日（1 為週一，可加 HH:MM，UTC）",
+  "Quota reset day (1 = Monday, optional HH:MM)": "配額重設日（1 為週一，可加 HH:MM）",
   "Manual reset": "手動重設",
   "Remember pause state across restarts": "重新啟動後保留暫停狀態",
   "Pause downloads during post-processing (except Force)": "後處理時暫停下載（強制下載除外）",
@@ -1530,5 +1530,6 @@
   "SSDP interval (1–600 seconds)": "SSDP 公告間隔（1–600 秒）",
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "下載或後處理期間防止系統自動休眠（macOS 和 Windows）",
   "Use client IPs forwarded by trusted proxies": "使用信任代理轉送的用戶端 IP",
-  "Trusted HTTPS origins allowed to embed this interface": "允許嵌入本介面的信任 HTTPS 來源"
+  "Trusted HTTPS origins allowed to embed this interface": "允許嵌入本介面的信任 HTTPS 來源",
+  "Quota reset time zone (IANA)": "配額重設時區（IANA）"
 }

@@ -1475,7 +1475,7 @@
   "Replace underscores with spaces": "Заменять подчёркивания пробелами",
   "NZB URL retries": "Повторы загрузки NZB по ссылке",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Приостанавливать более крупные задания с низким приоритетом (например, 4.7G, 0 отключает)",
-  "Quota reset day (1 = Monday, optional HH:MM UTC)": "День сброса квоты (1 — понедельник, можно указать ЧЧ:ММ UTC)",
+  "Quota reset day (1 = Monday, optional HH:MM)": "День сброса квоты (1 — понедельник, можно указать ЧЧ:ММ)",
   "Manual reset": "Сброс вручную",
   "Remember pause state across restarts": "Запоминать паузу при перезапуске",
   "Pause downloads during post-processing (except Force)": "Приостанавливать загрузки при обработке, кроме принудительных",
@@ -1530,5 +1530,6 @@
   "SSDP interval (1–600 seconds)": "Интервал SSDP (1–600 секунд)",
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "Запретить автоматический сон во время загрузки и обработки (macOS и Windows)",
   "Use client IPs forwarded by trusted proxies": "Учитывать IP клиента от доверенных прокси",
-  "Trusted HTTPS origins allowed to embed this interface": "Доверенные источники HTTPS для встраивания интерфейса"
+  "Trusted HTTPS origins allowed to embed this interface": "Доверенные источники HTTPS для встраивания интерфейса",
+  "Quota reset time zone (IANA)": "Часовой пояс сброса квоты (IANA)"
 }

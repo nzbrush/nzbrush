@@ -1475,7 +1475,7 @@
   "Replace underscores with spaces": "밑줄을 공백으로 바꾸기",
   "NZB URL retries": "NZB URL 재시도 횟수",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "이 크기를 초과하면 우선순위를 낮추고 일시 중지(예 4.7G, 0은 제한 없음)",
-  "Quota reset day (1 = Monday, optional HH:MM UTC)": "할당량 초기화일 (1은 월요일, HH:MM UTC 선택 사항)",
+  "Quota reset day (1 = Monday, optional HH:MM)": "할당량 초기화일 (1은 월요일, HH:MM 선택 사항)",
   "Manual reset": "수동 초기화",
   "Remember pause state across restarts": "재시작 후 일시 정지 상태 유지",
   "Pause downloads during post-processing (except Force)": "후처리 중 다운로드 일시 정지 (강제 제외)",
@@ -1530,5 +1530,6 @@
   "SSDP interval (1–600 seconds)": "SSDP 알림 간격 (1~600초)",
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "다운로드 및 후처리 중 자동 절전 방지 (macOS 및 Windows)",
   "Use client IPs forwarded by trusted proxies": "신뢰하는 프록시가 전달한 클라이언트 IP 사용",
-  "Trusted HTTPS origins allowed to embed this interface": "이 UI를 삽입할 수 있는 신뢰된 HTTPS 출처"
+  "Trusted HTTPS origins allowed to embed this interface": "이 UI를 삽입할 수 있는 신뢰된 HTTPS 출처",
+  "Quota reset time zone (IANA)": "할당량 초기화 시간대 (IANA)"
 }

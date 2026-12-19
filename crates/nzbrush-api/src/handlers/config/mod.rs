@@ -539,6 +539,14 @@ fn apply_misc_setting(
             c.backup_dir = (!v.is_empty()).then(|| PathBuf::from(v));
             return misc_ok("backup_dir", v);
         }
+        "quota_timezone" => {
+            let zone = value.trim();
+            if jiff::tz::TimeZone::get(zone).is_err() {
+                return bad_request("Invalid IANA time zone");
+            }
+            c.quota_timezone = zone.to_string();
+            return misc_ok("quota_timezone", zone);
+        }
         "quota_day" => {
             c.quota_day = value.trim().to_owned();
             return misc_ok("quota_day", &c.quota_day);

@@ -28,6 +28,13 @@ mod access;
 use access::{deserialize_host_whitelist, deserialize_local_ranges};
 pub use access::{frame_origins, validate_host_whitelist_entry, validate_local_range_entry};
 
+fn deserialize_quota_timezone<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let zone = String::deserialize(d)?;
+    jiff::tz::TimeZone::get(zone.trim())
+        .map_err(|_| serde::de::Error::custom("Expected an IANA quota time zone"))?;
+    Ok(zone.trim().into())
+}
+
 fn deserialize_ssdp_interval<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let seconds = u32::deserialize(d)?;
     if !(1..=600).contains(&seconds) {
@@ -1409,6 +1416,8 @@ pub struct Config {
     pub script_env_prefixes: Vec<String>,
     pub quota_size_bytes: u64,
     pub quota_day: String,
+    #[serde(deserialize_with = "deserialize_quota_timezone")]
+    pub quota_timezone: String,
     pub quota_period: QuotaPeriod,
     pub quota_resume: bool,
     pub disconnect_on_empty_queue: bool,
@@ -1598,6 +1607,7 @@ impl Default for Config {
             speedlimit_percent: None,
             script_env_prefixes: vec!["NZBRUSH_".to_string()],
             quota_size_bytes: 0,
+            quota_timezone: "UTC".into(),
             quota_day: String::new(),
             quota_period: QuotaPeriod::None,
             quota_resume: false,

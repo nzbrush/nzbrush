@@ -1,7 +1,30 @@
 use super::*;
 use nzbrush_core::config::QuotaPeriod;
 
-// Use the scheduler's UTC calendar. Weeks begin on Monday (epoch was Thursday).
+// Compare real instants before deriving a civil calendar key. Jiff chooses
+// the first occurrence in a fold and shifts a nonexistent time across a gap.
+// Subtracting wall-clock seconds alone would reset twice in a repeated hour.
+fn quota_window(cfg: &Config, now: Timestamp) -> i64 {
+    let period = cfg.quota_period;
+    let input = &cfg.quota_day;
+    if cfg.quota_timezone == "UTC" || matches!(period, QuotaPeriod::Manual | QuotaPeriod::None) {
+        return window(period, now, input);
+    }
+    let Ok(zone) = jiff::tz::TimeZone::get(&cfg.quota_timezone) else {
+        return window(period, now, input);
+    };
+    let (_, offset) = period.reset_at(input).unwrap_or((1, 0));
+    let date = zone.to_datetime(now).date();
+    let boundary = date.at((offset / 3600) as i8, ((offset / 60) % 60) as i8, 0, 0);
+    let Ok(reset) = zone.to_timestamp(boundary) else {
+        return window(period, now, input);
+    };
+    let wall = Offset::UTC.to_timestamp(boundary).unwrap_or(now);
+    let stamp = Timestamp::from_second(wall.as_second() - i64::from(now < reset)).unwrap_or(wall);
+    window(period, stamp, input)
+}
+
+// Weeks begin on Monday (epoch was Thursday).
 fn window(period: QuotaPeriod, now: Timestamp, input: &str) -> i64 {
     let (reset, offset) = period.reset_at(input).unwrap_or((1, 0));
     let seconds = now.as_second() - offset;
@@ -206,7 +229,7 @@ impl Ledger {
         let key = if limit == 0 {
             0
         } else {
-            window(cfg.quota_period, now, &cfg.quota_day)
+            quota_window(cfg, now)
         };
         let resume = cfg.quota_resume;
         let mut q = self.usage.lock();
@@ -405,6 +428,25 @@ mod tests {
         );
         assert!(QuotaPeriod::Week.reset_at("8").is_none());
         assert!(QuotaPeriod::Day.reset_at("24:00").is_none());
+    }
+
+    #[test]
+    fn quota_timezone_follows_local_calendar_and_dst_once() {
+        let key = |zone: &str, clock: &str, stamp: &str| {
+            let mut cfg = Config::with_base_dir(std::env::temp_dir());
+            cfg.quota_period = QuotaPeriod::Day;
+            cfg.quota_timezone = zone.into();
+            cfg.quota_day = clock.into();
+            quota_window(&cfg, stamp.parse().unwrap())
+        };
+        let east = |s| key("Asia/Shanghai", "00:00", s);
+        assert_ne!(east("2026-01-01T15:59:59Z"), east("2026-01-01T16:00:00Z"));
+        let fold = |s| key("America/New_York", "01:30", s);
+        assert_ne!(fold("2025-11-02T05:29:59Z"), fold("2025-11-02T05:30:00Z"));
+        assert_eq!(fold("2025-11-02T05:30:00Z"), fold("2025-11-02T06:00:00Z"));
+        assert_eq!(fold("2025-11-02T06:00:00Z"), fold("2025-11-02T06:30:00Z"));
+        let gap = |s| key("America/New_York", "02:30", s);
+        assert_ne!(gap("2025-03-09T07:29:59Z"), gap("2025-03-09T07:30:00Z"));
     }
 
     #[test]

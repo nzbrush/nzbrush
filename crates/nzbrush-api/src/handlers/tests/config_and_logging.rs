@@ -946,6 +946,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
         ("ssdp_broadcast_interval", "38"),
         ("verify_xff_header", "0"),
         ("frame_ancestors", "https://ui.example:443/"),
+        ("quota_timezone", "Asia/Singapore"),
         ("selftest_host", "ip.example.org"),
         ("local_ranges", "127.0.0.1, 10.2.0.0/16"),
         ("quota_day", "7 19:30"),
@@ -990,6 +991,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
     for (k, v) in [
         ("ssdp_broadcast_interval", "601"),
         ("frame_ancestors", "https://ui.example/x"),
+        ("quota_timezone", "Wrong/Zone"),
         ("selftest_host", "untrusted.invalid/?q=test"),
         ("local_ranges", "10.0.0.0/99"),
         ("host_whitelist", "example.com:555"),
