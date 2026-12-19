@@ -1441,5 +1441,6 @@
   "Adaptive connections": "Adaptive Verbindungsanzahl",
   "Maximum pipeline depth": "Maximale Pipeline-Tiefe",
   "Effective limit": "Effektives Limit",
-  "Storage type": "Speichertyp"
+  "Storage type": "Speichertyp",
+  "Fixed depth": "Feste Tiefe"
 }

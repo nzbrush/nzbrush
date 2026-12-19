@@ -940,16 +940,24 @@ fn handle_special_meta(cfg: &Config, engine: &NzbEngine) -> (StatusCode, Value) 
             let default = (spec.project)(&def);
             let current = (spec.project)(cfg);
             let is_default = default == current;
-            let effective=match spec.key {
-                "storage_io_profile"=>json!(if hdd {"HDD"} else {"SSD"}),
-                "max_concurrent_unpack"=>json!(cfg.unpack_limit(hdd)),
-                "max_pipeline_depth"=>json!(nzbrush_core::config::pipeline_depth_bounds(cfg.articles_per_request,cfg.max_pipeline_depth).1),
-                _=>Value::Null,
+            let fixed_depth = spec.key == "max_pipeline_depth" && !cfg.adaptive_pipeline;
+            let effective = match spec.key {
+                "storage_io_profile" => json!(if hdd { "HDD" } else { "SSD" }),
+                "max_concurrent_unpack" => json!(cfg.unpack_limit(hdd)),
+                "max_pipeline_depth" => {
+                    let (base, ceiling) = nzbrush_core::config::pipeline_depth_bounds(
+                        cfg.articles_per_request, cfg.max_pipeline_depth,
+                    );
+                    json!(if fixed_depth { base } else { ceiling })
+                }
+                _ => Value::Null,
             };
-            let range=special_range(spec.key);
+            let range = special_range(spec.key);
             json!({
                 "key": spec.key,
-                "effective": effective, "range":range,
+                "effective": effective,
+                "fixed_depth": fixed_depth,
+                "range": range,
                 "type": spec.value_type,
                 "default": default,
                 "current": current,

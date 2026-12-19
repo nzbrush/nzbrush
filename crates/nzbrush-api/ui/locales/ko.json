@@ -1441,5 +1441,6 @@
   "Adaptive connections": "연결 수 자동 조정",
   "Maximum pipeline depth": "최대 파이프라인 깊이",
   "Effective limit": "적용된 상한",
-  "Storage type": "저장 장치 유형"
+  "Storage type": "저장 장치 유형",
+  "Fixed depth": "고정 깊이"
 }

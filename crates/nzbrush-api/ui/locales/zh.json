@@ -1441,5 +1441,6 @@
   "Adaptive connections": "自适应连接数",
   "Maximum pipeline depth": "最大流水线深度",
   "Effective limit": "实际上限",
-  "Storage type": "存储介质"
+  "Storage type": "存储介质",
+  "Fixed depth": "固定深度"
 }

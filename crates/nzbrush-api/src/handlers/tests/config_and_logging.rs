@@ -1380,7 +1380,7 @@ async fn special_performance_settings_and_provider_overrides() {
     for (k, v) in [
         ("storage_io_profile", json!("HDD")),
         ("max_concurrent_unpack", json!(1)),
-        ("max_pipeline_depth", json!(21)),
+        ("max_pipeline_depth", json!(2)),
     ] {
         let item = meta["items"]
             .as_array()
@@ -1447,4 +1447,33 @@ async fn special_performance_settings_and_provider_overrides() {
     assert!(resolved().adaptive_pipeline);
     assert_eq!(resolved().adaptive_connections, Some(true));
     assert_eq!(resolved().max_pipeline_depth, 0);
+}
+
+#[tokio::test]
+async fn special_depth_tracks_fixed_base_and_adaptive_ceiling() {
+    let api = TestApiHarness::new(false).await;
+    for (key, value, expected, fixed) in [
+        ("articles_per_request", 2, 12, false),
+        ("adaptive_pipeline", 0, 2, true),
+        ("max_pipeline_depth", 1, 1, true),
+        ("max_pipeline_depth", 0, 2, true),
+        ("adaptive_pipeline", 1, 12, false),
+        ("articles_per_request", 16, 16, false),
+    ] {
+        let result = api
+            .post_json(&format!(
+                "mode=set_config&section=misc&keyword={key}&value={value}"
+            ))
+            .await;
+        assert_eq!(result["status"], true);
+        let meta = api.get_json("mode=special_meta").await;
+        let item = meta["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == "max_pipeline_depth")
+            .unwrap();
+        assert_eq!(item["effective"], expected);
+        assert_eq!(item["fixed_depth"], fixed);
+    }
 }

@@ -1441,5 +1441,6 @@
   "Adaptive connections": "接続数の自動調整",
   "Maximum pipeline depth": "パイプラインの最大深度",
   "Effective limit": "適用される上限",
-  "Storage type": "ストレージの種類"
+  "Storage type": "ストレージの種類",
+  "Fixed depth": "固定深度"
 }

@@ -1069,7 +1069,9 @@
     const profiles = [["auto", I18N.t("Automatic")], ["ssd", "SSD"], ["hdd", "HDD"]];
     types.set("profile", I18N.t("Storage type"));
     const effective = it => {
-      if (it.effective == null || ![0, "auto"].includes(it.current)) return "";
+      if (it.effective == null) return "";
+      if (it.fixed_depth) return I18N.t("Fixed depth") + " · " + it.effective;
+      if (![0, "auto"].includes(it.current)) return "";
       return (it.type === "profile" ? I18N.t("Storage type") : I18N.t("Effective limit")) + " · " + it.effective;
     };
     function inputFor(it) {

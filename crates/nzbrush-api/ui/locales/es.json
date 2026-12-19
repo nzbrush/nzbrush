@@ -1441,5 +1441,6 @@
   "Adaptive connections": "Conexiones adaptativas",
   "Maximum pipeline depth": "Profundidad máxima de la canalización",
   "Effective limit": "Límite efectivo",
-  "Storage type": "Tipo de almacenamiento"
+  "Storage type": "Tipo de almacenamiento",
+  "Fixed depth": "Profundidad fija"
 }

@@ -1441,5 +1441,6 @@
   "Adaptive connections": "自動調整連線數",
   "Maximum pipeline depth": "管線深度上限",
   "Effective limit": "實際上限",
-  "Storage type": "儲存裝置類型"
+  "Storage type": "儲存裝置類型",
+  "Fixed depth": "固定深度"
 }

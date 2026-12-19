@@ -1441,5 +1441,6 @@
   "Adaptive connections": "Adaptief aantal verbindingen",
   "Maximum pipeline depth": "Maximale pijplijndiepte",
   "Effective limit": "Effectieve limiet",
-  "Storage type": "Opslagtype"
+  "Storage type": "Opslagtype",
+  "Fixed depth": "Vaste diepte"
 }

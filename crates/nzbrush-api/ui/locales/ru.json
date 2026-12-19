@@ -1441,5 +1441,6 @@
   "Adaptive connections": "Адаптивное число соединений",
   "Maximum pipeline depth": "Максимальная глубина конвейера",
   "Effective limit": "Действующий предел",
-  "Storage type": "Тип накопителя"
+  "Storage type": "Тип накопителя",
+  "Fixed depth": "Фиксированная глубина"
 }

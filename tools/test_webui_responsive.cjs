@@ -582,7 +582,8 @@ test("views-config.js renders responsive cards with data-labels across config se
     { key: "storage_io_profile", type: "profile", description: "Storage type", current: "auto", default: "auto", effective: "SSD", is_default: true },
     { key: "tail_hedge_delay_ms", type: "integer", description: "Wait before duplicate requests (ms)", current: 2000, default: 2000, range: [500,30000], is_default: true },
     { key: "max_concurrent_unpack", type: "integer", description: "Concurrent extractions per storage path (0 = automatic)", current: 0, default: 0, effective: 2, range: [0,4], is_default: true },
-    { key: "adaptive_pipeline", type: "boolean", description: "Adaptive pipeline", current: true, default: true, is_default: true },
+    { key: "adaptive_pipeline", type: "boolean", description: "Adaptive pipeline", current: false, default: true, is_default: false },
+    { key: "max_pipeline_depth", type: "integer", description: "Maximum pipeline depth", current: 0, default: 0, effective: 2, fixed_depth: true, is_default: true },
     { key: "download_timeline", type: "boolean", description: "Save download timelines for troubleshooting", current: true, default: true, is_default: true },
     { key: "par2_inplace", description: "PAR2", type: "boolean", effect: "next_use", current: false, default: true },
     { key: "allowed_root_dirs", description: "Roots", type: "csv", effect: "hot", current: "", default: "" },
@@ -626,6 +627,7 @@ test("views-config.js renders responsive cards with data-labels across config se
         assert.equal(html.match(/<section data-spec-group>/g).length, 7);
         assert.ok(html.includes(translated("Performance monitoring")), lang);
         assert.ok(html.includes(translated("Effective limit") + " · 2"), lang);
+        assert.ok(html.includes(translated("Fixed depth") + " · 2"), lang);
         assert.match(html, /min="500" max="30000"/);
         assert.match(html, /data-spec-input="storage_io_profile"[^>]*><option value="auto" selected/);
         assert.ok(html.includes(translated("Restore default")), lang);

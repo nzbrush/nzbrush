@@ -1441,5 +1441,6 @@
   "Adaptive connections": "ปรับจำนวนการเชื่อมต่ออัตโนมัติ",
   "Maximum pipeline depth": "ความลึกสูงสุดของไปป์ไลน์",
   "Effective limit": "ขีดจำกัดที่ใช้จริง",
-  "Storage type": "ประเภทที่จัดเก็บ"
+  "Storage type": "ประเภทที่จัดเก็บ",
+  "Fixed depth": "ความลึกคงที่"
 }
