@@ -806,13 +806,15 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
 
     // Case 1: Outer archive containing intact payload + nested `.par2` (verifies OK with NO repair).
     // Tested across pp=Delete and pp=Unpack, both local and simulated cross-FS staging.
-    for (pp_level, cross_fs) in [
-        (PostProcessLevel::Delete, false),
-        (PostProcessLevel::Delete, true),
-        (PostProcessLevel::Unpack, false),
-        (PostProcessLevel::Unpack, true),
+    for (pp_level, cross_fs, process, cleanup) in [
+        (PostProcessLevel::Delete, false, true, true),
+        (PostProcessLevel::Delete, true, true, true),
+        (PostProcessLevel::Unpack, false, true, true),
+        (PostProcessLevel::Unpack, true, true, true),
+        (PostProcessLevel::Delete, false, true, false),
+        (PostProcessLevel::Delete, false, false, true),
     ] {
-        let tag = format!("nested_par2_clean_{pp_level:?}_{cross_fs}");
+        let tag = format!("nested_par2_clean_{pp_level:?}_{cross_fs}_{process}_{cleanup}");
         let src_dir = tmp.path().join(format!("{tag}_src"));
         std::fs::create_dir_all(&src_dir).unwrap();
         let data_file = src_dir.join("payload.bin");
@@ -840,6 +842,8 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
 
         let nzb_files = ["outer.rar"];
         let mut h = PostProcTestHarness::new(&tmp.path().join(&tag), &tag, &nzb_files);
+        h.cfg.enable_par_cleanup = cleanup;
+        h.cfg.process_unpacked_par2 = process;
         h.no_deobfuscate().set_pp(pp_level);
 
         create_rar5_volumes(
@@ -875,8 +879,9 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
                     names.contains(&"payload.bin".to_string()),
                     "{tag}: expected payload.bin in {names:?}"
                 );
-                assert!(
-                    !names.iter().any(|n| n.ends_with(".par2")),
+                assert_eq!(
+                    names.iter().filter(|n| n.ends_with(".par2")).count(),
+                    if process && cleanup { 0 } else { 2 },
                     "{tag}: verified nested .par2 should be cleaned, got {names:?}"
                 );
             }

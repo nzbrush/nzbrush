@@ -797,7 +797,8 @@ pub(super) async fn stage_and_publish_output(
     let archive_source_index = PathMatchIndex::from_set(&archive_source_files);
     let work_files = list_non_meta_files(&job.work_dir)?;
     for f in work_files {
-        let is_par2 = !claimed_protected_paths.contains(&f)
+        let is_par2 = cfg.enable_par_cleanup
+            && !claimed_protected_paths.contains(&f)
             && if intact_downloaded_paths.contains(&f) {
                 fs_ops::is_primary_par2_file_path(&f)
             } else {

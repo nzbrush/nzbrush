@@ -211,7 +211,9 @@ pub(super) async fn run_unpack_stage_for_lane(
                     renamed_volumes,
                 } => {
                     if fast_lane {
-                        if unpack_staging.exists() && !find_par2_files(&unpack_staging)?.is_empty()
+                        if cfg.process_unpacked_par2
+                            && unpack_staging.exists()
+                            && !find_par2_files(&unpack_staging)?.is_empty()
                         {
                             return Ok(UnpackStageOutcome::Finish(
                                 PostProcResult::DeferToStandardLane {
@@ -241,7 +243,7 @@ pub(super) async fn run_unpack_stage_for_lane(
                         }
                     }
                     used_direct_unpack = true;
-                    if !had_du_par2_cache {
+                    if cfg.process_unpacked_par2 && !had_du_par2_cache {
                         nested_par2_cache
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -478,7 +480,7 @@ pub(super) async fn run_unpack_stage_for_lane(
                         .cloned()
                         .collect()
                 };
-                if !archives_to_prescan.is_empty() {
+                if cfg.process_unpacked_par2 && !archives_to_prescan.is_empty() {
                     prescan_archives_into_nested_par2_cache(
                         &archives_to_prescan,
                         &work_files,
@@ -647,18 +649,20 @@ pub(super) async fn run_unpack_stage_for_lane(
                         Arc::clone(&nested_par2_cache),
                     ));
                 }
-                prescan_archives_into_nested_par2_cache(
-                    &nested,
-                    &inner_files,
-                    &unpack_staging,
-                    true,
-                    cfg.flat_unpack,
-                    &passwords,
-                    &nested_par2_cache,
-                    &unpack_staging,
-                    cancel,
-                )
-                .await?;
+                if cfg.process_unpacked_par2 {
+                    prescan_archives_into_nested_par2_cache(
+                        &nested,
+                        &inner_files,
+                        &unpack_staging,
+                        true,
+                        cfg.flat_unpack,
+                        &passwords,
+                        &nested_par2_cache,
+                        &unpack_staging,
+                        cancel,
+                    )
+                    .await?;
+                }
                 let pw_sources = summarize_password_sources(&passwords);
                 tracing::info!(
                     component = "unpack",

@@ -219,6 +219,9 @@ pub(super) async fn verify_and_repair_nested_par2_stage(
     broken_output_files: &mut HashSet<PathBuf>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Option<PostProcResult>> {
+    if !cfg.process_unpacked_par2 {
+        return Ok(None);
+    }
     match run_nested_par2_verify_and_repair(
         cfg,
         store,

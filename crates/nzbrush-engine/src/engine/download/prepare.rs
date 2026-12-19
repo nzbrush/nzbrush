@@ -228,7 +228,9 @@ impl NzbEngine {
         // Keep the index and any explicitly requested recovery volumes ahead of data.
         let mut ordered_files: Vec<JobFileRecord> = all_files
             .iter()
-            .filter(|f| !f.deleted && (cfg.enable_all_par || !f.is_par2_recovery))
+            .filter(|f| {
+                !f.deleted && (cfg.enable_all_par || !cfg.enable_par_cleanup || !f.is_par2_recovery)
+            })
             .cloned()
             .collect();
         if ordered_files.is_empty() {

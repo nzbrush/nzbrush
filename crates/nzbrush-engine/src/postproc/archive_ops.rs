@@ -502,7 +502,10 @@ pub(super) async fn run_nested_par2_verify_and_repair(
         }
 
         // Remove verified/repaired nested `.par2` metadata files so they do not clutter published output.
-        if all_dir_sets_ok && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() {
+        if cfg.enable_par_cleanup
+            && all_dir_sets_ok
+            && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
+        {
             let mut cache_guard = nested_par2_cache.lock().unwrap_or_else(|e| e.into_inner());
             for p in &par2_paths {
                 if std::fs::remove_file(p).is_ok() {

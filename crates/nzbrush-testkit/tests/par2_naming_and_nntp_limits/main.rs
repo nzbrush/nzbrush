@@ -219,10 +219,11 @@ async fn enable_all_par_fetches_every_recovery_article_even_for_intact_payloads(
     let (xml, articles) = build_nzb_from_paths("intact", paths, 8192);
     assert_eq!(par.len(), 3);
 
-    for fetch_all in [false, true] {
+    for (fetch_all, cleanup) in [(false, true), (true, true), (false, false)] {
         let h = EngineTestHarness::builder()
             .articles(articles.clone())
             .configure(move |cfg| {
+                cfg.enable_par_cleanup = cleanup;
                 if fetch_all {
                     cfg.enable_all_par = true;
                 }
@@ -240,12 +241,16 @@ async fn enable_all_par_fetches_every_recovery_article_even_for_intact_payloads(
         }
         let job = h.job(&id);
         assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
-        assert_eq!(read_published_payload(&job.final_dir.unwrap()), payload);
+        let out = job.final_dir.unwrap();
+        assert_eq!(read_published_payload(&out), payload);
+        for path in &par {
+            assert_eq!(out.join(path.file_name().unwrap()).exists(), !cleanup);
+        }
         for volume in &par[1..] {
             let ids = file_segment_message_ids(&xml, volume.file_name().unwrap().to_str().unwrap());
             assert!(ids.len() > 1);
             for id in ids {
-                assert_eq!(h.state.requests_for(&id) > 0, fetch_all, "{id}");
+                assert_eq!(h.state.requests_for(&id) > 0, fetch_all || !cleanup, "{id}");
             }
         }
         h.shutdown();
