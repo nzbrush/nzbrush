@@ -1495,5 +1495,9 @@
   "Private backup folder (absolute path, Unix mode 0700)": "Pasta privada de backup (caminho absoluto, Unix 0700)",
   "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "Permitir o primeiro PROPER, REAL ou REPACK na verificação inteligente",
   "Warn when a duplicate is paused or rejected": "Avisar ao pausar ou rejeitar duplicatas",
-  "Check NZB backup filenames for duplicates": "Verificar nomes de backups NZB para detectar duplicatas"
+  "Check NZB backup filenames for duplicates": "Verificar nomes de backups NZB para detectar duplicatas",
+  "Detect individual episodes in season packs": "Detectar episódios em pacotes de temporada",
+  "Keep these extensions during deobfuscation": "Preservar estas extensões ao desofuscar",
+  "Maximum folder name length (characters)": "Tamanho máximo do nome da pasta (caracteres)",
+  "Multipart label (%1 = part number)": "Rótulo de partes (%1 = número)"
 }

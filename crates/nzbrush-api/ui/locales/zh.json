@@ -1495,5 +1495,9 @@
   "Private backup folder (absolute path, Unix mode 0700)": "专用备份目录（绝对路径，Unix 权限 0700）",
   "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "智能查重时放行首个修正版（PROPER、REAL、REPACK）",
   "Warn when a duplicate is paused or rejected": "暂停或拒绝重复任务时发出警告",
-  "Check NZB backup filenames for duplicates": "查重时检查 NZB 备份文件名"
+  "Check NZB backup filenames for duplicates": "查重时检查 NZB 备份文件名",
+  "Detect individual episodes in season packs": "从整季包中识别各集",
+  "Keep these extensions during deobfuscation": "还原文件名时保留这些扩展名",
+  "Maximum folder name length (characters)": "目录名长度上限（字符）",
+  "Multipart label (%1 = part number)": "多文件编号格式（%1 为序号）"
 }

@@ -503,6 +503,18 @@ fn apply_misc_setting(
         "dupes_propercheck" => misc_bool!(dupes_propercheck),
         "warn_dupl_jobs" => misc_bool!(warn_dupl_jobs),
         "backup_for_duplicates" => misc_bool!(backup_for_duplicates),
+        "enable_season_sorting" => misc_bool!(enable_season_sorting),
+        "ext_rename_ignore" => misc_csv!(ext_rename_ignore),
+        "max_foldername_length" => {
+            let Ok(v) = value.trim().parse::<usize>() else {
+                return bad_request("Invalid max_foldername_length");
+            };
+            if !(1..=245).contains(&v) {
+                return bad_request("Invalid max_foldername_length");
+            }
+            c.max_foldername_length = v;
+            return misc_ok("max_foldername_length", v);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

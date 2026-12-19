@@ -246,6 +246,7 @@
             <button type="button" class="secondary sm" data-preset="%sn/%y/%sn - %y-%0m-%0d.%ext" data-ptype="date">${esc(I18N.t("Preset: Date"))}</button>
           </div>
           ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, anime" })}
+          ${uiField({ id: "so-label", param: "multipart_label", trim: true, label: I18N.t("Multipart label (%1 = part number)"), placeholder: "CD%1" })}
           ${uiField({ id: "so-min", param: "min_size_bytes", type: "number", min: 0, label: I18N.t("Minimum size to rename (bytes)"), value: 0 })}
           <p class="muted">${esc(I18N.t("Smaller files and samples are moved without renaming."))}</p>
           ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}

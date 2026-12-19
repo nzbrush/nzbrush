@@ -1495,5 +1495,9 @@
   "Private backup folder (absolute path, Unix mode 0700)": "Закрытая папка резервных копий (абсолютный путь, Unix 0700)",
   "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "Разрешить первый PROPER, REAL или REPACK при умной проверке",
   "Warn when a duplicate is paused or rejected": "Предупреждать о приостановке или отклонении дубликата",
-  "Check NZB backup filenames for duplicates": "Искать дубликаты по именам резервных копий NZB"
+  "Check NZB backup filenames for duplicates": "Искать дубликаты по именам резервных копий NZB",
+  "Detect individual episodes in season packs": "Определять серии в раздачах целых сезонов",
+  "Keep these extensions during deobfuscation": "Сохранять эти расширения при восстановлении имён",
+  "Maximum folder name length (characters)": "Максимальная длина имени папки в символах",
+  "Multipart label (%1 = part number)": "Метка части (%1 — номер)"
 }

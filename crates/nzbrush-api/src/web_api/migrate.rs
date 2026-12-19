@@ -294,6 +294,9 @@ fn build_switch_plan(
     include_switch!(dupes_propercheck);
     include_switch!(warn_dupl_jobs);
     include_switch!(backup_for_duplicates);
+    include_switch!(enable_season_sorting);
+    include_switch!(ext_rename_ignore);
+    include_switch!(max_foldername_length);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -419,6 +422,15 @@ fn apply_switch_plan(
             "warn_dupl_jobs" => candidate.warn_dupl_jobs = parsed_cfg.warn_dupl_jobs,
             "backup_for_duplicates" => {
                 candidate.backup_for_duplicates = parsed_cfg.backup_for_duplicates
+            }
+            "enable_season_sorting" => {
+                candidate.enable_season_sorting = parsed_cfg.enable_season_sorting
+            }
+            "ext_rename_ignore" => {
+                candidate.ext_rename_ignore = parsed_cfg.ext_rename_ignore.clone()
+            }
+            "max_foldername_length" => {
+                candidate.max_foldername_length = parsed_cfg.max_foldername_length
             }
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,

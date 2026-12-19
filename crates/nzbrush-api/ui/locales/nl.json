@@ -1495,5 +1495,9 @@
   "Private backup folder (absolute path, Unix mode 0700)": "Privéback-upmap (absoluut pad, Unix 0700)",
   "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "Eerste PROPER, REAL of REPACK bij slimme controle toestaan",
   "Warn when a duplicate is paused or rejected": "Waarschuwen bij gepauzeerde of geweigerde duplicaten",
-  "Check NZB backup filenames for duplicates": "NZB-back-upnamen op duplicaten controleren"
+  "Check NZB backup filenames for duplicates": "NZB-back-upnamen op duplicaten controleren",
+  "Detect individual episodes in season packs": "Afleveringen in seizoenspakketten herkennen",
+  "Keep these extensions during deobfuscation": "Deze extensies bij naamherstel behouden",
+  "Maximum folder name length (characters)": "Maximale mapnaamlengte (tekens)",
+  "Multipart label (%1 = part number)": "Deellabel (%1 = nummer)"
 }

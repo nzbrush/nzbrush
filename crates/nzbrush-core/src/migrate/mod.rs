@@ -293,6 +293,29 @@ pub fn import_legacy_ini_with_context(
         bool_setting!("dupes_propercheck", dupes_propercheck),
         bool_setting!("warn_dupl_jobs", warn_dupl_jobs),
         bool_setting!("backup_for_duplicates", backup_for_duplicates),
+        bool_setting!("enable_season_sorting", enable_season_sorting),
+        ("ext_rename_ignore", "ext_rename_ignore", false, |v, c| {
+            c.ext_rename_ignore = split_ini_list(v);
+            MiscOutcome::Applied
+        }),
+        (
+            "max_foldername_length",
+            "max_foldername_length",
+            true,
+            |v, c| {
+                if let Some(x) = v
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=245).contains(n))
+                {
+                    c.max_foldername_length = x;
+                    MiscOutcome::Applied
+                } else {
+                    MiscOutcome::Warning("Invalid max_foldername_length".into())
+                }
+            },
+        ),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

@@ -1495,5 +1495,9 @@
   "Private backup folder (absolute path, Unix mode 0700)": "โฟลเดอร์สำรองส่วนตัว (พาธเต็ม สิทธิ์ Unix 0700)",
   "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "อนุญาต PROPER, REAL หรือ REPACK ครั้งแรกในการตรวจซ้ำอัจฉริยะ",
   "Warn when a duplicate is paused or rejected": "เตือนเมื่อพักหรือปฏิเสธงานซ้ำ",
-  "Check NZB backup filenames for duplicates": "ตรวจงานซ้ำจากชื่อไฟล์สำรอง NZB"
+  "Check NZB backup filenames for duplicates": "ตรวจงานซ้ำจากชื่อไฟล์สำรอง NZB",
+  "Detect individual episodes in season packs": "ตรวจหาตอนในชุดทั้งซีซัน",
+  "Keep these extensions during deobfuscation": "เก็บนามสกุลเหล่านี้เมื่อกู้ชื่อไฟล์",
+  "Maximum folder name length (characters)": "ความยาวชื่อโฟลเดอร์สูงสุด (อักขระ)",
+  "Multipart label (%1 = part number)": "ป้ายกำกับส่วน (%1 = หมายเลข)"
 }

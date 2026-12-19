@@ -1495,5 +1495,9 @@
   "Private backup folder (absolute path, Unix mode 0700)": "Carpeta privada de copias (ruta absoluta, Unix 0700)",
   "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "Permitir el primer PROPER, REAL o REPACK en la detección inteligente",
   "Warn when a duplicate is paused or rejected": "Avisar al pausar o rechazar duplicados",
-  "Check NZB backup filenames for duplicates": "Buscar duplicados por nombre en las copias NZB"
+  "Check NZB backup filenames for duplicates": "Buscar duplicados por nombre en las copias NZB",
+  "Detect individual episodes in season packs": "Detectar episodios en paquetes de temporada",
+  "Keep these extensions during deobfuscation": "Mantener estas extensiones al desofuscar",
+  "Maximum folder name length (characters)": "Longitud máxima de los nombres de carpeta (caracteres)",
+  "Multipart label (%1 = part number)": "Etiqueta multiparte (%1 = número)"
 }

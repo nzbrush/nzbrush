@@ -1495,5 +1495,9 @@
   "Private backup folder (absolute path, Unix mode 0700)": "전용 백업 폴더 (절대 경로, Unix 권한 0700)",
   "Allow the first PROPER, REAL or REPACK release in smart duplicate checks": "스마트 중복 검사 시 첫 PROPER, REAL 또는 REPACK 허용",
   "Warn when a duplicate is paused or rejected": "중복 작업 일시 정지 또는 거부 시 경고",
-  "Check NZB backup filenames for duplicates": "NZB 백업 파일명으로 중복 검사"
+  "Check NZB backup filenames for duplicates": "NZB 백업 파일명으로 중복 검사",
+  "Detect individual episodes in season packs": "시즌 묶음에서 개별 에피소드 인식",
+  "Keep these extensions during deobfuscation": "파일명 복원 시 유지할 확장자",
+  "Maximum folder name length (characters)": "폴더 이름 최대 글자 수",
+  "Multipart label (%1 = part number)": "분할 파일 표시 (%1은 번호)"
 }

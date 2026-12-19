@@ -952,6 +952,7 @@
       ["sw-process_unpacked_par2", "process_unpacked_par2", I18N.t("Process PAR2 files found inside archives")],
       ["sw-enable_all_par", "enable_all_par", I18N.t("Download all PAR2 recovery volumes")],
       ["sw-onlyver", "only_process_verified", I18N.t("Only unpack verified jobs during post-processing")],
+      ["sw-enable_season_sorting", "enable_season_sorting", I18N.t("Detect individual episodes in season packs")],
       ["sw-deobf", "deobfuscate_final_filenames", I18N.t("Deobfuscate final filenames")],
       ["sw-repsp", "replace_spaces", I18N.t("Replace spaces with underscores")],
       ["sw-replace_underscores", "replace_underscores", I18N.t("Replace underscores with spaces")],
@@ -974,6 +975,7 @@
               ${uiField({ id: "sw-max_url_retries", param: "max_url_retries", type: "number", min: 0, max: 255, label: I18N.t("NZB URL retries"), value: m.max_url_retries ?? 2 })}
               ${uiField({ id: "sw-propdelay", param: "propagation_delay", type: "number", min: 0, label: I18N.t("Wait after posting (minutes)"), value: m.propagation_delay ?? 0 })}
               ${uiSelect({ id: "sw-auto_sort", param: "auto_sort", label: I18N.t("Sort within each priority when adding jobs"), options: [["", I18N.t("Off")], ["remaining asc", I18N.t("Most progress first")], ["remaining_bytes asc", I18N.t("Least remaining data first")], ["avg_age desc", I18N.t("Post age, oldest first")], ["avg_age asc", I18N.t("Post age, newest first")], ["name asc", I18N.t("Name, A → Z")], ["name desc", I18N.t("Name, Z → A")], ["size asc", I18N.t("Size, smallest first")], ["size desc", I18N.t("Size, largest first")]], selected: m.auto_sort || "" })}
+              ${uiField({ id: "sw-max_foldername_length", param: "max_foldername_length", trim: true, type: "number", min: 1, max: 245, label: I18N.t("Maximum folder name length (characters)"), value: m.max_foldername_length ?? 245 })}
               ${uiField({ id: "sw-size_limit", param: "size_limit", trim: true, label: I18N.t("Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"), value: m.size_limit ?? 0 })}
             </div>
           </div>
@@ -998,6 +1000,7 @@
             ${uiCheck({ id: "sw-extension_allowlist", param: "extension_allowlist", checked: !!m.extension_allowlist, label: I18N.t("Allow only listed extensions (files without an extension are allowed)") })}
             ${uiSelect({ id: "sw-unwmode", param: "unwanted_extensions_mode", label: I18N.t("Action for disallowed extensions"), options: [[0, I18N.t("0 - Off")], [1, I18N.t("1 - Pause")], [2, I18N.t("2 - Fail")]], selected: Number(m.unwanted_extensions_mode || 0) })}
             ${uiField({ id: "sw-cleanup", param: "cleanup_list", label: listLabel(I18N.t("File extensions to remove after processing")), value: (m.cleanup_list || []).join(", "), placeholder: "nfo, sfv, srr" })}
+            ${uiField({ id: "sw-ext_rename_ignore", param: "ext_rename_ignore", label: listLabel(I18N.t("Keep these extensions during deobfuscation")), value: (m.ext_rename_ignore || []).join(", ") })}
             ${uiField({ id: "sw-qcignore", param: "quick_check_ext_ignore", label: listLabel(I18N.t("File extensions to ignore during PAR2 quick checks")), value: (m.quick_check_ext_ignore || []).join(", "), placeholder: "nfo, sfv, srr" })}
             <div class="grid-3">
               ${uiSelect({ id: "sw-nodup", param: "no_dupes", label: I18N.t("Exact Dupes"), options: dupOptions(), selected: Number(m.no_dupes || 0) })}
