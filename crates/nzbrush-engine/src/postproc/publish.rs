@@ -521,7 +521,7 @@ pub(super) async fn persist_postproc_checkpoint(
     let files_owned = work_files.to_vec();
     let stage_owned = stage.to_string();
     let span = tracing::Span::current();
-    let built = tokio::task::spawn_blocking(move || {
+    let built = crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         let mut entries = Vec::with_capacity(files_owned.len());
         for path in files_owned {
@@ -1336,7 +1336,7 @@ pub(super) async fn stage_and_publish_output(
     let target_base_c = target_base.clone();
     let span = tracing::Span::current();
 
-    let publish_res = tokio::task::spawn_blocking(move || {
+    let publish_res = crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         let publish_lock_ref = publish_lock.as_deref();
         let _marker = super::fs_ops::marker::acquire(

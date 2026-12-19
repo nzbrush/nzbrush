@@ -132,7 +132,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
         let index_file_map = map_par2_index_files(&par2_paths);
         let par2_paths_load = par2_paths.clone();
         let span = tracing::Span::current();
-        let load_res = tokio::task::spawn_blocking(move || {
+        let load_res = crate::postproc::priority::spawn_blocking(move || {
             let _enter = span.enter();
             load_par2_files(&par2_paths_load)
         })
@@ -198,7 +198,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
             let cache_v = Arc::clone(nested_par2_cache);
             let verify_start = Instant::now();
             let span = tracing::Span::current();
-            let (set, vrep) = tokio::task::spawn_blocking(move || {
+            let (set, vrep) = crate::postproc::priority::spawn_blocking(move || {
                 let _enter = span.enter();
                 let verifier = cache_v
                     .lock()
@@ -256,7 +256,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 let cache_v = Arc::clone(nested_par2_cache);
                 let phase2_start = Instant::now();
                 let span = tracing::Span::current();
-                let (s2, v2) = tokio::task::spawn_blocking(move || {
+                let (s2, v2) = crate::postproc::priority::spawn_blocking(move || {
                     let _enter = span.enter();
                     let verifier = cache_v
                         .lock()
@@ -421,7 +421,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     );
                     let span = tracing::Span::current();
                     let (repaired_set, repaired_vrep, rrep) =
-                        tokio::task::spawn_blocking(move || {
+                        crate::postproc::priority::spawn_blocking(move || {
                             let _enter = span.enter();
                             let rrep = repair_par2_set_cancellable(
                                 &set,
@@ -605,7 +605,7 @@ pub(super) async fn try_rar_recovery_on_par2_shortfall(
     let par2_verify_threads = cfg.par2_scan_threads();
     let reverify_start = Instant::now();
     let span = tracing::Span::current();
-    let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
+    let (re_set, re_vrep) = crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         if let Some(cache) = cache_v2 {
             let verifier = cache
@@ -685,7 +685,7 @@ pub(super) async fn run_extract_in_blocking(
     let passwords_c = passwords.to_vec();
     let cancel_c = Arc::clone(cancel);
     let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || {
+    crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         let _turn = gate.enter(&cancel_c).ok_or(NzbError::Cancelled)?;
         extract_archive_set_with_options(
@@ -724,7 +724,7 @@ pub(super) async fn run_rar_recovery_in_dir(
     let dir_c = dir.to_path_buf();
     let cancel_c = Arc::clone(cancel);
     let span = tracing::Span::current();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         attempt_rar_recovery(&dir_c, &candidate_files, Some(&cancel_c))
     })

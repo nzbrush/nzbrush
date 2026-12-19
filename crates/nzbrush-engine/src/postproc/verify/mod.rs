@@ -246,7 +246,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                     };
                     let verify_start = Instant::now();
                     let span = tracing::Span::current();
-                    let (set, vrep) = tokio::task::spawn_blocking(move || {
+                    let (set, vrep) = crate::postproc::priority::spawn_blocking(move || {
                         let _enter = span.enter();
                         if should_prune {
                             prune_stale_recovery_slices(&mut set, &claimed_v);
@@ -295,7 +295,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                     let exclude_v = state.claimed_protected_paths.clone();
                     let verify_start = Instant::now();
                     let span = tracing::Span::current();
-                    let (set, vrep) = tokio::task::spawn_blocking(move || {
+                    let (set, vrep) = crate::postproc::priority::spawn_blocking(move || {
                         let _enter = span.enter();
                         if should_prune {
                             prune_stale_recovery_slices(&mut set, &exclude_v);
@@ -386,7 +386,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                     let cancel_v = Arc::clone(cancel);
                     let phase2_start = Instant::now();
                     let span = tracing::Span::current();
-                    let (s2, v2) = tokio::task::spawn_blocking(move || {
+                    let (s2, v2) = crate::postproc::priority::spawn_blocking(move || {
                         let _enter = span.enter();
                         verify_par2_set_phase2_with_streaming_cancellable(
                             &set,
@@ -709,7 +709,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                         );
                         let span = tracing::Span::current();
                         let (repaired_set, repaired_vrep, rrep) =
-                            tokio::task::spawn_blocking(move || {
+                            crate::postproc::priority::spawn_blocking(move || {
                                 let _enter = span.enter();
                                 let rrep = repair_par2_set_cancellable(
                                     &set,

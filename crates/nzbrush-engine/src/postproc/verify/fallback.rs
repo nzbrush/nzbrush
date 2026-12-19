@@ -251,7 +251,7 @@ pub(super) async fn run_sfv_fallback(
         let incomplete_job_paths_sfv = incomplete_job_paths.clone();
         let sfv_start = Instant::now();
         let span = tracing::Span::current();
-        let sfv_res = tokio::task::spawn_blocking(move || {
+        let sfv_res = crate::postproc::priority::spawn_blocking(move || {
             let _enter = span.enter();
             verify_sfv_files(
                 &work_dir_sfv,

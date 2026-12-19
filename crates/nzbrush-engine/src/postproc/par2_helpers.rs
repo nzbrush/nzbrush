@@ -290,7 +290,7 @@ pub(super) struct LoadedPar2Sets {
 
 pub(super) async fn load_discovered_par2_sets(par2_paths: Vec<PathBuf>) -> Result<LoadedPar2Sets> {
     let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || {
+    crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         let mut primary_par2_paths = Vec::with_capacity(par2_paths.len());
         let mut heuristic_par2_paths = Vec::new();

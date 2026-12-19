@@ -147,13 +147,14 @@ pub(super) async fn fetch_par2_recovery_volumes<F: Par2VolumeFetcher>(
     if !vrep.repairable && !has_unsafe_entries && *any_recovery_fetched {
         let work_dir_r = job.work_dir.clone();
         let span = tracing::Span::current();
-        let (refreshed_set, refreshed_vrep) = tokio::task::spawn_blocking(move || {
-            let _enter = span.enter();
-            let _ = refresh_recovery_slices(&mut set, &mut vrep, &work_dir_r)?;
-            Ok::<_, NzbError>((set, vrep))
-        })
-        .await
-        .map_err(|je| NzbError::Par2(format!("PAR2 refresh worker panicked: {je}")))??;
+        let (refreshed_set, refreshed_vrep) =
+            crate::postproc::priority::spawn_blocking(move || {
+                let _enter = span.enter();
+                let _ = refresh_recovery_slices(&mut set, &mut vrep, &work_dir_r)?;
+                Ok::<_, NzbError>((set, vrep))
+            })
+            .await
+            .map_err(|je| NzbError::Par2(format!("PAR2 refresh worker panicked: {je}")))??;
         set = refreshed_set;
         vrep = refreshed_vrep;
         if (has_heuristic_files || !claimed_protected_paths.is_empty())
@@ -234,7 +235,7 @@ pub(super) async fn fetch_par2_recovery_volumes<F: Par2VolumeFetcher>(
                 let work_dir_r = job.work_dir.clone();
                 let span = tracing::Span::current();
                 let (refreshed_set, refreshed_vrep, added) =
-                    tokio::task::spawn_blocking(move || {
+                    crate::postproc::priority::spawn_blocking(move || {
                         let _enter = span.enter();
                         let added = refresh_recovery_slices(&mut set, &mut vrep, &work_dir_r)?;
                         Ok::<_, NzbError>((set, vrep, added))
@@ -259,7 +260,7 @@ pub(super) async fn fetch_par2_recovery_volumes<F: Par2VolumeFetcher>(
                 let cancel_iv = Arc::clone(cancel);
                 let ifsc_verify_start = Instant::now();
                 let span = tracing::Span::current();
-                let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
+                let (re_set, re_vrep) = crate::postproc::priority::spawn_blocking(move || {
                     let _enter = span.enter();
                     let rv = verify_par2_set_with_exclusions_and_threads_cancellable(
                         &set,

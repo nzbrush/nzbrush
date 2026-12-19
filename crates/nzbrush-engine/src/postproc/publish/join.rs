@@ -74,7 +74,7 @@ pub(in crate::postproc) async fn assemble(
         return Ok(Joined::default());
     }
     let work = work.to_owned();
-    tokio::task::spawn_blocking(move || {
+    crate::postproc::priority::spawn_blocking(move || {
         let mut result = Joined::default();
         let mut buffer = vec![0u8; 256 * 1024];
         for ((root, target, _), mut parts) in sets {

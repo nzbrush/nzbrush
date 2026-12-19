@@ -1389,6 +1389,10 @@ pub struct Config {
     pub tail_hedge_delay_ms: u64,
     pub direct_unpack_threads: usize,
     pub max_concurrent_unpack: usize,
+    /// Linux post-processing worker nice increment (0 inherits the service setting).
+    pub nice: u8,
+    /// Linux post-processing I/O scheduling: inherited, idle, or best-effort 0..7.
+    pub ionice: String,
     pub download_timeline: bool,
     pub article_cache_limit_bytes: usize,
     pub max_inflight_articles: usize,
@@ -1584,6 +1588,8 @@ impl Default for Config {
             tail_hedge_delay_ms: 2000,
             direct_unpack_threads: 0,
             max_concurrent_unpack: 0,
+            nice: 0,
+            ionice: String::new(),
             download_timeline: true,
             article_cache_limit_bytes: 64 * 1024 * 1024, // 64 MiB
             max_inflight_articles: 256,
@@ -1755,6 +1761,10 @@ pub fn parse_publish_permissions(raw: &str) -> Option<u32> {
     u32::from_str_radix(digits, 8).ok()
 }
 
+pub fn valid_ionice(value: &str) -> bool {
+    matches!(value.as_bytes(), b"" | b"idle" | [b'0'..=b'7'])
+}
+
 impl Config {
     /// Apply global socket defaults only to NNTP connections, never HTTP fetches.
     pub fn nntp_network(&self) -> ProxyConfig {
@@ -1857,6 +1867,11 @@ impl Config {
                     "missing field `{name}`"
                 )));
             }
+        }
+        if cfg.nice > 19 || !valid_ionice(&cfg.ionice) {
+            return Err(crate::error::NzbError::Config(
+                "Invalid post-processing nice or ionice setting".into(),
+            ));
         }
         normalize_loaded_indexers(&mut cfg);
         Ok(cfg)

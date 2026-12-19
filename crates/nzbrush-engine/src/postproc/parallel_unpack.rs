@@ -32,7 +32,7 @@ async fn run_extract_into_slot_blocking(
     let passwords_c = passwords.to_vec();
     let cancel_c = Arc::clone(cancel);
     let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || {
+    crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         let _turn = gate.enter(&cancel_c).ok_or(NzbError::Cancelled)?;
         extract_archive_set_into_slot(
@@ -205,7 +205,7 @@ pub(super) async fn unpack_outer_archives_parallel(
         let gate_w = gate.clone();
         let span = tracing::Span::current();
 
-        handles.push(tokio::task::spawn_blocking(move || {
+        handles.push(crate::postproc::priority::spawn_blocking(move || {
             let _enter = span.enter();
             let mut completed = Vec::new();
             loop {

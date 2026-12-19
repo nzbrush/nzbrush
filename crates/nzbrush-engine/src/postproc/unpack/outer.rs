@@ -171,7 +171,7 @@ pub(super) async fn prescan_archives_into_nested_par2_cache(
     let staging_c = unpack_staging.to_path_buf();
     let cancel_c = Arc::clone(cancel);
     let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || {
+    crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         let mut cache = cache_c.lock().unwrap_or_else(|e| e.into_inner());
         cache.register_existing_par2_files_in_dir(&staging_c);

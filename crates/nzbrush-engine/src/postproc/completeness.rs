@@ -717,7 +717,7 @@ pub(super) async fn run_completeness_gate(
         let intact_prefix_paths = file_snapshot.collect_intact_prefix_paths(&job.work_dir, true);
         let work_dir_scan = job.work_dir.clone();
         let span = tracing::Span::current();
-        let detected = tokio::task::spawn_blocking(move || {
+        let detected = crate::postproc::priority::spawn_blocking(move || {
             let _enter = span.enter();
             find_par2_files_with_intact(&work_dir_scan, &intact_prefix_paths)
         })
@@ -873,7 +873,7 @@ pub(super) async fn run_completeness_gate(
                     let actual_total = f.actual_total_size;
                     let segs_c = segs.clone();
                     let span = tracing::Span::current();
-                    let is_dup = tokio::task::spawn_blocking(move || {
+                    let is_dup = crate::postproc::priority::spawn_blocking(move || {
                         let _enter = span.enter();
                         is_content_verified_duplicate_of_base_with_zero_opt(
                             &dup_p,

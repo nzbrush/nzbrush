@@ -3,6 +3,7 @@ mod async_gc;
 mod completeness;
 mod du_reuse;
 mod fs_ops;
+use fs_ops::priority;
 mod par2_helpers;
 mod publish;
 mod snapshot;
@@ -185,7 +186,7 @@ pub(crate) async fn run_post_processing_for_lane<F: Par2VolumeFetcher>(
     fast_lane: bool,
 ) -> Result<PostProcResult> {
     let pp_span = tracing::error_span!("postproc", nzo_id = %job.nzo_id);
-    run_post_processing_inner(
+    let work = run_post_processing_inner(
         cfg,
         store,
         job,
@@ -202,8 +203,8 @@ pub(crate) async fn run_post_processing_for_lane<F: Par2VolumeFetcher>(
         publish_lock,
         fast_lane,
     )
-    .instrument(pp_span)
-    .await
+    .instrument(pp_span);
+    priority::scope(cfg, work).await
 }
 
 /// Reload user-editable queue settings (`name`, `category`, `priority`, `pp_level`, `script`,
@@ -504,7 +505,7 @@ async fn ensure_publish_target(
         }
         let dir = target.to_owned();
         let roots = cfg.effective_root_dirs();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::postproc::priority::spawn_blocking(move || {
             nzbrush_core::sorting::assert_within_allowed_roots(&dir, &roots)?;
             Ok(std::fs::create_dir_all(&dir)?)
         })
