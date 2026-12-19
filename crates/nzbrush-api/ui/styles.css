@@ -785,8 +785,6 @@ strong {
 }
 
 #toggle-metrics { display: none; }
-.metric-speed .metric-val { font-size: clamp(1.05rem, 1.45vw, 1.35rem); font-weight: 750; }
-.metric-disk:not(.metric-alert) .metric-val { font-size: 0.88rem; font-weight: 500; }
 .metric-alert .metric-val { font-weight: 750; }
 .metric .pill {
   align-self: var(--metric-pill-align, auto);
