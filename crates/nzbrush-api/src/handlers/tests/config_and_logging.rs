@@ -893,6 +893,116 @@ async fn misc_batch_validates_all_entries_before_publishing_or_saving() {
 }
 
 #[tokio::test]
+async fn extended_settings_round_trip_through_the_api_and_disk() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("test.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    let engine = NzbEngine::with_config_path(cfg, path.clone()).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+    let query = "mode=set_config&section=misc&keyword=batch";
+    let flags = [
+        "fulldisk_autoresume",
+        "wait_for_dfolder",
+        "preserve_paused_state",
+        "pause_on_post_processing",
+        "queue_complete_pers",
+        "direct_decode",
+        "enable_filejoin",
+        "enable_tsjoin",
+        "enable_unrar",
+        "enable_7zip",
+        "enable_tar",
+        "ignore_unrar_dates",
+        "enable_par_cleanup",
+        "process_unpacked_par2",
+        "enable_season_sorting",
+        "warn_dupl_jobs",
+        "dupes_propercheck",
+        "backup_for_duplicates",
+        "ipv6_servers",
+        "ipv6_hosting",
+        "no_penalties",
+        "fast_fail",
+        "extension_allowlist",
+        "auto_browser",
+        "helpful_warnings",
+        "api_warnings",
+    ];
+    let before = api.get_json("mode=get_config&section=misc").await;
+    let mut entries = flags
+        .iter()
+        .map(|&k| {
+            let b = before["config"]["misc"][k]
+                .as_bool()
+                .unwrap_or_else(|| panic!("missing {k}"));
+            (k, if b { "0" } else { "1" })
+        })
+        .collect::<Vec<_>>();
+    entries.extend([
+        ("auto_sort", "remaining asc"),
+        ("quota_day", "7 19:30"),
+        ("quota_period", "week"),
+        ("permissions", "0775"),
+        ("wait_ext_drive", "17"),
+        ("nomedia_marker", ".nomedia"),
+        ("outgoing_nntp_ip", "127.0.0.1"),
+        ("unwanted_extensions", "mkv, srt"),
+        ("unwanted_extensions_mode", "1"),
+        ("req_completion_rate", "100.2"),
+        ("par2_file_threads", "3"),
+        ("direct_unpack_threads", "2"),
+        ("ext_rename_ignore", "xml, nfo"),
+        ("rss_odd_titles", "example.org/"),
+        ("max_foldername_length", "90"),
+    ]);
+    let patch = serde_json::to_string(&entries).unwrap();
+    let reply = api.post_form_json(query, &[("value", &patch)]).await;
+    assert_eq!(reply["status"], true, "{reply}");
+    assert_eq!(reply["restart_required"], true);
+    let saved = Config::load_toml(&path).unwrap();
+    let after = api.get_json("mode=get_config&section=misc").await;
+    let disk = serde_json::to_value(&saved).unwrap();
+    for k in flags {
+        assert_ne!(
+            before["config"]["misc"][k], after["config"]["misc"][k],
+            "{k}"
+        );
+        assert_eq!(after["config"]["misc"][k], disk[k], "{k}");
+    }
+    assert_eq!(saved.rss_odd_titles, ["example.org"]);
+    assert_eq!(saved.ext_rename_ignore, ["xml", "nfo"]);
+    assert_eq!(saved.req_completion_rate, 100.2);
+    assert_eq!(saved.quota_day, "7 19:30");
+    assert_eq!(saved.permissions, "0775");
+    let bytes = std::fs::read(&path).unwrap();
+    for (k, v) in [
+        ("quota_day", "8 12:30"),
+        ("outgoing_nntp_ip", "invalid"),
+        ("permissions", "4755"),
+        ("auto_sort", "bogus"),
+        ("nomedia_marker", "../marker"),
+        ("unwanted_extensions", "re:("),
+        ("wait_ext_drive", "61"),
+        ("req_completion_rate", "NaN"),
+        ("max_foldername_length", "0"),
+        ("rss_odd_titles", "host/path?token=secret"),
+        ("direct_unpack_threads", "5"),
+        ("par2_file_threads", "65"),
+    ] {
+        let patch = json!([["quota_day", "1"], [k, v]]).to_string();
+        assert_eq!(
+            api.post_form_resp(query, &[("value", &patch)])
+                .await
+                .status(),
+            400,
+            "{k}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{k}");
+    }
+}
+
+#[tokio::test]
 async fn disable_web_login_persists_both_fields_or_keeps_both() {
     for fail in [false, true] {
         let tmp = TempDir::new().unwrap();

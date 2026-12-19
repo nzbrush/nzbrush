@@ -810,6 +810,26 @@ async fn backup_error_responses_carry_stable_codes_and_zero_server_paths_p3_02()
 
     // 5. External caller (via trusted proxy X-Forwarded-For) omits backup_dir across all
     //    auto-backup endpoints (status, run, restore).
+    let config: serde_json::Value = api
+        .raw_get("mode=get_config&section=misc&apikey=test-api-key")
+        .header("x-forwarded-for", "203.0.113.42")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(config["config"]["misc"].is_object());
+    assert!(config["config"]["misc"].get("backup_dir").is_none());
+    let update = api
+        .raw_post("mode=set_config&section=misc&keyword=batch&apikey=test-api-key")
+        .header("x-forwarded-for", "203.0.113.42")
+        .form(&[("value", r#"[["backup_dir","/tmp/not-applied"]]"#)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status(), StatusCode::FORBIDDEN);
+    assert!(api.engine.config_snapshot().backup_dir.is_none());
     let ext_status = api
         .raw_get("mode=auto_backup_status&apikey=test-api-key")
         .header("x-forwarded-for", "203.0.113.42")
