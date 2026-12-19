@@ -1404,5 +1404,22 @@
   "DNS resolved. Check public access to port 80.": "DNS gevonden. Controleer de publieke toegang tot poort 80.",
   "Only the zone and credential format were checked.": "Alleen zone en formaat van inloggegevens gecontroleerd.",
   "DNS read access verified. Write access was not tested.": "DNS-leestoegang bevestigd. Schrijftoegang niet getest.",
-  "Check DNS delegation, zone and read permissions": "Controleer DNS-delegatie, zone en leesrechten"
+  "Check DNS delegation, zone and read permissions": "Controleer DNS-delegatie, zone en leesrechten",
+  "Rollback": "Teruggedraaid",
+  "Throughput change: {n}": "Wijziging doorvoersnelheid {n}",
+  "Download timeline": "Downloadtijdlijn",
+  "Likely bottleneck": "Mogelijk knelpunt",
+  "No sustained bottleneck detected": "Geen aanhoudend knelpunt gevonden",
+  "Disk queue": "Te schrijven gegevens",
+  "Decode workers busy": "Decoders bezet",
+  "Waiting for provider retries": "Wachten op nieuwe serverpoging",
+  "Average speed and sampled peaks per interval, last session only.": "Gemiddelde snelheid en gemeten pieken per interval van de laatste sessie.",
+  "Testing fewer connections": "Minder verbindingen testen",
+  "Throughput dropped": "Doorvoersnelheid gedaald",
+  "Adjustment paused": "Aanpassing gepauzeerd",
+  "Spare capacity": "Vrije capaciteit",
+  "Increasing depth": "Diepte verhogen",
+  "Throughput plateau": "Stabiele doorvoersnelheid",
+  "Testing a deeper pipeline": "Grotere diepte testen",
+  "Congestion": "Overbelasting"
 }

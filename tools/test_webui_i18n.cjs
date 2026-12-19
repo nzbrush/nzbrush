@@ -1945,6 +1945,41 @@ test("inline password remediation unlocks paused queue and failed history jobs w
   assert.ok(!hBody.innerHTML.includes('data-pw-input="h:h-full"'));
 });
 
+test("timeline loads on demand, opens the pressure interval, and supports keyboard selection", async () => {
+  const { window, document, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  app.state.authStatus = "authenticated";
+  app.state.history = { slots: [{ nzo_id: "a", name: "<img>", has_timeline: true }] };
+  let modal;
+  app.openModal = m => { modal = m; };
+  const el = getEl("trace");
+  el.querySelector = tag => getEl("trace-" + tag);
+  document.createElement = () => el;
+  const btn = getEl("trace-action");
+  btn.dataset = { hAct: "timeline", id: "a" };
+  btn.closest = sel => sel === "button[data-h-act]" ? btn : null;
+  app.apiRequest = async (mode, params) => {
+    assert.equal(mode, "history_inspect");
+    assert.equal(params.timeline, 1);
+    const point = { ms: 2500, connections: 5, inflight: 8, memory: 512, queued: 100 };
+    return { ok: true, data: { pressure: { signal: "disk", ms: 2500 }, timeline: [
+      { ...point, bytes: 10000, signal: "" }, { ...point, bytes: 0, signal: "disk" }
+    ] } };
+  };
+  await getEl("history-body").dispatch("click", { target: btn });
+  assert.equal(modal.bodyEl, el);
+  assert.equal(btn.disabled, false);
+  assert.match(el.innerHTML, /Likely bottleneck/);
+  assert.doesNotMatch(el.innerHTML, /<img>/);
+  const slider = getEl("trace-input");
+  assert.equal(slider.value, "1");
+  assert.match(getEl("trace-dl").innerHTML, /Waiting for disk writes/);
+  slider.value = "0";
+  slider.dispatch("input");
+  assert.doesNotMatch(getEl("trace-dl").innerHTML, /Waiting for disk writes/);
+});
+
 test("history performance shows optional tail metrics and compares two selections across pages", () => {
   const { window, getEl } = createWebUiHarness();
   const st = window.NZB_APP.state;
@@ -1952,12 +1987,13 @@ test("history performance shows optional tail metrics and compares two selection
   const render = window.NZB_VIEWS_MAIN.renderHistory;
   const report = getEl("history-comparison");
   getEl("panel-history").hidden = false;
-  st.history = { slots: [{ nzo_id: "a", name: "A <img>", status: "Completed", bytes: 500, completed: 100,
+  st.history = { slots: [{ nzo_id: "a", name: "A <img>", has_timeline: true, status: "Completed", bytes: 500, completed: 100,
     perf_telemetry: { publish_method: "cross_fs_copy", tail: { session_ms: 500, session_bytes: 1024, last_1pct_ms: 987, article_latency_samples: 0, hedges_sent: 3, hedges_won: 2 } } }] };
   st.expandedHistoryIds.add("a");
   st.selectedHistoryIds.add("a");
   render();
   assert.match(getEl("history-body").innerHTML, /987 ms/);
+  assert.match(getEl("history-body").innerHTML, /data-h-act="timeline"/);
   assert.doesNotMatch(getEl("history-body").innerHTML, /Article latency/);
   assert.equal(report.hidden, true);
   st.history.slots = [{ nzo_id: "b", name: "B", status: "Completed", bytes: 600, completed: 200 }];

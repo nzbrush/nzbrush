@@ -1404,5 +1404,22 @@
   "DNS resolved. Check public access to port 80.": "域名解析成功。请确认公网可访问 80 端口。",
   "Only the zone and credential format were checked.": "仅检查了区域和凭据格式，未验证访问权限。",
   "DNS read access verified. Write access was not tested.": "DNS 读取成功。未测试写入权限。",
-  "Check DNS delegation, zone and read permissions": "请检查 CNAME 委托、DNS 区域和读取权限"
+  "Check DNS delegation, zone and read permissions": "请检查 CNAME 委托、DNS 区域和读取权限",
+  "Rollback": "已回退",
+  "Throughput change: {n}": "吞吐量变化 {n}",
+  "Download timeline": "下载时间线",
+  "Likely bottleneck": "可能的瓶颈",
+  "No sustained bottleneck detected": "未检测到持续瓶颈",
+  "Disk queue": "待写入数据",
+  "Decode workers busy": "解码线程繁忙",
+  "Waiting for provider retries": "等待服务商重试",
+  "Average speed and sampled peaks per interval, last session only.": "仅显示最后一次下载会话。速度为区间平均值，其余数值为区间采样峰值。",
+  "Testing fewer connections": "试用更少的连接",
+  "Throughput dropped": "吞吐量下降",
+  "Adjustment paused": "暂停调节",
+  "Spare capacity": "连接未满载",
+  "Increasing depth": "增加流水线深度",
+  "Throughput plateau": "吞吐量趋稳",
+  "Testing a deeper pipeline": "尝试加深流水线",
+  "Congestion": "拥塞"
 }

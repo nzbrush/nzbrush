@@ -122,6 +122,7 @@
     return `<details class="history-perf${compare ? " paired" : ""}" data-perf="${esc(items[0].nzo_id)}">
       <summary>${esc(I18N.t(compare ? "perfCompare" : "perfTitle"))}</summary>
       <p class="muted">${esc(I18N.t("perfNote"))} ${esc(I18N.t("P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first."))}</p>
+      ${!compare && items[0].has_timeline ? `<button type="button" class="secondary sm" data-h-act="timeline" data-id="${esc(items[0].nzo_id)}">${esc(I18N.t("Download timeline"))}</button>` : ""}
       <dl>${head}${rows.join("")}</dl>
     </details>`;
   }
@@ -657,6 +658,89 @@
     }
   }
 
+  async function showTimeline(item, trigger) {
+    const seq = APP.getIdentitySeq();
+    if (trigger?.disabled) return;
+    if (trigger) trigger.disabled = true;
+    let r;
+    try {
+      r = await APP.apiRequest("history_inspect", { value: item.nzo_id, timeline: 1 });
+    } finally {
+      if (trigger) trigger.disabled = false;
+    }
+    if (seq !== APP.getIdentitySeq()) return;
+    if (!r.ok) return APP.showToast(r.error, "danger", true);
+    const points = (r.data.timeline || []).filter(p => p.ms > 0);
+    if (!points.length) return APP.showToast(I18N.t("None recorded"), "warn");
+    const labels = new Map([
+      ["disk", I18N.t("Waiting for disk writes")],
+      ["memory", I18N.t("Waiting for decode memory")],
+      ["admission", I18N.t("Waiting to open another file")],
+      ["handles", I18N.t("Waiting for file handles")],
+      ["awaiting_response", I18N.t("Waiting for NNTP responses")],
+      ["tail", I18N.t("Waiting for final articles")],
+      ["decode", I18N.t("Decode workers busy")],
+      ["retry", I18N.t("Waiting for provider retries")],
+    ]);
+    const seconds = ms => (ms / 1000).toLocaleString(I18N.locale(), { maximumFractionDigits: 2 }) + " s";
+    const speed = p => p.bytes * 1000 / p.ms;
+    const peak = Math.max(1, ...points.map(speed));
+    const total = points.reduce((t, p) => t + p.ms, 0);
+    const cause = r.data.pressure;
+    const hint = cause && labels.has(cause.signal)
+      ? I18N.t("Likely bottleneck") + " · " + labels.get(cause.signal) + " · " + seconds(cause.ms)
+      : I18N.t("No sustained bottleneck detected");
+    let elapsed = 0;
+    const bars = points.map(p => {
+      p.start = elapsed;
+      elapsed += p.ms;
+      const height = Math.max(1, 98 * speed(p) / peak);
+      return '<rect x="' + (p.start / total * 1000) + '" y="' + (100 - height) + '" width="' +
+        (1000 * p.ms / total) + '" height="' + height + '" class="' + (p.signal ? 'pressure' : '') + '"/>';
+    }).join("");
+    const body = document.createElement("div");
+    body.className = "history-perf download-trace";
+    const label = I18N.t("Download timeline");
+    body.innerHTML = `<strong>${esc(item.name)}</strong>
+      <p>${esc(hint)}</p>
+      <div class="trace-axis"><span>${esc(I18N.t("Speed"))}</span><span>${esc(I18N.formatSpeed(peak))}</span></div>
+      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">${bars}<line y1="0" y2="100"/></svg>
+      <input type="range" min="0" max="${points.length - 1}" value="0" aria-label="${esc(label)}">
+      <div class="trace-axis muted"><span>0 s</span><span>${esc(seconds(total))}</span></div>
+      <dl aria-live="polite"></dl><p class="muted">${esc(I18N.t("Average speed and sampled peaks per interval, last session only."))}</p>`;
+    const chart = body.querySelector("svg");
+    const marker = body.querySelector("line");
+    const slider = body.querySelector("input");
+    function select(i) {
+      const p = points[i];
+      const time = seconds(p.start) + " – " + seconds(p.start + p.ms);
+      slider.value = String(i);
+      slider.setAttribute("aria-valuetext", time);
+      const x = Math.min(999, Math.max(1, 1000 * (p.start + p.ms / 2) / total));
+      marker.setAttribute("x1", x);
+      marker.setAttribute("x2", x);
+      const rows = [
+        [time, I18N.formatSpeed(speed(p))],
+        [I18N.t("Current signal"), labels.get(p.signal) || "—"],
+        [I18N.t("Connections"), p.connections],
+        [I18N.t("In-flight requests"), p.inflight],
+        [I18N.t("Disk queue"), I18N.formatBytes(p.queued)],
+        [I18N.t("Decode memory"), I18N.formatBytes(p.memory)],
+      ];
+      body.querySelector("dl").innerHTML = rows.map(([k,v]) =>
+        `<div><dt>${esc(k)}</dt><dd>${esc(String(v))}</dd></div>`).join("");
+    }
+    chart.addEventListener("click", ev => {
+      const rect = chart.getBoundingClientRect();
+      const at = total * (ev.clientX - rect.left) / rect.width;
+      select(points.findLastIndex(p => p.start <= Math.max(0, at)));
+    });
+    slider.addEventListener("input", () => select(Number(slider.value)));
+    const candidates = points.map((p,i) => i).filter(i => !cause || points[i].signal === cause.signal);
+    select(candidates.reduce((min,i) => speed(points[i]) < speed(points[min]) ? i : min, candidates[0] ?? 0));
+    APP.openModal({ title: label, bodyEl: body, triggerEl: trigger, actions: [{ label: I18N.t("close") }] });
+  }
+
   async function inspectHistory(item, trigger) {
     const seq = APP.getIdentitySeq();
     const id = item.nzo_id;
@@ -763,6 +847,7 @@
   async function runHistoryAction(act, id, trigger) {
     const slots = (APP.state.history && APP.state.history.slots) || [];
     const item = slots.find((s) => s.nzo_id === id);
+    if (act === "timeline" && item) return showTimeline(item, trigger);
     if (act === "inspect" && item) return inspectHistory(item, trigger);
     if (act === "rerun" || act === "export-nzb") {
       if (!item?.has_saved_nzb) return;

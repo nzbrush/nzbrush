@@ -1404,5 +1404,22 @@
   "DNS resolved. Check public access to port 80.": "แก้ไขชื่อ DNS สำเร็จ โปรดตรวจสอบการเข้าถึงพอร์ต 80 จากภายนอก",
   "Only the zone and credential format were checked.": "ตรวจเฉพาะโซนและรูปแบบข้อมูลเข้าสู่ระบบ",
   "DNS read access verified. Write access was not tested.": "ยืนยันสิทธิ์อ่าน DNS แล้ว ยังไม่ได้ทดสอบการเขียน",
-  "Check DNS delegation, zone and read permissions": "ตรวจสอบการมอบหมาย DNS โซน และสิทธิ์อ่าน"
+  "Check DNS delegation, zone and read permissions": "ตรวจสอบการมอบหมาย DNS โซน และสิทธิ์อ่าน",
+  "Rollback": "ย้อนกลับการเปลี่ยนแปลง",
+  "Throughput change: {n}": "อัตราการรับส่งข้อมูลเปลี่ยนไป {n}",
+  "Download timeline": "ไทม์ไลน์การดาวน์โหลด",
+  "Likely bottleneck": "จุดคอขวดที่เป็นไปได้",
+  "No sustained bottleneck detected": "ไม่พบจุดคอขวดต่อเนื่อง",
+  "Disk queue": "ข้อมูลรอเขียนลงดิสก์",
+  "Decode workers busy": "ตัวถอดรหัสกำลังทำงานเต็มที่",
+  "Waiting for provider retries": "รอลองเชื่อมต่อเซิร์ฟเวอร์อีกครั้ง",
+  "Average speed and sampled peaks per interval, last session only.": "แสดงเฉพาะเซสชันล่าสุด โดยใช้ความเร็วเฉลี่ยและค่าสูงสุดที่วัดได้ในแต่ละช่วง",
+  "Testing fewer connections": "ทดสอบการลดจำนวนการเชื่อมต่อ",
+  "Throughput dropped": "อัตราการรับส่งข้อมูลลดลง",
+  "Adjustment paused": "หยุดปรับชั่วคราว",
+  "Spare capacity": "ยังมีความจุเหลือ",
+  "Increasing depth": "เพิ่มความลึกของไปป์ไลน์",
+  "Throughput plateau": "อัตราการรับส่งข้อมูลคงที่",
+  "Testing a deeper pipeline": "ทดสอบการเพิ่มความลึกของไปป์ไลน์",
+  "Congestion": "การรับส่งข้อมูลติดขัด"
 }

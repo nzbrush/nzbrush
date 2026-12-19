@@ -1404,5 +1404,22 @@
   "DNS resolved. Check public access to port 80.": "DNS risolto. Verifica l’accesso pubblico alla porta 80.",
   "Only the zone and credential format were checked.": "Verificati solo zona e formato delle credenziali.",
   "DNS read access verified. Write access was not tested.": "Lettura DNS verificata. Scrittura non testata.",
-  "Check DNS delegation, zone and read permissions": "Verifica delega DNS, zona e permessi di lettura"
+  "Check DNS delegation, zone and read permissions": "Verifica delega DNS, zona e permessi di lettura",
+  "Rollback": "Ripristino",
+  "Throughput change: {n}": "Variazione della velocità {n}",
+  "Download timeline": "Andamento del download",
+  "Likely bottleneck": "Possibile collo di bottiglia",
+  "No sustained bottleneck detected": "Nessun collo di bottiglia persistente rilevato",
+  "Disk queue": "Dati in attesa di scrittura",
+  "Decode workers busy": "Decodifica occupata",
+  "Waiting for provider retries": "In attesa di un nuovo tentativo del server",
+  "Average speed and sampled peaks per interval, last session only.": "Velocità media e picchi rilevati per intervallo, solo per l’ultima sessione.",
+  "Testing fewer connections": "Prova con meno connessioni",
+  "Throughput dropped": "Velocità diminuita",
+  "Adjustment paused": "Regolazione sospesa",
+  "Spare capacity": "Capacità disponibile",
+  "Increasing depth": "Aumento della profondità",
+  "Throughput plateau": "Velocità stabile",
+  "Testing a deeper pipeline": "Prova con maggiore profondità",
+  "Congestion": "Congestione"
 }

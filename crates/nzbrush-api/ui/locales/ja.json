@@ -1404,5 +1404,22 @@
   "DNS resolved. Check public access to port 80.": "名前解決に成功しました。外部からポート 80 に接続できるか確認してください。",
   "Only the zone and credential format were checked.": "ゾーンと認証情報の形式のみ確認しました。",
   "DNS read access verified. Write access was not tested.": "DNS の読み取りを確認しました。書き込み権限は未確認です。",
-  "Check DNS delegation, zone and read permissions": "CNAME 委任、ゾーン、読み取り権限を確認してください"
+  "Check DNS delegation, zone and read permissions": "CNAME 委任、ゾーン、読み取り権限を確認してください",
+  "Rollback": "変更を取り消しました",
+  "Throughput change: {n}": "スループットの変化 {n}",
+  "Download timeline": "ダウンロードの推移",
+  "Likely bottleneck": "ボトルネックの候補",
+  "No sustained bottleneck detected": "継続的なボトルネックは検出されませんでした",
+  "Disk queue": "書き込み待ちデータ",
+  "Decode workers busy": "デコード処理が混雑しています",
+  "Waiting for provider retries": "サーバーへの再試行待ち",
+  "Average speed and sampled peaks per interval, last session only.": "直近のセッションのみ表示します。速度は区間平均、その他の数値は区間内の観測最大値です。",
+  "Testing fewer connections": "接続数を減らして試行中",
+  "Throughput dropped": "スループット低下",
+  "Adjustment paused": "調整を一時停止",
+  "Spare capacity": "接続に余裕あり",
+  "Increasing depth": "パイプラインを深くしています",
+  "Throughput plateau": "スループットが横ばい",
+  "Testing a deeper pipeline": "パイプラインを深くして試行中",
+  "Congestion": "輻輳"
 }

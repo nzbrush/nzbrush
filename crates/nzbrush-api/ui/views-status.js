@@ -90,6 +90,24 @@
       I18N.formatTimestamp(event.at_ms / 1000),
       event.kind === "connections" ? I18N.t("Connections") + " " + change : I18N.t("Target depth: {n}", { n: change }),
     ];
+    const reason = {
+      shrink_probe: I18N.t("Testing fewer connections"),
+      probe_loss: I18N.t("Throughput dropped"),
+      throughput_drop: I18N.t("Throughput dropped"),
+      budget_reset: I18N.t("Reset"),
+      idle: I18N.t("Idle"),
+      suspended: I18N.t("Adjustment paused"),
+      unsaturated: I18N.t("Spare capacity"),
+      bdp_ramp: "BDP ↑",
+      rtt_ramp: "RTT ↑",
+      ramp: I18N.t("Increasing depth"),
+      plateau_hold: I18N.t("Throughput plateau"),
+      plateau_probe: I18N.t("Testing a deeper pipeline"),
+      congestion: I18N.t("Congestion"),
+      error_backoff: I18N.t("Error"),
+      config: I18N.t("Configuration"),
+    }[event.reason];
+    if (reason) parts.push(reason);
     if (event.rollback) parts.push(I18N.t("Rollback"));
     if (Number.isFinite(event.gain_pct)) {
       const n = event.gain_pct.toLocaleString(I18N.locale(), { signDisplay: "exceptZero", maximumFractionDigits: 1 }) + "%";

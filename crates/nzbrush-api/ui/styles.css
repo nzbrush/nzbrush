@@ -3606,6 +3606,11 @@ tr.q-drop-invalid td {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+.download-trace .trace-axis { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.download-trace svg { display: block; width: 100%; height: 7rem; cursor: crosshair; fill: var(--accent); background: var(--border); }
+.download-trace svg .pressure { fill: var(--warn); }
+.download-trace svg line { stroke: currentColor; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.download-trace input[type=range] { width: 100%; margin: .25rem 0; accent-color: var(--accent); }
 .history-perf summary { cursor: pointer; font-weight: 600; }
 .history-perf dl { margin: 0; }
 .history-perf .perf-bar {

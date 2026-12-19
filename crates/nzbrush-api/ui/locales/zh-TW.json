@@ -1404,5 +1404,22 @@
   "DNS resolved. Check public access to port 80.": "網域解析成功。請確認外網可存取連接埠 80。",
   "Only the zone and credential format were checked.": "僅檢查區域與憑證格式，未驗證存取權限。",
   "DNS read access verified. Write access was not tested.": "DNS 讀取成功。未測試寫入權限。",
-  "Check DNS delegation, zone and read permissions": "請檢查 CNAME 委派、DNS 區域與讀取權限"
+  "Check DNS delegation, zone and read permissions": "請檢查 CNAME 委派、DNS 區域與讀取權限",
+  "Rollback": "已還原",
+  "Throughput change: {n}": "吞吐量變化 {n}",
+  "Download timeline": "下載時間軸",
+  "Likely bottleneck": "可能的瓶頸",
+  "No sustained bottleneck detected": "未偵測到持續瓶頸",
+  "Disk queue": "待寫入資料",
+  "Decode workers busy": "解碼執行緒忙碌",
+  "Waiting for provider retries": "等待伺服器重試",
+  "Average speed and sampled peaks per interval, last session only.": "只顯示最後一次下載工作階段。速度為區間平均值，其他數值為區間取樣峰值。",
+  "Testing fewer connections": "試用較少的連線",
+  "Throughput dropped": "吞吐量下降",
+  "Adjustment paused": "暫停調整",
+  "Spare capacity": "連線未滿載",
+  "Increasing depth": "增加管線深度",
+  "Throughput plateau": "吞吐量趨穩",
+  "Testing a deeper pipeline": "嘗試加深管線",
+  "Congestion": "壅塞"
 }

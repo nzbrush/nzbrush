@@ -1404,5 +1404,22 @@
   "DNS resolved. Check public access to port 80.": "DNS 확인 완료. 외부에서 포트 80에 연결할 수 있는지 확인하세요.",
   "Only the zone and credential format were checked.": "영역 및 인증 정보 형식만 확인했습니다.",
   "DNS read access verified. Write access was not tested.": "DNS 읽기 확인 완료. 쓰기 권한은 테스트하지 않았습니다.",
-  "Check DNS delegation, zone and read permissions": "CNAME 위임, 영역 및 읽기 권한을 확인하세요"
+  "Check DNS delegation, zone and read permissions": "CNAME 위임, 영역 및 읽기 권한을 확인하세요",
+  "Rollback": "이전 설정으로 복원",
+  "Throughput change: {n}": "처리량 변화 {n}",
+  "Download timeline": "다운로드 타임라인",
+  "Likely bottleneck": "예상 병목 원인",
+  "No sustained bottleneck detected": "지속적인 병목이 감지되지 않았습니다",
+  "Disk queue": "쓰기 대기 데이터",
+  "Decode workers busy": "디코딩 작업 포화",
+  "Waiting for provider retries": "서버 재시도 대기 중",
+  "Average speed and sampled peaks per interval, last session only.": "마지막 세션의 구간별 평균 속도와 나머지 항목의 관측 최댓값입니다.",
+  "Testing fewer connections": "연결 수 감소 테스트",
+  "Throughput dropped": "처리량 감소",
+  "Adjustment paused": "조정 일시 중지",
+  "Spare capacity": "여유 용량 있음",
+  "Increasing depth": "파이프라인 깊이 증가",
+  "Throughput plateau": "처리량 정체",
+  "Testing a deeper pipeline": "파이프라인 깊이 증가 테스트",
+  "Congestion": "혼잡"
 }

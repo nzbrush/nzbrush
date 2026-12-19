@@ -1404,5 +1404,22 @@
   "DNS resolved. Check public access to port 80.": "Имя разрешено. Проверьте доступность порта 80 извне.",
   "Only the zone and credential format were checked.": "Проверены только зона и формат учётных данных.",
   "DNS read access verified. Write access was not tested.": "Чтение DNS проверено. Запись не проверялась.",
-  "Check DNS delegation, zone and read permissions": "Проверьте делегирование DNS, зону и права чтения"
+  "Check DNS delegation, zone and read permissions": "Проверьте делегирование DNS, зону и права чтения",
+  "Rollback": "Откат",
+  "Throughput change: {n}": "Изменение скорости {n}",
+  "Download timeline": "График загрузки",
+  "Likely bottleneck": "Вероятная причина замедления",
+  "No sustained bottleneck detected": "Устойчивых ограничений не обнаружено",
+  "Disk queue": "Очередь записи",
+  "Decode workers busy": "Декодеры заняты",
+  "Waiting for provider retries": "Ожидание повторного запроса к серверу",
+  "Average speed and sampled peaks per interval, last session only.": "Средняя скорость и измеренные пиковые значения за каждый интервал последнего сеанса.",
+  "Testing fewer connections": "Проверка с меньшим числом соединений",
+  "Throughput dropped": "Скорость снизилась",
+  "Adjustment paused": "Настройка приостановлена",
+  "Spare capacity": "Есть запас пропускной способности",
+  "Increasing depth": "Увеличение глубины",
+  "Throughput plateau": "Скорость стабилизировалась",
+  "Testing a deeper pipeline": "Проверка большей глубины",
+  "Congestion": "Перегрузка"
 }
