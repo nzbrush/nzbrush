@@ -288,9 +288,13 @@ mod tests {
         let held = gate.enter_direct(&stop, &draining, &queued, true).unwrap();
         std::thread::scope(|s| {
             let worker = s.spawn(|| gate.enter_direct(&stop, &draining, &queued, true));
-            let start = Instant::now();
+            // The held turn prevents admission. Observe registration directly
+            // rather than making correctness depend on scheduler latency.
             while gate.state.lock().waiting.is_empty() {
-                assert!(start.elapsed() < Duration::from_secs(2));
+                assert!(
+                    !worker.is_finished(),
+                    "second turn bypassed the busy writer"
+                );
                 std::thread::yield_now();
             }
             stop.store(true, Ordering::Release);
