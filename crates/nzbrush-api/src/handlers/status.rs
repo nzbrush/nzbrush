@@ -60,6 +60,7 @@ fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
         .collect();
     let live_by_name = engine.server_runtime_metrics();
     let pipelines = full.then(|| engine.provider_pipeline_status());
+    let decisions = full.then(|| engine.provider_adaptive_decisions());
     let total_provider_bytes: u64 = cfg
         .servers
         .iter()
@@ -118,6 +119,10 @@ fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
             });
             if let Some(pipeline) = pipelines.as_ref().and_then(|all| all.get(&s.name)) {
                 row["pipeline"] = json!(pipeline);
+            }
+            if let Some(all) = &decisions {
+                row["adaptive_decisions"] =
+                    json!(all.get(&s.name).map(Vec::as_slice).unwrap_or_default());
             }
             row
         })

@@ -84,6 +84,30 @@
     return '<h3>' + esc(I18N.t("Download diagnostics")) + '</h3>' + uiTable({ headers, rows });
   }
 
+  function decisionText(event) {
+    const change = event.before + " → " + event.after;
+    const parts = [
+      I18N.formatTimestamp(event.at_ms / 1000),
+      event.kind === "connections" ? I18N.t("Connections") + " " + change : I18N.t("Target depth: {n}", { n: change }),
+    ];
+    if (event.rollback) parts.push(I18N.t("Rollback"));
+    if (Number.isFinite(event.gain_pct)) {
+      const n = event.gain_pct.toLocaleString(I18N.locale(), { signDisplay: "exceptZero", maximumFractionDigits: 1 }) + "%";
+      parts.push(I18N.t("Throughput change: {n}", { n }));
+    }
+    return esc(parts.join(" · "));
+  }
+
+  function providerDecisions(sv) {
+    const events = sv.adaptive_decisions;
+    if (!Array.isArray(events) || !events.length) return "";
+    // The API orders decisions oldest first, including ties in the same millisecond.
+    const latest = decisionText(events[events.length - 1]);
+    if (events.length === 1) return '<div class="muted">' + latest + '</div>';
+    const earlier = events.slice(0, -1).reverse().map((event) => '<div class="muted">' + decisionText(event) + '</div>').join("");
+    return '<details class="disclosure" data-decisions="' + esc(sv.servername) + '"><summary>' + latest + '</summary>' + earlier + '</details>';
+  }
+
   function providerPipeline(sv) {
     const p = sv.pipeline;
     if (!p || !sv.serveractive) return "";
@@ -93,7 +117,7 @@
     }
     if (p.auth_locked) parts.push(I18N.t("Authentication blocked"));
     if (p.backoff_secs > 0) parts.push(I18N.t("Retry in {secs} s", { secs: p.backoff_secs }));
-    return '<div class="muted">' + esc(parts.join(" · ")) + '</div>';
+    return '<div class="muted">' + esc(parts.join(" · ")) + '</div>' + providerDecisions(sv);
   }
 
   function buildProviderQualityHtml(servers) {
@@ -712,7 +736,19 @@
     const serversHost = document.getElementById("st-servers-host");
     if (serversHost && serversHtml !== lastServersHtml) {
       lastServersHtml = serversHtml;
+      // Preserve disclosure state by server identity, even when priorities change.
+      const panels = () => serversHost.querySelectorAll("details[data-decisions]");
+      const expanded = new Set();
+      let focused = null;
+      for (const panel of panels()) {
+        if (panel.open) expanded.add(panel.dataset.decisions);
+        if (panel.firstElementChild === document.activeElement) focused = panel.dataset.decisions;
+      }
       serversHost.innerHTML = serversHtml;
+      for (const panel of panels()) {
+        panel.open = expanded.has(panel.dataset.decisions);
+        if (focused === panel.dataset.decisions) panel.firstElementChild.focus({ preventScroll: true });
+      }
     }
 
     const qualityHtml = buildProviderQualityHtml(servers);

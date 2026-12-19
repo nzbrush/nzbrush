@@ -417,6 +417,10 @@ test("views-status.js renders responsive cards with translated data-labels acros
           serverpriority: 8,
           serveractive: true,
           pipeline: { target_depth: 6, first_byte_ewma_us: 1200, backoff_secs: 9, auth_locked: false },
+          adaptive_decisions: [
+            { kind: "connections", at_ms: 1700000000000, before: 32, after: 28, gain_pct: -8 },
+            { kind: "pipeline", at_ms: 1700000060000, before: 8, after: 6, rollback: true, gain_pct: null },
+          ],
           serveractiveconn: 14,
           servertotalconn: 20,
           serverbps: 1024 * 1024 * 25,
@@ -436,6 +440,17 @@ test("views-status.js renders responsive cards with translated data-labels acros
 
     const serverRows = getEl("st-servers-host").innerHTML;
     assert.match(serverRows, /news\.primary\.test[\s\S]*news\.disabled\.test/);
+    assert.match(serverRows, /<summary>[^<]*8 → 6[^<]*<\/summary>.*32 → 28.*-8%/);
+    assert.ok(serverRows.includes(win.NZB_I18N.t("Rollback")));
+    const host = getEl("st-servers-host");
+    const primary = { dataset: { decisions: "news.primary.test" }, open: true };
+    const other = { dataset: { decisions: "other" }, open: false };
+    const refreshed = { dataset: primary.dataset, open: false };
+    host.querySelectorAll = () => host.innerHTML === serverRows ? [primary] : [other, refreshed];
+    app.state.status.servers[1].serverbps = 1234;
+    win.NZB_VIEWS_STATUS.renderStatus();
+    assert.equal(other.open, false);
+    assert.equal(refreshed.open, true);
     const telemetryHtml = getEl("st-telemetry-host").innerHTML;
     assert.match(telemetryHtml, /<table class="responsive-cards">/, `${lang}: 15m provider health table must use responsive-cards`);
     assertEveryTdHasDataLabel(telemetryHtml, `${lang}: 15m provider health`);

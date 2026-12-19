@@ -157,6 +157,12 @@ impl Drop for Probe<'_> {
 }
 
 impl NzbEngine {
+    pub fn provider_adaptive_decisions(
+        &self,
+    ) -> std::collections::HashMap<String, Vec<nzbrush_nntp::pool::AdaptiveDecision>> {
+        self.pool.adaptive_decisions()
+    }
+
     pub fn provider_pipeline_status(
         &self,
     ) -> std::collections::HashMap<String, nzbrush_nntp::pool::ProviderPipelineStatus> {

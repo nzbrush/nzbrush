@@ -1283,6 +1283,13 @@ async fn live_pressure_and_provider_targets_are_fullstatus_only() {
     assert!(base["status"]["servers"][0].get("pipeline").is_none());
     let full = api.get_json("mode=fullstatus").await;
     assert_eq!(full["status"]["download_pressure"], json!([]));
+    assert!(base["status"]["servers"][0]
+        .get("adaptive_decisions")
+        .is_none());
+    assert_eq!(
+        full["status"]["servers"][0]["adaptive_decisions"],
+        json!([])
+    );
     let pipeline = &full["status"]["servers"][0]["pipeline"];
     assert!(pipeline["target_depth"].as_u64().unwrap() >= 1);
     assert_eq!(pipeline["backoff_secs"], 0);
