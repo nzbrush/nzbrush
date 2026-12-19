@@ -681,6 +681,14 @@ impl NzbEngine {
                                 "Pre-queue script decision"
                             );
                         }
+                        if cfg.warn_dupl_jobs {
+                            let redacted =
+                                scrub_secrets_in_text(&safe_name, &collect_config_secrets(&cfg));
+                            let _ = self.store.record_warning(
+                                "WARNING",
+                                &format!("Duplicate NZB ignored: {redacted}"),
+                            );
+                        }
                         DupAudit::log_ignored(ph_nzo_id, &safe_name, &matched_nzo_id, &reason);
                         return Ok(AddJobOutcome {
                             pre_queue_block: None,
@@ -1006,6 +1014,17 @@ impl NzbEngine {
         }
 
         if let Some(audit) = dup_audit {
+            if cfg.warn_dupl_jobs && matches!(audit.action, DupAction::Pause | DupAction::Fail) {
+                let action = if audit.action == DupAction::Pause {
+                    "paused"
+                } else {
+                    "rejected"
+                };
+                let _ = self.store.record_warning(
+                    "WARNING",
+                    &format!("Duplicate NZB {action}: {safe_job_name}"),
+                );
+            }
             audit.log_handled(&nzo_id, &safe_job_name);
         }
 
@@ -1253,6 +1272,33 @@ mod tests {
         let job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Paused);
         assert!(job.fail_message.contains("Unwanted extension"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_warning_follows_config_and_redacts_braced_password() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path());
+        cfg.no_dupes = DupAction::Ignore;
+        let engine = NzbEngine::new(cfg).unwrap();
+        let enqueue = || {
+            engine.add_nzb_bytes(
+                "Demo.{{private}}.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+        };
+        assert!(enqueue().await.unwrap().accepted);
+        assert!(!enqueue().await.unwrap().accepted);
+        assert!(engine.store.list_warnings().unwrap().is_empty());
+        engine.update_config(|c| c.warn_dupl_jobs = true);
+        assert!(!enqueue().await.unwrap().accepted);
+        engine.update_config(|c| c.no_dupes = DupAction::Pause);
+        assert!(enqueue().await.unwrap().accepted);
+        let warnings = engine.store.list_warnings().unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings
+            .iter()
+            .all(|w| w.text.contains("Duplicate NZB") && !w.text.contains("private")));
     }
 
     #[tokio::test]
