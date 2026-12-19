@@ -553,7 +553,9 @@ pub(super) async fn apply_outer_extract_outcome(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_extract_or_cleanup_staging(
+    cfg: &Config,
     arch: &Path,
     all_files: &[PathBuf],
     dest_dir: &Path,
@@ -562,7 +564,16 @@ pub(super) async fn run_extract_or_cleanup_staging(
     unpack_staging: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<ExtractOutcome> {
-    match run_extract_in_blocking(arch, all_files, dest_dir, extract_opts, passwords, cancel).await
+    match run_extract_in_blocking(
+        crate::unpack_io::Gate::for_config(cfg),
+        arch,
+        all_files,
+        dest_dir,
+        extract_opts,
+        passwords,
+        cancel,
+    )
+    .await
     {
         Ok(o) => Ok(o),
         Err(NzbError::Cancelled) => {
@@ -596,6 +607,7 @@ pub(super) async fn extract_archive_with_rar_retry(
     let is_rar = matches!(arch_fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
     let extract_start = Instant::now();
     let mut outcome = run_extract_or_cleanup_staging(
+        ctx.cfg,
         arch,
         candidate_files,
         dest_dir,
@@ -710,6 +722,7 @@ pub(super) async fn extract_archive_with_rar_retry(
                     }
                 }
                 outcome = run_extract_or_cleanup_staging(
+                    ctx.cfg,
                     arch,
                     candidate_files,
                     dest_dir,

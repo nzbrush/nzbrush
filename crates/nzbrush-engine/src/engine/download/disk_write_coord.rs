@@ -131,6 +131,7 @@ pub(super) struct DiskWriteCoordinator {
     bp_high_bytes: usize,
     bp_low_bytes: usize,
     downstream_bp_active: bool,
+    gate: Arc<crate::unpack_io::Gate>,
     saw_downstream_backpressure: bool,
     deferred_flushes: VecDeque<DeferredFileFlush>,
     ready_finalize_files: VecDeque<(u64, usize, Option<u64>)>,
@@ -138,6 +139,11 @@ pub(super) struct DiskWriteCoordinator {
     latched_error: Option<DownloadPhaseOutcome>,
 }
 
+impl Drop for DiskWriteCoordinator {
+    fn drop(&mut self) {
+        self.reset_backpressure();
+    }
+}
 impl DiskWriteCoordinator {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn(
@@ -188,6 +194,7 @@ impl DiskWriteCoordinator {
             bp_high_bytes,
             bp_low_bytes,
             downstream_bp_active: false,
+            gate: crate::unpack_io::Gate::for_config(cfg),
             saw_downstream_backpressure: false,
             deferred_flushes: VecDeque::new(),
             ready_finalize_files: VecDeque::new(),
@@ -328,22 +335,23 @@ impl DiskWriteCoordinator {
         if !self.downstream_bp_active && self.queued_bytes >= self.bp_high_bytes {
             self.downstream_bp_active = true;
             self.saw_downstream_backpressure = true;
-            self.pool.set_downstream_backpressure(true);
+            self.pool.writer_backpressure(true);
+            self.gate.writer_pressure(true);
         }
     }
 
     fn update_backpressure_after_drain(&mut self) {
         if self.downstream_bp_active && self.queued_bytes < self.bp_low_bytes {
-            self.downstream_bp_active = false;
-            self.pool.set_downstream_backpressure(false);
+            self.reset_backpressure();
         }
     }
 
     fn reset_backpressure(&mut self) {
         if self.downstream_bp_active {
             self.downstream_bp_active = false;
+            self.pool.writer_backpressure(false);
+            self.gate.writer_pressure(false);
         }
-        self.pool.set_downstream_backpressure(false);
     }
 
     fn enqueue_write_batch(&mut self, batch: DiskWriteBatch) -> Result<()> {

@@ -651,6 +651,7 @@ pub(super) async fn try_rar_recovery_on_par2_shortfall(
 }
 
 pub(super) async fn run_extract_in_blocking(
+    gate: Arc<crate::unpack_io::Gate>,
     arch: &Path,
     all_files: &[PathBuf],
     dest_dir: &Path,
@@ -683,6 +684,9 @@ pub(super) async fn run_extract_in_blocking(
     let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || {
         let _enter = span.enter();
+        let _turn = gate
+            .enter(&cancel_c, &AtomicBool::new(false))
+            .ok_or(NzbError::Cancelled)?;
         extract_archive_set_with_options(
             &arch_c,
             &files_c,

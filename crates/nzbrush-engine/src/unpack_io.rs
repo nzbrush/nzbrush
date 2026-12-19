@@ -19,6 +19,7 @@ static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<Gate>>>> = LazyLock::new(Defa
 #[derive(Default)]
 struct State {
     running: usize,
+    writers: usize,
     next: u64,
     waiting: Vec<(u64, bool)>,
     last_priority: bool,
@@ -62,6 +63,16 @@ impl Gate {
             changed: Condvar::new(),
         }
     }
+    pub(crate) fn writer_pressure(&self, active: bool) {
+        let mut s = self.state.lock();
+        if active {
+            s.writers += 1;
+        } else {
+            s.writers -= 1;
+            self.changed.notify_all();
+        }
+    }
+
     pub(crate) fn enter(
         self: &Arc<Self>,
         stop: &AtomicBool,
@@ -86,7 +97,13 @@ impl Gate {
             } else {
                 s.waiting.iter().position(|w| w.1).unwrap_or_default()
             };
-            if s.running < self.limit && chosen == i {
+            // Give a congested writer a head start, never let continuous writes
+            // starve a volume. Already-running extraction is never suspended.
+            let busy = s.writers > 0;
+            let limit = if busy { 1 } else { self.limit };
+            let yielding = busy
+                && start.elapsed() < Duration::from_millis(if self.limit == 1 { 120 } else { 30 });
+            if s.running < limit && chosen == i && !yielding {
                 s.waiting.remove(i);
                 s.last_priority = i != 0;
                 s.running += 1;
@@ -108,6 +125,21 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_writers_do_not_clear_one_anothers_pressure() {
+        let g = Arc::new(Gate::new(2));
+        g.writer_pressure(true);
+        g.writer_pressure(true);
+        g.writer_pressure(false);
+        assert_eq!(g.state.lock().writers, 1);
+        let no = AtomicBool::new(false);
+        let t = Instant::now();
+        let _turn = g.enter(&no, &no).unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(30));
+        g.writer_pressure(false);
+        assert_eq!(g.state.lock().writers, 0);
+    }
+
     #[test]
     fn drain_overtakes_once_and_cancel_releases_ticket() {
         let gate = Arc::new(Gate::new(1));

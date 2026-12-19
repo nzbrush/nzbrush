@@ -608,6 +608,7 @@ pub struct ProviderPool {
     proxy: Arc<Mutex<ProxyConfig>>,
     default_pipeline_depth: AtomicUsize,
     downstream_backpressure: Arc<AtomicBool>,
+    busy_writers: Arc<Mutex<usize>>,
     backpressure_telemetry: Arc<BackpressureTelemetry>,
     max_art_tries: AtomicUsize,
     limiter: Arc<BandwidthLimiter>,
@@ -650,6 +651,7 @@ impl ProviderPool {
             proxy: Arc::new(Mutex::new(proxy)),
             default_pipeline_depth: AtomicUsize::new(normalized_default_depth),
             downstream_backpressure: Arc::new(AtomicBool::new(false)),
+            busy_writers: Arc::new(Mutex::new(0)),
             backpressure_telemetry: Arc::new(BackpressureTelemetry::new()),
             max_art_tries: AtomicUsize::new(max_art_tries.max(1) as usize),
             limiter: Arc::new(BandwidthLimiter::new(bandwidth_limit_bps)),
@@ -672,6 +674,7 @@ impl ProviderPool {
                 self.default_pipeline_depth.load(Ordering::Relaxed),
             ),
             downstream_backpressure: Arc::clone(&self.downstream_backpressure),
+            busy_writers: Arc::clone(&self.busy_writers),
             backpressure_telemetry: Arc::clone(&self.backpressure_telemetry),
             max_art_tries: AtomicUsize::new(self.max_art_tries.load(Ordering::Relaxed)),
             limiter: Arc::clone(&self.limiter),
@@ -961,6 +964,18 @@ impl ProviderPool {
             .iter()
             .map(|p| p.snapshot_stats())
             .collect()
+    }
+
+    /// Each writer owns one high-water/low-water pair. Serialize transitions
+    /// so the last writer clearing pressure cannot race another entering it.
+    pub fn writer_backpressure(&self, active: bool) {
+        let mut count = self.busy_writers.lock();
+        if active {
+            *count += 1;
+        } else {
+            *count = count.saturating_sub(1);
+        }
+        self.set_downstream_backpressure(*count > 0);
     }
 
     /// Signal or clear downstream storage/cache backpressure across the pool.

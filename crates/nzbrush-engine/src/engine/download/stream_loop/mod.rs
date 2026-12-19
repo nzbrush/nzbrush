@@ -16,23 +16,6 @@ use super::{
 };
 use nzbrush_nntp::pool::StarvationPhase;
 
-struct DownstreamBackpressureGuard<'a> {
-    pool: &'a ProviderPool,
-}
-
-impl<'a> DownstreamBackpressureGuard<'a> {
-    fn new(pool: &'a ProviderPool) -> Self {
-        pool.set_downstream_backpressure(false);
-        Self { pool }
-    }
-}
-
-impl Drop for DownstreamBackpressureGuard<'_> {
-    fn drop(&mut self) {
-        self.pool.set_downstream_backpressure(false);
-    }
-}
-
 impl NzbEngine {
     pub(in crate::engine) async fn download_job_files(
         &self,
@@ -47,7 +30,6 @@ impl NzbEngine {
         const DB_BATCH_SIZE: usize = 512;
         const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
-        let _downstream_bp_guard = DownstreamBackpressureGuard::new(&self.pool);
         let dl_start = Instant::now();
         let bytes_downloaded_at_start = job.bytes_downloaded;
         let cfg = self.config_snapshot();

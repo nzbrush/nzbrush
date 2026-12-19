@@ -395,7 +395,7 @@ impl NzbEngine {
             prior_du_stats,
             &self.direct_unpack_progress,
         );
-        du_session.schedule_on(&cfg);
+        du_session.schedule_on(cfg);
         #[cfg(test)]
         du_session.install_engine_test_hooks(
             &job.nzo_id,
