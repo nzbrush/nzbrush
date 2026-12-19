@@ -4,7 +4,7 @@ const { readFileSync, readdirSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 
-const ui = join(__dirname, "../crates/nzbrush-api/ui");
+const ui = join(__dirname, "../../crates/nzbrush-api/ui");
 const read = file => readFileSync(join(ui, file), "utf8");
 const catalogs = {};
 for (const name of readdirSync(join(ui, "locales")).filter(n => n.endsWith(".json"))) {

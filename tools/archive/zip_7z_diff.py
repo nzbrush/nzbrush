@@ -3,7 +3,7 @@
 The full matrix requires Python 3.14+ (ZIP_ZSTANDARD) and 7-Zip 26.06.
 
 cargo build -p nzbrush-testkit --example rar_probe
-python3 -B tools/zip_7z_diff.py --seven /path/to/7zz
+python3 -B tools/archive/zip_7z_diff.py --seven /path/to/7zz
 """
 
 import argparse

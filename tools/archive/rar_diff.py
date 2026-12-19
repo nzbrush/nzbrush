@@ -1,9 +1,9 @@
 """Black-box RAR extraction parity with local rar/unrar (tested with 7.23).
 
     cargo build --locked -p nzbrush-testkit --example rar_probe
-    python3 tools/rar_diff.py
-    python3 tools/rar_diff.py --case solid-password
-    python3 tools/rar_diff.py --trusted-archive /samples/test.part01.rar
+    python3 tools/archive/rar_diff.py
+    python3 tools/archive/rar_diff.py --case solid-password
+    python3 tools/archive/rar_diff.py --trusted-archive /samples/test.part01.rar
 
 External archives must be trusted and stored with their siblings. Only regular
 files matching that volume family are copied. Use NZBRUSH_TEST_PASSWORD for

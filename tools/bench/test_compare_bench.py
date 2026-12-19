@@ -1,4 +1,4 @@
-"""Run locally with python3 -B tools/test_compare_bench.py."""
+"""Run locally with python3 -B tools/bench/test_compare_bench.py."""
 
 import contextlib
 import io

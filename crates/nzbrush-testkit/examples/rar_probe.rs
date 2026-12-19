@@ -1,4 +1,4 @@
-//! Single-process extraction adapter for tools/rar_diff.py. Only use trusted inputs.
+//! Single-process extraction adapter for tools/archive/rar_diff.py. Only use trusted inputs.
 use nzbrush_core::archive::{extract_archive_set, ExtractOutcome, PasswordCandidate};
 use std::{env, path::PathBuf};
 

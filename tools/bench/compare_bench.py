@@ -1,7 +1,7 @@
 """Compare two trusted NZBrush commits on macOS/Linux using Python 3.12+.
 
-    python3 tools/compare_bench.py bfdbc50 HEAD --rounds 5 --json /tmp/pair.json
-    python3 tools/compare_bench.py HEAD~1 HEAD --cases pipeline --rounds 1
+    python3 tools/bench/compare_bench.py HEAD~2 HEAD --rounds 5 --json /tmp/pair.json
+    python3 tools/bench/compare_bench.py HEAD~1 HEAD --cases pipeline --rounds 1
 
 Both revisions must contain a compatible nzbrush-testkit. The same committed
 network_bench.rs (default HEAD) replaces the harness in two temporary exports.
@@ -222,7 +222,7 @@ def main():
         parser.error(f"cannot create report: {exc}")
     try:
         report = compare(
-            Path(__file__).resolve().parents[1],
+            Path(__file__).resolve().parents[2],
             args.base,
             args.candidate,
             args.harness,

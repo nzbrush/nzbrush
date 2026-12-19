@@ -108,4 +108,4 @@ jobs:
         with:
           node-version: 22
       - name: Run WebUI i18n and responsive tests
-        run: node --test tools/test_webui_i18n.cjs tools/test_webui_responsive.cjs
+        run: node --test tools/webui/test_webui_i18n.cjs tools/webui/test_webui_responsive.cjs

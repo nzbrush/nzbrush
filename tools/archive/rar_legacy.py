@@ -1,8 +1,8 @@
 """Opt-in external RAR corpus. No CI or Rust build step downloads samples.
 
     cargo build --locked -p nzbrush-testkit --example rar_probe
-    python3 tools/rar_legacy.py
-    python3 tools/rar_legacy.py --offline
+    python3 tools/archive/rar_legacy.py
+    python3 tools/archive/rar_legacy.py --offline
 
 Only pinned public test data is used. The cache is outside the checkout.
 """

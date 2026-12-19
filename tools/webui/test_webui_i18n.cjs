@@ -1,11 +1,11 @@
-// Run with node --test tools/test_webui_i18n.cjs. No browser or npm packages required.
+// Run with node --test tools/webui/test_webui_i18n.cjs. No browser or npm packages required.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 
-const ui = join(__dirname, "../crates/nzbrush-api/ui");
+const ui = join(__dirname, "../../crates/nzbrush-api/ui");
 const read = (path) => readFileSync(join(ui, path), "utf8");
 const html = read("index.html");
 // Keep setting-label and navigation checks in the regular WebUI CI suite.

@@ -1,4 +1,4 @@
-// Run with: node --test tools/test_webui_responsive.cjs
+// Run with: node --test tools/webui/test_webui_responsive.cjs
 // Verifies mobile responsive cards, 13-language data-label safety, theme compatibility, and CSS integrity.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
@@ -6,7 +6,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 
-const uiDir = join(__dirname, "../crates/nzbrush-api/ui");
+const uiDir = join(__dirname, "../../crates/nzbrush-api/ui");
 const readUi = (rel) => readFileSync(join(uiDir, rel), "utf8");
 
 const THEME_FILES = [

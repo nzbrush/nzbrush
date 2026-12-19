@@ -1,6 +1,6 @@
 """Loopback-only Newznab client comparison. Use --sab-port only with a disposable
 SABnzbd instance configured with the synthetic API key below. No real site needed.
-Run: python3 tools/newznab_diff.py --nzbrush target/debug/nzbrush [--sab-port 38291]
+Run: python3 tools/compatibility/newznab_diff.py --nzbrush target/debug/nzbrush [--sab-port 38291]
 """
 import argparse
 import gzip
