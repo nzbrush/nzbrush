@@ -808,6 +808,20 @@ test("views-config.js renders responsive cards with data-labels across config se
   // Duplicate clicks remain suppressed across a render and a fast completion.
   app.state.route = { tab: "config", configSection: "nzbsearch" };
   win.NZB_VIEWS_CONFIG.renderConfig();
+  const scrolls = [];
+  const focusEditors = [];
+  win.innerHeight = 800;
+  win.matchMedia = () => ({ matches: true });
+  win.scrollBy = ({ top }) => scrolls.push(top);
+  for (const id of ["cfg-server-form", "cfg-idx-form", "cfg-cat-form", "cfg-rss-form", "cfg-sch-form", "cfg-sort-form", "cfg-notify-form"]) {
+    getEl(id).closest = () => ({
+      getBoundingClientRect: () => ({ top: 1200, bottom: 1800, left: 250, right: 1100 }),
+      querySelector: () => ({ focus: () => focusEditors.push(id) }),
+    });
+  }
+  buttons.find(b => b.selector === "[data-idx-edit]").onClick({ dataset: { idxEdit: "idx-1" } });
+  assert.deepEqual(focusEditors, ["cfg-idx-form"]);
+  assert.deepEqual(scrolls, [1184]);
   const savedTestRequest = app.apiRequest;
   const cooldowns = [];
   ctx.setTimeout = (fn, delay) => { if (delay === 800) cooldowns.push(fn); };
@@ -860,6 +874,8 @@ test("views-config.js renders responsive cards with data-labels across config se
   };
   app.collectFormParams = () => ({ display_name: "Renamed", host: "news.example.test" });
   click("[data-srv-edit]");
+  assert.deepEqual(focusEditors, ["cfg-idx-form", "cfg-server-form"]);
+  assert.deepEqual(scrolls, [1184, 1184]);
   const assertCancelRow = (formId, cancelId) => {
     const html = getEl("config-content").innerHTML;
     const form = html.split(`<form id="${formId}"`)[1]?.split("</form>")[0];
@@ -904,7 +920,17 @@ test("views-config.js renders responsive cards with data-labels across config se
   ]) {
     app.state.route = { tab: "config", configSection: section };
     win.NZB_VIEWS_CONFIG.renderConfig();
+    const formId = "cfg-" + (key === "srv" ? "server" : key) + "-form";
+    if (key === "cat" || key === "rss") {
+      const dataset = key === "cat" ? { catEdit: "tv" } : { rssEdit: "feed-1" };
+      buttons.find(b => b.selector === "[data-" + key + "-edit]").onClick({ dataset });
+      assert.equal(focusEditors.at(-1), formId);
+      click("#" + cancel);
+    }
+    const before = scrolls.length;
     click("#btn-" + key + "-new");
+    assert.equal(scrolls.length, before + 1);
+    assert.equal(focusEditors.at(-1), formId);
     if (section === "sorting") {
       const html = getEl("config-content").innerHTML;
       assert.ok(html.includes('data-param="min_size_bytes"'));

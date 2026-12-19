@@ -17,11 +17,27 @@
   let lastRenderedSection = null;
   let lastConfigHash = null;
 
-  function focusSoon(id) {
-    setTimeout(() => {
-      const el = document.getElementById(id);
-      if (el && typeof el.focus === "function") el.focus();
-    }, 0);
+  // Only opening a form should move the viewport, never a stats refresh.
+  function revealEditor(formId, firstField) {
+    invalidateAndRender();
+    const card = document.getElementById(formId)?.closest(".card");
+    const title = card?.querySelector("h2");
+    if (!title) return;
+    // Focus the heading so Tab enters the form without opening a mobile keyboard.
+    title.tabIndex = -1;
+    const field = firstField && !window.matchMedia?.("(pointer: coarse)").matches
+      ? document.getElementById(firstField) : null;
+    (field || title).focus({ preventScroll: true });
+    const nav = document.querySelector(".app-nav")?.getBoundingClientRect();
+    const rect = card.getBoundingClientRect();
+    const inset = nav && nav.right > rect.left && nav.left < rect.right ? nav.bottom : 0;
+    const top = inset + 16;
+    const dock = document.querySelector(".primary-nav");
+    const bottom = dock && getComputedStyle(dock).position === "fixed"
+      ? dock.getBoundingClientRect().top : window.innerHeight;
+    if (rect.top < top || rect.bottom > bottom - 16) {
+      window.scrollBy({ top: rect.top - top, behavior: "instant" });
+    }
   }
 
   const exposureOptions = () => [
@@ -1446,7 +1462,7 @@
   window.NZB_VIEWS_CONFIG_SHARED = {
     listLabel,
     optionLabel,
-    focusSoon,
+    revealEditor,
     invalidateHash,
     invalidateAndRender,
     getCreatingSection: () => creatingSection,

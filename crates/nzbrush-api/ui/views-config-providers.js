@@ -5,7 +5,7 @@
   const { esc, uiField, uiSelect, uiCheck, uiTable, bindPostForm } = APP;
   const {
     listLabel,
-    focusSoon,
+    revealEditor,
     invalidateHash,
     invalidateAndRender,
     getCreatingSection,
@@ -209,8 +209,7 @@
         onClick: () => {
           editingServerName = null;
           setCreatingSection("server");
-          invalidateAndRender();
-          focusSoon("srv-display");
+          revealEditor("cfg-server-form", "srv-display");
         },
       },
       {
@@ -238,7 +237,7 @@
         onClick: (btn) => {
           setCreatingSection(null);
           editingServerName = btn.dataset.srvEdit;
-          invalidateAndRender();
+          revealEditor("cfg-server-form");
         },
       },
       {
@@ -684,8 +683,7 @@
           clearIndexerSecretInput();
           editingIndexer = null;
           setCreatingSection("nzbsearch");
-          invalidateAndRender();
-          focusSoon("idx-name");
+          revealEditor("cfg-idx-form", "idx-name");
         },
       },
       {
@@ -722,7 +720,7 @@
             revision: rec.revision,
             apiKeyConfigured: Boolean(rec.api_key_configured),
           };
-          invalidateAndRender();
+          revealEditor("cfg-idx-form");
         },
       },
       {

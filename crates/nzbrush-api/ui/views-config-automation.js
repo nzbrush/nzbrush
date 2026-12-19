@@ -6,7 +6,7 @@
   const {
     listLabel,
     optionLabel,
-    focusSoon,
+    revealEditor,
     invalidateAndRender,
     getCreatingSection,
     setCreatingSection,
@@ -143,8 +143,7 @@
         onClick: () => {
           editingCatName = null;
           setCreatingSection("categories");
-          invalidateAndRender();
-          focusSoon("c-name");
+          revealEditor("cfg-cat-form", "c-name");
         },
       },
       {
@@ -160,7 +159,7 @@
         onClick: (b) => {
           setCreatingSection(null);
           editingCatName = b.dataset.catEdit;
-          invalidateAndRender();
+          revealEditor("cfg-cat-form");
         },
       },
       delBinding("[data-cat-del]", "catDel", I18N.t("category"), "del_category", {
@@ -280,8 +279,7 @@
         selector: "#btn-sort-new",
         onClick: () => {
           setCreatingSection("sorting");
-          invalidateAndRender();
-          focusSoon("so-name");
+          revealEditor("cfg-sort-form", "so-name");
         },
       },
       {
@@ -473,8 +471,7 @@
         selector: "#btn-notify-new",
         onClick: () => {
           setCreatingSection("notify");
-          invalidateAndRender();
-          focusSoon("n-name");
+          revealEditor("cfg-notify-form", "n-name");
         },
       },
       {
@@ -577,8 +574,7 @@
         selector: "#btn-sch-new",
         onClick: () => {
           setCreatingSection("scheduling");
-          invalidateAndRender();
-          focusSoon("sch-h");
+          revealEditor("cfg-sch-form", "sch-h");
         },
       },
       {
@@ -776,8 +772,7 @@
           editingRssFilters = [];
           rssPreviewData = null;
           setCreatingSection("rss");
-          invalidateAndRender();
-          focusSoon("rss-name");
+          revealEditor("cfg-rss-form", "rss-name");
         },
       },
       {
@@ -808,7 +803,7 @@
           setCreatingSection(null);
           editingRssName = b.dataset.rssEdit;
           editingRssFilters = f ? JSON.parse(JSON.stringify(f.filters || [])) : [];
-          invalidateAndRender();
+          revealEditor("cfg-rss-form");
         },
       },
       { selector: "[data-rss-preview]", onClick: (b) => runRssPreview({ name: b.dataset.rssPreview }) },
