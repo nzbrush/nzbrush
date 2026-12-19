@@ -1502,5 +1502,8 @@
   "Multipart label (%1 = part number)": "Etiqueta multiparte (%1 = número)",
   "Use extraction time instead of original RAR timestamps": "Usar la hora de extracción para los archivos RAR",
   "PAR2 file verification threads (0 = inherit)": "Hilos de verificación PAR2 (0 = heredar)",
-  "Concurrent Direct Unpack sessions (0 = inherit)": "Extracciones directas simultáneas (0 = heredar)"
+  "Concurrent Direct Unpack sessions (0 = inherit)": "Extracciones directas simultáneas (0 = heredar)",
+  "Limit NNTP connection cooldowns to one minute": "Limitar la espera de reconexión NNTP a un minuto",
+  "Allow IPv6 for automatic NNTP connections": "Permitir IPv6 para conexiones NNTP automáticas",
+  "Local IP for NNTP connections (blank for automatic)": "IP local de NNTP (vacío para automático)"
 }

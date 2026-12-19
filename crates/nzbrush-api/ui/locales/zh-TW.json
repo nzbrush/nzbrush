@@ -1502,5 +1502,8 @@
   "Multipart label (%1 = part number)": "多檔案編號格式（%1 為序號）",
   "Use extraction time instead of original RAR timestamps": "解壓 RAR 時將檔案修改時間設為解壓時間",
   "PAR2 file verification threads (0 = inherit)": "PAR2 檔案驗證執行緒數（0 為繼承）",
-  "Concurrent Direct Unpack sessions (0 = inherit)": "邊下載邊解壓縮並行數（0 為繼承）"
+  "Concurrent Direct Unpack sessions (0 = inherit)": "邊下載邊解壓縮並行數（0 為繼承）",
+  "Limit NNTP connection cooldowns to one minute": "NNTP 連線失敗後最多等一分鐘再試",
+  "Allow IPv6 for automatic NNTP connections": "NNTP 自動選擇位址時允許 IPv6",
+  "Local IP for NNTP connections (blank for automatic)": "NNTP 連線的本機 IP（留空自動選擇）"
 }

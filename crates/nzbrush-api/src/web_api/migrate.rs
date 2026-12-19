@@ -300,6 +300,9 @@ fn build_switch_plan(
     include_switch!(ignore_unrar_dates);
     include_switch!(par2_file_threads);
     include_switch!(direct_unpack_threads);
+    include_switch!(no_penalties);
+    include_switch!(ipv6_servers);
+    include_switch!(outgoing_nntp_ip);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -440,6 +443,9 @@ fn apply_switch_plan(
             "direct_unpack_threads" => {
                 candidate.direct_unpack_threads = parsed_cfg.direct_unpack_threads
             }
+            "no_penalties" => candidate.no_penalties = parsed_cfg.no_penalties,
+            "ipv6_servers" => candidate.ipv6_servers = parsed_cfg.ipv6_servers,
+            "outgoing_nntp_ip" => candidate.outgoing_nntp_ip = parsed_cfg.outgoing_nntp_ip.clone(),
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

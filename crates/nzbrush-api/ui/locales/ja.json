@@ -1502,5 +1502,8 @@
   "Multipart label (%1 = part number)": "分割ラベル（%1 は連番）",
   "Use extraction time instead of original RAR timestamps": "RAR の更新日時を展開日時に設定",
   "PAR2 file verification threads (0 = inherit)": "PAR2 ファイル検証スレッド数（0 は継承）",
-  "Concurrent Direct Unpack sessions (0 = inherit)": "同時直接展開数（0 は継承）"
+  "Concurrent Direct Unpack sessions (0 = inherit)": "同時直接展開数（0 は継承）",
+  "Limit NNTP connection cooldowns to one minute": "NNTP 接続失敗時の待機を最長 1 分に制限",
+  "Allow IPv6 for automatic NNTP connections": "NNTP 自動接続で IPv6 を許可",
+  "Local IP for NNTP connections (blank for automatic)": "NNTP 接続元 IP（空欄で自動）"
 }

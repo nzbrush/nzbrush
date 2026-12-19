@@ -1502,5 +1502,8 @@
   "Multipart label (%1 = part number)": "ป้ายกำกับส่วน (%1 = หมายเลข)",
   "Use extraction time instead of original RAR timestamps": "ใช้เวลาแตกไฟล์เป็นเวลาแก้ไขของไฟล์จาก RAR",
   "PAR2 file verification threads (0 = inherit)": "เธรดตรวจไฟล์ PAR2 (0 = ใช้ค่าหลัก)",
-  "Concurrent Direct Unpack sessions (0 = inherit)": "จำนวนงานแตกไฟล์ระหว่างดาวน์โหลด (0 = ใช้ค่าหลัก)"
+  "Concurrent Direct Unpack sessions (0 = inherit)": "จำนวนงานแตกไฟล์ระหว่างดาวน์โหลด (0 = ใช้ค่าหลัก)",
+  "Limit NNTP connection cooldowns to one minute": "จำกัดเวลารอเชื่อมต่อ NNTP ใหม่ไม่เกินหนึ่งนาที",
+  "Allow IPv6 for automatic NNTP connections": "อนุญาต IPv6 เมื่อเชื่อมต่อ NNTP อัตโนมัติ",
+  "Local IP for NNTP connections (blank for automatic)": "IP ในเครื่องสำหรับ NNTP (เว้นว่างเพื่อเลือกอัตโนมัติ)"
 }

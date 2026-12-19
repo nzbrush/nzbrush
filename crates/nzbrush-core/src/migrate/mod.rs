@@ -348,6 +348,15 @@ pub fn import_legacy_ini_with_context(
                 }
             },
         ),
+        bool_setting!("no_penalties", no_penalties),
+        bool_setting!("ipv6_servers", ipv6_servers),
+        ("outgoing_nntp_ip", "outgoing_nntp_ip", false, |v, c| {
+            if !v.is_empty() && v.parse::<std::net::IpAddr>().is_err() {
+                return MiscOutcome::Warning("Invalid outgoing_nntp_ip".into());
+            }
+            c.outgoing_nntp_ip = v.into();
+            MiscOutcome::Applied
+        }),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

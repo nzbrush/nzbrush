@@ -1502,5 +1502,8 @@
   "Multipart label (%1 = part number)": "분할 파일 표시 (%1은 번호)",
   "Use extraction time instead of original RAR timestamps": "RAR 파일 수정 시각을 압축 해제 시각으로 설정",
   "PAR2 file verification threads (0 = inherit)": "PAR2 파일 검증 스레드 수 (0은 상속)",
-  "Concurrent Direct Unpack sessions (0 = inherit)": "동시 직접 압축 해제 수 (0은 상속)"
+  "Concurrent Direct Unpack sessions (0 = inherit)": "동시 직접 압축 해제 수 (0은 상속)",
+  "Limit NNTP connection cooldowns to one minute": "NNTP 연결 재시도 대기를 1분으로 제한",
+  "Allow IPv6 for automatic NNTP connections": "NNTP 자동 연결에 IPv6 허용",
+  "Local IP for NNTP connections (blank for automatic)": "NNTP 연결용 로컬 IP (비우면 자동)"
 }

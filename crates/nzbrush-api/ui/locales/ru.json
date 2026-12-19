@@ -1502,5 +1502,8 @@
   "Multipart label (%1 = part number)": "Метка части (%1 — номер)",
   "Use extraction time instead of original RAR timestamps": "Использовать время распаковки для файлов из RAR",
   "PAR2 file verification threads (0 = inherit)": "Потоки проверки PAR2 (0 — наследовать)",
-  "Concurrent Direct Unpack sessions (0 = inherit)": "Одновременные распаковки при загрузке (0 — наследовать)"
+  "Concurrent Direct Unpack sessions (0 = inherit)": "Одновременные распаковки при загрузке (0 — наследовать)",
+  "Limit NNTP connection cooldowns to one minute": "Ограничить паузу перед переподключением к NNTP одной минутой",
+  "Allow IPv6 for automatic NNTP connections": "Разрешить IPv6 для автоматических подключений NNTP",
+  "Local IP for NNTP connections (blank for automatic)": "Локальный IP для NNTP (пусто — автоматически)"
 }

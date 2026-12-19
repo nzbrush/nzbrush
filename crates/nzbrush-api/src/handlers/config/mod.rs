@@ -536,6 +536,16 @@ fn apply_misc_setting(
             c.direct_unpack_threads = v;
             return misc_ok("direct_unpack_threads", v);
         }
+        "no_penalties" => misc_bool!(no_penalties),
+        "ipv6_servers" => misc_bool!(ipv6_servers),
+        "outgoing_nntp_ip" => {
+            let v = value.trim();
+            if !v.is_empty() && v.parse::<std::net::IpAddr>().is_err() {
+                return bad_request("Invalid outgoing_nntp_ip");
+            }
+            c.outgoing_nntp_ip = v.into();
+            return misc_ok("outgoing_nntp_ip", v);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

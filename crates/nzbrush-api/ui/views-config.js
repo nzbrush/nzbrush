@@ -936,6 +936,8 @@
       ["sw-allowinc", "allow_incomplete_nzb", I18N.t("Try to read incomplete NZB files")],
       ["sw-rss_filenames", "rss_filenames", I18N.t("Use NZB filenames for RSS downloads")],
       ["sw-toponly", "top_only", I18N.t("Wait for the first job if its category is paused or propagation is pending")],
+      ["sw-no_penalties", "no_penalties", I18N.t("Limit NNTP connection cooldowns to one minute")],
+      ["sw-ipv6_servers", "ipv6_servers", I18N.t("Allow IPv6 for automatic NNTP connections")],
       ["sw-disconn", "disconnect_on_empty_queue", I18N.t("Close idle NNTP connections when the queue is empty")],
     ];
     const ppChecks = [
@@ -979,6 +981,7 @@
               ${uiField({ id: "sw-max_foldername_length", param: "max_foldername_length", trim: true, type: "number", min: 1, max: 245, label: I18N.t("Maximum folder name length (characters)"), value: m.max_foldername_length ?? 245 })}
               ${uiField({ id: "sw-par2_file_threads", param: "par2_file_threads", trim: true, type: "number", min: 0, max: 64, label: I18N.t("PAR2 file verification threads (0 = inherit)"), value: m.par2_file_threads ?? 0 })}
               ${uiField({ id: "sw-direct_unpack_threads", param: "direct_unpack_threads", trim: true, type: "number", min: 0, max: 4, label: I18N.t("Concurrent Direct Unpack sessions (0 = inherit)"), value: m.direct_unpack_threads ?? 0 })}
+              ${uiField({ id: "sw-outgoing_nntp_ip", param: "outgoing_nntp_ip", trim: true, label: I18N.t("Local IP for NNTP connections (blank for automatic)"), value: m.outgoing_nntp_ip || "" })}
               ${uiField({ id: "sw-size_limit", param: "size_limit", trim: true, label: I18N.t("Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"), value: m.size_limit ?? 0 })}
             </div>
           </div>
