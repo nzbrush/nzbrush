@@ -839,3 +839,36 @@ fn timeline_migrates_once_and_follows_archive_replace_and_delete() {
         0
     );
 }
+
+#[test]
+fn trace_only_failure_has_no_persisted_performance_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("trace.db")).unwrap();
+    let rec = HistoryRecord::test_new("failed", "example", "Failed");
+    let points = [DownloadInterval {
+        ms: 123,
+        bytes: 456,
+        ..Default::default()
+    }];
+    store.upsert_history_trace_only(&rec, &points).unwrap();
+    let summary: String = store
+        .conn
+        .lock()
+        .query_row(
+            "SELECT perf_json FROM history WHERE nzo_id='failed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(summary.is_empty());
+    assert!(store
+        .get_history_item("failed")
+        .unwrap()
+        .unwrap()
+        .perf_telemetry
+        .is_none());
+    assert_eq!(
+        store.history_timeline("failed").unwrap().unwrap().timeline,
+        points
+    );
+}

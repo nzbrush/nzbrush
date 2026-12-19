@@ -507,6 +507,12 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
         },
     );
     engine.upsert_history_record(&perf_rec).unwrap();
+    let mut failed = perf_rec.clone();
+    failed.nzo_id = "legacy-failed-trace".into();
+    failed.status = "Failed".into();
+    failed.completed = now - 20;
+    failed.stage_timings = None;
+    engine.upsert_history_record(&failed).unwrap();
     let trace = api
         .api_client()
         .get_json("mode=history_inspect&value=job-with-perf&timeline=1")
@@ -522,7 +528,10 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
     for ep in [api.api_client(), api.sabconnect()] {
         let resp = ep.get_json("mode=history&limit=10").await;
         let slots = resp["history"]["slots"].as_array().unwrap();
-        assert_eq!(slots.len(), 2, "{}", ep.base);
+        assert_eq!(slots.len(), 3, "{}", ep.base);
+        assert_eq!(slots[2]["has_timeline"], true);
+        assert!(slots[2].get("perf_telemetry").is_none());
+        assert!(slots[2].get("postproc_time_ms").is_none());
 
         let s_perf = &slots[0];
         assert_eq!(s_perf["nzo_id"], "job-with-perf");

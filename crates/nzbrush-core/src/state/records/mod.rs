@@ -63,6 +63,27 @@ impl StateStore {
 
     pub fn upsert_history(&self, rec: &HistoryRecord) -> Result<()> {
         let (perf_json, trace) = timelines::split(rec.perf_telemetry.clone())?;
+        self.write_history(rec, perf_json, trace)
+    }
+
+    /// A failed attempt may have a download trace but no completed stage measurements.
+    pub fn upsert_history_trace_only(
+        &self,
+        rec: &HistoryRecord,
+        points: &[DownloadInterval],
+    ) -> Result<()> {
+        let trace = (!points.is_empty())
+            .then(|| timelines::encode(points))
+            .transpose()?;
+        self.write_history(rec, String::new(), trace)
+    }
+
+    fn write_history(
+        &self,
+        rec: &HistoryRecord,
+        perf_json: String,
+        trace: Option<Vec<u8>>,
+    ) -> Result<()> {
         let mut reclaim_candidates = Vec::new();
         {
             let writer = self.conn.lock();

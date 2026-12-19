@@ -1149,7 +1149,7 @@ impl NzbEngine {
         download_time: u64,
         postproc_time: u64,
     ) -> Result<()> {
-        self.finalize_failed_job_with(job, reason, download_time, postproc_time, true, None)
+        self.finalize_failed_job_with(job, reason, download_time, postproc_time, true, &[])
             .await
     }
 
@@ -1162,7 +1162,7 @@ impl NzbEngine {
         download_time: u64,
         postproc_time: u64,
     ) -> Result<()> {
-        self.finalize_failed_job_with(job, reason, download_time, postproc_time, false, None)
+        self.finalize_failed_job_with(job, reason, download_time, postproc_time, false, &[])
             .await
     }
 
@@ -1173,7 +1173,7 @@ impl NzbEngine {
         download_time: u64,
         postproc_time: u64,
         fetch_replacement: bool,
-        perf: Option<nzbrush_core::state::JobPerfTelemetry>,
+        trace: &[nzbrush_core::state::DownloadInterval],
     ) -> Result<()> {
         self.refresh_user_editable_job_fields(job);
         let cfg = self.config_snapshot();
@@ -1194,7 +1194,8 @@ impl NzbEngine {
         self.clear_clean_resume_cache_for_job(&job.nzo_id);
         let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
         self.store.update_job_progress(job)?;
-        self.record_history_entry_with_perf(job, download_time, postproc_time, perf, None)?;
+        let rec = self.history_record_for(job, download_time, postproc_time);
+        self.store.upsert_history_trace_only(&rec, trace)?;
         self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
 
         self.notifier

@@ -57,6 +57,10 @@
     await APP.refreshActiveView(true);
   }
 
+  function timelineButton(item) {
+    return item.has_timeline ? `<button type="button" class="secondary sm" data-h-act="timeline" data-id="${esc(item.nzo_id)}">${esc(I18N.t("Download timeline"))}</button>` : "";
+  }
+
   // Use the same measurements for one job and for cross-page comparisons.
   // Only keep non-sensitive fields needed by the selection bar.
   function historyPerformance(items) {
@@ -122,7 +126,7 @@
     return `<details class="history-perf${compare ? " paired" : ""}" data-perf="${esc(items[0].nzo_id)}">
       <summary>${esc(I18N.t(compare ? "perfCompare" : "perfTitle"))}</summary>
       <p class="muted">${esc(I18N.t("perfNote"))} ${esc(I18N.t("P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first."))}</p>
-      ${!compare && items[0].has_timeline ? `<button type="button" class="secondary sm" data-h-act="timeline" data-id="${esc(items[0].nzo_id)}">${esc(I18N.t("Download timeline"))}</button>` : ""}
+      ${compare ? "" : timelineButton(items[0])}
       <dl>${head}${rows.join("")}</dl>
     </details>`;
   }
@@ -138,7 +142,9 @@
   function updateComparison(items) {
     const el = document.getElementById("history-comparison");
     if (!el) return;
-    const html = items.length === 2 && items.every(Boolean) ? historyPerformance(items) : "";
+    // Keep legacy size/duration comparisons, but never compare a trace-only attempt.
+    const comparable = items.length === 2 && items.every(item => item && (!item.has_timeline || item.perf_telemetry));
+    const html = comparable ? historyPerformance(items) : "";
     el.hidden = !html;
     const pair = html ? JSON.stringify(items.map(item => item.nzo_id)) : "";
     if (html !== lastComparisonHtml || pair !== lastComparisonPair) {
@@ -220,7 +226,7 @@
       const cur = slotById.get(id);
       if (cur) selectedHistoryMeta.set(id, {
         nzo_id: id, status: cur.status, retry: !!cur.retry, name: cur.name, completed: cur.completed,
-        bytes: cur.bytes, download_time: cur.download_time, perf_telemetry: cur.perf_telemetry,
+        bytes: cur.bytes, download_time: cur.download_time, perf_telemetry: cur.perf_telemetry, has_timeline: cur.has_timeline,
       });
       const meta = cur || selectedHistoryMeta.get(id);
       if (meta && String(meta.status || "").toLowerCase() === "failed" && meta.retry) {
@@ -307,7 +313,7 @@
                           <div><strong>${esc(I18N.t("Added (estimated):"))}</strong> ${esc(I18N.formatTimestamp(item.time_added))}</div>
                         </div>
                         ${stageTimingsHtml}
-                        ${item.perf_telemetry ? historyPerformance([item]) : ""}
+                        ${item.perf_telemetry ? historyPerformance([item]) : timelineButton(item)}
                         <div><strong>${esc(I18N.t("Output Storage:"))}</strong> <code class="mono">${esc(item.storage || item.path || "(none)")}</code></div>
                         ${isFailed || item.status === "Completed" ? `<div><button type="button" class="secondary sm" data-h-act="inspect" data-id="${esc(item.nzo_id)}">${esc(isFailed ? I18N.t("Diagnose failure") : I18N.t("Files at publication"))}</button></div>` : ""}
                         <div><strong>${esc(I18N.t("Stage Log:"))}</strong> ${stages ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.25rem;">${stages}</ul>` : `<span class="muted">${esc(I18N.t("None recorded"))}</span>`}</div>

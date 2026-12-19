@@ -615,11 +615,7 @@ impl NzbEngine {
                         Some(&job.nzo_id),
                     )
                     .await;
-                let perf = (!trace.is_empty()).then_some(nzbrush_core::state::JobPerfTelemetry {
-                    timeline: trace,
-                    ..Default::default()
-                });
-                self.finalize_failed_job_with(&mut job, reason, download_time, 0, true, perf)
+                self.finalize_failed_job_with(&mut job, reason, download_time, 0, true, &trace)
                     .await?;
                 drop(_guard);
                 self.check_idle_and_end_of_queue().await?;

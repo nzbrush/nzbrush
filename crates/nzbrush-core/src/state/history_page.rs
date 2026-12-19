@@ -136,7 +136,7 @@ impl StateStore {
             tx.query_row(&format!("SELECT COUNT(*) {scope}"), [], |r| r.get(0))
                 .map_err(db_err)?
         };
-        let rows = if limit == 0 || start >= totals.count {
+        let mut rows = if limit == 0 || start >= totals.count {
             Vec::new()
         } else {
             let sql = format!(
@@ -169,6 +169,16 @@ impl StateStore {
         }
         tx.commit().map_err(db_err)?;
         drop(conn);
+        // Older failure writers attached zero-filled summaries to traces.
+        // Partial publications have real stage timings even when status is Failed.
+        for row in &mut rows {
+            if row.status == "Failed"
+                && row.stage_timings.is_none()
+                && timeline_ids.contains(&row.nzo_id)
+            {
+                row.perf_telemetry = None;
+            }
+        }
         Ok(HistoryPage {
             timeline_ids,
             saved_nzbs,

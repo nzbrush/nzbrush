@@ -883,6 +883,7 @@ async fn run_supplemental_payload_replacement_case(
     let eng = TestEngine::builder().server(&srv, 2).build();
 
     let nzo_id = add_and_expect_failed(&eng, nzb_name, &orig_xml).await;
+    assert!(eng.assert_history_failed(&nzo_id).perf_telemetry.is_none());
     let trace = eng.history_timeline(&nzo_id).unwrap().unwrap();
     assert!(!trace.timeline.is_empty());
     assert!(trace.timeline.iter().any(|bin| bin.bytes > 0));

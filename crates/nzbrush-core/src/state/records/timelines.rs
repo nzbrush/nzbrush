@@ -1,7 +1,7 @@
 use super::*;
 
 const MAX_TRACE: usize = 512 * 1024;
-fn encode(points: &[DownloadInterval]) -> Result<Vec<u8>> {
+pub(super) fn encode(points: &[DownloadInterval]) -> Result<Vec<u8>> {
     let data = serde_json::to_vec(points).map_err(|e| NzbError::Storage(e.to_string()))?;
     if data.len() > MAX_TRACE {
         return Err(NzbError::Storage("Oversized history timeline".into()));

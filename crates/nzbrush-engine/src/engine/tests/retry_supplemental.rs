@@ -371,12 +371,11 @@ async fn supplemental_retry_handles_obfuscated_case_changed_and_missing_trailing
                 trace.timeline.iter().map(|bin| bin.bytes).sum::<u64>(),
                 a_vols[0].len() as u64
             );
-            let perf = h
+            assert!(h
                 .eng
                 .assert_history_failed(&h.orig_id)
                 .perf_telemetry
-                .unwrap();
-            assert!(perf.time_to_complete_ms.is_none());
+                .is_none());
         }
         let new_id = h.begin_retry(&sup_xml);
 

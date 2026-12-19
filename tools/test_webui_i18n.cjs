@@ -1980,6 +1980,33 @@ test("timeline loads on demand, opens the pressure interval, and supports keyboa
   assert.doesNotMatch(getEl("trace-dl").innerHTML, /Waiting for disk writes/);
 });
 
+test("failed history with only a trace has an independent timeline button and cannot be compared", () => {
+  const { window, getEl } = createWebUiHarness();
+  const st = window.NZB_APP.state;
+  st.authStatus = "authenticated";
+  getEl("panel-history").hidden = false;
+  const render = window.NZB_VIEWS_MAIN.renderHistory;
+  const report = getEl("history-comparison");
+  const body = getEl("history-body");
+  const completed = { nzo_id: "a", name: "A", status: "Completed", perf_telemetry: { unpack_ms: 0 } };
+  st.history = { slots: [completed] };
+  st.expandedHistoryIds.add("a");
+  st.selectedHistoryIds.add("a");
+  render();
+  assert.match(body.innerHTML, /<dd>0 ms/);
+  st.history.slots = [{ nzo_id: "b", name: "B", status: "Failed", has_timeline: true }];
+  st.selectedHistoryIds.add("b");
+  st.expandedHistoryIds.add("b");
+  render();
+  assert.match(body.innerHTML, /data-h-act="timeline" data-id="b"/);
+  assert.doesNotMatch(body.innerHTML, /history-perf|<dd>0 ms/);
+  assert.equal(report.hidden, true);
+  st.history.slots = [completed];
+  render();
+  assert.equal(report.hidden, true);
+  assert.equal(report.innerHTML, "");
+});
+
 test("history performance shows optional tail metrics and compares two selections across pages", () => {
   const { window, getEl } = createWebUiHarness();
   const st = window.NZB_APP.state;
