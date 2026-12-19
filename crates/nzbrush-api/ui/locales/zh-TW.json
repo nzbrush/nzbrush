@@ -1525,5 +1525,7 @@
   "Local IPs or CIDRs (replaces private network defaults)": "本機 IP 或 CIDR（取代預設私有網段）",
   "Allowed hosts (include your current host, omit ports)": "允許的主機名稱或 IP（請包含目前主機，不填連接埠）",
   "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "自動備份移除敏感資訊的 TOML 設定與 SQLite 資料庫，依保留原則清理舊備份。",
-  "HTTPS test host (save first, bypasses proxies)": "HTTPS 自我檢測網域（先儲存，測試時略過代理）"
+  "HTTPS test host (save first, bypasses proxies)": "HTTPS 自我檢測網域（先儲存，測試時略過代理）",
+  "Announce the Web UI over SSDP (bind a private IPv4 address)": "透過 SSDP 公告網頁介面（需綁定特定私有 IPv4 位址）",
+  "SSDP interval (1–600 seconds)": "SSDP 公告間隔（1–600 秒）"
 }

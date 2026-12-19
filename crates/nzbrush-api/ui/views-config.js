@@ -242,6 +242,7 @@
               ${uiField({id:"g-selftest",param:"selftest_host",trim:true,label:I18N.t("HTTPS test host (save first, bypasses proxies)"),value:m.selftest_host,placeholder:"ip.example.org"})}
               <div class="row"><button type="button" class="secondary sm" id="g-test-ip">${esc(I18N.t("Test Connection"))}</button><output id="g-test-address"></output></div>
             </div>` : ""}
+            ${m.ssdp_broadcast_interval != null ? uiField({ type:"number", min:1, max:600, value:m.ssdp_broadcast_interval, id:"g-ssdp_broadcast_interval", param:"ssdp_broadcast_interval", label:I18N.t("SSDP interval (1–600 seconds)") }) : ""}
             ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges"), "hot"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
             ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: listLabel(I18N.t("Script environment variable prefixes"), "next_use"), value: (m.script_env_prefixes || []).join(", ") })}
             <div class="stack">
@@ -255,6 +256,7 @@
           ${uiCheck({ id: "g-api_warnings", param: "api_warnings", checked: !!m.api_warnings, label: I18N.t("Warn about unauthorized API access") })}
           ${uiCheck({ id: "g-helpful_warnings", param: "helpful_warnings", checked: !!m.helpful_warnings, label: I18N.t("Check password files and folder conflicts at startup") })}
           ${uiCheck({ id: "g-check_new_rel", param: "check_new_rel", checked: !!m.check_new_rel, label: I18N.t("Check GitHub for new NZBrush releases daily") })}
+          ${m.enable_broadcast != null ? uiCheck({ checked:!!m.enable_broadcast, id:"g-enable_broadcast", param:"enable_broadcast", label:I18N.t("Announce the Web UI over SSDP (bind a private IPv4 address)") }) : ""}
           ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}
           ${cliOverridden.size > 0 ? `<div class="muted" id="g-cli-override-note">${esc(I18N.t("CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.", { fields: Array.from(cliOverridden).join(", ") }))}</div>` : ""}
           <div class="muted">${esc(I18N.t("Effective reconnect URL after network change:"))} <code class="mono" id="g-reconnect-preview">${esc(reconnectUrl)}</code></div>

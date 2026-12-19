@@ -1525,5 +1525,7 @@
   "Local IPs or CIDRs (replaces private network defaults)": "IP o CIDR locali (sostituiscono le reti private predefinite)",
   "Allowed hosts (include your current host, omit ports)": "Host consentiti (includi quello attuale, senza porte)",
   "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "Esegue backup automatici della configurazione TOML e del database SQLite senza dati sensibili e rimuove i backup precedenti secondo i criteri di conservazione.",
-  "HTTPS test host (save first, bypasses proxies)": "Host di prova HTTPS (prima salva, senza proxy)"
+  "HTTPS test host (save first, bypasses proxies)": "Host di prova HTTPS (prima salva, senza proxy)",
+  "Announce the Web UI over SSDP (bind a private IPv4 address)": "Annuncia la pagina Web tramite SSDP (richiede un indirizzo IPv4 privato specifico)",
+  "SSDP interval (1–600 seconds)": "Intervallo SSDP (1–600 secondi)"
 }

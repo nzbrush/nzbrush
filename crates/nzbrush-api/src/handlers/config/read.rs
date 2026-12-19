@@ -626,6 +626,15 @@ pub(in super::super) fn handle_get_config(
             if matches_kw("selftest_host") {
                 misc.insert("selftest_host".into(), json!(cfg.selftest_host));
             }
+            if matches_kw("enable_broadcast") {
+                misc.insert("enable_broadcast".into(), json!(cfg.enable_broadcast));
+            }
+            if matches_kw("ssdp_broadcast_interval") {
+                misc.insert(
+                    "ssdp_broadcast_interval".into(),
+                    json!(cfg.ssdp_broadcast_interval),
+                );
+            }
             if matches_kw("backup_dir") {
                 misc.insert("backup_dir".into(), json!(opt_path_str(&cfg.backup_dir)));
             }

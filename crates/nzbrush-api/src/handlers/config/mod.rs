@@ -262,6 +262,8 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
                 "backup_dir",
                 "local_ranges",
                 "host_whitelist",
+                "enable_broadcast",
+                "ssdp_broadcast_interval",
                 "selftest_host",
             ]
             .iter()
@@ -500,6 +502,17 @@ fn apply_misc_setting(
             }
             c.selftest_host = host;
             return misc_ok("selftest_host", &c.selftest_host);
+        }
+        "enable_broadcast" => misc_bool!(enable_broadcast),
+        "ssdp_broadcast_interval" => {
+            let Ok(v) = value.trim().parse::<u32>() else {
+                return bad_request("Invalid SSDP interval");
+            };
+            if !(1..=600).contains(&v) {
+                return bad_request("Expected 1 to 600 seconds");
+            }
+            c.ssdp_broadcast_interval = v;
+            return misc_ok("ssdp_broadcast_interval", v);
         }
         "backup_dir" => {
             let v = value.trim();
