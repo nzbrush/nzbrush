@@ -175,7 +175,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
         );
 
         let full_md5 = cfg.par2_full_md5_verify;
-        let par2_verify_threads = cfg.par2_threads;
+        let par2_verify_threads = cfg.par2_scan_threads();
         let mut all_sets_ok = true;
         let mut any_recovery_fetched = false;
         let mut processed_par2_set_stats: Vec<([u8; 16], usize, usize, u64)> = Vec::new();

@@ -1384,6 +1384,7 @@ pub struct Config {
     pub par2_full_md5_verify: bool,
     pub par2_inplace: bool,
     pub par2_threads: usize,
+    pub par2_file_threads: usize,
     pub par2_memory_mb: usize,
     /// File extensions (case-insensitive, with or without leading `.`) ignored during PAR2
     /// quick-check verification when every non-ignored file in the PAR2 set is intact
@@ -1543,6 +1544,7 @@ impl Default for Config {
             par2_full_md5_verify: false,
             par2_inplace: true,
             par2_threads: 0,
+            par2_file_threads: 0,
             par2_memory_mb: 256,
             quick_check_ext_ignore: vec!["nfo".into(), "sfv".into(), "srr".into()],
             only_process_verified: false,
@@ -1657,6 +1659,15 @@ impl Config {
             server.max_pipeline_depth = self.max_pipeline_depth;
         }
         server
+    }
+
+    /// Limit parallel file scans without changing the repair arithmetic pool.
+    pub fn par2_scan_threads(&self) -> usize {
+        if self.par2_file_threads == 0 {
+            self.par2_threads
+        } else {
+            self.par2_file_threads.min(64)
+        }
     }
 
     pub fn unpack_limit(&self, hdd: bool) -> usize {
@@ -1837,6 +1848,18 @@ pub fn normalize_loaded_indexers(cfg: &mut Config) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scan_limit_is_independent_from_repair_threads() {
+        let mut cfg = super::Config::with_base_dir(std::path::Path::new("."));
+        cfg.par2_threads = 8;
+        assert_eq!(cfg.par2_scan_threads(), 8);
+        cfg.par2_file_threads = 1;
+        assert_eq!(cfg.par2_scan_threads(), 1);
+        assert_eq!(cfg.par2_threads, 8);
+        cfg.par2_file_threads = usize::MAX;
+        assert_eq!(cfg.par2_scan_threads(), 64);
+    }
+
     use super::*;
 
     #[test]

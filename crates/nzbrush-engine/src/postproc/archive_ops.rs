@@ -181,7 +181,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
         let mut all_dir_sets_ok = true;
         let mut dir_rar_recovery_attempted = false;
         let full_md5 = cfg.par2_full_md5_verify;
-        let par2_verify_threads = cfg.par2_threads;
+        let par2_verify_threads = cfg.par2_scan_threads();
         let multi_set = set_ids.len() > 1;
         let mut prepared_inner: Vec<([u8; 16], Par2Set, Par2VerifyReport, u64)> =
             Vec::with_capacity(set_ids.len());
@@ -602,7 +602,7 @@ pub(super) async fn try_rar_recovery_on_par2_shortfall(
     let cancel_v2 = Arc::clone(cancel);
     let cache_v2 = nested_par2_cache.cloned();
     let full_md5 = cfg.par2_full_md5_verify;
-    let par2_verify_threads = cfg.par2_threads;
+    let par2_verify_threads = cfg.par2_scan_threads();
     let reverify_start = Instant::now();
     let span = tracing::Span::current();
     let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
