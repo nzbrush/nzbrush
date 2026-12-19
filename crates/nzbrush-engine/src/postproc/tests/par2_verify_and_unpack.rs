@@ -1356,3 +1356,50 @@ async fn parallel_multi_archive_flat_unpack_avoids_compounded_collision_suffixes
         }
     }
 }
+
+#[tokio::test]
+async fn disabled_formats_are_published_unchanged_alongside_unpacked_zip() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    let tmp = tempfile::tempdir().unwrap();
+    let files = ["outer.zip", "source.rar", "test.7z", "test.tar"];
+    let mut h = PostProcTestHarness::new(tmp.path(), "formats", &files);
+    h.no_deobfuscate().set_pp(PostProcessLevel::Delete);
+    h.cfg.enable_unrar = false;
+    h.cfg.enable_7zip = false;
+    h.cfg.enable_tar = false;
+    create_rar5_volumes(
+        &[("doc.bin", b"contents")],
+        h.work_dir(),
+        &["source.rar".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+    let rar = std::fs::read(h.work_dir().join("source.rar")).unwrap();
+    h.write_work_file(
+        "outer.zip",
+        &build_test_stored_zip_archive(&[("nested.rar", &rar), ("good.txt", b"yes")]),
+    );
+    h.write_work_file("test.7z", b"7z\xbc\xaf\x27\x1c");
+    let mut tar = [0; 512];
+    tar[257..262].copy_from_slice(b"ustar");
+    h.write_work_file("test.tar", &tar);
+    h.mark_all_completed(&files);
+    let res = h.run_ok().await;
+    let PostProcResult::Completed { final_files, .. } = res else {
+        panic!("{res:?}")
+    };
+    for file in [
+        "source.rar",
+        "nested.rar",
+        "test.7z",
+        "test.tar",
+        "good.txt",
+    ] {
+        assert!(
+            final_files.iter().any(|f| f.ends_with(file)),
+            "{final_files:?}"
+        );
+    }
+    assert_eq!(final_files.len(), 5);
+}

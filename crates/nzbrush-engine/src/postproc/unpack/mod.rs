@@ -10,9 +10,9 @@ pub(crate) use passwords::{
 };
 
 use super::archive_ops::{
-    collect_rar_candidates, find_archive_entrypoints_for_job,
-    find_archive_entrypoints_with_passwords, needs_pre_unpack_rar_recovery,
-    needs_pre_unpack_rar_recovery_excluding, run_rar_recovery_in_dir,
+    collect_rar_candidates, configured_entrypoints, find_archive_entrypoints_with_passwords,
+    needs_pre_unpack_rar_recovery, needs_pre_unpack_rar_recovery_excluding,
+    run_rar_recovery_in_dir,
 };
 use super::du_reuse::{
     evaluate_direct_unpack_reuse_for_job_with_sets_ex, invalidate_rar_repaired_reusable_sets,
@@ -150,6 +150,7 @@ pub(super) async fn run_unpack_stage_for_lane(
     let mut expected_extracted_files: Vec<PathBuf> = Vec::new();
     let mut extracted_any = false;
 
+    let direct_unpack_report = direct_unpack_report.filter(|_| cfg.enable_unrar);
     if !skip_unpack && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() {
         if fast_lane && direct_unpack_report.is_none() {
             return Ok(UnpackStageOutcome::Finish(
@@ -359,7 +360,7 @@ pub(super) async fn run_unpack_stage_for_lane(
             }
             let mut work_files = list_non_meta_files(&job.work_dir)?;
             let mut first_archives =
-                find_archive_entrypoints_for_job(&work_files, &passwords, Some(&job.name));
+                configured_entrypoints(&work_files, &passwords, Some(&job.name), Some(cfg));
 
             let mut reusable_sources_excl: HashSet<PathBuf> = HashSet::new();
             for rs in &partial_reuse_sets {
@@ -379,7 +380,7 @@ pub(super) async fn run_unpack_stage_for_lane(
                     &reusable_sources_excl,
                 )
             };
-            if !*outer_rar_recovery_attempted && needs_pre_rar_rec {
+            if cfg.enable_unrar && !*outer_rar_recovery_attempted && needs_pre_rar_rec {
                 *outer_rar_recovery_attempted = true;
                 let rar_cands = collect_rar_candidates(&work_files);
                 tracing::info!(
@@ -410,7 +411,7 @@ pub(super) async fn run_unpack_stage_for_lane(
                     append_repair_stage_actions(stages, sanitized);
                     work_files = list_non_meta_files(&job.work_dir)?;
                     first_archives =
-                        find_archive_entrypoints_for_job(&work_files, &passwords, Some(&job.name));
+                        configured_entrypoints(&work_files, &passwords, Some(&job.name), Some(cfg));
                 }
                 if job.status != JobStatus::Unpacking {
                     job.status = JobStatus::Unpacking;
@@ -596,7 +597,7 @@ pub(super) async fn run_unpack_stage_for_lane(
                 nested_dirs.dedup();
                 let mut recovered_nested_pre = false;
                 for ndir in nested_dirs {
-                    if rar_recovery_attempted_dirs.contains(&ndir) {
+                    if !cfg.enable_unrar || rar_recovery_attempted_dirs.contains(&ndir) {
                         continue;
                     }
                     let dir_files: Vec<PathBuf> = inner_files
@@ -636,7 +637,7 @@ pub(super) async fn run_unpack_stage_for_lane(
                 }
 
                 let nested: Vec<PathBuf> =
-                    find_archive_entrypoints_with_passwords(&inner_files, &passwords)
+                    configured_entrypoints(&inner_files, &passwords, None, Some(cfg))
                         .into_iter()
                         .filter(|p| attempted_nested.insert(p.clone()))
                         .collect();

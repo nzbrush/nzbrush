@@ -1243,6 +1243,15 @@ pub(super) fn find_archive_entrypoints_for_job(
     passwords: &[PasswordCandidate],
     job_name: Option<&str>,
 ) -> Vec<PathBuf> {
+    configured_entrypoints(files, passwords, job_name, None)
+}
+
+pub(super) fn configured_entrypoints(
+    files: &[PathBuf],
+    passwords: &[PasswordCandidate],
+    job_name: Option<&str>,
+    cfg: Option<&Config>,
+) -> Vec<PathBuf> {
     let mut detected: Vec<(&PathBuf, ArchiveFormat)> = Vec::with_capacity(files.len());
     for f in files {
         let fmt = if parse_split_7z_volume_with_dedup(f).is_some_and(|(_, vol, _)| vol >= 2) {
@@ -1265,6 +1274,14 @@ pub(super) fn find_archive_entrypoints_for_job(
             && !has_explicit_archive_or_volume_ext(f)
             && sniff_zip_mimetype_package_ext(f).is_some()
         {
+            continue;
+        }
+        if cfg.is_some_and(|c| match fmt {
+            ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => !c.enable_unrar,
+            ArchiveFormat::SevenZ => !c.enable_7zip,
+            ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarBz2 => !c.enable_tar,
+            ArchiveFormat::Zip => false,
+        }) {
             continue;
         }
         detected.push((f, fmt));

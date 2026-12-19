@@ -287,6 +287,7 @@ impl NzbEngine {
         let mut prior_du_stats = DirectUnpackStats::default();
         let mut du_resumed_from_pause = false;
         let direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
+            && cfg.enable_unrar
             && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
         {
             let name_pw = crate::postproc::unpack_filename_password(job);
