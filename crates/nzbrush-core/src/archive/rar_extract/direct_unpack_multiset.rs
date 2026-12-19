@@ -288,6 +288,9 @@ impl DirectUnpacker {
 
     /// Flush buffered output bytes of all active in-flight files across sets to disk.
     pub fn flush_active_files(&mut self) {
+        // Paused sessions can outlive the worker indefinitely. Keep decoder state,
+        // but let the next feed lazily recreate its scratch space.
+        self.crypto.release_read_buffer();
         for set in &mut self.sets {
             set.unpacker.flush_active_files();
         }

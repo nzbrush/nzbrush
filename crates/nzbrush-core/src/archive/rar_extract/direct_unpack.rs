@@ -178,6 +178,10 @@ pub(super) struct SharedDirectUnpackCrypto {
 }
 
 impl SharedDirectUnpackCrypto {
+    pub(super) fn release_read_buffer(&mut self) {
+        self.read_buf = Vec::new();
+    }
+
     pub fn new(passwords: Vec<PasswordCandidate>) -> Self {
         Self {
             read_buf: Vec::new(),
