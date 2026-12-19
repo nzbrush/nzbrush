@@ -68,3 +68,37 @@ pub(super) fn deserialize_host_whitelist<'de, D: serde::Deserializer<'de>>(
     }
     Ok(values)
 }
+
+/// CSP sources must be exact origins. Never splice raw configuration into a header.
+pub fn frame_origins(values: &[String]) -> Result<Vec<String>, &'static str> {
+    const ERR: &str = "Expected up to 16 exact HTTPS origins without credentials or paths";
+    if values.len() > 16 {
+        return Err(ERR);
+    }
+    let mut result = Vec::new();
+    for raw in values {
+        let url = url::Url::parse(raw).map_err(|_| ERR)?;
+        let normalized = url.origin().ascii_serialization();
+        if url.scheme() != "https"
+            || url.port() == Some(0)
+            || !url
+                .host_str()
+                .is_some_and(|h| validate_host_whitelist_entry(h).is_ok())
+            || !(raw
+                .strip_suffix('/')
+                .unwrap_or(raw)
+                .eq_ignore_ascii_case(&normalized)
+                || (url.port().is_none()
+                    && raw
+                        .strip_suffix('/')
+                        .unwrap_or(raw)
+                        .eq_ignore_ascii_case(&format!("{normalized}:443"))))
+        {
+            return Err(ERR);
+        }
+        if !result.contains(&normalized) {
+            result.push(normalized);
+        }
+    }
+    Ok(result)
+}

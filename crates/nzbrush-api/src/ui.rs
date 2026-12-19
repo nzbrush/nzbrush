@@ -312,17 +312,25 @@ pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Response 
     }
     let html = html.replace("__BASE__", &base);
 
+    let origins = nzbrush_core::config::frame_origins(&cfg.frame_ancestors).unwrap_or_default();
+    let mut ancestors = String::from("'self'");
+    for origin in &origins {
+        ancestors.push(' ');
+        ancestors.push_str(origin);
+    }
     let csp = format!(
-        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; frame-ancestors {ancestors}; base-uri 'self'; form-action 'self'"
     );
     let mut headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(&csp) {
         headers.insert(HeaderName::from_static("content-security-policy"), val);
     }
-    headers.insert(
-        HeaderName::from_static("x-frame-options"),
-        HeaderValue::from_static("SAMEORIGIN"),
-    );
+    if origins.is_empty() {
+        headers.insert(
+            HeaderName::from_static("x-frame-options"),
+            HeaderValue::from_static("SAMEORIGIN"),
+        );
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -542,6 +550,39 @@ mod tests {
             !js_source("views-wizard.js").contains(r#"if (cat && cat !== "*") p.cat = cat;"#),
             "collectSharedAddParams must not drop explicit Default (*) selection"
         );
+    }
+
+    #[tokio::test]
+    async fn trusted_frames_only_allow_exact_https_origins() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = nzbrush_core::config::Config::with_base_dir(tmp.path().join("data"));
+        cfg.frame_ancestors = vec![
+            "https://Dashboard.example:443/".into(),
+            "https://ui.example:9443".into(),
+        ];
+        let engine = NzbEngine::with_config_path(cfg, tmp.path().join("n.toml")).unwrap();
+        let resp = ui_index_handler(State(engine.clone())).await;
+        assert!(resp.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'self' https://dashboard.example https://ui.example:9443;"));
+        assert!(!resp.headers().contains_key("x-frame-options"));
+        for bad in [
+            "*",
+            "http://dashboard.example",
+            "https://example.org/abc",
+            "https://foo@bar.test",
+            "https://*.example",
+            "https://ui.test; script-src *",
+        ] {
+            engine.update_config(|cfg| cfg.frame_ancestors = vec![bad.into()]);
+            let resp = ui_index_handler(State(engine.clone())).await;
+            assert_eq!(resp.headers()["x-frame-options"], "SAMEORIGIN");
+            assert!(resp.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("frame-ancestors 'self';"));
+        }
     }
 
     #[tokio::test]

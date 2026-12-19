@@ -1529,5 +1529,6 @@
   "Announce the Web UI over SSDP (bind a private IPv4 address)": "Weboberfläche per SSDP ankündigen (private IPv4-Adresse binden)",
   "SSDP interval (1–600 seconds)": "SSDP-Intervall (1–600 Sekunden)",
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "Automatischen Ruhezustand bei Downloads und Nachbearbeitung verhindern (macOS und Windows)",
-  "Use client IPs forwarded by trusted proxies": "Übermittelte Client-IP vertrauenswürdiger Proxys verwenden"
+  "Use client IPs forwarded by trusted proxies": "Übermittelte Client-IP vertrauenswürdiger Proxys verwenden",
+  "Trusted HTTPS origins allowed to embed this interface": "Vertrauenswürdige HTTPS-Ursprünge für die Einbettung"
 }

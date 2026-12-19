@@ -194,6 +194,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-host_whitelist", "host_whitelist", "Allowed hosts (include your current host, omit ports)"],
       ["g-selftest", "selftest_host", "HTTPS test host (save first, bypasses proxies)"],
       ["g-ssdp_broadcast_interval", "ssdp_broadcast_interval", "SSDP interval (1–600 seconds)"],
+      ["g-frame_ancestors", "frame_ancestors", "Trusted HTTPS origins allowed to embed this interface"],
       ["g-xff", "xff_trusted_hosts", "Trusted proxy hosts and CIDR ranges"],
       ["g-prefixes", "script_env_prefixes", "Script environment variable prefixes"],
       ["g-lang", "language", "Default UI Language"],

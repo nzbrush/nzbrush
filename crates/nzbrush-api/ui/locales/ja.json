@@ -1529,5 +1529,6 @@
   "Announce the Web UI over SSDP (bind a private IPv4 address)": "SSDP で Web UI を通知（プライベート IPv4 アドレスへのバインドが必要）",
   "SSDP interval (1–600 seconds)": "SSDP 通知間隔（1～600 秒）",
   "Prevent automatic sleep during downloads and post-processing (macOS and Windows)": "ダウンロード・後処理中の自動スリープを防止（macOS、Windows）",
-  "Use client IPs forwarded by trusted proxies": "信頼するプロキシが転送したクライアント IP を使用"
+  "Use client IPs forwarded by trusted proxies": "信頼するプロキシが転送したクライアント IP を使用",
+  "Trusted HTTPS origins allowed to embed this interface": "画面の埋め込みを許可する信頼済み HTTPS オリジン"
 }

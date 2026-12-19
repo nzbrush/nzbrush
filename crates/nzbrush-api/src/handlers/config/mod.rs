@@ -265,6 +265,7 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
                 "enable_broadcast",
                 "ssdp_broadcast_interval",
                 "verify_xff_header",
+                "frame_ancestors",
                 "selftest_host",
             ]
             .iter()
@@ -516,6 +517,20 @@ fn apply_misc_setting(
             return misc_ok("ssdp_broadcast_interval", v);
         }
         "verify_xff_header" => misc_bool!(verify_xff_header),
+        "frame_ancestors" => {
+            let entries = value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let origins = match nzbrush_core::config::frame_origins(&entries) {
+                Ok(list) => list,
+                Err(msg) => return bad_request(msg),
+            };
+            c.frame_ancestors = origins;
+            return misc_ok("frame_ancestors", &c.frame_ancestors);
+        }
         "backup_dir" => {
             let v = value.trim();
             if !v.is_empty() && !std::path::Path::new(v).is_absolute() {

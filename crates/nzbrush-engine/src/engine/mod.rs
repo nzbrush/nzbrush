@@ -485,6 +485,7 @@ struct AuthExposureSnapshot {
     local_ranges: Vec<String>,
     host_whitelist: Vec<String>,
     verify_xff_header: bool,
+    frame_ancestors: Vec<String>,
     xff_trusted_hosts: Vec<String>,
 }
 
@@ -499,6 +500,7 @@ impl AuthExposureSnapshot {
             local_ranges: cfg.local_ranges.clone(),
             host_whitelist: cfg.host_whitelist.clone(),
             verify_xff_header: cfg.verify_xff_header,
+            frame_ancestors: cfg.frame_ancestors.clone(),
             xff_trusted_hosts: cfg.xff_trusted_hosts.clone(),
         }
     }
