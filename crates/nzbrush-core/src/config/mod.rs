@@ -1536,7 +1536,7 @@ impl Default for Config {
             propagation_delay_mins: 0,
             fast_fail: false,
             no_penalties: false,
-            req_completion_rate: 100.2,
+            req_completion_rate: 0.0,
             pre_check: false,
             fail_hopeless_jobs: true,
             max_art_tries: 3,

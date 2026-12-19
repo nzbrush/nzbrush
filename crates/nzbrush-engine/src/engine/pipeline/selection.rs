@@ -289,16 +289,22 @@ impl NzbEngine {
             .iter()
             .filter(|f| !f.deleted && !f.is_par2 && !f.is_par2_recovery);
         let recovery = files.iter().filter(|f| !f.deleted && f.is_par2_recovery);
-        let first_pass = cfg.fast_fail && data.clone().count() >= 10;
+        let strict = cfg.pre_check && cfg.req_completion_rate > 0.0;
+        let fast = cfg.fast_fail && cfg.fail_hopeless_jobs;
+        let first_pass = (cfg.pre_check && !strict) || (fast && data.clone().count() >= 10);
+        let parallel = cfg
+            .servers
+            .iter()
+            .filter(|s| s.enabled)
+            .fold(0usize, |sum, s| sum.saturating_add(s.connections))
+            .min(cfg.max_inflight_articles)
+            .clamp(1, 32);
         let sample = data.clone().filter(|_| first_pass).map(|f| (f, true));
-        let full = data
-            .chain(recovery)
-            .filter(|_| cfg.pre_check)
-            .map(|f| (f, false));
+        let full = data.chain(recovery).filter(|_| strict).map(|f| (f, false));
         let mut sampled = 0;
         let mut absent = 0;
         for (f, first_only) in sample.chain(full) {
-            if !first_only && widespread_missing(sampled, absent) {
+            if fast && !first_only && widespread_missing(sampled, absent) {
                 break;
             }
             if f.is_par2_recovery && !availability.below(cfg.req_completion_rate) {
@@ -313,18 +319,28 @@ impl NzbEngine {
             let segs = self.store.get_file_segments(&job.nzo_id, f.file_index)?;
             let group = f.groups.first().map(|s| s.as_str());
             let skip = usize::from(first_pass && !first_only && !f.is_par2_recovery);
-            let take = if first_only { 1 } else { segs.len() };
-            for segment in segs.into_iter().skip(skip).take(take) {
-                sampled += usize::from(first_only);
+            let take = if first_only {
+                segs.len().min(1)
+            } else {
+                segs.len()
+            };
+            let segments = &segs[skip.min(segs.len())..take];
+            // Bound parallel STAT calls by both configured connection and article
+            // limits. Let each batch return its connections before any early exit.
+            for chunk in segments.chunks(parallel) {
                 if f.is_par2_recovery && !availability.below(cfg.req_completion_rate) {
                     break;
                 }
-                checked += 1;
-                let bid = format!(
-                    "<{}>",
-                    segment.message_id.trim_matches(|c| c == '<' || c == '>')
-                );
-                let stat_res = {
+                let requests = chunk.iter().map(|segment| async move {
+                    let bid = format!(
+                        "<{}>",
+                        segment.message_id.trim_matches(|c| c == '<' || c == '>')
+                    );
+                    self.pool
+                        .stat_article_checked(&bid, group, f.article_date())
+                        .await
+                });
+                let results = {
                     let shutdown = self.shutdown_notify.notified();
                     tokio::pin!(shutdown);
                     shutdown.as_mut().enable();
@@ -332,7 +348,7 @@ impl NzbEngine {
                         return Ok(PreCheckOutcome::Interrupted);
                     }
                     tokio::select! {
-                        res = self.pool.stat_article_checked(&bid, group, f.article_date()) => res,
+                        results = futures::future::join_all(requests) => results,
                         _ = shutdown => return Ok(PreCheckOutcome::Interrupted),
                     }
                 };
@@ -342,59 +358,63 @@ impl NzbEngine {
                 if self.is_shutdown_requested() || self.should_pause_download(job) {
                     return Ok(PreCheckOutcome::Interrupted);
                 }
-                match stat_res {
-                    StatCheckResult::Found => {
-                        availability.count(f.is_par2_recovery, segment.declared_bytes, true)
-                    }
-                    StatCheckResult::NotFound => {
-                        availability.count(f.is_par2_recovery, segment.declared_bytes, false);
-                        missing += 1;
-                        absent += usize::from(first_only);
-                    }
-                    StatCheckResult::RequiredFailure(rf) => {
-                        tracing::warn!(
-                            component = "pipeline",
-                            nzo_id = %job.nzo_id,
-                            server = %rf.server_name,
-                            reason = %rf.reason,
-                            decision = "pause_required",
-                            "Pre-check paused: required server failed"
-                        );
-                        return Ok(PreCheckOutcome::RequiredServerFailed(rf));
-                    }
-                    StatCheckResult::RequiredDeferred(tu) => {
-                        tracing::warn!(
-                            component = "pipeline",
-                            nzo_id = %job.nzo_id,
-                            server = %tu.server_name,
-                            backoff_secs = tu.retry_after_secs,
-                            manual_resume = tu.manual_resume_required,
-                            reason = %tu.reason,
-                            decision = "defer_required_backoff",
-                            "Pre-check deferred: required server in temporary backoff"
-                        );
-                        return Ok(PreCheckOutcome::RequiredDeferred(tu));
-                    }
-                    StatCheckResult::TemporaryError(err) => {
-                        let missing_pct = if checked == 0 {
-                            0.0
-                        } else {
-                            (missing as f64) * 100.0 / (checked as f64)
-                        };
-                        tracing::warn!(
-                            component = "pipeline",
-                            nzo_id = %job.nzo_id,
-                            checked,
-                            missing,
-                            missing_pct,
-                            decision = "defer",
-                            reason = %err,
-                            "Pre-check deferred to main download due to provider/network error"
-                        );
-                        // Any non-required provider, auth, transport, timeout, TLS, or protocol
-                        // error is not a confirmed missing article; defer to main download retries
-                        // and failover.
-                        return Ok(PreCheckOutcome::Passed);
+                for (segment, stat_res) in chunk.iter().zip(results) {
+                    sampled += usize::from(first_only);
+                    checked += 1;
+                    match stat_res {
+                        StatCheckResult::Found => {
+                            availability.count(f.is_par2_recovery, segment.declared_bytes, true)
+                        }
+                        StatCheckResult::NotFound => {
+                            availability.count(f.is_par2_recovery, segment.declared_bytes, false);
+                            missing += 1;
+                            absent += usize::from(first_only);
+                        }
+                        StatCheckResult::RequiredFailure(rf) => {
+                            tracing::warn!(
+                                component = "pipeline",
+                                nzo_id = %job.nzo_id,
+                                server = %rf.server_name,
+                                reason = %rf.reason,
+                                decision = "pause_required",
+                                "Pre-check paused: required server failed"
+                            );
+                            return Ok(PreCheckOutcome::RequiredServerFailed(rf));
+                        }
+                        StatCheckResult::RequiredDeferred(tu) => {
+                            tracing::warn!(
+                                component = "pipeline",
+                                nzo_id = %job.nzo_id,
+                                server = %tu.server_name,
+                                backoff_secs = tu.retry_after_secs,
+                                manual_resume = tu.manual_resume_required,
+                                reason = %tu.reason,
+                                decision = "defer_required_backoff",
+                                "Pre-check deferred: required server in temporary backoff"
+                            );
+                            return Ok(PreCheckOutcome::RequiredDeferred(tu));
+                        }
+                        StatCheckResult::TemporaryError(err) => {
+                            let missing_pct = if checked == 0 {
+                                0.0
+                            } else {
+                                (missing as f64) * 100.0 / (checked as f64)
+                            };
+                            tracing::warn!(
+                                component = "pipeline",
+                                nzo_id = %job.nzo_id,
+                                checked,
+                                missing,
+                                missing_pct,
+                                decision = "defer",
+                                reason = %err,
+                                "Pre-check deferred to main download due to provider/network error"
+                            );
+                            // Any non-required provider, auth, transport, timeout, TLS, or protocol
+                            // error is not a confirmed missing article; defer to main download retries
+                            // and failover.
+                            return Ok(PreCheckOutcome::Passed);
+                        }
                     }
                 }
             }
@@ -407,14 +427,16 @@ impl NzbEngine {
         }
         job.pre_check_done = true;
         self.store.update_job_progress(job)?;
-        let has_par2 = files.iter().any(|f| f.is_par2);
+        let has_par2 = files.iter().any(|f| !f.deleted && f.is_par2);
         let missing_pct = if checked == 0 {
             0.0
         } else {
             (missing as f64) * 100.0 / (checked as f64)
         };
-        let fail_early = widespread_missing(sampled, absent)
-            || (cfg.pre_check && availability.below(cfg.req_completion_rate));
+        let fail_early = cfg.fail_hopeless_jobs
+            && ((fast && widespread_missing(sampled, absent))
+                || (strict && availability.below(cfg.req_completion_rate))
+                || (cfg.pre_check && !strict && !has_par2 && checked > 0 && checked == missing));
         let decision = if fail_early { "fail" } else { "pass" };
         if fail_early || missing > 0 {
             tracing::warn!(

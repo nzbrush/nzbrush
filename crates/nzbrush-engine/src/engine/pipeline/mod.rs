@@ -243,8 +243,7 @@ impl NzbEngine {
         let dl_span = tracing::error_span!("download", nzo_id = %job.nzo_id);
 
         // Optional availability check before full download
-        if (cfg.pre_check || cfg.fast_fail)
-            && cfg.fail_hopeless_jobs
+        if (cfg.pre_check || (cfg.fast_fail && cfg.fail_hopeless_jobs))
             && !job.pre_check_done
             && !job.recovered_incomplete
             && !self.store.has_resume_progress(&job.nzo_id)?
