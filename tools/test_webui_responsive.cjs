@@ -804,6 +804,30 @@ test("views-config.js renders responsive cards with data-labels across config se
   app.state.config.servers[0].enabled = false;
   let buttons;
   app.bindActionButtons = (_root, bindings) => { buttons = bindings; };
+
+  // Duplicate clicks remain suppressed across a render and a fast completion.
+  app.state.route = { tab: "config", configSection: "nzbsearch" };
+  win.NZB_VIEWS_CONFIG.renderConfig();
+  const savedTestRequest = app.apiRequest;
+  const cooldowns = [];
+  ctx.setTimeout = (fn, delay) => { if (delay === 800) cooldowns.push(fn); };
+  let testCalls = 0;
+  app.apiRequest = async () => { testCalls++; return { stale: true }; };
+  const testClick = selector => buttons.find(b => b.selector === selector).onClick(
+    { dataset: selector.startsWith("[") ? { idxTest: "idx-1" } : {} });
+  const pending = testClick("[data-idx-test]");
+  win.NZB_VIEWS_CONFIG.renderConfig();
+  getEl("idx-name").value = " IDX-1 ";
+  await testClick("#btn-idx-test-draft");
+  await pending;
+  await testClick("[data-idx-test]");
+  assert.equal(testCalls, 1);
+  cooldowns.shift()();
+  await testClick("[data-idx-test]");
+  assert.equal(testCalls, 2);
+  cooldowns.shift()();
+  app.apiRequest = savedTestRequest;
+  ctx.setTimeout = () => {};
   app.state.route = { tab: "config", configSection: "server" };
   win.NZB_VIEWS_CONFIG.renderConfig();
   const displayedIds = () => Array.from(getEl("config-content").innerHTML.matchAll(/data-srv-edit="([^"]+)"/g), m => m[1]);

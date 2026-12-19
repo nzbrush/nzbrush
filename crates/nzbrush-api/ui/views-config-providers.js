@@ -25,6 +25,33 @@
   let editingServerName = null;
   let editingIndexer = null;
 
+  // Keep the lock across table re-renders, never retaining credentials or URLs.
+  const indexerTests = new Map();
+  function indexerTestKey(btn) {
+    return (btn.dataset.idxTest ?? document.getElementById("idx-name")?.value ?? "").trim().toLowerCase();
+  }
+  function syncIndexerTests() {
+    for (const btn of document.querySelectorAll("[data-idx-test], #btn-idx-test-draft")) {
+      btn.disabled = indexerTests.has(indexerTestKey(btn));
+    }
+  }
+  async function runIndexerTest(btn, action) {
+    const key = indexerTestKey(btn);
+    if (indexerTests.has(key)) return;
+    const token = Symbol();
+    indexerTests.set(key, token);
+    syncIndexerTests();
+    try {
+      await action();
+    } finally {
+      setTimeout(() => {
+        if (indexerTests.get(key) !== token) return;
+        indexerTests.delete(key);
+        syncIndexerTests();
+      }, 800);
+    }
+  }
+
   /* ==================== 3. SERVERS ==================== */
   function renderServers(host, cfg, lockBanner) {
     const inherit = I18N.t("Inherit global default");
@@ -499,6 +526,8 @@
       }
     `;
 
+    syncIndexerTests();
+    document.getElementById("idx-name")?.addEventListener("input", syncIndexerTests);
     const idxForm = document.getElementById("cfg-idx-form");
     const urlInput = document.getElementById("idx-url");
     const keyInput = document.getElementById("idx-key");
@@ -687,15 +716,11 @@
       },
       {
         selector: "#btn-idx-test-draft",
-        onClick: async (btn) => {
-          btn.disabled = true;
+        onClick: (btn) => runIndexerTest(btn, async () => {
           const out = document.getElementById("idx-test-out");
           out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing indexer draft (configuration will NOT be modified)..."))}</span></div>`;
           const r = await APP.apiRequest("test_indexer", buildIndexerParams(), { method: "POST" });
-          if (r.stale || !out.isConnected) {
-            btn.disabled = false;
-            return;
-          }
+          if (r.stale || !out.isConnected) return;
           if (!r.ok && r.httpStatus === 409) {
             const msg = I18N.t("Indexer was modified elsewhere. Refresh and try again.");
             out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(msg)}</span></div>`;
@@ -708,32 +733,26 @@
             const details = indexerConnectionDetails(r.data);
             if (details) out.insertAdjacentHTML("beforeend", `<div class="banner info"><div>${details}</div></div>`);
           }
-          btn.disabled = false;
-        },
+        }),
       },
       {
         selector: "[data-idx-test]",
-        onClick: async (btn) => {
+        onClick: (btn) => runIndexerTest(btn, async () => {
           const name = btn.dataset.idxTest;
-          btn.disabled = true;
-          try {
-            const r = await APP.apiRequest("test_indexer", { name }, { method: "POST" });
-            if (r.stale || !btn.isConnected) return;
-            if (r.ok) return APP.showToast(`${name} · ${indexerTestSummary(r.data)}`, "ok");
-            const message = indexerTestFailure(r);
-            if (document.getElementById("active-modal-backdrop") || !btn.getClientRects().length) {
-              return APP.showToast(message, "danger", true);
-            }
-            const body = document.createElement("div");
-            const details = indexerConnectionDetails(r.data);
-            body.innerHTML = `<div class="banner danger"><div>${esc(message)}</div></div>`
-              + (details ? `<div class="banner info"><div>${details}</div></div>` : "");
-            APP.openModal({ title: `${I18N.t("Test failed")} · ${name}`, bodyEl: body,
-              triggerEl: btn, actions: [{ label: I18N.t("close") }] });
-          } finally {
-            btn.disabled = false;
+          const r = await APP.apiRequest("test_indexer", { name }, { method: "POST" });
+          if (r.stale || !btn.isConnected) return;
+          if (r.ok) return APP.showToast(`${name} · ${indexerTestSummary(r.data)}`, "ok");
+          const message = indexerTestFailure(r);
+          if (document.getElementById("active-modal-backdrop") || !btn.getClientRects().length) {
+            return APP.showToast(message, "danger", true);
           }
-        },
+          const body = document.createElement("div");
+          const details = indexerConnectionDetails(r.data);
+          body.innerHTML = `<div class="banner danger"><div>${esc(message)}</div></div>`
+            + (details ? `<div class="banner info"><div>${details}</div></div>` : "");
+          APP.openModal({ title: `${I18N.t("Test failed")} · ${name}`, bodyEl: body,
+            triggerEl: btn, actions: [{ label: I18N.t("close") }] });
+        }),
       },
       {
         selector: "[data-idx-toggle]",
@@ -921,6 +940,7 @@
       editingIndexer = null;
     },
     onReset: () => {
+      indexerTests.clear();
       editingIndexer = null;
     },
   });
