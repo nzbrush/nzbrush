@@ -1491,5 +1491,6 @@
   "Allow only listed extensions (files without an extension are allowed)": "Nur aufgeführte Endungen und Dateien ohne Endung zulassen",
   "Action for disallowed extensions": "Aktion bei unzulässigen Endungen",
   "Unix permissions for completed downloads (blank to inherit)": "Unix-Rechte nach Abschluss (leer zum Vererben)",
-  "Log folder (blank for default)": "Protokollordner (leer für Standard)"
+  "Log folder (blank for default)": "Protokollordner (leer für Standard)",
+  "Private backup folder (absolute path, Unix mode 0700)": "Privater Sicherungsordner (absoluter Pfad, Unix 0700)"
 }

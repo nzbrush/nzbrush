@@ -564,7 +564,7 @@ async fn route_api_mode_inner(
             })
             .await
         }
-        "get_config" => handle_get_config(&engine, &cfg, &params),
+        "get_config" => handle_get_config(&engine, &cfg, &params, client.is_local),
         "config" if is_config_pause(&mode, action_name) => {
             let value = params.get("value").map(String::as_str).unwrap_or("").trim();
             match value.parse::<u64>() {
@@ -586,7 +586,10 @@ async fn route_api_mode_inner(
             (StatusCode::OK, json!({ "status": true }))
         }
         "set_config" | "config" => {
-            run_blocking_api("set_config", move || handle_set_config(&state, &params)).await
+            run_blocking_api("set_config", move || {
+                handle_set_config(&state, &params, client.is_local)
+            })
+            .await
         }
         "del_config" => handle_del_config(&engine, &params),
         "set_server" => handle_set_server(&engine, &params),

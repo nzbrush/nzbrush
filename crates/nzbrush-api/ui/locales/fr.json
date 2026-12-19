@@ -1491,5 +1491,6 @@
   "Allow only listed extensions (files without an extension are allowed)": "Autoriser uniquement les extensions indiquées et les fichiers sans extension",
   "Action for disallowed extensions": "Action pour les extensions interdites",
   "Unix permissions for completed downloads (blank to inherit)": "Droits Unix après téléchargement (vide pour hériter)",
-  "Log folder (blank for default)": "Dossier des journaux (vide par défaut)"
+  "Log folder (blank for default)": "Dossier des journaux (vide par défaut)",
+  "Private backup folder (absolute path, Unix mode 0700)": "Dossier privé de sauvegarde (chemin absolu, Unix 0700)"
 }

@@ -41,6 +41,7 @@ fn bad_request(msg: impl Into<String>) -> (StatusCode, Value) {
 pub(super) fn handle_set_config(
     state: &ApiState,
     params: &HashMap<String, String>,
+    local: bool,
 ) -> (StatusCode, Value) {
     let engine = &state.engine;
     let section = params
@@ -225,7 +226,7 @@ pub(super) fn handle_set_config(
                 json!({ "status": true, "nzb_key": new_key }),
             );
         }
-        _ => return save_misc(engine, &keyword, value),
+        _ => return save_misc(engine, &keyword, value, local),
     }
     bad_request("Invalid config value")
 }
@@ -245,7 +246,7 @@ impl From<nzbrush_core::error::NzbError> for SaveError {
 
 // Both single settings and form submissions validate against a private snapshot
 // under the same writer lock. A rejected entry must abort the entire save.
-fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Value) {
+fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (StatusCode, Value) {
     let batch = keyword == "batch";
     let settings = if batch {
         match serde_json::from_str::<Vec<(String, String)>>(value) {
@@ -255,6 +256,16 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Val
     } else {
         vec![(keyword.to_owned(), value.to_owned())]
     };
+    if !local
+        && settings
+            .iter()
+            .any(|(key, _)| key.trim().eq_ignore_ascii_case("backup_dir"))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            json!({"status":false,"error":"Local access required"}),
+        );
+    }
     let result = engine.try_update_config_with(|candidate| {
         let original_listener = (
             candidate.host.clone(),
@@ -314,7 +325,10 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Val
     });
     match result {
         Ok(body) => {
-            if settings.iter().any(|(key, _)| key == "api_logging") {
+            if settings
+                .iter()
+                .any(|(key, _)| matches!(key.as_str(), "api_logging" | "log_dir"))
+            {
                 engine.apply_logging_config();
             }
             (StatusCode::OK, body)
@@ -434,6 +448,14 @@ fn apply_misc_setting(
             let path = value.trim();
             c.logging.log_dir = (!path.is_empty()).then(|| PathBuf::from(path));
             return misc_ok("log_dir", path);
+        }
+        "backup_dir" => {
+            let v = value.trim();
+            if !v.is_empty() && !std::path::Path::new(v).is_absolute() {
+                return bad_request("Expected an absolute backup directory");
+            }
+            c.backup_dir = (!v.is_empty()).then(|| PathBuf::from(v));
+            return misc_ok("backup_dir", v);
         }
         "quota_day" => {
             c.quota_day = value.trim().to_owned();

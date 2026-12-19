@@ -1491,5 +1491,6 @@
   "Allow only listed extensions (files without an extension are allowed)": "목록에 있는 확장자만 허용 (확장자 없는 파일 허용)",
   "Action for disallowed extensions": "허용되지 않는 확장자 처리",
   "Unix permissions for completed downloads (blank to inherit)": "완료된 다운로드의 Unix 권한 (비우면 상속)",
-  "Log folder (blank for default)": "로그 폴더 (비우면 기본값)"
+  "Log folder (blank for default)": "로그 폴더 (비우면 기본값)",
+  "Private backup folder (absolute path, Unix mode 0700)": "전용 백업 폴더 (절대 경로, Unix 권한 0700)"
 }

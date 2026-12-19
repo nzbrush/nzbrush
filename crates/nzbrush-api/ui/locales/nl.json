@@ -1491,5 +1491,6 @@
   "Allow only listed extensions (files without an extension are allowed)": "Alleen vermelde extensies en bestanden zonder extensie toestaan",
   "Action for disallowed extensions": "Actie bij niet-toegestane extensies",
   "Unix permissions for completed downloads (blank to inherit)": "Unix-rechten na voltooiing (leeg voor overnemen)",
-  "Log folder (blank for default)": "Logmap (leeg voor standaard)"
+  "Log folder (blank for default)": "Logmap (leeg voor standaard)",
+  "Private backup folder (absolute path, Unix mode 0700)": "Privéback-upmap (absoluut pad, Unix 0700)"
 }

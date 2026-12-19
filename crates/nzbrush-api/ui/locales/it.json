@@ -1491,5 +1491,6 @@
   "Allow only listed extensions (files without an extension are allowed)": "Consenti solo le estensioni indicate e i file senza estensione",
   "Action for disallowed extensions": "Azione per estensioni non ammesse",
   "Unix permissions for completed downloads (blank to inherit)": "Permessi Unix al completamento (vuoto per ereditare)",
-  "Log folder (blank for default)": "Cartella dei log (vuoto per predefinita)"
+  "Log folder (blank for default)": "Cartella dei log (vuoto per predefinita)",
+  "Private backup folder (absolute path, Unix mode 0700)": "Cartella privata di backup (percorso assoluto, Unix 0700)"
 }

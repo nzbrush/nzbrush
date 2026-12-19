@@ -188,6 +188,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["f-roots", "allowed_root_dirs", "Allowed root directories"],
       ["f-download", "download_dir", "Temporary Download Folder (download_dir)"],
       ["f-complete", "complete_dir", "Completed Download Folder (complete_dir)"],
+      ["f-snapshots", "backup_dir", "Private backup folder (absolute path, Unix mode 0700)"],
       ["f-log", "log_dir", "Log folder (blank for default)"],
       ["f-admin", "admin_dir", "Admin / State Folder (admin_dir)"],
       ["f-watch", "dirscan_dir", "Watched Folder (watch_dir)"],

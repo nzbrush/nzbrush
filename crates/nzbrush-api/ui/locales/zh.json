@@ -1491,5 +1491,6 @@
   "Allow only listed extensions (files without an extension are allowed)": "仅允许列表中的扩展名（无扩展名的文件放行）",
   "Action for disallowed extensions": "遇到不允许的扩展名时",
   "Unix permissions for completed downloads (blank to inherit)": "完成文件的 Unix 权限（留空继承）",
-  "Log folder (blank for default)": "日志目录（留空使用默认值）"
+  "Log folder (blank for default)": "日志目录（留空使用默认值）",
+  "Private backup folder (absolute path, Unix mode 0700)": "专用备份目录（绝对路径，Unix 权限 0700）"
 }

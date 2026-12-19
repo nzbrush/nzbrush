@@ -416,6 +416,7 @@ pub(in super::super) fn handle_get_config(
     engine: &NzbEngine,
     cfg: &Config,
     params: &HashMap<String, String>,
+    local: bool,
 ) -> (StatusCode, Value) {
     let section = params
         .get("section")
@@ -588,6 +589,12 @@ pub(in super::super) fn handle_get_config(
             root.insert("logging".into(), build_logging_config(cfg));
             root.insert("ncenter".into(), build_ncenter_config(cfg));
             root.insert("nscript".into(), build_nscript_config(cfg));
+        }
+    }
+
+    if local && matches_kw("backup_dir") {
+        if let Some(Value::Object(misc)) = root.get_mut("misc") {
+            misc.insert("backup_dir".into(), json!(opt_path_str(&cfg.backup_dir)));
         }
     }
 

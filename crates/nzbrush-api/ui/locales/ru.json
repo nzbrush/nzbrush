@@ -1491,5 +1491,6 @@
   "Allow only listed extensions (files without an extension are allowed)": "Разрешать только указанные расширения и файлы без расширения",
   "Action for disallowed extensions": "Действие для запрещённых расширений",
   "Unix permissions for completed downloads (blank to inherit)": "Права Unix после загрузки (пусто — наследовать)",
-  "Log folder (blank for default)": "Папка журналов (пусто — по умолчанию)"
+  "Log folder (blank for default)": "Папка журналов (пусто — по умолчанию)",
+  "Private backup folder (absolute path, Unix mode 0700)": "Закрытая папка резервных копий (абсолютный путь, Unix 0700)"
 }

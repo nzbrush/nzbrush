@@ -1491,5 +1491,6 @@
   "Allow only listed extensions (files without an extension are allowed)": "อนุญาตเฉพาะนามสกุลที่ระบุและไฟล์ที่ไม่มีนามสกุล",
   "Action for disallowed extensions": "การดำเนินการเมื่อนามสกุลไม่ได้รับอนุญาต",
   "Unix permissions for completed downloads (blank to inherit)": "สิทธิ์ Unix เมื่อเสร็จ (เว้นว่างเพื่อสืบทอด)",
-  "Log folder (blank for default)": "โฟลเดอร์บันทึก (เว้นว่างเพื่อใช้ค่าเริ่มต้น)"
+  "Log folder (blank for default)": "โฟลเดอร์บันทึก (เว้นว่างเพื่อใช้ค่าเริ่มต้น)",
+  "Private backup folder (absolute path, Unix mode 0700)": "โฟลเดอร์สำรองส่วนตัว (พาธเต็ม สิทธิ์ Unix 0700)"
 }

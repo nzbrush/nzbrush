@@ -875,6 +875,7 @@
     const fields = [
       ["f-download", "download_dir", I18N.t("Temporary Download Folder (download_dir)"), m.download_dir || ""],
       ["f-complete", "complete_dir", I18N.t("Completed Download Folder (complete_dir)"), m.complete_dir || ""],
+      ...(m.backup_dir == null ? [] : [["f-snapshots", "backup_dir", I18N.t("Private backup folder (absolute path, Unix mode 0700)"), m.backup_dir]]),
       ["f-log", "log_dir", I18N.t("Log folder (blank for default)"), m.log_dir || ""],
       ["f-admin", "admin_dir", I18N.t("Admin / State Folder (admin_dir)"), m.admin_dir || ""],
       ["f-watch", "dirscan_dir", I18N.t("Watched Folder (watch_dir)"), m.dirscan_dir || ""],
@@ -892,7 +893,7 @@
             .map(
               ([id, key, label, val, noBrowse]) => `
             <div class="row" style="align-items:flex-end;">
-              ${uiField({ id, param: key, trim: true, label: `${label} · ${settingTiming(key === "admin_dir" || key === "log_dir" ? "restart" : key === "dirscan_dir" ? "next_cycle" : "next_use")}`, value: val, style: "flex:1;min-width:220px;" })}
+              ${uiField({ id, param: key, trim: true, label: `${label} · ${settingTiming(key === "admin_dir" ? "restart" : key === "log_dir" ? "hot" : key === "dirscan_dir" ? "next_cycle" : "next_use")}`, value: val, style: "flex:1;min-width:220px;" })}
               ${noBrowse ? "" : `<button type="button" class="secondary" data-browse-for="${id}">${esc(I18N.t("Browse"))}</button>`}
             </div>`
             )
