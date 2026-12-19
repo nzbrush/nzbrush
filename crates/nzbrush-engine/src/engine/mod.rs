@@ -482,6 +482,7 @@ struct AuthExposureSnapshot {
     web_username: String,
     web_password: String,
     inet_exposure: InetExposure,
+    local_ranges: Vec<String>,
     xff_trusted_hosts: Vec<String>,
 }
 
@@ -493,6 +494,7 @@ impl AuthExposureSnapshot {
             web_username: cfg.web_username.clone(),
             web_password: cfg.web_password.clone(),
             inet_exposure: cfg.inet_exposure,
+            local_ranges: cfg.local_ranges.clone(),
             xff_trusted_hosts: cfg.xff_trusted_hosts.clone(),
         }
     }

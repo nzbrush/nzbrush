@@ -24,6 +24,35 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub fn validate_local_range_entry(entry: &str) -> Result<(), String> {
+    let raw = entry.trim();
+    let (ip, prefix) = raw
+        .split_once('/')
+        .map_or((raw, None), |(ip, p)| (ip, Some(p)));
+    let max = match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => 32,
+        Ok(std::net::IpAddr::V6(_)) => 128,
+        Err(_) => return Err("Expected an IP address or CIDR in local_ranges".into()),
+    };
+    if prefix.is_some_and(|p| {
+        !p.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(p.parse::<u8>(),Ok(bits) if bits>0 && bits<=max)
+    }) {
+        return Err("Invalid prefix length in local_ranges".into());
+    }
+    Ok(())
+}
+
+fn deserialize_local_ranges<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<String>, D::Error> {
+    let values = Vec::<String>::deserialize(d)?;
+    for value in &values {
+        validate_local_range_entry(value).map_err(serde::de::Error::custom)?;
+    }
+    Ok(values)
+}
+
 /// Post-processing level for job options.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1302,6 +1331,9 @@ pub struct Config {
     pub history_retention: String,
     pub config_lock: bool,
     pub inet_exposure: InetExposure,
+    /// Client IPs/CIDRs considered local in addition to loopback. Empty uses private ranges.
+    #[serde(default, deserialize_with = "deserialize_local_ranges")]
+    pub local_ranges: Vec<String>,
     /// Trusted reverse-proxy IPs/CIDRs for X-Forwarded-For.
     pub xff_trusted_hosts: Vec<String>,
 
@@ -1500,6 +1532,7 @@ impl Default for Config {
             history_retention: "all".to_string(),
             config_lock: false,
             inet_exposure: InetExposure::FullWeb,
+            local_ranges: Vec::new(),
             xff_trusted_hosts: Vec::new(),
             proxy: ProxyConfig::default(),
             logging: LoggingConfig::default(),

@@ -55,8 +55,8 @@ pub fn resolve_client_access(
     };
 
     let (effective_ip, via_trusted_proxy, is_local) = match resolution {
-        XffResolution::None => (peer_ip, false, is_local_ip(peer_ip)),
-        XffResolution::Resolved(ip) => (ip, true, is_local_ip(ip)),
+        XffResolution::None => (peer_ip, false, is_local_client(peer_ip, &cfg.local_ranges)),
+        XffResolution::Resolved(ip) => (ip, true, is_local_client(ip, &cfg.local_ranges)),
         // Strict fail-closed: an unparseable, empty, or corrupt XFF from a trusted
         // proxy MUST NEVER inherit the local proxy's `is_local = true`.
         XffResolution::Malformed => (peer_ip, true, false),
@@ -689,6 +689,25 @@ pub(crate) fn authorize_api_action(
     Ok(())
 }
 
+fn is_local_client(ip: IpAddr, ranges: &[String]) -> bool {
+    if ranges.is_empty() {
+        return is_local_ip(ip);
+    }
+    let canonical = ip.to_canonical();
+    canonical.is_loopback()
+        || ranges.iter().any(|entry| {
+            let entry = entry.trim();
+            if nzbrush_core::config::validate_local_range_entry(entry).is_err() {
+                return false;
+            }
+            entry
+                .parse::<IpAddr>()
+                .is_ok_and(|net| net.to_canonical() == canonical)
+                || cidr_matches(ip, entry)
+                || (canonical != ip && cidr_matches(canonical, entry))
+        })
+}
+
 pub fn is_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
@@ -796,6 +815,34 @@ fn matches_trusted_proxy(ip: IpAddr, trusted: &[String], allow_wildcard: bool) -
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn explicit_local_ranges_replace_private_defaults_but_keep_authentication() {
+        let mut cfg = Config::with_base_dir(std::env::temp_dir());
+        let peer = Some("192.168.1.20:12345".parse().unwrap());
+        let mut headers = HeaderMap::new();
+        assert!(resolve_client_access(&cfg, peer, &headers).is_local);
+        cfg.local_ranges = vec!["10.20.0.0/16".into(), "2001:db8::4".into()];
+        assert!(!resolve_client_access(&cfg, peer, &headers).is_local);
+        assert!(is_local_client("::1".parse().unwrap(), &cfg.local_ranges));
+        assert!(is_local_client(
+            "::ffff:10.20.1.2".parse().unwrap(),
+            &cfg.local_ranges
+        ));
+        assert!(is_local_client(
+            "2001:db8::4".parse().unwrap(),
+            &cfg.local_ranges
+        ));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("10.20.9.4"));
+        assert!(!resolve_client_access(&cfg, peer, &headers).is_local);
+        cfg.xff_trusted_hosts = vec!["192.168.1.20".into()];
+        let local = resolve_client_access(&cfg, peer, &headers);
+        assert!(local.is_local);
+        assert!(authorize_api_call(&cfg, "queue", KeyScope::None, &local).is_err());
+        for invalid in ["*", "::/0", "0.0.0.0/0", "10.0.0.1/33", "10.0.0.1/", ""] {
+            assert!(nzbrush_core::config::validate_local_range_entry(invalid).is_err());
+        }
+    }
 
     #[test]
     fn sab_management_aliases_keep_session_and_directory_boundaries() {
