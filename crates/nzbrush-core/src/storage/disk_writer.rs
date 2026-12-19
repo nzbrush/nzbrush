@@ -83,6 +83,7 @@ pub struct DiskWriteRun {
 pub struct DiskWriteBatch {
     /// Schedule this batch with nearby writes to the same file on rotational media.
     pub rotational: bool,
+    enqueued_at: Option<Instant>,
     pub file_index: usize,
     pub filename: String,
     pub path: PathBuf,
@@ -115,6 +116,7 @@ impl DiskWriteBatch {
             verified_segs,
             total_bytes,
             rotational: false,
+            enqueued_at: None,
             unaccounted_cache_bytes: total_bytes,
             metrics,
         }
@@ -305,12 +307,15 @@ impl DiskWriter {
         self.open_handle_count.load(Ordering::Acquire)
     }
 
-    pub fn send(&self, cmd: DiskWriteCommand) -> Result<()> {
+    pub fn send(&self, mut cmd: DiskWriteCommand) -> Result<()> {
         let Some(ref tx) = self.cmd_tx else {
             return Err(NzbError::Storage(
                 "Disk writer channel already closed".into(),
             ));
         };
+        if let DiskWriteCommand::WriteBatch(b) = &mut cmd {
+            b.enqueued_at = Some(Instant::now());
+        }
         tx.send(cmd)
             .map_err(|_| NzbError::Storage("Disk writer worker exited unexpectedly".into()))
     }
@@ -669,6 +674,7 @@ fn execute_crc_job(
 fn next_command(
     rx: &mpsc::Receiver<DiskWriteCommand>,
     ready: &mut VecDeque<DiskWriteCommand>,
+    preferred: Option<usize>,
 ) -> Option<DiskWriteCommand> {
     if let Some(cmd) = ready.pop_front() {
         return Some(cmd);
@@ -704,6 +710,22 @@ fn next_command(
         ready.insert(i - 1, next);
         count += 1;
     }
+    // Continue the last file across windows, but never pull in another batch
+    // or rotate a fence. Consume this entire closed window before refilling.
+    if let Some(previous) = preferred {
+        if let Some(i) = keys[..count]
+            .iter()
+            .position(|&k| k == previous && keys[0] != previous)
+        {
+            let len = keys[i..count]
+                .iter()
+                .take_while(|&&k| k == previous)
+                .count();
+            ready.push_front(first);
+            ready.make_contiguous()[..i + len].rotate_right(len);
+            return ready.pop_front();
+        }
+    }
     Some(first)
 }
 
@@ -737,13 +759,57 @@ fn hdd_groups_files_without_crossing_a_barrier() {
     }
     drop(tx);
     let mut got = Vec::new();
-    while let Some(cmd) = next_command(&rx, &mut ready) {
+    while let Some(cmd) = next_command(&rx, &mut ready, None) {
         got.push(match cmd {
             DiskWriteCommand::WriteBatch(b) => b.filename.parse::<usize>().unwrap(),
             _ => 99,
         });
     }
     assert_eq!(got, [0, 2, 1, 4, 3, 99, 6, 7]);
+}
+
+#[test]
+fn hdd_window_affinity_reduces_switches_without_reordering_file_batches() {
+    fn replay(affinity: bool, batch_bytes: usize) -> usize {
+        let (tx, rx) = mpsc::channel();
+        for i in 0..64 {
+            let mut batch = DiskWriteBatch::new(
+                i % 4,
+                i.to_string(),
+                PathBuf::new(),
+                None,
+                vec![],
+                vec![],
+                0,
+                Arc::default(),
+            );
+            batch.rotational = true;
+            batch.total_bytes = batch_bytes;
+            tx.send(DiskWriteCommand::WriteBatch(batch)).unwrap();
+        }
+        drop(tx);
+        let mut ready = VecDeque::new();
+        let mut previous = None;
+        let mut switches = 0;
+        let mut next = [0, 1, 2, 3];
+        while let Some(DiskWriteCommand::WriteBatch(b)) =
+            next_command(&rx, &mut ready, previous.filter(|_| affinity))
+        {
+            assert_eq!(b.filename, next[b.file_index].to_string());
+            next[b.file_index] += 4;
+            if previous
+                .replace(b.file_index)
+                .is_some_and(|old| old != b.file_index)
+            {
+                switches += 1;
+            }
+        }
+        assert_eq!(next, [64, 65, 66, 67]);
+        switches
+    }
+    // Four count-limited windows, then eight byte-limited windows.
+    assert_eq!((replay(false, 1), replay(true, 1)), (15, 12));
+    assert_eq!((replay(false, 4 << 20), replay(true, 4 << 20)), (31, 24));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -770,7 +836,16 @@ fn run_disk_writer_loop<F>(
     let current_fault = || -> Option<StorageFault> { fault_probe.as_ref().and_then(|p| p()) };
 
     let mut ready = VecDeque::new();
-    while let Some(cmd) = next_command(&cmd_rx, &mut ready) {
+    let mut preferred = None;
+    let mut last_file = None;
+    let mut switches = 0u64;
+    let mut completed_batches = 0u64;
+    let mut queue_wait = Duration::ZERO;
+    let mut queue_peak = Duration::ZERO;
+    let mut service = Duration::ZERO;
+    while let Some(cmd) = next_command(&cmd_rx, &mut ready, preferred) {
+        // Fences, non-HDD commands and failed writes invalidate affinity.
+        preferred = None;
         match cmd {
             DiskWriteCommand::WriteBatch(mut batch) => {
                 if abort_flag.load(Ordering::Acquire) {
@@ -780,6 +855,7 @@ fn run_disk_writer_loop<F>(
                 }
 
                 let file_index = batch.file_index;
+                let wait = batch.enqueued_at.map_or(Duration::ZERO, |t| t.elapsed());
                 crc_pool.wait_file(file_index);
                 let queued_bytes = batch.total_bytes;
 
@@ -974,6 +1050,17 @@ fn run_disk_writer_loop<F>(
 
                 let verified_segs = std::mem::take(&mut batch.verified_segs);
                 let elapsed = started.elapsed();
+                completed_batches += 1;
+                queue_wait += wait;
+                queue_peak = queue_peak.max(wait);
+                service += elapsed;
+                if last_file
+                    .replace(file_index)
+                    .is_some_and(|last| last != file_index)
+                {
+                    switches += 1;
+                }
+                preferred = batch.rotational.then_some(file_index);
                 drop(batch);
 
                 emit_disk_event(
@@ -1264,6 +1351,19 @@ fn run_disk_writer_loop<F>(
         }
     }
 
+    if completed_batches > 0 {
+        // Sum of individual successful batch waits, not wall time. Service excludes
+        // time blocked behind CRC fences and synthetic slow-disk test delays.
+        tracing::info!(
+            component = "storage",
+            completed_batches,
+            file_switches = switches,
+            batch_queue_sum_ms = queue_wait.as_millis() as u64,
+            batch_queue_max_ms = queue_peak.as_millis() as u64,
+            batch_service_sum_ms = service.as_millis() as u64,
+            "Disk writer batch timings"
+        );
+    }
     // Channel closed or aborted: flush (unless aborted), drop every open handle, and join any
     // background CRC workers before thread exit.
     let aborted = abort_flag.load(Ordering::Acquire);
