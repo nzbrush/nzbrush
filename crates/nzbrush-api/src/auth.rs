@@ -998,7 +998,7 @@ mod tests {
         cfg.verify_xff_header = false;
         cfg.local_ranges.clear();
         let ignored = resolve_client_access(&cfg, peer, &headers);
-        assert_eq!(ignored.effective_ip, peer.unwrap().ip());
+        assert_eq!(Some(ignored.effective_ip), peer.map(|addr| addr.ip()));
         assert!(!ignored.is_local);
         for invalid in ["*", "::/0", "0.0.0.0/0", "10.0.0.1/33", "10.0.0.1/", ""] {
             assert!(nzbrush_core::config::validate_local_range_entry(invalid).is_err());
