@@ -475,6 +475,7 @@ impl ConnectionWindow {
         let log = std::mem::take(&mut self.log);
         *self = Self::new(self.ceiling);
         self.log = log;
+        self.log.pending = false;
         self.ceiling
     }
     pub(super) fn sample(
@@ -517,18 +518,17 @@ impl ConnectionWindow {
         (old != self.cap).then_some(self.cap)
     }
     fn observe(&mut self, rate: f64) {
+        self.log.settle(rate as u64);
         if let Some((prior, base)) = self.probe.take() {
-            self.log.settle(rate as u64);
             if rate < base * 0.97 {
                 self.log.record(
                     "connections",
                     "probe_loss",
                     self.cap,
                     prior,
-                    base as u64,
+                    rate as u64,
                     true,
                 );
-                self.log.settle(rate as u64);
                 self.cap = prior;
                 self.cooldown = 10;
             } else {
@@ -544,10 +544,9 @@ impl ConnectionWindow {
                 "throughput_drop",
                 self.cap,
                 self.ceiling,
-                self.baseline as u64,
+                rate as u64,
                 true,
             );
-            self.log.settle(rate as u64);
             self.cap = self.ceiling;
             self.cooldown = 4;
             self.windows = 0;
@@ -591,6 +590,10 @@ fn probe_reverts_on_loss_and_respects_limits() {
     assert_eq!(decisions[0].observed_bps, Some(92));
     assert!((decisions[0].gain_pct.unwrap() + 8.).abs() < 0.001);
     assert!(decisions[1].rollback);
+    assert_eq!(decisions[1].gain_pct, None);
+    w.observe(100.);
+    assert_eq!(w.decisions()[1].baseline_bps, Some(92));
+    assert_eq!(w.decisions()[1].observed_bps, Some(100));
     assert_eq!((decisions[1].before, decisions[1].after), (28, 32));
     assert_eq!(w.cap, 32);
     for _ in 0..26 {

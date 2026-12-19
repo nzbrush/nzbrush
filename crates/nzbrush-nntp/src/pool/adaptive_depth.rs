@@ -1141,12 +1141,10 @@ impl AdaptivePipelineController {
         let mut update_prev_metrics = true;
 
         win.log.settle(window_bps);
-        let previous = win.prev_window_bps;
         if congested && cur > base {
             let next = (cur / 2).max(base);
             win.log
-                .record("pipeline", "congestion", cur, next, previous, true);
-            win.log.settle(window_bps);
+                .record("pipeline", "congestion", cur, next, window_bps, true);
             self.current_depth.store(next, Ordering::Relaxed);
             win.clear_plateau();
         } else if win.plateau_active {
@@ -1174,8 +1172,7 @@ impl AdaptivePipelineController {
             }
         } else if diminishing_returns {
             win.log
-                .record("pipeline", "plateau_hold", cur, cur, previous, false);
-            win.log.settle(window_bps);
+                .record("pipeline", "plateau_hold", cur, cur, window_bps, false);
             win.plateau_active = true;
             win.plateau_baseline_bps = win.prev_window_bps;
             win.plateau_baseline_sojourn_us = win.prev_window_avg_sojourn_us;

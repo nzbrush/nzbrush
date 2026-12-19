@@ -60,7 +60,7 @@ pub(super) const BACKUP_AUTH_BACKOFF_MAX: Duration = Duration::from_secs(3600);
 
 /// One decision on aggregate NNTP wire bytes/sec. A probe or ramp's
 /// observation is the next comparable busy window, never an idle interval.
-/// When available a rollback reports the measured loss which triggered it.
+/// A rollback starts a fresh measurement at the rate that triggered it.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AdaptiveDecision {
     pub at_ms: i64,
