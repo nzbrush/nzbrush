@@ -1251,12 +1251,9 @@ pub(in crate::postproc) fn scan_par2_candidates(
         }
         let is_par2 = if intact_downloaded_paths.contains(&p) {
             // A split suffix alone is ambiguous: a disguised PAR2 can be .r00.
-            if consumed.contains(p.as_path())
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(nzbrush_core::archive::parse_rar_volume_name)
-                    .is_some()
-            {
+            // Trust successful consumption even for random names. Explicit
+            // PAR2 names retain their normal discovery precedence.
+            if consumed.contains(p.as_path()) && !nzbrush_core::par2::has_par2_name(&p) {
                 reused += 1;
                 continue;
             }
@@ -1300,4 +1297,22 @@ fn reuse_consumed_split_volumes_but_probe_disguised_indexes() {
     let (found, skipped) = scan_par2_candidates(dir.path(), &intact, &known).unwrap();
     assert_eq!(found, reference);
     assert_eq!(skipped, 609);
+}
+
+#[test]
+fn consumed_obfuscated_volume_preserves_explicit_and_unknown_par2_candidates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rar = tmp.path().join("d82ed7f01");
+    let index = tmp.path().join("data.PAR2");
+    let hidden = tmp.path().join("ab94c6f78");
+    let mut hdr = [0u8; 64];
+    hdr[..8].copy_from_slice(b"PAR2\0PKT");
+    std::fs::write(&hidden, hdr).unwrap();
+    std::fs::write(&index, hdr).unwrap();
+    std::fs::write(&rar, b"Rar!\x1a\x07\x00").unwrap();
+    let intact = HashSet::from([rar.clone(), index.clone(), hidden.clone()]);
+    let (found, skipped) =
+        scan_par2_candidates(tmp.path(), &intact, &[rar, index.clone()]).unwrap();
+    assert_eq!(skipped, 1);
+    assert_eq!(found, [hidden, index]);
 }
