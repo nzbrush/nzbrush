@@ -1546,5 +1546,6 @@
   "Overwrite existing files permanently": "Безвозвратно перезаписать существующие файлы",
   "Fail the job": "Завершить задание с ошибкой",
   "When output names conflict": "Если имена совпадают",
-  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Дополнительные доверенные сертификаты CA для исходящих HTTPS-запросов (PEM, без закрытых ключей)"
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Дополнительные доверенные сертификаты CA для исходящих HTTPS-запросов (PEM, без закрытых ключей)",
+  "Selected archived records will be permanently deleted.": "Выбранные архивные записи будут удалены безвозвратно."
 }

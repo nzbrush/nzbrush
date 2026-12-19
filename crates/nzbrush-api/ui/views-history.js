@@ -534,7 +534,7 @@
         uiCheck({ id: "h-del-files-chk", labelHtml: `<strong>${esc(I18N.t("Also permanently delete output files on disk"))}</strong> (<code>del_files=1</code>). ${esc(I18N.t("Leave unchecked to keep completed files."))}` }) +
         (showArchiveOption && !archivedView
           ? uiCheck({ id: "h-del-archive-chk", labelHtml: `<strong>${esc(I18N.t("Include archived entries"))}</strong> (${esc(I18N.t("Leave unchecked to skip archived entries."))})` })
-          : `<div class="muted">${esc(I18N.t("Archived entries are not affected unless explicitly targeted."))}</div>`),
+          : `<div class="muted">${esc(I18N.t(archivedView ? "Selected archived records will be permanently deleted." : "Archived entries are not affected unless explicitly targeted."))}</div>`),
       feedbackId: "h-del-feedback",
       cancelId: "modal-cancel-hdel",
       confirmId: "modal-confirm-hdel",

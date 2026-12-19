@@ -1546,5 +1546,6 @@
   "Overwrite existing files permanently": "永久覆盖已有文件",
   "Fail the job": "将任务标记为失败",
   "When output names conflict": "输出重名时",
-  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "出站 HTTPS 额外信任的 CA 证书（PEM 格式，请勿粘贴私钥）"
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "出站 HTTPS 额外信任的 CA 证书（PEM 格式，请勿粘贴私钥）",
+  "Selected archived records will be permanently deleted.": "将永久删除选中的归档记录。"
 }

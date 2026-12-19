@@ -1546,5 +1546,6 @@
   "Overwrite existing files permanently": "Sovrascrivi definitivamente i file esistenti",
   "Fail the job": "Segna attività come non riuscita",
   "When output names conflict": "In caso di conflitto di nomi in uscita",
-  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Certificati CA aggiuntivi per HTTPS in uscita (PEM, senza chiavi private)"
+  "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Certificati CA aggiuntivi per HTTPS in uscita (PEM, senza chiavi private)",
+  "Selected archived records will be permanently deleted.": "Le voci archiviate selezionate verranno eliminate definitivamente."
 }

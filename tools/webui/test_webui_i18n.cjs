@@ -2644,4 +2644,12 @@ test("archive-first history cleanup keeps waiting jobs out of archive requests",
   assert.equal(params.permanent, "0");
   modal.onSuccess(params);
   assert.deepEqual([...state.selectedHistoryIds], ["pending"]);
+  getEl("h-del-soft").checked = false;
+  state.historyView = "archived";
+  state.selectedHistoryIds.clear();
+  state.selectedHistoryIds.add("old");
+  getEl("btn-h-batch-delete").dispatch("click");
+  assert.match(modal.optionsHtml, /permanently deleted/);
+  assert.doesNotMatch(modal.optionsHtml, /h-del-soft/);
+  assert.equal(modal.buildParams().archived_only, "1");
 });
