@@ -1471,5 +1471,8 @@
   "NZB URL retries": "Повторы загрузки NZB по ссылке",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Приостанавливать более крупные задания с низким приоритетом (например, 4.7G, 0 отключает)",
   "Quota reset day (1 = Monday, optional HH:MM UTC)": "День сброса квоты (1 — понедельник, можно указать ЧЧ:ММ UTC)",
-  "Manual reset": "Сброс вручную"
+  "Manual reset": "Сброс вручную",
+  "Remember pause state across restarts": "Запоминать паузу при перезапуске",
+  "Pause downloads during post-processing (except Force)": "Приостанавливать загрузки при обработке, кроме принудительных",
+  "Keep the queue completion script for future runs": "Сохранить скрипт завершения очереди для следующих запусков"
 }

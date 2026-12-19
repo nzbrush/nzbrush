@@ -1471,5 +1471,8 @@
   "NZB URL retries": "Novas tentativas por URL de NZB",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Pausar tarefas maiores com prioridade baixa (ex. 4.7G, 0 desativa)",
   "Quota reset day (1 = Monday, optional HH:MM UTC)": "Dia de reposição da cota (1 = segunda, HH:MM UTC opcional)",
-  "Manual reset": "Reposição manual"
+  "Manual reset": "Reposição manual",
+  "Remember pause state across restarts": "Manter pausa ao reiniciar",
+  "Pause downloads during post-processing (except Force)": "Pausar downloads no pós-processamento (exceto forçados)",
+  "Keep the queue completion script for future runs": "Manter script para as próximas filas"
 }

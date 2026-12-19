@@ -1471,5 +1471,8 @@
   "NZB URL retries": "จำนวนครั้งที่ลองใหม่สำหรับ URL ของ NZB",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "หยุดงานที่ใหญ่กว่านี้ชั่วคราวและลดลำดับความสำคัญ (เช่น 4.7G, 0 คือไม่จำกัด)",
   "Quota reset day (1 = Monday, optional HH:MM UTC)": "วันรีเซ็ตโควตา (1 = จันทร์ ระบุ HH:MM UTC ได้)",
-  "Manual reset": "รีเซ็ตเอง"
+  "Manual reset": "รีเซ็ตเอง",
+  "Remember pause state across restarts": "จำสถานะหยุดชั่วคราวเมื่อเริ่มใหม่",
+  "Pause downloads during post-processing (except Force)": "หยุดดาวน์โหลดระหว่างประมวลผลหลังดาวน์โหลด ยกเว้นงานบังคับ",
+  "Keep the queue completion script for future runs": "เก็บสคริปต์เมื่อคิวเสร็จไว้ใช้ครั้งถัดไป"
 }

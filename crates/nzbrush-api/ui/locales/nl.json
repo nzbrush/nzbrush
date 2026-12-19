@@ -1471,5 +1471,8 @@
   "NZB URL retries": "Nieuwe pogingen per NZB-URL",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Grotere taken pauzeren met lage prioriteit (bijv. 4.7G, 0 schakelt uit)",
   "Quota reset day (1 = Monday, optional HH:MM UTC)": "Quotum resetten (1 = maandag, optioneel HH:MM UTC)",
-  "Manual reset": "Handmatig resetten"
+  "Manual reset": "Handmatig resetten",
+  "Remember pause state across restarts": "Pauzestatus na herstart behouden",
+  "Pause downloads during post-processing (except Force)": "Downloads pauzeren tijdens nabewerking (behalve geforceerde)",
+  "Keep the queue completion script for future runs": "Script voor volgende wachtrijen behouden"
 }

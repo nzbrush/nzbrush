@@ -273,6 +273,9 @@ fn build_switch_plan(
         };
     }
     include_switch!(quota_day);
+    include_switch!(preserve_paused_state);
+    include_switch!(pause_on_post_processing);
+    include_switch!(queue_complete_pers);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -366,6 +369,13 @@ fn apply_switch_plan(
     for item in plan {
         match item.name {
             "quota_day" => candidate.quota_day = parsed_cfg.quota_day.clone(),
+            "preserve_paused_state" => {
+                candidate.preserve_paused_state = parsed_cfg.preserve_paused_state
+            }
+            "pause_on_post_processing" => {
+                candidate.pause_on_post_processing = parsed_cfg.pause_on_post_processing
+            }
+            "queue_complete_pers" => candidate.queue_complete_pers = parsed_cfg.queue_complete_pers,
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

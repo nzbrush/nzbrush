@@ -917,6 +917,9 @@
     const queueChecks = [
       ["sw-directwrite", "direct_write", I18N.t("Direct Write (write decoded segments straight to disk)")],
       ["sw-directunpack", "direct_unpack", I18N.t("Direct Unpack (extract RAR volumes while downloading)")],
+      ["sw-preserve_paused_state", "preserve_paused_state", I18N.t("Remember pause state across restarts")],
+      ["sw-pause_on_post_processing", "pause_on_post_processing", I18N.t("Pause downloads during post-processing (except Force)")],
+      ["sw-queue_complete_pers", "queue_complete_pers", I18N.t("Keep the queue completion script for future runs")],
       ["sw-start_paused", "start_paused", I18N.t("Pause downloads on startup")],
       ["sw-precheck", "pre_check", I18N.t("Pre-Check articles before downloading")],
       ["sw-new_nzb_on_failure", "new_nzb_on_failure", I18N.t("Request a replacement NZB on failure if available")],

@@ -1471,5 +1471,8 @@
   "NZB URL retries": "NZB 連結重試次數",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "超過此大小的工作將暫停並設為低優先順序（如 4.7G，0 表示不限）",
   "Quota reset day (1 = Monday, optional HH:MM UTC)": "配額重設日（1 為週一，可加 HH:MM，UTC）",
-  "Manual reset": "手動重設"
+  "Manual reset": "手動重設",
+  "Remember pause state across restarts": "重新啟動後保留暫停狀態",
+  "Pause downloads during post-processing (except Force)": "後處理時暫停下載（強制下載除外）",
+  "Keep the queue completion script for future runs": "佇列再次清空時繼續使用此指令碼"
 }

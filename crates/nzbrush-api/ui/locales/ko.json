@@ -1471,5 +1471,8 @@
   "NZB URL retries": "NZB URL 재시도 횟수",
   "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "이 크기를 초과하면 우선순위를 낮추고 일시 중지(예 4.7G, 0은 제한 없음)",
   "Quota reset day (1 = Monday, optional HH:MM UTC)": "할당량 초기화일 (1은 월요일, HH:MM UTC 선택 사항)",
-  "Manual reset": "수동 초기화"
+  "Manual reset": "수동 초기화",
+  "Remember pause state across restarts": "재시작 후 일시 정지 상태 유지",
+  "Pause downloads during post-processing (except Force)": "후처리 중 다운로드 일시 정지 (강제 제외)",
+  "Keep the queue completion script for future runs": "다음 대기열 완료 시에도 스크립트 사용"
 }

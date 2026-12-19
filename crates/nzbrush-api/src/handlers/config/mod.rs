@@ -424,6 +424,9 @@ fn apply_misc_setting(
             c.quota_day = value.trim().to_owned();
             return misc_ok("quota_day", &c.quota_day);
         }
+        "preserve_paused_state" => misc_bool!(preserve_paused_state),
+        "pause_on_post_processing" => misc_bool!(pause_on_post_processing),
+        "queue_complete_pers" => misc_bool!(queue_complete_pers),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

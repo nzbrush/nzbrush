@@ -224,6 +224,9 @@ pub fn import_legacy_ini_with_context(
                 MiscOutcome::Skipped
             }
         }),
+        bool_setting!("preserve_paused_state", preserve_paused_state),
+        bool_setting!("pause_on_post_processing", pause_on_post_processing),
+        bool_setting!("queue_complete_pers", queue_complete_pers),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),
