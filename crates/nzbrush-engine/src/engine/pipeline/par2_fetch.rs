@@ -994,6 +994,28 @@ impl EnginePar2Fetcher {
 }
 
 impl Par2VolumeFetcher for EnginePar2Fetcher {
+    async fn recover_original(
+        &self,
+        set: &nzbrush_core::par2::Par2Set,
+        report: &nzbrush_core::par2::Par2VerifyReport,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<(usize, u64)> {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return None;
+        }
+        super::original_article::recover(
+            &self.store,
+            &self.pool,
+            &self.cfg,
+            &self.nzo_id,
+            &self.work_dir,
+            set,
+            report,
+            cancel,
+        )
+        .await
+    }
+
     async fn fetch_recovery_volumes(
         &self,
         target_set_id: [u8; 16],

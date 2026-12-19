@@ -138,6 +138,17 @@ pub(super) fn duration_us(d: Duration) -> u64 {
 /// Callback interface allowing post-processing to request extra PAR2 recovery volumes on demand.
 #[allow(async_fn_in_trait)]
 pub trait Par2VolumeFetcher {
+    /// Return the report index and downloaded byte count only after validating
+    /// and atomically replacing a single damaged original with the set's MD5.
+    async fn recover_original(
+        &self,
+        _set: &nzbrush_core::par2::Par2Set,
+        _report: &Par2VerifyReport,
+        _cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<(usize, u64)> {
+        None
+    }
+
     /// Fetch up to `needed_slices` worth of undownloaded PAR2 recovery volumes belonging to `target_set_id`.
     async fn fetch_recovery_volumes(
         &self,

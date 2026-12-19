@@ -463,6 +463,41 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                         )));
                     }
 
+                    if !multi_set
+                        && !has_heuristic_files
+                        && vrep.missing_or_damaged_slices > 0
+                        && !cancel.load(Ordering::Acquire)
+                    {
+                        let start = Instant::now();
+                        if let Some((idx, bytes)) =
+                            fetcher.recover_original(&set, &vrep, cancel).await
+                        {
+                            let f = &mut vrep.files[idx];
+                            let repaired = f.damaged_slices.len();
+                            f.damaged_slices.clear();
+                            f.valid_slices = f.total_slices;
+                            f.needs_reconstruction = false;
+                            f.verified_without_reread = false;
+                            state.par2_repair_reports.push(Par2RepairReport {
+                                set_id: vrep.set_id.clone(),
+                                repaired_slices: repaired,
+                                repaired_files: vec![f.filename.clone()],
+                                verified_after_repair: true,
+                                ..Default::default()
+                            });
+                            vrep.valid_slices = vrep.valid_slices.saturating_add(repaired);
+                            vrep.missing_or_damaged_slices = 0;
+                            vrep.repairable = true;
+                            vrep.needs_repair = false;
+                            job.bytes_downloaded = job.bytes_downloaded.saturating_add(bytes);
+                            script_ctx.bytes_tried = script_ctx.bytes_tried.saturating_add(bytes);
+                            file_snapshot.invalidate();
+                            verify_actions.push(format!("Recovered {repaired} damaged slices from original article ({bytes} bytes), file MD5 verified"));
+                        }
+                        state.par2_repair_us = state
+                            .par2_repair_us
+                            .saturating_add(duration_us(start.elapsed()));
+                    }
                     let (fetched_set, fetched_vrep) = fetch_par2_recovery_volumes(
                         cfg,
                         job,

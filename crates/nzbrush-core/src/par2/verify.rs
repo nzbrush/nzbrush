@@ -162,7 +162,7 @@ pub fn refresh_recovery_slices(
     Ok(added)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Par2RepairReport {
     pub set_id: String,
     pub repaired_slices: usize,
