@@ -1114,7 +1114,6 @@
   "Listen Port (CLI/env override)": "Puerto de escucha (anulado por CLI/entorno)",
   "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "Anulación por CLI/entorno activa para: {fields}. Actualice los argumentos de inicio o las variables de entorno para cambiar estos ajustes.",
   "Automatic Scheduled Backups": "Copias de seguridad programadas automáticas",
-  "Automatically creates credential-redacted TOML config and scrubbed SQLite state backups in admin_dir/backups and rotates older automatic backups.": "Crea automáticamente copias de seguridad TOML sin credenciales y copias depuradas de la base SQLite en admin_dir/backups, rotando las copias automáticas más antiguas.",
   "Enable automatic backups": "Activar copias de seguridad automáticas",
   "Schedule": "Programación",
   "Keep last N backups": "Conservar las últimas N copias",
@@ -1519,5 +1518,6 @@
   "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "Se comprueban los nombres del NZB y la salida. Incluye las extensiones de archivos comprimidos y PAR2 necesarias. Una lista de permitidos vacía bloquea toda extensión.",
   "Check GitHub for new NZBrush releases daily": "Buscar nuevas versiones de NZBrush en GitHub a diario",
   "Local IPs or CIDRs (replaces private network defaults)": "IP o CIDR locales (sustituyen las redes privadas predeterminadas)",
-  "Allowed hosts (include your current host, omit ports)": "Hosts permitidos (incluye el actual, sin puertos)"
+  "Allowed hosts (include your current host, omit ports)": "Hosts permitidos (incluye el actual, sin puertos)",
+  "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "Crea copias automáticas de la configuración TOML y la base SQLite sin datos sensibles y elimina copias antiguas."
 }

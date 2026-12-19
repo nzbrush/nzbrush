@@ -319,7 +319,7 @@
         </div>
         <div class="detail-box stack">
           <h3>${esc(I18N.t("Automatic Scheduled Backups"))}</h3>
-          <p class="muted">${esc(I18N.t("Automatically creates credential-redacted TOML config and scrubbed SQLite state backups in admin_dir/backups and rotates older automatic backups."))}</p>
+          <p class="muted">${esc(I18N.t("Automatically back up sanitized TOML configuration and SQLite state, rotating older backups."))}</p>
           <form id="cfg-autobackup-form" class="stack">
             ${timingBadge("next_cycle")}
             ${uiCheck({ id: "ab-enabled", param: "auto_backup_enabled", checked: !!m.auto_backup_enabled, label: I18N.t("Enable automatic backups") })}

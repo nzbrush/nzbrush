@@ -1114,7 +1114,6 @@
   "Listen Port (CLI/env override)": "监听端口（由 CLI/环境变量覆盖）",
   "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "以下设置正由 CLI 参数或环境变量覆盖：{fields}。如需修改，请更新启动参数或环境变量。",
   "Automatic Scheduled Backups": "定时自动备份",
-  "Automatically creates credential-redacted TOML config and scrubbed SQLite state backups in admin_dir/backups and rotates older automatic backups.": "自动在 admin_dir/backups 下创建脱敏后的 TOML 配置备份和清理敏感信息后的 SQLite 状态库备份，并按保留策略轮转清理旧自动备份。",
   "Enable automatic backups": "启用自动备份",
   "Schedule": "备份周期",
   "Keep last N backups": "保留最近 N 份备份",
@@ -1519,5 +1518,6 @@
   "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "同时检查 NZB 中的文件名和最终文件。使用允许列表时请包含所需的压缩包和 PAR2 扩展名。列表为空会拦截所有带扩展名的文件。",
   "Check GitHub for new NZBrush releases daily": "每天在 GitHub 检查 NZBrush 新版本",
   "Local IPs or CIDRs (replaces private network defaults)": "本地 IP 或 CIDR（替代默认私有网段）",
-  "Allowed hosts (include your current host, omit ports)": "允许访问的主机名或 IP（请包含当前主机，不填端口）"
+  "Allowed hosts (include your current host, omit ports)": "允许访问的主机名或 IP（请包含当前主机，不填端口）",
+  "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "自动备份脱敏后的 TOML 配置和 SQLite 数据库，按保留策略清理旧备份。"
 }

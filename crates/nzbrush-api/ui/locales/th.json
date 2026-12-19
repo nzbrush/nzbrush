@@ -1114,7 +1114,6 @@
   "Listen Port (CLI/env override)": "พอร์ตที่รับฟัง (กำหนดทับด้วย CLI/env)",
   "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "มีการกำหนดทับด้วย CLI/ตัวแปรสภาพแวดล้อมสำหรับ: {fields} กรุณาแก้ไขพารามิเตอร์การเริ่มทำงานหรือตัวแปรสภาพแวดล้อมเพื่อเปลี่ยนการตั้งค่าเหล่านี้",
   "Automatic Scheduled Backups": "การสำรองข้อมูลอัตโนมัติตามกำหนดเวลา",
-  "Automatically creates credential-redacted TOML config and scrubbed SQLite state backups in admin_dir/backups and rotates older automatic backups.": "สร้างไฟล์สำรองการตั้งค่า TOML ที่ตัดข้อมูลลับออกแล้ว และฐานข้อมูลสถานะ SQLite ที่คัดกรองแล้วใน admin_dir/backups พร้อมหมุนเวียนลบไฟล์สำรองอัตโนมัติที่เก่ากว่า",
   "Enable automatic backups": "เปิดใช้งานการสำรองข้อมูลอัตโนมัติ",
   "Schedule": "กำหนดการ",
   "Keep last N backups": "เก็บไฟล์สำรองล่าสุด N ชุด",
@@ -1519,5 +1518,6 @@
   "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "ตรวจทั้งชื่อใน NZB และไฟล์ผลลัพธ์ อย่าลืมอนุญาตนามสกุลไฟล์บีบอัดและ PAR2 ที่จำเป็น รายการอนุญาตว่างจะบล็อกทุกนามสกุล",
   "Check GitHub for new NZBrush releases daily": "ตรวจสอบ NZBrush รุ่นใหม่บน GitHub ทุกวัน",
   "Local IPs or CIDRs (replaces private network defaults)": "IP หรือ CIDR ในพื้นที่ (แทนที่เครือข่ายส่วนตัวเริ่มต้น)",
-  "Allowed hosts (include your current host, omit ports)": "โฮสต์ที่อนุญาต (รวมโฮสต์ปัจจุบัน ไม่ระบุพอร์ต)"
+  "Allowed hosts (include your current host, omit ports)": "โฮสต์ที่อนุญาต (รวมโฮสต์ปัจจุบัน ไม่ระบุพอร์ต)",
+  "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "สำรองการตั้งค่า TOML และฐานข้อมูล SQLite โดยตัดข้อมูลละเอียดอ่อนออกโดยอัตโนมัติ และล้างข้อมูลสำรองเก่าตามนโยบาย"
 }

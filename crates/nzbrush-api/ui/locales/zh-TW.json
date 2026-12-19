@@ -1114,7 +1114,6 @@
   "Listen Port (CLI/env override)": "監聽連接埠（由 CLI/環境變數覆寫）",
   "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "以下設定正由 CLI 參數或環境變數覆寫：{fields}。如需修改，請更新啟動參數或環境變數。",
   "Automatic Scheduled Backups": "排程自動備份",
-  "Automatically creates credential-redacted TOML config and scrubbed SQLite state backups in admin_dir/backups and rotates older automatic backups.": "自動在 admin_dir/backups 下建立去敏後的 TOML 設定備份與清除敏感資訊後的 SQLite 狀態庫備份，並依保留數量輪替清理舊自動備份。",
   "Enable automatic backups": "啟用自動備份",
   "Schedule": "備份週期",
   "Keep last N backups": "保留最近 N 份備份",
@@ -1519,5 +1518,6 @@
   "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "同時檢查 NZB 內的檔名和最終檔案。允許清單須包含所需的壓縮檔及 PAR2 副檔名。空清單會封鎖所有有副檔名的檔案。",
   "Check GitHub for new NZBrush releases daily": "每天在 GitHub 檢查 NZBrush 新版本",
   "Local IPs or CIDRs (replaces private network defaults)": "本機 IP 或 CIDR（取代預設私有網段）",
-  "Allowed hosts (include your current host, omit ports)": "允許的主機名稱或 IP（請包含目前主機，不填連接埠）"
+  "Allowed hosts (include your current host, omit ports)": "允許的主機名稱或 IP（請包含目前主機，不填連接埠）",
+  "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "自動備份移除敏感資訊的 TOML 設定與 SQLite 資料庫，依保留原則清理舊備份。"
 }

@@ -1114,7 +1114,6 @@
   "Listen Port (CLI/env override)": "リッスンポート（CLI/環境変数で上書き）",
   "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "CLI/環境変数による上書きが有効です：{fields}。これらの設定を変更するには起動引数または環境変数を更新してください。",
   "Automatic Scheduled Backups": "自動スケジュールバックアップ",
-  "Automatically creates credential-redacted TOML config and scrubbed SQLite state backups in admin_dir/backups and rotates older automatic backups.": "admin_dir/backups に認証情報をマスクした TOML 設定と機密除去済み SQLite 状態 DB のバックアップを自動作成し、古い自動バックアップをローテーションします。",
   "Enable automatic backups": "自動バックアップを有効にする",
   "Schedule": "スケジュール",
   "Keep last N backups": "直近 N 件のバックアップを保持",
@@ -1519,5 +1518,6 @@
   "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "NZB 内と出力先の両方を確認します。必要な圧縮ファイルと PAR2 の拡張子も許可してください。空の許可リストは全拡張子を拒否します。",
   "Check GitHub for new NZBrush releases daily": "GitHub で NZBrush の新バージョンを毎日確認",
   "Local IPs or CIDRs (replaces private network defaults)": "ローカル IP または CIDR（既定のプライベートネットワークを置換）",
-  "Allowed hosts (include your current host, omit ports)": "許可するホスト（現在のホストを含め、ポートは省略）"
+  "Allowed hosts (include your current host, omit ports)": "許可するホスト（現在のホストを含め、ポートは省略）",
+  "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "機密情報を除いた TOML 設定と SQLite データベースを自動でバックアップし、古いバックアップを整理します。"
 }
