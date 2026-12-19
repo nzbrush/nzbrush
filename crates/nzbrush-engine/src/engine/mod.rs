@@ -593,6 +593,7 @@ pub struct NzbEngine {
     preserve_paused_state: AtomicBool,
     global_paused: AtomicBool,
     pp_paused: AtomicBool,
+    download_floor_paused: AtomicBool,
     quota_paused: AtomicBool,
     paused_categories: TrackedStringSet,
     paused_jobs: TrackedStringSet,

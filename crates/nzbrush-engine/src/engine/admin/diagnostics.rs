@@ -62,6 +62,9 @@ impl NzbEngine {
             disk_read_ops: m.total_read_ops.load(Ordering::Relaxed),
             quota_paused: self.quota_paused.load(Ordering::Relaxed),
             last_pause_reason: self.last_pause_reason.lock().clone().or_else(|| {
+                if self.download_floor_paused.load(Ordering::Acquire) {
+                    return Some("Insufficient free space in the download folder".into());
+                }
                 self.quota_paused
                     .load(Ordering::Relaxed)
                     .then(|| "Global download quota reached".into())

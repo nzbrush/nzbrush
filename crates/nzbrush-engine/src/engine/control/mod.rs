@@ -18,7 +18,18 @@ impl NzbEngine {
     pub(super) fn resume_after_disk_pressure(&self) -> Result<()> {
         use nzbrush_core::storage::disk_space::disk_space;
         let cfg = self.config_snapshot();
-        if !cfg.fulldisk_autoresume || self.is_global_paused() {
+        if !cfg.fulldisk_autoresume {
+            return Ok(());
+        }
+        if self.download_floor_paused.load(Ordering::Acquire)
+            && (cfg.min_free_space_bytes == 0
+                || disk_space(&cfg.download_dir)
+                    .is_some_and(|s| s.available >= cfg.min_free_space_bytes))
+            && self.download_floor_paused.swap(false, Ordering::AcqRel)
+        {
+            self.notify_queue();
+        }
+        if self.is_global_paused() {
             return Ok(());
         }
         for job in self.store.list_active_jobs()? {
@@ -538,6 +549,8 @@ impl NzbEngine {
     }
 
     pub async fn resume_global(&self) {
+        // A manual retry still checks the current floor at the next admission.
+        self.download_floor_paused.store(false, Ordering::Release);
         let cleared_quota = self.quota_paused.load(Ordering::SeqCst);
         if self.update_quota(Timestamp::now, 0, false, false) {
             self.clear_queue_pause().await;
@@ -611,7 +624,9 @@ impl NzbEngine {
     }
 
     pub fn is_global_paused(&self) -> bool {
-        self.global_paused.load(Ordering::SeqCst) || self.quota_paused.load(Ordering::SeqCst)
+        self.global_paused.load(Ordering::SeqCst)
+            || self.quota_paused.load(Ordering::SeqCst)
+            || self.download_floor_paused.load(Ordering::Acquire)
     }
 
     pub fn pause_pp(&self) {
@@ -845,7 +860,10 @@ impl NzbEngine {
     }
 
     pub(super) fn should_pause_download(&self, job: &JobRecord) -> bool {
-        if self.is_quota_paused() || self.paused_jobs.contains(&job.nzo_id) {
+        if self.download_floor_paused.load(Ordering::Acquire)
+            || self.is_quota_paused()
+            || self.paused_jobs.contains(&job.nzo_id)
+        {
             return true;
         }
         let global_paused = self.is_global_paused() || self.postproc_holds_downloads();

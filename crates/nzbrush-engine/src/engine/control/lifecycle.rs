@@ -358,6 +358,7 @@ impl NzbEngine {
             preserve_paused_state: AtomicBool::new(preserve),
             global_paused: AtomicBool::new(false),
             pp_paused: AtomicBool::new(false),
+            download_floor_paused: AtomicBool::new(false),
             quota_paused: AtomicBool::new(false),
             paused_categories: TrackedStringSet::new(),
             paused_jobs: TrackedStringSet::new(),

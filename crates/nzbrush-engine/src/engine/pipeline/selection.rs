@@ -173,7 +173,10 @@ impl NzbEngine {
     /// Pick the next downloadable job respecting global pause, category pause, item pause,
     /// `Force` priority bypass, propagation delay, `top_only`, and jobs already in PP/active download.
     pub(in crate::engine) fn select_next_downloadable_job(&self) -> Result<Option<JobRecord>> {
-        if self.is_quota_paused() || self.is_shutdown_requested() {
+        if self.download_floor_paused.load(Ordering::Acquire)
+            || self.is_quota_paused()
+            || self.is_shutdown_requested()
+        {
             return Ok(None);
         }
         if self.provider_auth_paused.load(Ordering::SeqCst) {

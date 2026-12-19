@@ -210,6 +210,44 @@ impl NzbEngine {
             return Ok(false);
         };
 
+        // Reserve only an in-memory slot while checking the common volume. No
+        // per-job transition, STAT request or directory write before this gate.
+        let floor = {
+            let cfg = self.config.lock();
+            (cfg.min_free_space_bytes > 0)
+                .then(|| (cfg.download_dir.clone(), cfg.min_free_space_bytes))
+        };
+        if let Some((dir, limit)) = floor {
+            if let Some(reason) = crate::space_warning(&dir, limit, "Download folder").await {
+                let cfg = self.config_snapshot();
+                if cfg.min_free_space_bytes == limit
+                    && cfg.download_dir == dir
+                    && !self.download_floor_paused.swap(true, Ordering::AcqRel)
+                {
+                    self.drain_interrupt_notify.notify_waiters();
+                    self.notify_queue();
+                    tracing::warn!(component="queue",%reason,"Download queue held for free space");
+                    self.notifier
+                        .dispatch(
+                            &cfg,
+                            NotifyEvent::DiskFull,
+                            "Disk Full",
+                            &reason,
+                            Some(&job.category),
+                            Some(&job.nzo_id),
+                        )
+                        .await;
+                }
+                return Ok(false);
+            }
+            if self.should_pause_download(&job)
+                || self.is_job_cancelled(&job.nzo_id)
+                || self.is_shutdown_requested()
+            {
+                return Ok(false);
+            }
+        }
+
         let mut checkpoint = quota::Checkpoint::arm(&self.download_quota, &self.store);
         let outcome = self.download_selected_job(job, guard).await;
         self.flush_quota_async().await;

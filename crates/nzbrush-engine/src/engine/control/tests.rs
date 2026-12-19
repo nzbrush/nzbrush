@@ -86,6 +86,36 @@ fn insert_test_job(
     job
 }
 
+#[tokio::test]
+async fn download_floor_holds_once_without_pausing_each_job() {
+    let (dir, engine) = build_test_engine();
+    engine.update_config(|cfg| cfg.min_free_space_bytes = u64::MAX);
+    for id in ["a", "b", "c"] {
+        insert_test_job(&engine, dir.path(), id, "movies", Priority::Force);
+    }
+    assert!(!engine.download_next_job().await.unwrap());
+    assert!(engine.is_global_paused());
+    assert!(engine.select_next_downloadable_job().unwrap().is_none());
+    for id in ["a", "b", "c"] {
+        let job = engine.get_job(id).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Queued);
+        assert!(!job.paused);
+    }
+    engine.resume_global().await;
+    assert!(!engine.is_global_paused());
+    assert!(!engine.download_next_job().await.unwrap());
+    engine.update_config(|cfg| {
+        cfg.min_free_space_bytes = 1;
+        cfg.fulldisk_autoresume = true;
+    });
+    engine.pause_global(None).await;
+    engine.resume_after_disk_pressure().unwrap();
+    assert!(engine.is_global_paused());
+    assert!(!engine.download_floor_paused.load(Ordering::Acquire));
+    engine.resume_global().await;
+    assert!(engine.select_next_downloadable_job().unwrap().is_some());
+}
+
 #[test]
 fn fulldisk_autoresume_only_resumes_recovered_disk_pauses() {
     let (tmp, engine) = build_test_engine();
