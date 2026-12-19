@@ -354,13 +354,9 @@ impl DiskWriteCoordinator {
         }
     }
 
-    fn enqueue_write_batch(&mut self, batch: DiskWriteBatch) -> Result<()> {
-        if let Some(writer) = &self.writer {
-            writer.set_rotational(
-                self.write_latency_monitor.current_profile()
-                    == nzbrush_core::storage::ResolvedStorageProfile::Hdd,
-            );
-        }
+    fn enqueue_write_batch(&mut self, mut batch: DiskWriteBatch) -> Result<()> {
+        batch.rotational = self.write_latency_monitor.current_profile()
+            == nzbrush_core::storage::ResolvedStorageProfile::Hdd;
         let Some(ref writer) = self.writer else {
             return Err(NzbError::Storage("Disk writer already shut down".into()));
         };

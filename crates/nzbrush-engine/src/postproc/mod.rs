@@ -10,6 +10,7 @@ mod snapshot;
 mod tests;
 mod types;
 mod unpack;
+pub(crate) mod unpack_io;
 mod verify;
 
 #[allow(unused_imports)]

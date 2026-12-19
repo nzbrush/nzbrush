@@ -87,7 +87,7 @@ pub struct ProviderRuntime {
     health: ProviderHealth,
     stats: ProviderStats,
     slots: Arc<ConnSlots>,
-    connection_window: Mutex<super::connection_window::Window>,
+    connection_window: Mutex<super::slots::ConnectionWindow>,
     #[cfg(test)]
     hp_preempt_hook: Mutex<Option<Arc<HpPreemptTestHook>>>,
 }
@@ -131,7 +131,7 @@ impl ProviderRuntime {
             health,
             stats,
             slots: Arc::new(ConnSlots::new(max_conns)),
-            connection_window: Mutex::new(super::connection_window::Window::new(max_conns)),
+            connection_window: Mutex::new(super::slots::ConnectionWindow::new(max_conns)),
             #[cfg(test)]
             hp_preempt_hook: Mutex::new(None),
         }
@@ -227,7 +227,7 @@ impl ProviderRuntime {
         drop(self.slots.drain_idle());
         {
             let mut window = self.connection_window.lock();
-            *window = super::connection_window::Window::new(new_max);
+            *window = super::slots::ConnectionWindow::new(new_max);
             self.slots.set_max_conns(new_max);
         }
         self.health.reset_all_failures();

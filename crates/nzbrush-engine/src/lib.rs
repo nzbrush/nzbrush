@@ -9,5 +9,5 @@ pub mod origin_rate_limit;
 pub mod postproc;
 pub mod rss;
 pub mod scripts;
-mod unpack_io;
+use postproc::unpack_io;
 pub mod watch;
