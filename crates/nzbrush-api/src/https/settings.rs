@@ -48,6 +48,7 @@ pub(crate) async fn handle(
         return bad("Invalid HTTPS settings");
     };
     next.domain = next.domain.trim().to_ascii_lowercase();
+    next.chain_path = next.chain_path.trim().to_owned();
     next.zone_id = next
         .zone_id
         .trim()

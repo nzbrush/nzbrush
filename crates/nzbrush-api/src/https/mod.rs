@@ -115,8 +115,35 @@ async fn read_manual(c: &HttpsConfig) -> Result<Certificate> {
             .await?;
         Ok(buf)
     }
+    let mut chain = read(&c.cert_path).await?;
+    if !c.chain_path.trim().is_empty() {
+        // A separate chain cannot supply a missing leaf. Check the PEMs
+        // independently so an empty or malformed chain is never ignored.
+        let extra = read(c.chain_path.trim()).await?;
+        let leaf = rustls_pemfile::certs(&mut chain.as_bytes()).collect::<io::Result<Vec<_>>>()?;
+        let intermediates =
+            rustls_pemfile::certs(&mut extra.as_bytes()).collect::<io::Result<Vec<_>>>()?;
+        ensure!(
+            !leaf.is_empty() && !intermediates.is_empty(),
+            "Missing PEM certificate"
+        );
+        let mut previous = leaf.last().unwrap();
+        for issuer in &intermediates {
+            let (_, child) = x509_parser::parse_x509_certificate(previous.as_ref())
+                .map_err(|_| anyhow::anyhow!("Invalid certificate"))?;
+            let (_, parent) = x509_parser::parse_x509_certificate(issuer.as_ref())
+                .map_err(|_| anyhow::anyhow!("Invalid intermediate certificate"))?;
+            ensure!(
+                issuer != previous && child.issuer() == parent.subject(),
+                "Invalid certificate chain order"
+            );
+            previous = issuer;
+        }
+        chain.push('\n');
+        chain.push_str(&extra);
+    }
     Bundle {
-        chain: read(&c.cert_path).await?,
+        chain,
         key: read(&c.key_path).await?,
     }
     .parse(&c.domain)

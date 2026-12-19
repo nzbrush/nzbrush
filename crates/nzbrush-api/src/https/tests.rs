@@ -341,3 +341,64 @@ async fn preflight_checks_port_without_saving() {
     assert_eq!(body["error"], "HTTPS port unavailable");
     assert_eq!(before, std::fs::read(tmp.path().join("test.toml")).unwrap());
 }
+
+#[tokio::test]
+async fn manual_tls_serves_separate_intermediate_chain() {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = config(&tmp);
+    let make_ca = |name: &str| {
+        let mut p = CertificateParams::default();
+        p.distinguished_name.push(DnType::CommonName, name);
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p
+    };
+    let root_key = KeyPair::generate().unwrap();
+    let root = make_ca("local root").self_signed(&root_key).unwrap();
+    let intermediate_key = KeyPair::generate().unwrap();
+    let intermediate = make_ca("issuing CA")
+        .signed_by(&intermediate_key, &root, &root_key)
+        .unwrap();
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .signed_by(&key, &intermediate, &intermediate_key)
+        .unwrap();
+    let c = &mut cfg.https;
+    c.mode = HttpsMode::Manual;
+    c.port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    c.cert_path = tmp.path().join("cert.pem").display().to_string();
+    c.chain_path = tmp.path().join("chain.pem").display().to_string();
+    c.key_path = tmp.path().join("key.pem").display().to_string();
+    std::fs::write(&c.cert_path, leaf.pem().trim_end()).unwrap();
+    std::fs::write(&c.key_path, key.serialize_pem()).unwrap();
+    for invalid in [String::new(), root.pem(), leaf.pem()] {
+        std::fs::write(&c.chain_path, invalid).unwrap();
+        assert!(read_manual(c).await.is_err());
+    }
+    std::fs::write(&c.chain_path, intermediate.pem()).unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], c.port));
+    let state = api(&tmp, cfg);
+    let (_, handle) = crate::spawn_http_server_with_state(state.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let status = reqwest::Client::builder()
+        .no_proxy()
+        .resolve("localhost", addr)
+        .add_root_certificate(reqwest::Certificate::from_pem(root.pem().as_bytes()).unwrap())
+        .build()
+        .unwrap()
+        .get(format!("https://localhost:{}/healthz", addr.port()))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 200);
+    state.engine.request_shutdown();
+    handle.await.unwrap();
+}

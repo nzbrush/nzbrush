@@ -588,8 +588,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
           ${field("domain", I18N.t("Domain name"), { placeholder: "nzb.example.com" })}
           ${field("port", "HTTPS " + I18N.t("Port"), { type: "number", min: 1, max: 65535 })}
         </div>
-        <div id="tls-manual" class="grid-2">
-          ${field("cert_path", I18N.t("Certificate chain (PEM)"), { placeholder: "/etc/nzbrush/fullchain.pem" })}
+        <div id="tls-manual" class="grid-3">
+          ${field("cert_path", I18N.t("Certificate or full chain (PEM)"), { placeholder: "/etc/nzbrush/fullchain.pem" })}
+          ${field("chain_path", I18N.t("Intermediate certificates (optional PEM)"), { placeholder: "/etc/nzbrush/chain.pem" })}
           ${field("key_path", I18N.t("Private key (PEM)"), { placeholder: "/etc/nzbrush/privkey.pem" })}
         </div>
         <div id="tls-auto" class="stack">
@@ -653,7 +654,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       el("result").hidden = true;
       el("domain").required = mode !== "off";
       for (const id of ["cert_path", "key_path"]) el(id).required = mode === "manual";
-      for (const id of ["domain", "cert_path", "key_path"]) el(id).dataset.trim = "1";
+      for (const id of ["domain", "cert_path", "chain_path", "key_path"]) el(id).dataset.trim = "1";
       el("port").required = mode !== "off";
       el("port").disabled = mode === "off" || !permission().canWriteConfig;
       el("accept_terms").required = auto;
