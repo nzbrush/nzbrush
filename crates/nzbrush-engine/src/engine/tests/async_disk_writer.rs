@@ -740,3 +740,32 @@ async fn direct_write_false_holds_out_of_order_segments_in_ram_with_zero_sparse_
         assert_completed_sha(&engine, &nzo_id, "movie.bin", &expected_sha);
     }
 }
+
+#[tokio::test]
+async fn direct_decode_dispatches_each_article_only_in_direct_write_mode() {
+    let payload = deterministic_payload(181, 8 * 16_384);
+    let sha = sha256_hex(&payload);
+    let (xml, bodies, _) = build_yenc_nzb("immediate", &[("parts.bin", &payload, 16_384)]);
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    for (direct_write, direct_decode, expected) in
+        [(true, false, 1), (true, true, 8), (false, true, 1)]
+    {
+        let engine = disk_engine_builder(&srv, 1)
+            .configure(|cfg| {
+                cfg.articles_per_request = 2;
+                cfg.direct_write = direct_write;
+                cfg.direct_decode = direct_decode;
+                cfg.article_cache_limit_bytes = 64 * 1024 * 1024;
+            })
+            .build();
+        let id = engine
+            .add_and_run_idle("immediate.nzb", &xml, AddJobOptions::default())
+            .await;
+        assert_completed_sha(&engine, &id, "parts.bin", &sha);
+        let snap = take_job_disk_io_test_snapshot(&id).unwrap();
+        assert_eq!(
+            snap.batch_count, expected,
+            "direct_write={direct_write} direct_decode={direct_decode}"
+        );
+    }
+}

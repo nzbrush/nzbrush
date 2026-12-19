@@ -438,10 +438,19 @@ impl DiskWriteCoordinator {
         finalize_if_complete: bool,
     ) -> Result<()> {
         self.observe_active_file_count(active_files.len());
-        let thresholds = caching_files_if_accepted
-            .map(|caching| self.flush_and_spill_bytes(cfg, caching, inflight_byte_budget));
         if let Some(af) = active_files.get_mut(&file_idx) {
-            if let Some((flush_bytes, spill_bytes)) = thresholds {
+            if cfg.direct_write && cfg.direct_decode && caching_files_if_accepted.is_some() {
+                // Submit even a short, out-of-order segment immediately. Keep the normal
+                // bounded writer, acknowledgements and durability barriers.
+                if let Some(batch) = af
+                    .assembler
+                    .take_all_flush_batch(af.file.file_index, &af.file.filename)
+                {
+                    self.enqueue_write_batch(batch)?;
+                }
+            } else if let Some(caching) = caching_files_if_accepted {
+                let (flush_bytes, spill_bytes) =
+                    self.flush_and_spill_bytes(cfg, caching, inflight_byte_budget);
                 if af.assembler.cached_bytes() >= flush_bytes.min(spill_bytes) {
                     if let Some(batch) = af.assembler.take_flush_batch(
                         af.file.file_index,
