@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 // A pack may contain short episode filenames with a different release name or
 // just an episode marker. Keep the job's show and season for the entire pack.
-pub(super) fn media_for_sort(names: &Names<'_>) -> Option<ParsedMedia> {
+pub(super) fn media_for_sort(names: &Names<'_>, season_sorting: bool) -> Option<ParsedMedia> {
     let job = names.job.raw;
     let file = names.file.raw;
     static MULTI: LazyLock<Regex> = LazyLock::new(|| {
@@ -31,7 +31,7 @@ pub(super) fn media_for_sort(names: &Names<'_>) -> Option<ParsedMedia> {
             season,
             episode: None,
             ..
-        }) => {
+        }) if season_sorting => {
             static EPISODE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(
                     r"(?i)(?:^|[. _-])(?:s[0-9]{1,2}e|[0-9]{1,2}x|ep?)([0-9]{1,3})(?:[. _-]|$)",
@@ -337,6 +337,32 @@ mod tests {
                     100
                 ),
                 "River City/Season 1/1x03 - Red Sky.mkv"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_season_sorting_keeps_pack_filenames_but_sorts_single_episodes() {
+        let mut cfg = Config::with_base_dir(Path::new("."));
+        cfg.enable_season_sorting = false;
+        cfg.deobfuscate_final_filenames = false;
+        cfg.sorting.push(SortingRule {
+            name: "series".into(),
+            enabled: true,
+            categories: vec![],
+            sort_type: SortType::Tv,
+            template: "%sn/S%0sE%0e.%ext".into(),
+            min_size_bytes: 0,
+            multipart_label: String::new(),
+        });
+        for (job, expected) in [
+            ("River.City.S03.1080p", "E04.mkv"),
+            ("River.City.S03E05.1080p", "S03E05.mkv"),
+        ] {
+            let out = plan_file_sort(job, "tv", Path::new("E04.mkv"), 100, &cfg);
+            assert_eq!(
+                out.relative_output_path,
+                Path::new("River City").join(expected)
             );
         }
     }

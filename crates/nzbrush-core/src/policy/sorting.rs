@@ -885,7 +885,8 @@ pub fn plan_file_sort_in_root(
     }
 
     let names = metadata::Names::new(&candidate_stem, &effective_filename);
-    let parsed = std::cell::LazyCell::new(|| template::media_for_sort(&names));
+    let parsed =
+        std::cell::LazyCell::new(|| template::media_for_sort(&names, cfg.enable_season_sorting));
 
     for rule in &cfg.sorting {
         // Disc layouts depend on their original directory and filenames.
