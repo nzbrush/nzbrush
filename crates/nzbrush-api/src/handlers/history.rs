@@ -92,11 +92,13 @@ fn handle_history_sync(
                     .get("archive")
                     .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
+                let archived_only =
+                    include_archived && params.get("archived_only").is_some_and(|v| v == "1");
                 let load_hist = |failed_only: bool| {
                     let mut list = engine
-                        .list_history(false, failed_only, None, None)
+                        .list_history(archived_only, failed_only, None, None)
                         .unwrap_or_default();
-                    if include_archived {
+                    if include_archived && !archived_only {
                         list.extend(
                             engine
                                 .list_history(true, failed_only, None, None)
@@ -135,15 +137,36 @@ fn handle_history_sync(
                 };
                 if !permanent && !del_files && !include_archived {
                     let mut failed = Vec::new();
-                    let total = target_ids.len();
+                    let explicit = !matches!(value, "all" | "failed" | "completed")
+                        && !params.contains_key("permanent");
+                    let mut removed = 0;
+                    let mut seen = std::collections::HashSet::new();
                     for id in target_ids {
-                        if !engine.archive_history_item(&id, true).unwrap_or(false) {
+                        if !seen.insert(id.clone()) {
+                            continue;
+                        }
+                        if explicit
+                            && engine
+                                .get_history_item(&id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|row| row.archived)
+                        {
+                            if engine
+                                .delete_history_item_detailed(&id, false)
+                                .is_ok_and(|r| r.record_removed)
+                            {
+                                removed += 1;
+                            } else {
+                                failed.push(id);
+                            }
+                        } else if !engine.archive_history_item(&id, true).unwrap_or(false) {
                             failed.push(id);
                         }
                     }
                     return (
                         StatusCode::OK,
-                        json!({"status":failed.is_empty(),"archived":total-failed.len(),"failed_ids":failed,"del_files":false}),
+                        json!({"status":failed.is_empty(),"archived":seen.len()-failed.len()-removed,"removed":removed,"failed_ids":failed,"del_files":false}),
                     );
                 }
                 return (

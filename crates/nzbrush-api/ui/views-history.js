@@ -518,7 +518,8 @@
       const row = visible.get(id) || selectedHistoryMeta.get(id);
       return !row || (!row.archive && ["Completed", "Failed"].includes(row.status));
     });
-    const offerArchive = history?.disable_archive === false && eligible.length > 0;
+    const archivedView = APP.state.historyView === "archived";
+    const offerArchive = !archivedView && history?.disable_archive === false && eligible.length > 0;
     const subset = eligible.length !== ids.length;
     let archiving = false;
     openDeleteConfirmModal({
@@ -531,7 +532,7 @@
       optionsHtml:
         (offerArchive ? uiCheck({id:"h-del-soft", checked:true, label:I18N.t("Archive entries and keep files") + (subset ? " (" + eligible.length + "/" + ids.length + ")" : "")}) : "") +
         uiCheck({ id: "h-del-files-chk", labelHtml: `<strong>${esc(I18N.t("Also permanently delete output files on disk"))}</strong> (<code>del_files=1</code>). ${esc(I18N.t("Leave unchecked to keep completed files."))}` }) +
-        (showArchiveOption
+        (showArchiveOption && !archivedView
           ? uiCheck({ id: "h-del-archive-chk", labelHtml: `<strong>${esc(I18N.t("Include archived entries"))}</strong> (${esc(I18N.t("Leave unchecked to skip archived entries."))})` })
           : `<div class="muted">${esc(I18N.t("Archived entries are not affected unless explicitly targeted."))}</div>`),
       feedbackId: "h-del-feedback",
@@ -547,7 +548,8 @@
           permanent: archiving ? "0" : "1",
           value: archiving ? eligible.join(",") : valueParam,
           del_files: !archiving && document.getElementById("h-del-files-chk").checked ? "1" : "0",
-          archive: !archiving && document.getElementById("h-del-archive-chk")?.checked ? "1" : "0",
+          archive: archivedView || (!archiving && document.getElementById("h-del-archive-chk")?.checked) ? "1" : "0",
+          archived_only: archivedView ? "1" : "0",
         };
       },
       partialRecordLabel: I18N.t("history record removed, but files NOT deleted"),

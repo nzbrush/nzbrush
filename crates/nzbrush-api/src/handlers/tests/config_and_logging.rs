@@ -1654,6 +1654,37 @@ async fn history_archive_default_can_be_overridden_explicitly() {
         api.post_json(&format!("{route}&permanent=1")).await["status"],
         true
     );
+    for (id, archived) in [("old", true), ("old2", true), ("live", false)] {
+        let mut row = test_history_record(id, id, "Completed", 22);
+        row.archived = archived;
+        api.engine.upsert_history_record(&row).unwrap();
+    }
+    let delete = "mode=history&name=delete";
+    assert_eq!(
+        api.post_json(&format!("{delete}&value=old&permanent=0"))
+            .await["archived"],
+        1
+    );
+    assert_eq!(
+        api.post_json(&format!("{delete}&value=old")).await["removed"],
+        1
+    );
+    assert!(api.engine.get_history_item("old").unwrap().is_none());
+    assert_eq!(
+        api.post_json(&format!(
+            "{delete}&value=completed&archive=1&archived_only=1"
+        ))
+        .await["status"],
+        true
+    );
+    assert!(api.engine.get_history_item("old2").unwrap().is_none());
+    assert!(
+        !api.engine
+            .get_history_item("live")
+            .unwrap()
+            .unwrap()
+            .archived
+    );
     assert!(api.engine.get_history_item("arch1").unwrap().is_none());
 }
 
