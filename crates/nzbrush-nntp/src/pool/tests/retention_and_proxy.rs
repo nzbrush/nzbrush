@@ -419,6 +419,9 @@ async fn test_apply_network_config_and_upsert_server_drain_idle_reset_auth_and_r
     let mut settings = nzbrush_core::config::Config::default();
     pool.apply_network_config(settings.nntp_network(), 0);
     assert_eq!(pool.active_connection_count(), 1);
+    settings.proxy.https_ca_pem = "HTTP-only trust anchors".into();
+    pool.apply_network_config(settings.nntp_network(), 0);
+    assert_eq!(pool.active_connection_count(), 1);
     settings.ipv6_servers = false;
     pool.apply_network_config(settings.nntp_network(), 0);
     assert_eq!(pool.active_connection_count(), 0);

@@ -1683,7 +1683,13 @@ impl Config {
         ProxyConfig {
             nntp_ipv4_only: !self.ipv6_servers,
             outgoing_nntp_ip: self.outgoing_nntp_ip.trim().to_owned(),
-            ..self.proxy.clone()
+            // HTTPS trust anchors do not affect NNTP sockets or CONNECT tunnels.
+            https_ca_pem: String::new(),
+            socks5_url: self.proxy.socks5_url.clone(),
+            http_proxy: self.proxy.http_proxy.clone(),
+            https_proxy: self.proxy.https_proxy.clone(),
+            no_proxy: self.proxy.no_proxy.clone(),
+            nntp_over_http_connect: self.proxy.nntp_over_http_connect,
         }
     }
 

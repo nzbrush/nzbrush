@@ -1660,6 +1660,7 @@ async fn history_archive_default_can_be_overridden_explicitly() {
 #[tokio::test]
 async fn private_ca_can_be_saved_and_cleared_without_accepting_keys() {
     let api = TestApiHarness::new(false).await;
+    let network = api.engine.config_snapshot().nntp_network();
     let route = "mode=set_config&section=misc&keyword=https_ca_pem";
     let key = rcgen::KeyPair::generate().unwrap();
     let mut p = rcgen::CertificateParams::default();
@@ -1675,6 +1676,7 @@ async fn private_ca_can_be_saved_and_cleared_without_accepting_keys() {
     assert_eq!(bad.status(), 400);
     assert!(!bad.text().await.unwrap().contains("PRIVATE KEY"));
     assert_eq!(api.engine.config_snapshot().proxy.https_ca_pem, pem.trim());
+    assert_eq!(api.engine.config_snapshot().nntp_network(), network);
     assert_eq!(
         api.post_form_json(route, &[("value", "")]).await["status"],
         true
