@@ -644,12 +644,12 @@ impl NzbEngine {
                     tracing::warn!(
                         component = "download",
                         nzo_id = %job.nzo_id,
-                        outcome = "paused_by_disk_full",
+                        outcome = if matches!(&outcome, DownloadPhaseOutcome::PausedBySpaceFloor(_)) { "paused_by_space_floor" } else { "paused_by_disk_full" },
                         server = "local_disk",
                         reason = %msg,
                         completed_segs = segments_ok,
                         remaining_segs,
-                        "Download paused due to disk full"
+                        "Download paused for local disk space"
                     );
                     let _ = du_session.abort_and_shutdown().await;
                     close_all_assemblers(&mut active_files, &mut deferred_tentative);
