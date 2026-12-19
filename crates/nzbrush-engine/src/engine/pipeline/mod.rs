@@ -224,6 +224,7 @@ impl NzbEngine {
     ) -> Result<bool> {
         let _worker_guard =
             ActiveWorkerGuard::enter(&self.active_download_workers, &self.flush_done_notify);
+        let _awake = self.wake.enter();
 
         self.cancelled_jobs.lock().remove(&job.nzo_id);
         self.cancelled_del_files_jobs.lock().remove(&job.nzo_id);

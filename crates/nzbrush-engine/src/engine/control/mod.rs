@@ -1,3 +1,4 @@
+pub(super) mod awake;
 mod lifecycle;
 mod provider_pause;
 #[cfg(test)]

@@ -37,6 +37,7 @@ impl NzbEngine {
             "Graceful shutdown requested"
         );
         self.shutdown_requested.store(true, Ordering::SeqCst);
+        self.wake.shutdown();
         for (_, c) in self.postproc_cancel.lock().values() {
             c.stop.store(true, Ordering::SeqCst);
         }
@@ -311,6 +312,7 @@ impl NzbEngine {
         let open_handles_sem = Arc::new(Semaphore::new(initial_open_handles));
         let initial_log_level = cfg.logging.clamped_log_level();
         let start_paused = cfg.start_paused;
+        let wake = super::awake::Controller::new(cfg.keep_awake);
         let preserve = cfg.preserve_paused_state;
         let pause_on_post_processing = cfg.pause_on_post_processing;
         let startup_host = cfg.host.trim().to_string();
@@ -408,6 +410,7 @@ impl NzbEngine {
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             drain_interrupt_notify: Arc::new(tokio::sync::Notify::new()),
+            wake,
             active_download_workers: AtomicUsize::new(0),
             active_postproc_workers: AtomicUsize::new(0),
             flush_done_notify: Arc::new(tokio::sync::Notify::new()),

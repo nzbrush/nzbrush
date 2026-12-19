@@ -654,6 +654,7 @@ pub struct NzbEngine {
     shutdown_requested: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     pub(in crate::engine) drain_interrupt_notify: Arc<tokio::sync::Notify>,
+    wake: control::awake::Controller,
     active_download_workers: AtomicUsize,
     active_postproc_workers: AtomicUsize,
     flush_done_notify: Arc<tokio::sync::Notify>,
@@ -1015,6 +1016,7 @@ impl NzbEngine {
 
         let result = f(&mut candidate)?;
         let preserve = candidate.preserve_paused_state;
+        let keep_awake = candidate.keep_awake;
         self.persist_config_snapshot(&candidate).map_err(E::from)?;
 
         let (proxy_changed, refresh) = {
@@ -1029,6 +1031,7 @@ impl NzbEngine {
         };
         self.config_revision.fetch_add(1, Ordering::SeqCst);
         self.sync_pause_setting(preserve);
+        self.wake.set_enabled(keep_awake);
         // Serialize refreshes with writers, but never hold the reader lock across filesystem I/O.
         if let Some(snapshot) = refresh {
             crate::unpack_io::Gate::refresh(&snapshot);
@@ -1066,6 +1069,7 @@ impl NzbEngine {
             (changed, cfg.clone(), refresh)
         };
         self.sync_pause_setting(snapshot.preserve_paused_state);
+        self.wake.set_enabled(snapshot.keep_awake);
         let _ = self.persist_config_snapshot(&snapshot);
         self.config_revision.fetch_add(1, Ordering::SeqCst);
         if refresh {

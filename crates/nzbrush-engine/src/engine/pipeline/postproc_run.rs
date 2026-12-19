@@ -88,6 +88,7 @@ impl NzbEngine {
         };
         let _pp_worker_guard =
             ActiveWorkerGuard::enter(&self.active_postproc_workers, &self.flush_done_notify);
+        let _awake = self.wake.enter();
 
         if self.postproc_holds_downloads() {
             self.stop_active_streams_global();
