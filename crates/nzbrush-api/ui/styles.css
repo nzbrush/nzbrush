@@ -3705,7 +3705,7 @@ tr.q-drop-invalid td {
 .history-output code { display: block; margin-block-start: .25rem; }
 .history-overview, .history-stages {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
   gap: .75rem 1rem;
   margin: 0;
   font-variant-numeric: tabular-nums;
@@ -3751,6 +3751,7 @@ tr.q-drop-invalid td {
 }
 @container (max-width: 46rem) {
   .history-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .history-overview > div:first-child:nth-last-child(odd) { grid-column: 1 / -1; }
   .history-output > div:first-child { flex-basis: 100%; }
 }
 @container (max-width: 30rem) {
@@ -3758,7 +3759,7 @@ tr.q-drop-invalid td {
   .history-stages, .history-stages:has(> div:nth-child(6)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .history-tools { width: 100%; }
   .history-tools button { flex: 1 1 auto; }
-  .history-overview > div:nth-child(n+3) { grid-column: 1 / -1; }
+  .history-overview > div:nth-last-child(-n+2) { grid-column: 1 / -1; }
 }
 
 .history-perf {

@@ -61,32 +61,34 @@
     return item.has_timeline ? `<button type="button" class="secondary sm" data-h-act="timeline" data-id="${esc(item.nzo_id)}">${esc(I18N.t("Download timeline"))}</button>` : "";
   }
 
-  function historyOverview(item, isActive) {
+  function historyTimings(item, isActive) {
     const duration = value => value == null ? "—" : I18N.formatDuration(value);
-    const fields = [
-      [I18N.t("Download"), duration(item.download_time)],
-      [I18N.t("Post-processing"), duration(item.postproc_time)],
-      [I18N.t("Added (estimated):"), item.time_added ? I18N.formatTimestamp(item.time_added) : "—"],
-      [I18N.t("Completed:"), !isActive && item.completed ? I18N.formatTimestamp(item.completed) : "—"],
-    ];
-    return `<dl class="history-overview">${fields.map(([label, value]) =>
-      `<div><dt>${esc(label.replace(/\s*[:：]$/, ""))}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>`;
-  }
-
-  function historyStages(item) {
-    const t = item.stage_timings;
-    if (!t) return "";
+    const t = item.stage_timings || {};
+    const download = t.download_secs || item.download_time;
     const stages = [
-      [I18N.t("Download"), t.download_secs || item.download_time],
+      [I18N.t("Download"), download],
       [I18N.t("Verify"), t.verify_secs],
       [I18N.t("Repair"), t.repair_secs],
       [I18N.t("Unpack"), t.unpack_secs],
       [I18N.t("Publish"), t.move_secs],
       [I18N.t("Script"), t.script_secs],
     ].filter(([, secs]) => Number.isFinite(secs) && secs > 0);
-    if (!stages.length) return "";
+    const fields = [
+      [I18N.t("Post-processing"), duration(item.postproc_time)],
+      [item.time_added_estimated ? I18N.t("Added (estimated):") : I18N.t("Added at"), item.time_added ? I18N.formatTimestamp(item.time_added) : "—"],
+      [I18N.t("Completed:"), !isActive && item.completed ? I18N.formatTimestamp(item.completed) : "—"],
+    ];
+    // A single measurement needs no comparison bar. Show each duration only once.
+    if (stages.length === 1) {
+      fields.unshift([stages[0][0], duration(stages[0][1])]);
+    } else if (!download) {
+      fields.unshift([I18N.t("Download"), duration(download)]);
+    }
+    const overview = `<dl class="history-overview">${fields.map(([label, value]) =>
+      `<div><dt>${esc(label.replace(/\s*[:：]$/, ""))}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>`;
+    if (stages.length < 2) return overview;
     const longest = Math.max(...stages.map(([, secs]) => secs));
-    return `<dl class="history-stages" aria-label="${esc(I18N.t("Stage Breakdown:"))}">
+    return `${overview}<dl class="history-stages" aria-label="${esc(I18N.t("Stage Breakdown:"))}">
       ${stages.map(([label, secs]) => `<div>
         <dt>${esc(label)}</dt><dd>${esc(I18N.formatDuration(secs))}
           <svg aria-hidden="true" width="100%" height="4"><rect width="${100 * secs / longest}%" height="4"/></svg></dd>
@@ -333,8 +335,7 @@
                             ${timelineButton(item)}
                           </div>
                         </div>
-                        ${historyOverview(item, isActive)}
-                        ${historyStages(item)}
+                        ${historyTimings(item, isActive)}
                         <div class="history-reports">
                           ${item.perf_telemetry ? historyPerformance([item]) : ""}
                           ${stages ? `<details data-history-section="stages:${esc(item.nzo_id)}">

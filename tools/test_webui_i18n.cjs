@@ -1980,6 +1980,33 @@ test("timeline loads on demand, opens the pressure interval, and supports keyboa
   assert.doesNotMatch(getEl("trace-dl").innerHTML, /Waiting for disk writes/);
 });
 
+test("history shows exact or estimated enqueue times and only compares multiple stages", () => {
+  const { window, getEl } = createWebUiHarness();
+  window.NZB_PREFS.get = () => ({ lang: "zh" });
+  const st = window.NZB_APP.state;
+  st.authStatus = "authenticated";
+  getEl("panel-history").hidden = false;
+  const item = { nzo_id: "a", status: "Completed", completed: 1797503820, time_added: 1797503733,
+    time_added_estimated: false, download_time: 39, postproc_time: 0, stage_timings: { download_secs: 39, verify_secs: 0 } };
+  st.history = { slots: [item] };
+  st.expandedHistoryIds.add("a");
+  const render = () => {
+    window.NZB_VIEWS_MAIN.renderHistory();
+    return getEl("history-body").innerHTML;
+  };
+  const single = render();
+  assert.match(single, /<dt>添加于<\/dt>/);
+  assert.match(single, /<dt>完成于<\/dt>/);
+  assert.doesNotMatch(single, /history-stages|估算/);
+  assert.equal(single.match(/39s/g).length, 1);
+  item.time_added_estimated = true;
+  item.stage_timings.verify_secs = 3;
+  const multiple = render();
+  assert.match(multiple, /添加于（估算）/);
+  assert.match(multiple, /history-stages/);
+  assert.equal(multiple.match(/39s/g).length, 1);
+});
+
 test("history keeps actions visible outside independent reports and escapes detail text", () => {
   const { window, getEl } = createWebUiHarness();
   const st = window.NZB_APP.state;
