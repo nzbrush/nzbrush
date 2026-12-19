@@ -198,6 +198,13 @@ fn build_http_client_with_redirect_policy(
         // Disable built-in OS/env discovery; `Proxy::custom` below evaluates every hop uniformly.
         .no_proxy();
 
+    for der in
+        nzbrush_core::config::https_ca_roots(&proxy.https_ca_pem).map_err(NzbError::Config)?
+    {
+        let root = reqwest::Certificate::from_der(&der)
+            .map_err(|_| NzbError::Config("Invalid HTTPS CA certificate".into()))?;
+        builder = builder.add_root_certificate(root);
+    }
     let has_explicit_proxy = has_explicit_http_proxy_config(proxy);
     let env_snap = HttpProxyEnvSnapshot::from_env(has_explicit_proxy);
     let all_bypassed = has_wildcard_all_no_proxy(&proxy.no_proxy)

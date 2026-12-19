@@ -9,6 +9,8 @@ test-support = ["dep:sevenz-rust"]
 
 [dependencies]
 aes.workspace = true
+base64.workspace = true
+x509-parser = "0.18"
 memchr.workspace = true
 ring.workspace = true
 wide.workspace = true

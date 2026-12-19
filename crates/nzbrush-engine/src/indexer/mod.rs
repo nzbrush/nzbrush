@@ -10,9 +10,7 @@ use crate::origin_rate_limit::{duration_ceil_secs, AuthScopeKey, OriginHttpSched
 use crate::rss::{
     detect_newznab_xml_error, parse_rss_xml, NewznabErrorKind, MAX_XML_RESPONSE_BYTES,
 };
-use nzbrush_core::config::{
-    redact_url_secrets, redact_urls_in_text, Config, IndexerConfig, ProxyConfig,
-};
+use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config, IndexerConfig};
 use nzbrush_core::error::NzbError;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -1258,10 +1256,7 @@ async fn fetch_indexer_xml_scheduled(
     let effective_proxy = if idx.use_proxy {
         &cfg.proxy
     } else {
-        direct_proxy = ProxyConfig {
-            no_proxy: vec!["*".to_string()],
-            ..ProxyConfig::default()
-        };
+        direct_proxy = cfg.proxy.direct_http();
         &direct_proxy
     };
     if let Some(t) = trace.as_deref_mut() {

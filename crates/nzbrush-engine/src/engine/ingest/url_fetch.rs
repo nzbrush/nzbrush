@@ -495,10 +495,7 @@ impl NzbEngine {
                                 if use_proxy {
                                     cfg_snap.proxy
                                 } else {
-                                    ProxyConfig {
-                                        no_proxy: vec!["*".to_string()],
-                                        ..ProxyConfig::default()
-                                    }
+                                    cfg_snap.proxy.direct_http()
                                 }
                             }
                             _ => cfg_snap.proxy,

@@ -1,6 +1,8 @@
+mod ca;
 mod https;
 pub mod indexer_policy;
 mod proxy;
+pub use ca::{https_ca_roots, validate_https_ca_pem};
 pub mod secret_store;
 pub use https::*;
 mod secrets;
@@ -1765,8 +1767,18 @@ impl Config {
 
     pub fn load_toml(path: &Path) -> crate::error::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let mut cfg: Self =
-            toml::from_str(&content).map_err(|e| crate::error::NzbError::Config(e.to_string()))?;
+        let mut cfg: Self = toml::from_str(&content).map_err(|e| {
+            // TOML's Display repeats source lines, including accidentally pasted key material.
+            if content.contains("PRIVATE KEY")
+                || content.contains("https_ca_pem") && e.message().contains("HTTPS CA")
+            {
+                crate::error::NzbError::Config(
+                    "Invalid HTTPS CA configuration; provide public CA certificates only".into(),
+                )
+            } else {
+                crate::error::NzbError::Config(e.to_string())
+            }
+        })?;
         for (name, dir) in [
             ("download_dir", &cfg.download_dir),
             ("complete_dir", &cfg.complete_dir),

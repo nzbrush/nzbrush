@@ -39,4 +39,5 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+rcgen.workspace = true
 nzbrush-core = { path = "../nzbrush-core", features = ["test-support"] }

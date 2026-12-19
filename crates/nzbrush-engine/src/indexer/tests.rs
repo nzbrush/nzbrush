@@ -1,5 +1,6 @@
 use super::*;
 use crate::origin_rate_limit::{OriginKey, OriginSchedulerConfig};
+use nzbrush_core::config::ProxyConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -911,4 +912,114 @@ async fn search_metadata_aggregates_paged_totals_and_filters_detail_links() {
     );
     assert!(!response.items[2].password);
     assert!(!format!("{response:?}").contains("secret"));
+}
+
+fn test_ca(expired: bool) -> (rcgen::Certificate, rcgen::KeyPair) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "Test CA");
+    if expired {
+        ca.not_after = rcgen::date_time_ymd(2000, 1, 1);
+    }
+    let key = KeyPair::generate().unwrap();
+    (ca.self_signed(&key).unwrap(), key)
+}
+
+#[test]
+fn ca_ignore_expired_anchors_without_preventing_config_load() {
+    use nzbrush_core::config::{https_ca_roots, validate_https_ca_pem};
+    let (ca, key) = test_ca(false);
+    let (expired, _) = test_ca(true);
+    let mut pem = ca.pem();
+    assert!(validate_https_ca_pem(&pem).is_ok());
+    for invalid in [
+        key.serialize_pem(),
+        "notes".into(),
+        rcgen::generate_simple_self_signed(vec!["example.test".into()])
+            .unwrap()
+            .cert
+            .pem(),
+    ] {
+        assert!(validate_https_ca_pem(&format!("{pem}{invalid}")).is_err());
+    }
+    pem.push_str(&expired.pem());
+    assert!(validate_https_ca_pem(&pem).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.proxy.https_ca_pem = pem;
+    assert!(!format!("{:?}", cfg.proxy).contains("BEGIN CERTIFICATE"));
+    let path = dir.path().join("test.toml");
+    cfg.save_toml(&path).unwrap();
+    let loaded = Config::load_toml(&path).unwrap();
+    assert_eq!(
+        https_ca_roots(&loaded.proxy.https_ca_pem).unwrap(),
+        [ca.der().to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn ca_local_tls_indexer_and_nzb_keep_trust_on_direct_routes() {
+    use crate::http_client::{ensure_rustls_crypto_provider, fetch_nzb_url};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    ensure_rustls_crypto_provider();
+    let (ca, key) = test_ca(false);
+    let mut cfg = Config::default();
+    cfg.proxy.https_proxy = Some("http://127.0.0.1:1".into());
+    for host in ["127.0.0.1", "other.example"] {
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![host.into()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca, &key)
+            .unwrap();
+        let tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/api", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let mut buf = [0; 2048];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    continue;
+                };
+                let body = if String::from_utf8_lossy(&buf[..n]).contains("t=caps") {
+                    "<caps><server title=\"Local\"/></caps>"
+                } else {
+                    "<nzb></nzb>"
+                };
+                let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let indexer = IndexerConfig {
+            url: url.clone(),
+            use_proxy: false,
+            ..Default::default()
+        };
+        cfg.proxy.https_ca_pem.clear();
+        assert!(test_indexer(&cfg, &indexer).await.is_err());
+        cfg.proxy.https_ca_pem = ca.pem();
+        if host == "127.0.0.1" {
+            test_indexer(&cfg, &indexer).await.unwrap();
+            let nzb = fetch_nzb_url(&url, &cfg.proxy.direct_http(), 1, 0)
+                .await
+                .unwrap();
+            assert_eq!(nzb.bytes, b"<nzb></nzb>");
+        } else {
+            assert!(test_indexer(&cfg, &indexer).await.is_err());
+        }
+        server.abort();
+    }
 }

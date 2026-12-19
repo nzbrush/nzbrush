@@ -59,12 +59,13 @@ struct ProxyConfigWire {
     socks5_url: Option<String>,
     http_proxy: Option<String>,
     https_proxy: Option<String>,
+    https_ca_pem: String,
     no_proxy: Vec<String>,
     nntp_over_http_connect: Option<RawNntpHttpConnectValue>,
 }
 
 /// Proxy settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ProxyConfig {
     /// Runtime-only dial policy resolved from the global settings.
     #[serde(skip)]
@@ -76,10 +77,25 @@ pub struct ProxyConfig {
     /// HTTP/HTTPS forward proxy URL (NZBrush extension).
     pub http_proxy: Option<String>,
     pub https_proxy: Option<String>,
+    /// Public trust anchors for outbound HTTPS, independent of proxy routing.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub https_ca_pem: String,
     /// Comma-separated host patterns bypassing proxy.
     pub no_proxy: Vec<String>,
     /// Controls NNTP over HTTP CONNECT when an HTTP/HTTPS proxy is configured (`Auto` by default).
     pub nntp_over_http_connect: NntpHttpConnectMode,
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("has_https_ca", &!self.https_ca_pem.is_empty())
+            .field("has_socks5", &self.socks5_url.is_some())
+            .field("has_http_proxy", &self.http_proxy.is_some())
+            .field("has_https_proxy", &self.https_proxy.is_some())
+            .field("nntp_over_http_connect", &self.nntp_over_http_connect)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'de> Deserialize<'de> for ProxyConfig {
@@ -87,6 +103,8 @@ impl<'de> Deserialize<'de> for ProxyConfig {
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let raw = ProxyConfigWire::deserialize(deserializer)?;
+        // Expired anchors must not prevent a daemon restart.
+        super::https_ca_roots(&raw.https_ca_pem).map_err(serde::de::Error::custom)?;
         let norm = |opt: Option<String>| {
             opt.and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()))
         };
@@ -111,6 +129,7 @@ impl<'de> Deserialize<'de> for ProxyConfig {
             socks5_url,
             http_proxy,
             https_proxy,
+            https_ca_pem: raw.https_ca_pem,
             no_proxy: raw.no_proxy,
             nntp_over_http_connect: mode,
             ..Self::default()
@@ -218,6 +237,15 @@ pub fn validate_nntp_http_connect_proxy_url(
 }
 
 impl ProxyConfig {
+    /// Bypass both configured and environment proxies without changing TLS trust.
+    pub fn direct_http(&self) -> Self {
+        Self {
+            https_ca_pem: self.https_ca_pem.clone(),
+            no_proxy: vec!["*".into()],
+            ..Self::default()
+        }
+    }
+
     /// Resolve NNTP HTTP CONNECT routing when no SOCKS5 proxy or `no_proxy` bypass applies.
     /// Validates every configured `https_proxy`/`http_proxy` before allowing `Auto` direct fallback.
     pub fn resolve_nntp_http_connect(&self) -> NntpHttpConnectResolution<'_> {
