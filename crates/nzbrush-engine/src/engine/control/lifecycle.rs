@@ -232,6 +232,11 @@ impl NzbEngine {
         port_override: Option<u16>,
     ) -> Result<Arc<Self>> {
         normalize_loaded_indexers(&mut cfg);
+        // A one-shot queue action belongs to the running session, even when the
+        // daemon was restarted before its queue drained.
+        if !cfg.queue_complete_pers && config_path.is_some() {
+            cfg.end_queue_script = None;
+        }
         if cfg.rss_rate_secs.is_none()
             && cfg.rss_rate_mins < nzbrush_core::config::MIN_RECOMMENDED_RSS_RATE_MINS
         {

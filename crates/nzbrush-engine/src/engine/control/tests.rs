@@ -354,3 +354,13 @@ async fn one_shot_completion_script_is_disarmed_once_without_erasing_edits() {
         Some("new.sh")
     );
 }
+
+#[test]
+fn nonpersistent_queue_script_is_not_rearmed_on_daemon_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(temp.path());
+    cfg.end_queue_script = Some("done.sh".into());
+    cfg.queue_complete_pers = false;
+    let loaded = NzbEngine::with_config_path(cfg, temp.path().join("nzbrush.toml")).unwrap();
+    assert!(loaded.config_snapshot().end_queue_script.is_none());
+}
