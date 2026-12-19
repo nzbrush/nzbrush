@@ -257,9 +257,11 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
         vec![(keyword.to_owned(), value.to_owned())]
     };
     if !local
-        && settings
-            .iter()
-            .any(|(key, _)| key.trim().eq_ignore_ascii_case("backup_dir"))
+        && settings.iter().any(|(key, _)| {
+            ["backup_dir", "local_ranges", "host_whitelist"]
+                .iter()
+                .any(|k| key.trim().eq_ignore_ascii_case(k))
+        })
     {
         return (
             StatusCode::FORBIDDEN,
@@ -453,6 +455,38 @@ fn apply_misc_setting(
             let path = value.trim();
             c.logging.log_dir = (!path.is_empty()).then(|| PathBuf::from(path));
             return misc_ok("log_dir", path);
+        }
+        "local_ranges" => {
+            let items: Vec<_> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if items
+                .iter()
+                .any(|s| nzbrush_core::config::validate_local_range_entry(s).is_err())
+            {
+                return bad_request("Invalid local_ranges");
+            }
+            c.local_ranges = items;
+            return misc_ok("local_ranges", &c.local_ranges);
+        }
+        "host_whitelist" => {
+            let items: Vec<_> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if items
+                .iter()
+                .any(|s| nzbrush_core::config::validate_host_whitelist_entry(s).is_err())
+            {
+                return bad_request("Invalid host_whitelist");
+            }
+            c.host_whitelist = items;
+            return misc_ok("host_whitelist", &c.host_whitelist);
         }
         "backup_dir" => {
             let v = value.trim();

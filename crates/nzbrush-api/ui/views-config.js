@@ -236,6 +236,8 @@
             ${uiField({ id: "g-urlbase", param: "url_base", trim: true, label: I18N.t("URL Base Prefix (Restart required)"), value: m.url_base || "", placeholder: "/nzbrush" })}
             ${uiSelect({ id: "g-exposure", param: "inet_exposure", label: `${I18N.t("External Access (inet_exposure)")} · ${settingTiming("hot")}`, options: exposureOptions(), selected: Number(m.inet_exposure ?? 5) })}
             ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: `${I18N.t("Max Line Speed (bandwidth_max, e.g. 100M)")} · ${settingTiming("hot")}`, value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
+            ${m.local_ranges ? uiField({ id: "g-local_ranges", param: "local_ranges", trim: true, label: listLabel(I18N.t("Local IPs or CIDRs (replaces private network defaults)"), "hot"), value: m.local_ranges.join(", ") }) : ""}
+            ${m.host_whitelist ? uiField({ id: "g-host_whitelist", param: "host_whitelist", trim: true, label: listLabel(I18N.t("Allowed hosts (include your current host, omit ports)"), "hot"), value: m.host_whitelist.join(", ") }) : ""}
             ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges"), "hot"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
             ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: listLabel(I18N.t("Script environment variable prefixes"), "next_use"), value: (m.script_env_prefixes || []).join(", ") })}
             <div class="stack">

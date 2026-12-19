@@ -1517,5 +1517,7 @@
   "Warn about unauthorized API access": "권한 없는 API 접근 경고",
   "Check password files and folder conflicts at startup": "시작 시 비밀번호 파일과 폴더 충돌 검사",
   "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "NZB 및 결과 파일 이름을 검사합니다. 필요한 압축 파일과 PAR2 확장자도 허용하세요. 빈 허용 목록은 모든 확장자를 차단합니다.",
-  "Check GitHub for new NZBrush releases daily": "매일 GitHub에서 NZBrush 새 버전 확인"
+  "Check GitHub for new NZBrush releases daily": "매일 GitHub에서 NZBrush 새 버전 확인",
+  "Local IPs or CIDRs (replaces private network defaults)": "로컬 IP 또는 CIDR (기본 사설망 대체)",
+  "Allowed hosts (include your current host, omit ports)": "허용할 호스트 (현재 호스트 포함, 포트 제외)"
 }

@@ -615,9 +615,17 @@ pub(in super::super) fn handle_get_config(
         }
     }
 
-    if local && matches_kw("backup_dir") {
+    if local {
         if let Some(Value::Object(misc)) = root.get_mut("misc") {
-            misc.insert("backup_dir".into(), json!(opt_path_str(&cfg.backup_dir)));
+            if matches_kw("local_ranges") {
+                misc.insert("local_ranges".into(), json!(cfg.local_ranges));
+            }
+            if matches_kw("host_whitelist") {
+                misc.insert("host_whitelist".into(), json!(cfg.host_whitelist));
+            }
+            if matches_kw("backup_dir") {
+                misc.insert("backup_dir".into(), json!(opt_path_str(&cfg.backup_dir)));
+            }
         }
     }
 

@@ -1517,5 +1517,7 @@
   "Warn about unauthorized API access": "API 存取未獲授權時發出警告",
   "Check password files and folder conflicts at startup": "啟動時檢查密碼檔與目錄衝突",
   "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "同時檢查 NZB 內的檔名和最終檔案。允許清單須包含所需的壓縮檔及 PAR2 副檔名。空清單會封鎖所有有副檔名的檔案。",
-  "Check GitHub for new NZBrush releases daily": "每天在 GitHub 檢查 NZBrush 新版本"
+  "Check GitHub for new NZBrush releases daily": "每天在 GitHub 檢查 NZBrush 新版本",
+  "Local IPs or CIDRs (replaces private network defaults)": "本機 IP 或 CIDR（取代預設私有網段）",
+  "Allowed hosts (include your current host, omit ports)": "允許的主機名稱或 IP（請包含目前主機，不填連接埠）"
 }

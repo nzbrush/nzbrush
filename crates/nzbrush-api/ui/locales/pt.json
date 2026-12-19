@@ -1517,5 +1517,7 @@
   "Warn about unauthorized API access": "Avisar sobre acessos não autorizados à API",
   "Check password files and folder conflicts at startup": "Verificar arquivos de senhas e conflitos de pastas ao iniciar",
   "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "Verifica nomes no NZB e arquivos finais. Permita também as extensões de arquivos compactados e PAR2 necessários. Uma lista de permissões vazia bloqueia todas as extensões.",
-  "Check GitHub for new NZBrush releases daily": "Buscar novas versões do NZBrush no GitHub diariamente"
+  "Check GitHub for new NZBrush releases daily": "Buscar novas versões do NZBrush no GitHub diariamente",
+  "Local IPs or CIDRs (replaces private network defaults)": "IPs ou CIDRs locais (substituem as redes privadas padrão)",
+  "Allowed hosts (include your current host, omit ports)": "Hosts permitidos (inclua o atual, sem portas)"
 }

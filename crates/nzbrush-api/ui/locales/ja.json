@@ -1517,5 +1517,7 @@
   "Warn about unauthorized API access": "未認証の API アクセスを警告",
   "Check password files and folder conflicts at startup": "起動時にパスワードファイルとフォルダーの競合を確認",
   "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "NZB 内と出力先の両方を確認します。必要な圧縮ファイルと PAR2 の拡張子も許可してください。空の許可リストは全拡張子を拒否します。",
-  "Check GitHub for new NZBrush releases daily": "GitHub で NZBrush の新バージョンを毎日確認"
+  "Check GitHub for new NZBrush releases daily": "GitHub で NZBrush の新バージョンを毎日確認",
+  "Local IPs or CIDRs (replaces private network defaults)": "ローカル IP または CIDR（既定のプライベートネットワークを置換）",
+  "Allowed hosts (include your current host, omit ports)": "許可するホスト（現在のホストを含め、ポートは省略）"
 }
