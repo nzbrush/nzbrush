@@ -5,28 +5,89 @@ pub(in crate::engine) fn parse_par2_volume_slice_count(filename: &str) -> Option
     nzbrush_core::nzb::par2_volume_slice_count(filename)
 }
 
+/// Bounded 0/1 covering knapsack. Saturate at the requested count, not at
+/// the (untrusted) volume size. A bit mask keeps the reconstruction immutable.
+fn cheapest_cover(known: &[(usize, usize, u64)], want: usize, setup: u64) -> Option<Vec<usize>> {
+    if want == 0 || want > 8192 || known.len() > 64 || known.iter().any(|v| v.2 == 0) {
+        return None;
+    }
+    let mut dp = vec![(u128::MAX, 0u64); want + 1];
+    dp[0] = (0, 0);
+    for (bit, &(_, count, bytes)) in known.iter().enumerate() {
+        for i in (0..want).rev() {
+            let (cost, mask) = dp[i];
+            if cost == u128::MAX {
+                continue;
+            }
+            let j = i.saturating_add(count).min(want);
+            let next = cost + bytes as u128 + setup as u128;
+            if next < dp[j].0 {
+                dp[j] = (next, mask | (1u64 << bit));
+            }
+        }
+    }
+    let mask = dp[want].1;
+    (mask != 0).then(|| {
+        known
+            .iter()
+            .enumerate()
+            .filter_map(|(bit, v)| (mask & (1 << bit) != 0).then_some(v.0))
+            .collect()
+    })
+}
+
+#[test]
+fn non_binary_volumes_choose_lower_wire_cost() {
+    let vols = [(0, 6, 600), (1, 5, 500), (2, 5, 500), (3, 10, 1020)];
+    assert_eq!(cheapest_cover(&vols, 10, 1).unwrap(), [1, 2]);
+    assert_eq!(cheapest_cover(&vols, 10, 30).unwrap(), [3]);
+    assert!(cheapest_cover(&vols, usize::MAX, 1).is_none());
+    assert!(cheapest_cover(&vols, 27, 0).is_none());
+}
+
+#[cfg(test)]
+pub(in crate::engine) fn select_recovery_volume_batch(
+    vols: &mut Vec<JobFileRecord>,
+    want: usize,
+) -> Vec<JobFileRecord> {
+    select_costed_batch(vols, want, 0, &HashSet::new())
+}
+
 /// Choose the minimal batch of undownloaded recovery volumes covering `target_slices`.
 ///
 /// When volumes carry standard `.vol<start>+<count>.par2` names, selects the smallest-overshoot
 /// subset so all required volumes can be streamed concurrently in one high-priority pass.
 /// Falls back to one smallest unknown volume per pass when filenames do not declare counts.
-pub(in crate::engine) fn select_recovery_volume_batch(
+pub(super) fn select_costed_batch(
     remaining_vols: &mut Vec<JobFileRecord>,
     target_slices: usize,
+    setup_bytes: u64,
+    seen: &HashSet<u32>,
 ) -> Vec<JobFileRecord> {
     if remaining_vols.is_empty() {
         return Vec::new();
     }
     let want = target_slices.max(1);
     let mut known: Vec<(usize, usize, u64)> = Vec::new();
+    let mut exponents: Vec<_> = seen.iter().map(|&v| v as usize).collect();
+    exponents.sort_unstable();
     for (idx, vol) in remaining_vols.iter().enumerate() {
         if let Some(count) = parse_par2_volume_slice_count(&vol.filename) {
-            known.push((idx, count, vol.declared_bytes));
+            let overlap =
+                nzbrush_core::par2::parse_par2_volume_spec(&vol.filename).map_or(0, |spec| {
+                    exponents.partition_point(|&v| v < spec.start_slice.saturating_add(count))
+                        - exponents.partition_point(|&v| v < spec.start_slice)
+                });
+            if count > overlap {
+                known.push((idx, count - overlap, vol.declared_bytes));
+            }
         }
     }
 
     let mut chosen_indices: Vec<usize> = Vec::new();
-    if !known.is_empty() {
+    if let Some(best) = cheapest_cover(&known, want, setup_bytes) {
+        chosen_indices = best;
+    } else if !known.is_empty() {
         known.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
         let mut suffix_sum = vec![0usize; known.len()];
         let mut acc = 0usize;

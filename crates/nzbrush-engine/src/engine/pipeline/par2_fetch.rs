@@ -2,8 +2,8 @@ use super::super::*;
 use super::par2_select::{
     describe_par2_pause, find_existing_par2_files_for_stem, find_par2_stems_for_set,
     format_par2_server_counts, format_selected_par2_vols, inspect_discovered_par2_coverage,
-    par2_base_stem, parse_par2_volume_slice_count, select_recovery_volume_batch,
-    DiscoveredPar2Coverage, Par2FetchPause, Par2ServerSegCounts,
+    par2_base_stem, parse_par2_volume_slice_count, select_costed_batch, DiscoveredPar2Coverage,
+    Par2FetchPause, Par2ServerSegCounts,
 };
 
 /// On-demand PAR2 recovery volume fetcher invoked during post-processing repair.
@@ -1089,14 +1089,19 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                 .iter()
                 .chain(fallback_vols.iter())
                 .filter_map(|v| parse_par2_volume_slice_count(&v.filename))
-                .sum();
+                .fold(0usize, usize::saturating_add);
             let want_slices = needed_slices.saturating_sub(acc.fetched_slices).max(1);
             let active_pool = if !matching_vols.is_empty() {
                 &mut matching_vols
             } else {
                 &mut fallback_vols
             };
-            let batch_vols = select_recovery_volume_batch(active_pool, want_slices);
+            let setup = if self.pool.is_downstream_backpressured() {
+                256 * 1024
+            } else {
+                (self.pool.current_bytes_per_sec() * 0.002).clamp(0., 128. * 1024.) as u64
+            };
+            let batch_vols = select_costed_batch(active_pool, want_slices, setup, &seen_exponents);
             if batch_vols.is_empty() {
                 break;
             }
