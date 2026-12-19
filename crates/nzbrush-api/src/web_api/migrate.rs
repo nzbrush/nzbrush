@@ -272,6 +272,7 @@ fn build_switch_plan(
             );
         };
     }
+    include_switch!(quota_day);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -364,6 +365,7 @@ fn apply_switch_plan(
     let mut applied = 0usize;
     for item in plan {
         match item.name {
+            "quota_day" => candidate.quota_day = parsed_cfg.quota_day.clone(),
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

@@ -1469,5 +1469,7 @@
   "Download all PAR2 recovery volumes": "ดาวน์โหลดไฟล์กู้คืน PAR2 ทั้งหมด",
   "Replace underscores with spaces": "แทนที่ขีดล่างด้วยช่องว่าง",
   "NZB URL retries": "จำนวนครั้งที่ลองใหม่สำหรับ URL ของ NZB",
-  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "หยุดงานที่ใหญ่กว่านี้ชั่วคราวและลดลำดับความสำคัญ (เช่น 4.7G, 0 คือไม่จำกัด)"
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "หยุดงานที่ใหญ่กว่านี้ชั่วคราวและลดลำดับความสำคัญ (เช่น 4.7G, 0 คือไม่จำกัด)",
+  "Quota reset day (1 = Monday, optional HH:MM UTC)": "วันรีเซ็ตโควตา (1 = จันทร์ ระบุ HH:MM UTC ได้)",
+  "Manual reset": "รีเซ็ตเอง"
 }

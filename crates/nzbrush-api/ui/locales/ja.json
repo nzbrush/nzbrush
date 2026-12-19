@@ -1469,5 +1469,7 @@
   "Download all PAR2 recovery volumes": "すべての PAR2 リカバリボリュームを取得",
   "Replace underscores with spaces": "アンダースコアを空白に置換",
   "NZB URL retries": "NZB URL の再試行回数",
-  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "このサイズを超えるジョブは低優先度で一時停止（例 4.7G、0 で無効）"
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "このサイズを超えるジョブは低優先度で一時停止（例 4.7G、0 で無効）",
+  "Quota reset day (1 = Monday, optional HH:MM UTC)": "割当のリセット日（1 は月曜、HH:MM UTC 任意）",
+  "Manual reset": "手動リセット"
 }

@@ -1469,5 +1469,7 @@
   "Download all PAR2 recovery volumes": "모든 PAR2 복구 볼륨 다운로드",
   "Replace underscores with spaces": "밑줄을 공백으로 바꾸기",
   "NZB URL retries": "NZB URL 재시도 횟수",
-  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "이 크기를 초과하면 우선순위를 낮추고 일시 중지(예 4.7G, 0은 제한 없음)"
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "이 크기를 초과하면 우선순위를 낮추고 일시 중지(예 4.7G, 0은 제한 없음)",
+  "Quota reset day (1 = Monday, optional HH:MM UTC)": "할당량 초기화일 (1은 월요일, HH:MM UTC 선택 사항)",
+  "Manual reset": "수동 초기화"
 }

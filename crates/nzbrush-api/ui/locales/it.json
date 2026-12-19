@@ -1469,5 +1469,7 @@
   "Download all PAR2 recovery volumes": "Scarica tutti i volumi di recupero PAR2",
   "Replace underscores with spaces": "Sostituisci i trattini bassi con spazi",
   "NZB URL retries": "Tentativi aggiuntivi per URL NZB",
-  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Sospendi le attività più grandi con priorità bassa (es. 4.7G, 0 disattiva)"
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Sospendi le attività più grandi con priorità bassa (es. 4.7G, 0 disattiva)",
+  "Quota reset day (1 = Monday, optional HH:MM UTC)": "Giorno azzeramento quota (1 = lunedì, HH:MM UTC opzionale)",
+  "Manual reset": "Ripristino manuale"
 }

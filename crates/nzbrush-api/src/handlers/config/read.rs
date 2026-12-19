@@ -94,6 +94,7 @@ fn build_misc_config_map(
         "host": effective_host,
         "port": effective_port,
         "url_base": cfg.url_base,
+        "quota_day": cfg.quota_day,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

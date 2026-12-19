@@ -989,7 +989,8 @@
             <h2>${esc(I18N.t("Quota & History Retention"))}</h2>
             <div class="grid-2">
               ${uiField({ id: "sw-qsize", param: "quota_size", trim: true, label: I18N.t("Quota Size (e.g. 500G or blank=disabled)"), value: m.quota_size || "" })}
-              ${uiSelect({ id: "sw-qperiod", param: "quota_period", label: I18N.t("Quota Period"), options: [["none", I18N.t("None (Disabled)")], ["day", I18N.t("Daily")], ["week", I18N.t("Weekly")], ["month", I18N.t("Monthly")]], selected: m.quota_period || "none" })}
+              ${uiField({ id: "sw-quota_day", param: "quota_day", trim: true, label: I18N.t("Quota reset day (1 = Monday, optional HH:MM UTC)"), value: m.quota_day || "", placeholder: "1 00:00" })}
+              ${uiSelect({ id: "sw-qperiod", param: "quota_period", label: I18N.t("Quota Period"), options: [["none", I18N.t("None (Disabled)")], ["day", I18N.t("Daily")], ["week", I18N.t("Weekly")], ["month", I18N.t("Monthly")], ["manual", I18N.t("Manual reset")]], selected: m.quota_period || "none" })}
             </div>
             ${uiCheck({ id: "sw-qresume", param: "quota_resume", checked: !!m.quota_resume, label: I18N.t("Auto-resume queue when quota period resets") })}
             ${uiField({ id: "sw-hret", param: "history_retention", trim: true, labelHtml: `${esc(I18N.t("History Retention Policy"))} (<code>all</code>, <code>keep:100</code>, <code>days:30</code>, <code>archive</code>)`, value: m.history_retention || "all" })}

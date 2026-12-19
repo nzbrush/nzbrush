@@ -1469,5 +1469,7 @@
   "Download all PAR2 recovery volumes": "下载全部 PAR2 恢复卷",
   "Replace underscores with spaces": "将下划线替换为空格",
   "NZB URL retries": "NZB 链接重试次数",
-  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "超过此大小的任务将暂停并设为低优先级（如 4.7G，0 表示不限）"
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "超过此大小的任务将暂停并设为低优先级（如 4.7G，0 表示不限）",
+  "Quota reset day (1 = Monday, optional HH:MM UTC)": "配额重置日（1 为周一，可加 HH:MM，UTC）",
+  "Manual reset": "手动重置"
 }

@@ -1006,6 +1006,25 @@ pub enum QuotaPeriod {
     Day,
     Week,
     Month,
+    Manual,
+}
+
+impl QuotaPeriod {
+    /// UTC calendar day (Monday=1) and reset offset. Blank keeps the original boundary.
+    pub fn reset_at(self, input: &str) -> Option<(u8, i64)> {
+        let mut parts = input.split_whitespace();
+        let first = parts.next().unwrap_or("1");
+        let (day, time) = if first.contains(':') {
+            (1, first)
+        } else {
+            (first.parse().ok()?, parts.next().unwrap_or("00:00"))
+        };
+        let (h, m) = time.split_once(':')?;
+        let (h, m) = (h.parse::<u8>().ok()?, m.parse::<u8>().ok()?);
+        let max = if self == Self::Week { 7 } else { 31 };
+        (parts.next().is_none() && (1..=max).contains(&day) && h < 24 && m < 60)
+            .then_some((day, i64::from(h) * 3600 + i64::from(m) * 60))
+    }
 }
 
 /// Output format for runtime logs written to stderr and rotating log files.
@@ -1337,6 +1356,7 @@ pub struct Config {
     /// Environment variable prefixes exported to pre-queue, post-processing, and notification scripts.
     pub script_env_prefixes: Vec<String>,
     pub quota_size_bytes: u64,
+    pub quota_day: String,
     pub quota_period: QuotaPeriod,
     pub quota_resume: bool,
     pub disconnect_on_empty_queue: bool,
@@ -1478,6 +1498,7 @@ impl Default for Config {
             speedlimit_percent: None,
             script_env_prefixes: vec!["NZBRUSH_".to_string()],
             quota_size_bytes: 0,
+            quota_day: String::new(),
             quota_period: QuotaPeriod::None,
             quota_resume: false,
             disconnect_on_empty_queue: true,

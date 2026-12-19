@@ -302,6 +302,13 @@ pub fn import_legacy_ini_with_context(
                 ))
             }
         }),
+        ("quota_day", "quota_day", false, |v, c| {
+            if c.quota_period.reset_at(v).is_none() {
+                return MiscOutcome::Warning("Invalid quota_day".into());
+            }
+            c.quota_day = v.trim().to_owned();
+            MiscOutcome::Applied
+        }),
         ("quota_size", "quota_size", true, |v, c| {
             if let Some(bytes) = parse_size_or_bps_strict(v) {
                 c.quota_size_bytes = bytes;
@@ -1216,7 +1223,8 @@ fn parse_legacy_sort_type(raw: &str) -> SortType {
 
 fn parse_legacy_quota_period(raw: &str) -> Option<QuotaPeriod> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "x" | "none" => Some(QuotaPeriod::None),
+        "" | "none" => Some(QuotaPeriod::None),
+        "x" | "manual" => Some(QuotaPeriod::Manual),
         "d" | "day" => Some(QuotaPeriod::Day),
         "w" | "week" => Some(QuotaPeriod::Week),
         "m" | "month" => Some(QuotaPeriod::Month),

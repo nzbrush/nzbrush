@@ -2,15 +2,21 @@ use super::*;
 use nzbrush_core::config::QuotaPeriod;
 
 // Use the scheduler's UTC calendar. Weeks begin on Monday (epoch was Thursday).
-fn window(period: QuotaPeriod, now: Timestamp) -> i64 {
-    let day = now.as_second().div_euclid(86400);
+fn window(period: QuotaPeriod, now: Timestamp, input: &str) -> i64 {
+    let (reset, offset) = period.reset_at(input).unwrap_or((1, 0));
+    let seconds = now.as_second() - offset;
+    let day = seconds.div_euclid(86400);
     match period {
         QuotaPeriod::None => 0,
         QuotaPeriod::Day => day * 4 + 1,
-        QuotaPeriod::Week => (day + 3).div_euclid(7) * 4 + 2,
+        QuotaPeriod::Manual => -4,
+        QuotaPeriod::Week => (day + 4 - i64::from(reset)).div_euclid(7) * 4 + 2,
         QuotaPeriod::Month => {
-            let date = Offset::UTC.to_datetime(now);
-            (i64::from(date.year()) * 12 + i64::from(date.month())) * 4 + 3
+            let date = Offset::UTC
+                .to_datetime(Timestamp::from_second(seconds).unwrap_or(now))
+                .date();
+            let previous = i64::from(date.day() < (reset as i8).min(date.days_in_month()));
+            (i64::from(date.year()) * 12 + i64::from(date.month()) - previous) * 4 + 3
         }
     }
 }
@@ -200,7 +206,7 @@ impl Ledger {
         let key = if limit == 0 {
             0
         } else {
-            window(cfg.quota_period, now)
+            window(cfg.quota_period, now, &cfg.quota_day)
         };
         let resume = cfg.quota_resume;
         let mut q = self.usage.lock();
@@ -383,14 +389,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_reset_day_and_clock() {
+        let key = |p, t: &str, input| window(p, t.parse().unwrap(), input);
+        for (p, input) in [
+            (QuotaPeriod::Month, "31 09:10"),
+            (QuotaPeriod::Week, "5 09:10"),
+            (QuotaPeriod::Day, "09:10"),
+        ] {
+            let before = key(p, "2025-02-28T09:09:59Z", input);
+            assert_ne!(before, key(p, "2025-02-28T09:10:00Z", input));
+        }
+        assert_eq!(
+            key(QuotaPeriod::Month, "2025-02-28T09:10:00Z", "31 09:10"),
+            key(QuotaPeriod::Month, "2025-03-01T00:00:00Z", "31 09:10")
+        );
+        assert!(QuotaPeriod::Week.reset_at("8").is_none());
+        assert!(QuotaPeriod::Day.reset_at("24:00").is_none());
+    }
+
+    #[test]
     fn global_quota_calendar_boundaries() {
         let sunday = "2025-08-31T23:59:59Z".parse().unwrap();
         let monday = "2025-09-01T00:00:00Z".parse().unwrap();
         let tuesday = "2025-09-02T00:00:00Z".parse().unwrap();
         for period in [QuotaPeriod::Day, QuotaPeriod::Week, QuotaPeriod::Month] {
-            assert_ne!(window(period, sunday), window(period, monday));
+            assert_ne!(window(period, sunday, ""), window(period, monday, ""));
             assert_eq!(
-                window(period, monday) == window(period, tuesday),
+                window(period, monday, "") == window(period, tuesday, ""),
                 period != QuotaPeriod::Day
             );
         }

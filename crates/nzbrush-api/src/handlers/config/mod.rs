@@ -280,6 +280,17 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Val
                 reply["restart_required"] = json!(true);
             }
         }
+        if settings
+            .iter()
+            .any(|(k, _)| matches!(k.as_str(), "quota_period" | "quota_day"))
+            && candidate
+                .quota_period
+                .reset_at(&candidate.quota_day)
+                .is_none()
+        {
+            let (status, body) = bad_request("Invalid quota_day");
+            return Err(SaveError(status, body));
+        }
         let cli_overridden = engine.cli_overridden_fields();
         let host_changed =
             !cli_overridden.contains(&"host") && original_listener.0 != candidate.host;
@@ -409,6 +420,10 @@ fn apply_misc_setting(
 
     match keyword {
         // --- Boolean settings ---
+        "quota_day" => {
+            c.quota_day = value.trim().to_owned();
+            return misc_ok("quota_day", &c.quota_day);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),
@@ -616,6 +631,7 @@ fn apply_misc_setting(
             let p = match value.trim().to_ascii_lowercase().as_str() {
                 "day" => QuotaPeriod::Day,
                 "week" => QuotaPeriod::Week,
+                "manual" | "x" => QuotaPeriod::Manual,
                 "month" => QuotaPeriod::Month,
                 "none" | "" => QuotaPeriod::None,
                 _ => return bad_request("Invalid quota_period value"),
