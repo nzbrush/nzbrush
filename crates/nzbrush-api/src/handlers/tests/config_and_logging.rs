@@ -1355,3 +1355,94 @@ async fn sorting_preview_and_save_agree_on_rename_threshold() {
     assert_eq!(invalid.status(), 400);
     assert_eq!(api.engine.config_snapshot().sorting[0].min_size_bytes, 100);
 }
+
+#[tokio::test]
+async fn special_performance_settings_and_provider_overrides() {
+    let api = TestApiHarness::new(false).await;
+    let keys = [
+        ("storage_io_profile", "hdd"),
+        ("adaptive_pipeline", "0"),
+        ("adaptive_connections", "0"),
+        ("max_pipeline_depth", "21"),
+        ("tail_hedging", "0"),
+        ("tail_hedge_delay_ms", "500"),
+        ("download_timeline", "0"),
+    ];
+    for (k, v) in keys {
+        let body = api
+            .post_json(&format!(
+                "mode=set_config&section=misc&keyword={k}&value={v}"
+            ))
+            .await;
+        assert_eq!(body["status"], true, "{k}: {body}");
+    }
+    let meta = api.get_json("mode=special_meta").await;
+    for (k, v) in [
+        ("storage_io_profile", json!("HDD")),
+        ("max_concurrent_unpack", json!(1)),
+        ("max_pipeline_depth", json!(21)),
+    ] {
+        let item = meta["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == k)
+            .unwrap();
+        assert_eq!(item["effective"], v);
+    }
+    let resp = api
+        .post_json("mode=set_config&section=misc&keyword=max_concurrent_unpack&value=4")
+        .await;
+    assert_eq!(resp["status"], true);
+    for (key, value) in [
+        ("storage_io_profile", "bad"),
+        ("tail_hedge_delay_ms", "499"),
+        ("max_pipeline_depth", "65"),
+        ("max_concurrent_unpack", "5"),
+        ("tail_hedging", "maybe"),
+    ] {
+        let resp = api
+            .authed_post("mode=set_config")
+            .query(&[("section", "misc"), ("keyword", key), ("value", value)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{key}");
+    }
+    let server = "mode=set_server&name=tuning&host=example.invalid";
+    let resp = api
+        .post_json(&format!(
+            "{server}&adaptive_pipeline=1&adaptive_connections=1&max_pipeline_depth=7"
+        ))
+        .await;
+    assert_eq!(resp["server"]["adaptive_pipeline"], true);
+    let resolved = || {
+        let cfg = api.engine.config_snapshot();
+        cfg.runtime_server(
+            cfg.servers
+                .iter()
+                .find(|s| s.name == "tuning")
+                .unwrap()
+                .clone(),
+        )
+    };
+    assert!(resolved().adaptive_pipeline);
+    assert_eq!(resolved().adaptive_connections, Some(true));
+    assert_eq!(resolved().max_pipeline_depth, 7);
+    let resp = api
+        .post_json(&format!(
+            "{server}&adaptive_pipeline=inherit&adaptive_connections=inherit&max_pipeline_depth=0"
+        ))
+        .await;
+    assert!(resp["server"]["adaptive_pipeline"].is_null());
+    assert!(!resolved().adaptive_pipeline);
+    assert_eq!(resolved().adaptive_connections, Some(false));
+    assert_eq!(resolved().max_pipeline_depth, 21);
+    for k in keys.iter().map(|p| p.0).chain(["max_concurrent_unpack"]) {
+        let body = api.post_json(&format!("mode=reset_special&key={k}")).await;
+        assert_eq!(body["status"], true, "{k}");
+    }
+    assert!(resolved().adaptive_pipeline);
+    assert_eq!(resolved().adaptive_connections, Some(true));
+    assert_eq!(resolved().max_pipeline_depth, 0);
+}

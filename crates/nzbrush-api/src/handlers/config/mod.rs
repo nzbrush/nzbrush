@@ -410,6 +410,36 @@ fn apply_misc_setting(
     match keyword {
         // --- Boolean settings ---
         "allow_incomplete_nzb" => misc_bool!(allow_incomplete_nzb),
+        "adaptive_pipeline" => misc_bool!(adaptive_pipeline),
+        "adaptive_connections" => misc_bool!(adaptive_connections),
+        "tail_hedging" => misc_bool!(tail_hedging),
+        "download_timeline" => misc_bool!(download_timeline),
+        "storage_io_profile" => {
+            let Some(profile) = nzbrush_core::config::StorageIoProfile::parse_str(value) else {
+                return bad_request("Expected auto, hdd or ssd");
+            };
+            c.storage_io_profile = profile;
+            return misc_ok(keyword, profile.as_str());
+        }
+        "max_pipeline_depth" | "max_concurrent_unpack" | "tail_hedge_delay_ms" => {
+            let Some((min, max)) = web_api::special_range(keyword) else {
+                return bad_request("Unsupported setting");
+            };
+            let Some(n) = value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|v| (min..=max).contains(v))
+            else {
+                return bad_request(format!("{keyword}: {min}–{max}"));
+            };
+            match keyword {
+                "max_pipeline_depth" => c.max_pipeline_depth = n,
+                "max_concurrent_unpack" => c.max_concurrent_unpack = n,
+                _ => c.tail_hedge_delay_ms = n as u64,
+            }
+            return misc_ok(keyword, n);
+        }
         "direct_unpack" => misc_bool!(direct_unpack),
         "direct_write" => misc_bool!(direct_write),
         "deobfuscate_final_filenames" => misc_bool!(deobfuscate_final_filenames),

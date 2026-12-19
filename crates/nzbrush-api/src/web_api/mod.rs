@@ -118,7 +118,10 @@ pub(crate) async fn dispatch_web_api(
         "set_proxy" => handle_set_proxy(engine, &params),
         "proxy_explain" => handle_proxy_explain(engine, &params),
         "proxy_test" => handle_proxy_test(engine, &params).await,
-        "special_meta" => handle_special_meta(&cfg, engine),
+        "special_meta" => {
+            let engine = engine.clone();
+            run_blocking_api("special_meta", move || handle_special_meta(&cfg, &engine)).await
+        }
         "reset_special" => handle_reset_special(engine, &params),
         "browse" | "browse_dir" => {
             let legacy = mode == "browse";
@@ -839,6 +842,14 @@ macro_rules! special_spec {
 }
 
 const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
+    special_spec!("storage_io_profile", "profile", "next_use", "Storage type for download and extraction scheduling", storage_io_profile),
+    special_spec!("adaptive_pipeline", "boolean", "hot", "Adapt NNTP pipeline depth to link speed and latency", adaptive_pipeline),
+    special_spec!("max_pipeline_depth", "integer", "hot", "Maximum pipeline depth (0 = automatic)", max_pipeline_depth),
+    special_spec!("adaptive_connections", "boolean", "hot", "Reduce connections when fewer deliver the same speed", adaptive_connections),
+    special_spec!("tail_hedging", "boolean", "next_use", "Retry stalled final articles in parallel (uses extra traffic)", tail_hedging),
+    special_spec!("tail_hedge_delay_ms", "integer", "next_use", "Wait before duplicate requests (ms)", tail_hedge_delay_ms),
+    special_spec!("max_concurrent_unpack", "integer", "hot", "Concurrent extractions per storage path (0 = automatic)", max_concurrent_unpack),
+    special_spec!("download_timeline", "boolean", "next_use", "Save download timelines for troubleshooting", download_timeline),
     special_spec!("articles_per_request", "integer", "next_use", "NNTP pipelining depth (articles queued per connection before flushing)", articles_per_request),
     special_spec!("article_cache_limit_bytes", "bytes", "next_use", "In-memory article cache budget in bytes before spilling to disk", article_cache_limit_bytes),
     special_spec!("max_inflight_articles", "integer", "next_use", "Maximum concurrent in-flight NNTP article requests across workers", max_inflight_articles),
@@ -898,17 +909,41 @@ pub(crate) fn setting_effect(key: &str, cfg: &Config, engine: &NzbEngine) -> Opt
     })
 }
 
+pub(crate) fn special_range(key: &str) -> Option<(usize, usize)> {
+    match key {
+        "max_pipeline_depth" => Some((0, 64)),
+        "tail_hedge_delay_ms" => Some((500, 30000)),
+        "max_concurrent_unpack" => Some((0, 4)),
+        "max_open_file_handles" => Some((4, 1024)),
+        "articles_per_request" => Some((1, 64)),
+        "max_inflight_articles" => Some((1, 4096)),
+        _ => None,
+    }
+}
+
 /// Real Special configuration metadata derived from `Config` defaults and live snapshot.
 fn handle_special_meta(cfg: &Config, engine: &NzbEngine) -> (StatusCode, Value) {
     let def = Config::with_base_dir(&cfg.admin_dir);
+    let hdd =
+        nzbrush_core::storage::detect_storage_io_profile(&cfg.download_dir, cfg.storage_io_profile)
+            .profile
+            == nzbrush_core::storage::ResolvedStorageProfile::Hdd;
     let items: Vec<Value> = SPECIAL_SETTINGS
         .iter()
         .map(|spec| {
             let default = (spec.project)(&def);
             let current = (spec.project)(cfg);
             let is_default = default == current;
+            let effective=match spec.key {
+                "storage_io_profile"=>json!(if hdd {"HDD"} else {"SSD"}),
+                "max_concurrent_unpack"=>json!(cfg.unpack_limit(hdd)),
+                "max_pipeline_depth"=>json!(nzbrush_core::config::pipeline_depth_bounds(cfg.articles_per_request,cfg.max_pipeline_depth).1),
+                _=>Value::Null,
+            };
+            let range=special_range(spec.key);
             json!({
                 "key": spec.key,
+                "effective": effective, "range":range,
                 "type": spec.value_type,
                 "default": default,
                 "current": current,

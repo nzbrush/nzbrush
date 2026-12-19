@@ -9,6 +9,28 @@ use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+fn invalid_tuning(params: &HashMap<String, String>) -> Option<(StatusCode, Value)> {
+    for key in [
+        "adaptive_pipeline",
+        "adaptive_connections",
+        "max_pipeline_depth",
+    ] {
+        let Some(raw) = params.get(key) else { continue };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let ok = if key == "max_pipeline_depth" {
+            raw.trim().parse::<usize>().is_ok_and(|n| n <= 64)
+        } else {
+            raw == "inherit" || parse_bool_opt(Some(raw)).is_some()
+        };
+        if !ok {
+            return Some(super::bad_request(format!("Invalid {key}")));
+        }
+    }
+    None
+}
+
 fn upsert_server_from_params(
     engine: &NzbEngine,
     server_name: &str,
@@ -139,6 +161,20 @@ fn upsert_server_from_params(
             srv.articles_per_request = Some(pipe.max(1));
         }
     }
+    for key in ["adaptive_pipeline", "adaptive_connections"] {
+        if let Some(raw) = params.get(key) {
+            let selected = parse_bool_opt(Some(raw));
+            if key == "adaptive_pipeline" {
+                srv.adaptive_pipeline = selected.unwrap_or(true);
+                srv.adaptive_pipeline_override = selected;
+            } else {
+                srv.adaptive_connections = selected;
+            }
+        }
+    }
+    if let Some(raw) = params.get("max_pipeline_depth") {
+        srv.max_pipeline_depth = raw.trim().parse().unwrap_or(0);
+    }
     if let Some(exp) = params.get("expire_date") {
         let trimmed = exp.trim();
         srv.expire_date = (!trimmed.is_empty()).then(|| trimmed.to_string());
@@ -259,6 +295,9 @@ pub(super) fn handle_set_config_server(
             json!({ "status": false, "error": "Missing server 'keyword'" }),
         );
     };
+    if let Some(err) = invalid_tuning(params) {
+        return err;
+    }
     let srv_json = upsert_server_from_params(engine, server_name, params, false);
     (
         StatusCode::OK,
@@ -303,6 +342,9 @@ pub(in super::super) fn handle_set_server(
             json!({ "status": false, "error": "Missing server 'name'" }),
         );
     };
+    if let Some(err) = invalid_tuning(params) {
+        return err;
+    }
     let srv_json = upsert_server_from_params(engine, name, params, true);
     (
         StatusCode::OK,
