@@ -107,12 +107,26 @@ enum ChunkSliceControl {
 fn stream_volume_chunk_slices(
     ch: &RarChunkHeaderRef,
     aes_stream: &mut Option<AesCbcStreamDecryptor>,
-    read_buf: &mut [u8],
+    reader: &mut Option<(PathBuf, File)>,
+    read_buf: &mut Vec<u8>,
     plain_buf: &mut Vec<u8>,
     mut on_slice: impl FnMut(&[u8]) -> Result<ChunkSliceControl>,
 ) -> Result<bool> {
-    let mut vf = File::open(&ch.volume_path)?;
-    let _ = crate::storage::advise_sequential(&vf);
+    // Retain the kernel read-ahead state across members of this volume only.
+    // Use ordinary buffered reads so recently written pages are shared with
+    // the writer. Never hold decoded article permits while awaiting a volume.
+    if reader
+        .as_ref()
+        .is_none_or(|(path, _)| path != &ch.volume_path)
+    {
+        let file = File::open(&ch.volume_path)?;
+        let _ = crate::storage::advise_sequential(&file);
+        *reader = Some((ch.volume_path.clone(), file));
+    }
+    let (_, vf) = reader.as_mut().unwrap();
+    if read_buf.is_empty() {
+        read_buf.resize(1024 * 1024, 0);
+    }
     vf.seek(SeekFrom::Start(ch.data_offset))?;
     let mut remaining = ch.pack_size;
     while remaining > 0 {
@@ -153,6 +167,8 @@ struct DirectUnpackActiveFile {
 }
 
 pub(super) struct SharedDirectUnpackCrypto {
+    // Shared by all sets in one session, including interleaved split volumes.
+    read_buf: Vec<u8>,
     pub passwords: Vec<PasswordCandidate>,
     pub preferred_password: Option<PasswordCandidate>,
     pub confirmed_rar350_mode: Option<bool>,
@@ -164,6 +180,7 @@ pub(super) struct SharedDirectUnpackCrypto {
 impl SharedDirectUnpackCrypto {
     pub fn new(passwords: Vec<PasswordCandidate>) -> Self {
         Self {
+            read_buf: Vec::new(),
             passwords,
             preferred_password: None,
             confirmed_rar350_mode: None,
@@ -725,7 +742,7 @@ impl SingleSetDirectUnpacker {
             "DirectUnpack feeding RAR volume"
         );
 
-        let mut read_buf = vec![0u8; 1024 * 1024];
+        let mut reader = None;
         let mut plain_buf = Vec::new();
 
         for ch in info.chunks {
@@ -1093,7 +1110,8 @@ impl SingleSetDirectUnpacker {
                 let full_chunk = stream_volume_chunk_slices(
                     &ch,
                     &mut entry.aes_stream,
-                    &mut read_buf,
+                    &mut reader,
+                    &mut crypto.read_buf,
                     &mut plain_buf,
                     |slice| {
                         let write_len = if unp_unknown {
@@ -1146,7 +1164,8 @@ impl SingleSetDirectUnpacker {
                     stream_volume_chunk_slices(
                         &ch,
                         &mut entry.aes_stream,
-                        &mut read_buf,
+                        &mut reader,
+                        &mut crypto.read_buf,
                         &mut plain_buf,
                         |chunk_slice| {
                             dec.feed(chunk_slice);
@@ -1228,7 +1247,8 @@ impl SingleSetDirectUnpacker {
                         stream_volume_chunk_slices(
                             &ch,
                             &mut entry.aes_stream,
-                            &mut read_buf,
+                            &mut reader,
+                            &mut crypto.read_buf,
                             &mut plain_buf,
                             |chunk_slice| {
                                 dec.feed(chunk_slice);
