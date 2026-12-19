@@ -533,7 +533,12 @@ async fn pre_check_defers_on_stat_transport_error_and_still_fails_on_genuine_430
 
 #[tokio::test]
 async fn pre_check_sampling_threshold_and_advisory_mode() {
-    for (threshold, abort, expected) in [(0., true, 1), (100.2, true, 8), (100.2, false, 8)] {
+    for (threshold, abort, expected) in [
+        (0., true, 1),
+        (0., false, 1),
+        (100.2, true, 8),
+        (100.2, false, 8),
+    ] {
         let (xml, bodies) = NzbFixtureBuilder::new("threshold")
             .file("parts.bin", &[0u8; 4096], 512)
             .build()
@@ -558,7 +563,11 @@ async fn pre_check_sampling_threshold_and_advisory_mode() {
             engine.assert_failed(&id);
             assert_eq!(srv.body_calls(), 0);
         } else {
-            engine.assert_completed(&id);
+            let job = engine.assert_completed(&id);
+            assert!(job
+                .warnings
+                .iter()
+                .any(|s| s.contains("Pre-check advisory")));
             assert!(srv.body_calls() >= 8);
         }
     }

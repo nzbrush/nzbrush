@@ -630,7 +630,7 @@
   "Saved category “{name}”.": "Categorie “{name}” opgeslagen.",
   "Direct Write (write decoded segments straight to disk)": "Direct schrijven (gedecodeerde segmenten direct naar schijf schrijven)",
   "Direct Unpack (extract RAR volumes while downloading)": "Direct uitpakken (RAR-volumes uitpakken tijdens het downloaden)",
-  "Pre-Check articles before downloading": "Artikelen vooraf controleren voor het downloaden",
+  "Check availability before download (warn only if automatic abort is off)": "Beschikbaarheid vooraf controleren (alleen waarschuwen als automatisch afbreken uitstaat)",
   "Abort hopeless jobs when missing blocks exceed recovery": "Hopeloze taken afbreken wanneer ontbrekende blokken herstel overschrijden",
   "Wait for the first job if its category is paused or propagation is pending": "Wacht op de eerste taak als de categorie is gepauzeerd of de verspreiding nog niet klaar is",
   "Keep Broken Archives (retain intact/partial files with .broken marker)": "Beschadigde archieven bewaren (intacte/gedeeltelijke bestanden behouden met .broken-markering)",

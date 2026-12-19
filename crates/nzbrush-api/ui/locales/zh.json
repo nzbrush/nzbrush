@@ -630,7 +630,7 @@
   "Saved category “{name}”.": "已保存分类“{name}”。",
   "Direct Write (write decoded segments straight to disk)": "将解码后的分段直接写入磁盘",
   "Direct Unpack (extract RAR volumes while downloading)": "边下载边解压 RAR 分卷",
-  "Pre-Check articles before downloading": "下载前检查分段是否可用",
+  "Check availability before download (warn only if automatic abort is off)": "下载前检查分段可用性（关闭自动中止时仅警告）",
   "Abort hopeless jobs when missing blocks exceed recovery": "缺失的数据块过多、无法修复时中止任务",
   "Wait for the first job if its category is paused or propagation is pending": "队首任务所属分类暂停或仍在等待传播时，后续任务也等待",
   "Keep Broken Archives (retain intact/partial files with .broken marker)": "保留损坏的归档文件（保留带有.broken标记的完整/部分文件）",

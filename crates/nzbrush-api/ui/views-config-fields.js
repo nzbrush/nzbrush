@@ -142,7 +142,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     ["sw-pause_on_post_processing", "pause_on_post_processing", "Pause downloads during post-processing (except Force)"],
     ["sw-queue_complete_pers", "queue_complete_pers", "Keep the queue completion script for future runs"],
     ["sw-start_paused", "start_paused", "Pause downloads on startup"],
-    ["sw-precheck", "pre_check", "Pre-Check articles before downloading"],
+    ["sw-precheck", "pre_check", "Check availability before download (warn only if automatic abort is off)"],
     ["sw-new_nzb_on_failure", "new_nzb_on_failure", "Request a replacement NZB on failure if available"],
     ["sw-fast_fail", "fast_fail", "Stop early if most files are missing their first segment"],
     ["sw-failhopeless", "fail_hopeless_jobs", "Abort hopeless jobs when missing blocks exceed recovery"],

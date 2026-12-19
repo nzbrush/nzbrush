@@ -630,7 +630,7 @@
   "Saved category “{name}”.": "Сохранил категорию «{name}».",
   "Direct Write (write decoded segments straight to disk)": "Прямое запись (запись декодированных блоков непосредственно на диск)",
   "Direct Unpack (extract RAR volumes while downloading)": "Прямое распаковка (распаковка объёмов RAR во время загрузки)",
-  "Pre-Check articles before downloading": "Проверка статей перед загрузкой",
+  "Check availability before download (warn only if automatic abort is off)": "Проверять доступность перед загрузкой (без автоотмены — только предупреждать)",
   "Abort hopeless jobs when missing blocks exceed recovery": "Прерывание бесполезных заданий, если отсутствующие блоки превышают порог восстановления",
   "Wait for the first job if its category is paused or propagation is pending": "Ждать первое задание, если его категория приостановлена или идёт распространение",
   "Keep Broken Archives (retain intact/partial files with .broken marker)": "Сохранять повреждённые архивы (сохранять целые/частичные файлы с маркером .broken)",

@@ -630,7 +630,7 @@
   "Saved category “{name}”.": "บันทึกหมวดหมู่ “{name}” แล้ว",
   "Direct Write (write decoded segments straight to disk)": "เขียนลงดิสก์โดยตรง (เขียนส่วนข้อมูลที่ถอดรหัสแล้วลงดิสก์ทันที)",
   "Direct Unpack (extract RAR volumes while downloading)": "แตกไฟล์ระหว่างดาวน์โหลด (แตกไฟล์ RAR ทันทีขณะกำลังดาวน์โหลด)",
-  "Pre-Check articles before downloading": "ตรวจสอบบทความล่วงหน้าก่อนดาวน์โหลด",
+  "Check availability before download (warn only if automatic abort is off)": "ตรวจสอบก่อนดาวน์โหลด (เตือนเท่านั้นเมื่อปิดการยกเลิกอัตโนมัติ)",
   "Abort hopeless jobs when missing blocks exceed recovery": "ยกเลิกงานที่ไม่สามารถกู้คืนได้เมื่อบล็อกที่หายเกินกว่า PAR2 จะซ่อมได้",
   "Wait for the first job if its category is paused or propagation is pending": "รอรายการแรกหากหมวดหมู่ถูกพักหรือยังรอการกระจายข้อมูล",
   "Keep Broken Archives (retain intact/partial files with .broken marker)": "เก็บไฟล์บีบอัดที่เสียหาย (เก็บไฟล์ที่สมบูรณ์หรือบางส่วนไว้โดยติดท้าย .broken)",

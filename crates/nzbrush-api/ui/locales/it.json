@@ -630,7 +630,7 @@
   "Saved category “{name}”.": "Categoria “{name}” salvata.",
   "Direct Write (write decoded segments straight to disk)": "Scrittura diretta (scrive i segmenti decodificati direttamente su disco)",
   "Direct Unpack (extract RAR volumes while downloading)": "Estrazione diretta (estrae i volumi RAR durante il download)",
-  "Pre-Check articles before downloading": "Pre-verifica articoli prima del download",
+  "Check availability before download (warn only if automatic abort is off)": "Controlla disponibilità prima del download (solo avviso senza arresto automatico)",
   "Abort hopeless jobs when missing blocks exceed recovery": "Interrompi attività irrecuperabili quando i blocchi mancanti superano il recupero",
   "Wait for the first job if its category is paused or propagation is pending": "Attendi il primo elemento se la categoria è in pausa o la propagazione è in corso",
   "Keep Broken Archives (retain intact/partial files with .broken marker)": "Mantieni archivi danneggiati (conserva file integri/parziali con marcatore .broken)",

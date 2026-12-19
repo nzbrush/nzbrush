@@ -630,7 +630,7 @@
   "Saved category “{name}”.": "카테고리 \"{name}\"이 저장되었습니다.",
   "Direct Write (write decoded segments straight to disk)": "직접 작성 (해당하는 블록을 바로 디스크에 저장)",
   "Direct Unpack (extract RAR volumes while downloading)": "직접 압축 해제 (다운로드 중 RAR 볼륨을 해제)",
-  "Pre-Check articles before downloading": "다운로드 전에 기사 검사",
+  "Check availability before download (warn only if automatic abort is off)": "다운로드 전 가용성 확인(자동 중단이 꺼져 있으면 경고만 표시)",
   "Abort hopeless jobs when missing blocks exceed recovery": "복구 가능한 블록이 부족할 경우 무의미한 작업을 중단",
   "Wait for the first job if its category is paused or propagation is pending": "첫 작업의 카테고리가 일시 중지되었거나 전파 대기 중이면 후속 작업도 대기",
   "Keep Broken Archives (retain intact/partial files with .broken marker)": "깨진 아카이브 보관 (intact/partial 파일에 .broken 마커 포함)",

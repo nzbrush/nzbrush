@@ -630,7 +630,7 @@
   "Saved category “{name}”.": "カテゴリ「{name}」を保存しました。",
   "Direct Write (write decoded segments straight to disk)": "ディレクト直接書き込み（解码されたセグメントを直接ディスクに書き込み）",
   "Direct Unpack (extract RAR volumes while downloading)": "ディレクト解凍（ダウンロード中にRARボリュームを解凍）",
-  "Pre-Check articles before downloading": "ダウンロード前に記事を事前チェック",
+  "Check availability before download (warn only if automatic abort is off)": "ダウンロード前に確認（自動中止が無効なら警告のみ）",
   "Abort hopeless jobs when missing blocks exceed recovery": "ブロックが復元可能範囲を越えたらタスクを中止",
   "Wait for the first job if its category is paused or propagation is pending": "先頭のジョブがカテゴリの一時停止中または伝播待ちの場合は後続も待機",
   "Keep Broken Archives (retain intact/partial files with .broken marker)": "破損したアーカイブを保持（.brokenマークを持つ完全または部分ファイルを保持）",

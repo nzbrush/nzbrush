@@ -429,18 +429,29 @@ impl NzbEngine {
             return Ok(PreCheckOutcome::Interrupted);
         }
         job.pre_check_done = true;
-        self.store.update_job_progress(job)?;
         let has_par2 = files.iter().any(|f| !f.deleted && f.is_par2);
         let missing_pct = if checked == 0 {
             0.0
         } else {
             (missing as f64) * 100.0 / (checked as f64)
         };
-        let fail_early = cfg.fail_hopeless_jobs
-            && ((fast && widespread_missing(sampled, absent))
-                || (strict && availability.below(cfg.req_completion_rate))
-                || (cfg.pre_check && !strict && !has_par2 && checked > 0 && checked == missing));
-        let decision = if fail_early { "fail" } else { "pass" };
+        let insufficient = (fast && widespread_missing(sampled, absent))
+            || (strict && availability.below(cfg.req_completion_rate))
+            || (cfg.pre_check && !strict && !has_par2 && checked > 0 && checked == missing);
+        let fail_early = cfg.fail_hopeless_jobs && insufficient;
+        let decision = if fail_early {
+            "fail"
+        } else if insufficient {
+            let msg = format!("Pre-check advisory: availability below threshold ({missing}/{checked} missing); continuing because automatic abort is disabled");
+            job.warnings.push(msg.clone());
+            let _ = self
+                .store
+                .record_warning("WARNING", &format!("{}: {msg}", job.nzo_id));
+            "advisory"
+        } else {
+            "pass"
+        };
+        self.store.update_job_progress(job)?;
         if fail_early || missing > 0 {
             tracing::warn!(
                 component = "pipeline",
