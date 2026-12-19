@@ -58,8 +58,7 @@ fn direct_match(dir: &Path, name: &str) -> bool {
 }
 
 fn read_id(key: &Path) -> Option<String> {
-    key
-        .symlink_metadata()
+    key.symlink_metadata()
         .ok()
         .filter(|m| m.is_file() && m.len() == 44)
         .and_then(|_| std::fs::read_to_string(key).ok())
@@ -106,7 +105,36 @@ fn remember(dir: &Path, name: &str, id: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Config, DupAction, DupDecision};
     use super::*;
+
+    #[test]
+    fn backup_policy_requires_enabled_exact_detection_and_does_not_replace_active_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.nzb_backup_dir = Some(dir.path().to_owned());
+        std::fs::write(dir.path().join("same.nzb"), b"legacy").unwrap();
+        let unique = DupDecision::Unique;
+        let lookup = |cfg: &Config| check(cfg, "same.nzb", unique.clone());
+        cfg.no_dupes = DupAction::Pause;
+        assert_eq!(lookup(&cfg), unique);
+        cfg.backup_for_duplicates = true;
+        assert!(matches!(
+            lookup(&cfg),
+            DupDecision::Duplicate {
+                action: DupAction::Pause,
+                ..
+            }
+        ));
+        let active = DupDecision::Duplicate {
+            action: DupAction::Ignore,
+            matched_nzo_id: "job".into(),
+            reason: "in queue".into(),
+        };
+        assert_eq!(check(&cfg, "same.nzb", active.clone()), active);
+        cfg.no_dupes = DupAction::Off;
+        assert_eq!(lookup(&cfg), unique);
+    }
 
     #[test]
     fn matches_existing_backups_and_current_references_only() {
