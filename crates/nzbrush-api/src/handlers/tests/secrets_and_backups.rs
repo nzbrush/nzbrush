@@ -886,6 +886,9 @@ async fn test_restore_redacted_config_lists_missing_credentials_and_never_reuses
         ],
     );
 
+    let mut snapshot = Config::load_toml(&bk_path).unwrap();
+    snapshot.ipv6_hosting = !api.engine.config_snapshot().ipv6_hosting;
+    snapshot.save_toml(&bk_path).unwrap();
     // Restore redacted backup onto the SAME instance (which still has prod-idx/prod-rss/usenet1).
     let restored = api
         .post_form_json(
@@ -894,6 +897,7 @@ async fn test_restore_redacted_config_lists_missing_credentials_and_never_reuses
         )
         .await;
     assert_eq!(restored["status"], true);
+    assert_eq!(restored["restart_required"], true);
     let missing = restored["missing_credentials"]
         .as_array()
         .expect("expected missing_credentials array");

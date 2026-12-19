@@ -1294,9 +1294,6 @@ fn handle_restore_config(
             }
             let web_creds_changed =
                 loaded.web_username != cfg.web_username || loaded.web_password != cfg.web_password;
-            let restart_needed = loaded.host != cfg.host
-                || loaded.port != cfg.port
-                || loaded.url_base != cfg.url_base;
             match engine.restore_config_atomic_with_report(loaded, preserve_keys) {
                 Ok(report) => {
                     engine.apply_logging_config();
@@ -1310,7 +1307,7 @@ fn handle_restore_config(
                         "preserved_credentials": preserve_keys,
                         "preserved_admin_dir": report.preserved_admin_dir,
                         "missing_credentials": report.missing_credentials,
-                        "restart_required": restart_needed,
+                        "restart_required": !engine.pending_restart_fields().is_empty(),
                     });
                     if let Some(notice) = report.admin_dir_notice {
                         body["warning"] = json!(notice);
