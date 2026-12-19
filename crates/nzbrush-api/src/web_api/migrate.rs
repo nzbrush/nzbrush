@@ -282,6 +282,15 @@ fn build_switch_plan(
     include_switch!(no_series_dupes);
     include_switch!(pause_on_pwrar);
     include_switch!(ignore_samples);
+    include_switch!(cleanup_list);
+    include_switch!(quick_check_ext_ignore);
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "api_logging",
+        json!(live_cfg.logging.api_logging),
+        json!(parsed_cfg.logging.api_logging),
+    );
     include_switch!(quota_day);
     include_switch!(preserve_paused_state);
     include_switch!(pause_on_post_processing);
@@ -430,6 +439,11 @@ fn apply_switch_plan(
             "no_series_dupes" => candidate.no_series_dupes = parsed_cfg.no_series_dupes,
             "pause_on_pwrar" => candidate.pause_on_pwrar = parsed_cfg.pause_on_pwrar,
             "ignore_samples" => candidate.ignore_samples = parsed_cfg.ignore_samples,
+            "cleanup_list" => candidate.cleanup_list.clone_from(&parsed_cfg.cleanup_list),
+            "quick_check_ext_ignore" => candidate
+                .quick_check_ext_ignore
+                .clone_from(&parsed_cfg.quick_check_ext_ignore),
+            "api_logging" => candidate.logging.api_logging = parsed_cfg.logging.api_logging,
             "quota_day" => candidate.quota_day = parsed_cfg.quota_day.clone(),
             "preserve_paused_state" => {
                 candidate.preserve_paused_state = parsed_cfg.preserve_paused_state
@@ -781,6 +795,9 @@ pub(super) fn handle_migrate_apply(
         }
     };
 
+    if import_switches && imported_key_set.contains("api_logging") {
+        engine.apply_logging_config();
+    }
     for srv in outcome.synced_servers {
         engine.upsert_server_live(srv);
     }

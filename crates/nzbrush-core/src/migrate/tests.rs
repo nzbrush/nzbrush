@@ -1059,3 +1059,23 @@ fn import_legacy_switches_preserves_enum_codes_and_rejects_bad_values() {
     assert!(report.imported_keys.is_empty());
     assert!(!report.warnings.join(" ").contains("SENTINEL"));
 }
+
+#[test]
+fn import_legacy_pattern_lists_keep_quoted_commas_and_skip_incomplete_policies() {
+    let ini = r#"[misc]
+cleanup_list = "*.tmp", "covers/a,b.jpg", Thumbs.db,
+quick_check_ext_ignore = .NFO, ".Sfv", srr,
+api_logging = on
+history_retention_option = all
+"#;
+    let (cfg, report) = import_legacy_ini(ini, "data".into()).unwrap();
+    assert_eq!(cfg.cleanup_list, ["*.tmp", "covers/a,b.jpg", "Thumbs.db"]);
+    assert_eq!(cfg.quick_check_ext_ignore, ["nfo", "sfv", "srr"]);
+    assert!(cfg.logging.api_logging);
+    assert_eq!(cfg.history_retention, "all");
+    assert_eq!(report.imported_keys.len(), 4);
+    let ini = "[misc]\ncleanup_list = \"*.tmp,*.jpg\nquick_check_ext_ignore = https://example.invalid/?apikey=SECRET\napi_logging=2\nhistory_retention_option=days-archive";
+    let (_, report) = import_legacy_ini(ini, "data".into()).unwrap();
+    assert!(report.imported_keys.is_empty());
+    assert!(!report.warnings.join(" ").contains("SECRET"));
+}

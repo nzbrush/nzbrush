@@ -98,6 +98,9 @@ pub fn import_legacy_ini_with_context(
                         for item in split_ini_list(raw_val) {
                             schedule_lines.push(item);
                         }
+                    } else if matches!(key.as_str(), "cleanup_list" | "quick_check_ext_ignore") {
+                        // CSV needs its outer quotes to distinguish a single filename containing a comma.
+                        misc.insert(key, raw_val.to_owned());
                     } else {
                         misc.insert(key, val);
                     }
@@ -149,6 +152,14 @@ pub fn import_legacy_ini_with_context(
         }
     }
 
+    // The 5.2 UI also calls the retention selector history_retention_option.
+    // Only import self-contained policies. A bare selector like days-archive
+    // has no count and must never become a delete policy.
+    if !misc.contains_key("history_retention") {
+        if let Some(option) = misc.remove("history_retention_option") {
+            misc.insert("history_retention".into(), option);
+        }
+    }
     // Apply [misc]
     enum MiscOutcome {
         Applied,
@@ -179,11 +190,10 @@ pub fn import_legacy_ini_with_context(
                 stringify!($field),
                 true,
                 (|v: &str, c: &mut Config| {
-                    c.$field = match v.trim().to_ascii_lowercase().as_str() {
-                        "1" | "true" | "on" | "yes" => true,
-                        "0" | "false" | "off" | "no" => false,
-                        _ => return MiscOutcome::Skipped,
+                    let Some(value) = parse_ini_bool_checked(v) else {
+                        return MiscOutcome::Warning(concat!("Invalid ", $key).into());
                     };
+                    c.$field = value;
                     MiscOutcome::Applied
                 }) as MiscSetter,
             )
@@ -408,6 +418,47 @@ pub fn import_legacy_ini_with_context(
         bool_setting!("auto_browser", auto_browser),
         bool_setting!("ipv6_hosting", ipv6_hosting),
         bool_setting!("api_warnings", api_warnings),
+        ("api_logging", "api_logging", true, |v, c| {
+            let Some(enabled) = parse_ini_bool_checked(v) else {
+                return MiscOutcome::Warning("Invalid api_logging".into());
+            };
+            c.logging.api_logging = enabled;
+            MiscOutcome::Applied
+        }),
+        ("cleanup_list", "cleanup_list", false, |v, c| {
+            let Some(patterns) = checked_ini_list(v) else {
+                return MiscOutcome::Warning("Invalid cleanup_list".into());
+            };
+            if patterns
+                .iter()
+                .any(|s| s.contains("://") || s.chars().any(char::is_control))
+            {
+                return MiscOutcome::Warning("Invalid cleanup_list".into());
+            }
+            c.cleanup_list = patterns;
+            MiscOutcome::Applied
+        }),
+        (
+            "quick_check_ext_ignore",
+            "quick_check_ext_ignore",
+            false,
+            |v, c| {
+                let Some(mut exts) = checked_ini_list(v) else {
+                    return MiscOutcome::Warning("Invalid quick_check_ext_ignore".into());
+                };
+                for ext in &mut exts {
+                    *ext = ext.trim_start_matches('.').to_ascii_lowercase();
+                    if ext.is_empty()
+                        || ext.contains(['/', '\\', ':', '?', '='])
+                        || ext.chars().any(char::is_control)
+                    {
+                        return MiscOutcome::Warning("Invalid quick_check_ext_ignore".into());
+                    }
+                }
+                c.quick_check_ext_ignore = exts;
+                MiscOutcome::Applied
+            },
+        ),
         bool_setting!("helpful_warnings", helpful_warnings),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
@@ -1146,6 +1197,15 @@ fn parse_legacy_rss_filter(line: &str) -> Option<RssFilterRule> {
 }
 
 fn split_ini_list(raw: &str) -> Vec<String> {
+    parse_ini_list(raw).0
+}
+
+fn checked_ini_list(raw: &str) -> Option<Vec<String>> {
+    let (items, balanced) = parse_ini_list(raw);
+    balanced.then_some(items)
+}
+
+fn parse_ini_list(raw: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -1179,7 +1239,7 @@ fn split_ini_list(raw: &str) -> Vec<String> {
     if !trimmed.is_empty() {
         out.push(trimmed.to_string());
     }
-    out
+    (out, quote.is_none())
 }
 
 const SIZE_UNIT_MULTIPLIERS: [(&str, u64); 13] = [
@@ -1380,11 +1440,16 @@ fn ini_i32_enum<T>(
         .and_then(from_i32)
 }
 
+fn parse_ini_bool_checked(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 fn parse_ini_bool(s: &str) -> bool {
-    matches!(
-        s.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    parse_ini_bool_checked(s).unwrap_or(false)
 }
 
 fn parse_legacy_sort_type(raw: &str) -> SortType {

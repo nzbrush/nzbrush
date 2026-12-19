@@ -744,3 +744,30 @@ async fn test_migrate_switches_preserve_missing_disk_thresholds_and_invalid_acti
     assert_eq!(cfg.min_free_space_bytes, 1536 << 20);
     assert_eq!(cfg.complete_free, 512 << 20);
 }
+
+#[tokio::test]
+async fn test_migrate_csv_and_logging_preview_match_apply() {
+    let api = harness_with_config(|cfg| {
+        cfg.history_retention = "days:60".into();
+        cfg.logging.api_logging = false;
+    })
+    .await;
+    let ini = "[misc]\ncleanup_list=*.tmp, \"a,b.jpg\"\nquick_check_ext_ignore=.NFO,.srr\napi_logging=yes\nhistory_retention_option=number-archive";
+    let preview = api
+        .post_form_json("mode=migrate_preview", &[("ini_text", ini)])
+        .await;
+    assert_eq!(preview["switches"].as_array().unwrap().len(), 3);
+    assert!(!api.engine.config_snapshot().logging.api_logging);
+    let apply = api
+        .post_form_json(
+            "mode=migrate_apply",
+            &[("ini_text", ini), ("import_switches", "1")],
+        )
+        .await;
+    assert_eq!(apply["imported"]["switches"], 3);
+    let cfg = api.engine.config_snapshot();
+    assert_eq!(cfg.cleanup_list, ["*.tmp", "a,b.jpg"]);
+    assert_eq!(cfg.quick_check_ext_ignore, ["nfo", "srr"]);
+    assert!(cfg.logging.api_logging);
+    assert_eq!(cfg.history_retention, "days:60");
+}
