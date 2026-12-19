@@ -392,6 +392,7 @@
     }
     const editing = editingRecord;
     const editingKeyConfigured = Boolean(editing && editing.api_key_configured);
+    const keyLabel = editingKeyConfigured ? I18N.t("Replace API key") : I18N.t("API Key");
     const showIndexerForm = getCreatingSection() === "nzbsearch" || Boolean(editing);
     const WINDOW_PRESETS = ["1", "6", "12", "24", "168"];
     const useProxyChecked = editing ? editing.use_proxy !== false : true;
@@ -484,7 +485,7 @@
           <div class="grid-3">
             ${uiField({ id: "idx-name", param: "name", trim: true, label: I18N.t("Name"), value: editing ? editing.name : "", readonly: !!editing, placeholder: I18N.t("e.g. my-indexer"), required: true })}
             ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), value: editing ? editing.url : "", placeholder: "https://indexer.example/api", required: true })}
-            ${uiField({ id: "idx-key", type: "password", autocomplete: "new-password", label: editingKeyConfigured ? I18N.t("Replace API key") : I18N.t("API Key"), value: "", placeholder: editingKeyConfigured ? I18N.t("Configured — leave blank to keep") : I18N.t("Optional API key") })}
+            ${uiField({ id: "idx-key", type: "password", autocomplete: "new-password", label: keyLabel, value: "", placeholder: editingKeyConfigured ? I18N.t("Configured — leave blank to keep") : I18N.t("Optional API key") })}
           </div>
           <p class="muted" id="idx-url-hint">${esc(I18N.t("Enter the full API URL. NZBrush does not append /api."))}</p>
           <div id="idx-url-change-banner" aria-live="polite" hidden></div>
@@ -588,12 +589,15 @@
       }
       if (editingIndexer && urlBanner) {
         const changed = currentUrl !== editingIndexer.originalUrl;
+        if (keyInput && editingKeyConfigured) {
+          keyInput.placeholder = changed ? I18N.t("Optional API key") : I18N.t("Configured — leave blank to keep");
+        }
         if (changed) {
           urlBanner.hidden = false;
           urlBanner.innerHTML = `<div class="banner warn" role="status"><span>${esc(
             editingIndexer.apiKeyConfigured
-              ? I18N.t("URL changed: saving will clear the previously stored API key. Enter a new API key below if the new endpoint requires one.")
-              : I18N.t("URL changed: enter an API key below if the new endpoint requires one.")
+              ? I18N.t("The URL has changed. Saving will remove the old API key. If the new URL requires a key, enter it in “{field}”.", { field: keyLabel })
+              : I18N.t("The URL has changed. If the new URL requires an API key, enter it in “{field}”.", { field: keyLabel })
           )}</span></div>`;
         } else {
           urlBanner.hidden = true;
