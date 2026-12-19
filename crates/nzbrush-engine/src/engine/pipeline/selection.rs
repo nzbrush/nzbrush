@@ -16,6 +16,10 @@ pub(in crate::engine) enum PreCheckOutcome {
     Interrupted,
 }
 
+fn widespread_missing(checked: usize, missing: usize) -> bool {
+    checked >= 10 && missing.saturating_mul(5) >= checked.saturating_mul(4)
+}
+
 #[derive(Default)]
 struct Availability {
     required: u128,
@@ -285,7 +289,18 @@ impl NzbEngine {
             .iter()
             .filter(|f| !f.deleted && !f.is_par2 && !f.is_par2_recovery);
         let recovery = files.iter().filter(|f| !f.deleted && f.is_par2_recovery);
-        for f in data.chain(recovery) {
+        let first_pass = cfg.fast_fail && data.clone().count() >= 10;
+        let sample = data.clone().filter(|_| first_pass).map(|f| (f, true));
+        let full = data
+            .chain(recovery)
+            .filter(|_| cfg.pre_check)
+            .map(|f| (f, false));
+        let mut sampled = 0;
+        let mut absent = 0;
+        for (f, first_only) in sample.chain(full) {
+            if !first_only && widespread_missing(sampled, absent) {
+                break;
+            }
             if f.is_par2_recovery && !availability.below(cfg.req_completion_rate) {
                 break;
             }
@@ -297,7 +312,10 @@ impl NzbEngine {
             }
             let segs = self.store.get_file_segments(&job.nzo_id, f.file_index)?;
             let group = f.groups.first().map(|s| s.as_str());
-            for segment in segs {
+            let skip = usize::from(first_pass && !first_only && !f.is_par2_recovery);
+            let take = if first_only { 1 } else { segs.len() };
+            for segment in segs.into_iter().skip(skip).take(take) {
+                sampled += usize::from(first_only);
                 if f.is_par2_recovery && !availability.below(cfg.req_completion_rate) {
                     break;
                 }
@@ -331,6 +349,7 @@ impl NzbEngine {
                     StatCheckResult::NotFound => {
                         availability.count(f.is_par2_recovery, segment.declared_bytes, false);
                         missing += 1;
+                        absent += usize::from(first_only);
                     }
                     StatCheckResult::RequiredFailure(rf) => {
                         tracing::warn!(
@@ -394,7 +413,8 @@ impl NzbEngine {
         } else {
             (missing as f64) * 100.0 / (checked as f64)
         };
-        let fail_early = availability.below(cfg.req_completion_rate);
+        let fail_early = widespread_missing(sampled, absent)
+            || (cfg.pre_check && availability.below(cfg.req_completion_rate));
         let decision = if fail_early { "fail" } else { "pass" };
         if fail_early || missing > 0 {
             tracing::warn!(
@@ -450,6 +470,14 @@ impl NzbEngine {
 #[cfg(test)]
 mod availability_tests {
     use super::Availability;
+    #[test]
+    fn fast_failure_requires_ten_files_and_eighty_percent_confirmed_misses() {
+        assert!(!super::widespread_missing(9, 9));
+        assert!(!super::widespread_missing(10, 7));
+        assert!(super::widespread_missing(10, 8));
+        assert!(!super::widespread_missing(11, 8));
+        assert!(super::widespread_missing(11, 9));
+    }
     #[test]
     fn completion_threshold_counts_available_repair_bytes_but_never_requires_spares_for_intact_files(
     ) {
