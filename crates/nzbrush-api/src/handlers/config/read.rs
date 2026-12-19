@@ -133,6 +133,7 @@ fn build_misc_config_map(
         "ipv6_hosting": cfg.ipv6_hosting,
         "api_warnings": cfg.api_warnings,
         "helpful_warnings": cfg.helpful_warnings,
+        "check_new_rel": cfg.check_new_rel,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

@@ -198,6 +198,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-ipv6_hosting", "ipv6_hosting", "Listen on IPv4 and IPv6 for localhost (restart required)"],
       ["g-api_warnings", "api_warnings", "Warn about unauthorized API access"],
       ["g-helpful_warnings", "helpful_warnings", "Check password files and folder conflicts at startup"],
+      ["g-check_new_rel", "check_new_rel", "Check GitHub for new NZBrush releases daily"],
       ["g-lock", "config_lock", "Prevent configuration changes via the API or Web UI"],
       ["g-webuser", "web_username", "Web Username"],
       ["g-webpass", "web_password", "Web Password"],

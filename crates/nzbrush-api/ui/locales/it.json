@@ -1516,5 +1516,6 @@
   "Listen on IPv4 and IPv6 for localhost (restart required)": "Ascolta su IPv4 e IPv6 per localhost (riavvio richiesto)",
   "Warn about unauthorized API access": "Avvisa degli accessi API non autorizzati",
   "Check password files and folder conflicts at startup": "Verifica file di password e conflitti delle cartelle all’avvio",
-  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "Controlla i nomi nel NZB e i file finali. Consenti anche le estensioni necessarie per archivi e PAR2. Un elenco di autorizzazioni vuoto blocca tutte le estensioni."
+  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "Controlla i nomi nel NZB e i file finali. Consenti anche le estensioni necessarie per archivi e PAR2. Un elenco di autorizzazioni vuoto blocca tutte le estensioni.",
+  "Check GitHub for new NZBrush releases daily": "Cerca ogni giorno nuove versioni di NZBrush su GitHub"
 }
