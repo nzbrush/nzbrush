@@ -247,6 +247,8 @@ pub fn import_legacy_ini_with_context(
                 MiscOutcome::Warning("Invalid wait_ext_drive".into())
             }
         }),
+        bool_setting!("enable_filejoin", enable_filejoin),
+        bool_setting!("enable_tsjoin", enable_tsjoin),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

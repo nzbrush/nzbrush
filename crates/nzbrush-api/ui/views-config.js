@@ -937,6 +937,8 @@
       ["sw-enable_unrar", "enable_unrar", I18N.t("Extract RAR archives")],
       ["sw-enable_7zip", "enable_7zip", I18N.t("Extract 7z archives")],
       ["sw-enable_tar", "enable_tar", I18N.t("Extract TAR archives")],
+      ["sw-enable_filejoin", "enable_filejoin", I18N.t("Join numbered file parts")],
+      ["sw-enable_tsjoin", "enable_tsjoin", I18N.t("Join split MPEG-TS files")],
       ["sw-rec", "enable_recursive", I18N.t("Process nested archives and PAR2 files")],
       ["sw-keepbroken", "keep_broken_archives", I18N.t("Keep Broken Archives (retain intact/partial files with .broken marker)")],
       ["sw-sfv", "sfv_check", I18N.t("SFV Verification")],

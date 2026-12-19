@@ -1482,5 +1482,7 @@
   "Extract TAR archives": "Extraire les archives TAR",
   "Resume disk-paused jobs when space is available": "Reprendre les tâches suspendues faute d’espace dès que possible",
   "Wait for the download folder at startup instead of creating it": "Au démarrage, attendre le dossier de téléchargement sans le créer",
-  "Destination drive attempts (once per second)": "Tentatives d’accès au disque cible (une par seconde)"
+  "Destination drive attempts (once per second)": "Tentatives d’accès au disque cible (une par seconde)",
+  "Join numbered file parts": "Assembler les parties numérotées",
+  "Join split MPEG-TS files": "Assembler les segments MPEG-TS"
 }

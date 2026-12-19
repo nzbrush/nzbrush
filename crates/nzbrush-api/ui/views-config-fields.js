@@ -266,6 +266,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["sw-enable_unrar", "enable_unrar", "Extract RAR archives"],
       ["sw-enable_7zip", "enable_7zip", "Extract 7z archives"],
       ["sw-enable_tar", "enable_tar", "Extract TAR archives"],
+      ["sw-enable_filejoin", "enable_filejoin", "Join numbered file parts"],
+      ["sw-enable_tsjoin", "enable_tsjoin", "Join split MPEG-TS files"],
       ["sw-rec", "enable_recursive", "Process nested archives and PAR2 files"],
       ["sw-keepbroken", "keep_broken_archives", "Keep Broken Archives (retain intact/partial files with .broken marker)"],
       ["sw-sfv", "sfv_check", "SFV Verification"],

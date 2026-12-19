@@ -1482,5 +1482,7 @@
   "Extract TAR archives": "TAR を展開",
   "Resume disk-paused jobs when space is available": "空き容量が戻ったら容量不足で停止したジョブを再開",
   "Wait for the download folder at startup instead of creating it": "起動時にダウンロード先を作成せず利用可能になるまで待つ",
-  "Destination drive attempts (once per second)": "保存先への試行回数（毎秒1回）"
+  "Destination drive attempts (once per second)": "保存先への試行回数（毎秒1回）",
+  "Join numbered file parts": "連番の分割ファイルを結合",
+  "Join split MPEG-TS files": "分割 MPEG-TS ファイルを結合"
 }

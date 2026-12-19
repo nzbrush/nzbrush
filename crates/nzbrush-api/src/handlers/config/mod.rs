@@ -444,6 +444,8 @@ fn apply_misc_setting(
             c.wait_ext_drive = v;
             return misc_ok("wait_ext_drive", v);
         }
+        "enable_filejoin" => misc_bool!(enable_filejoin),
+        "enable_tsjoin" => misc_bool!(enable_tsjoin),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

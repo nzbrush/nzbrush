@@ -284,6 +284,8 @@ fn build_switch_plan(
     include_switch!(fulldisk_autoresume);
     include_switch!(wait_for_dfolder);
     include_switch!(wait_ext_drive);
+    include_switch!(enable_filejoin);
+    include_switch!(enable_tsjoin);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -394,6 +396,8 @@ fn apply_switch_plan(
             "fulldisk_autoresume" => candidate.fulldisk_autoresume = parsed_cfg.fulldisk_autoresume,
             "wait_for_dfolder" => candidate.wait_for_dfolder = parsed_cfg.wait_for_dfolder,
             "wait_ext_drive" => candidate.wait_ext_drive = parsed_cfg.wait_ext_drive,
+            "enable_filejoin" => candidate.enable_filejoin = parsed_cfg.enable_filejoin,
+            "enable_tsjoin" => candidate.enable_tsjoin = parsed_cfg.enable_tsjoin,
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

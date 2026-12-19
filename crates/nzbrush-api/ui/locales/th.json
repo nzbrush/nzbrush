@@ -1482,5 +1482,7 @@
   "Extract TAR archives": "แตกไฟล์ TAR",
   "Resume disk-paused jobs when space is available": "ทำงานที่หยุดเพราะพื้นที่ไม่พอต่อเมื่อมีพื้นที่เพียงพอ",
   "Wait for the download folder at startup instead of creating it": "รอโฟลเดอร์ดาวน์โหลดเมื่อเริ่มระบบโดยไม่สร้างใหม่",
-  "Destination drive attempts (once per second)": "จำนวนครั้งที่ลองเข้าถึงดิสก์ปลายทาง (ทุกวินาที)"
+  "Destination drive attempts (once per second)": "จำนวนครั้งที่ลองเข้าถึงดิสก์ปลายทาง (ทุกวินาที)",
+  "Join numbered file parts": "รวมส่วนไฟล์ที่มีหมายเลข",
+  "Join split MPEG-TS files": "รวมไฟล์ MPEG-TS ที่แบ่งส่วน"
 }

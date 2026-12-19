@@ -1482,5 +1482,7 @@
   "Extract TAR archives": "TAR-archieven uitpakken",
   "Resume disk-paused jobs when space is available": "Bij voldoende ruimte taken hervatten die door ruimtegebrek zijn gepauzeerd",
   "Wait for the download folder at startup instead of creating it": "Bij opstarten op downloadmap wachten zonder deze aan te maken",
-  "Destination drive attempts (once per second)": "Pogingen voor doelschijf (één per seconde)"
+  "Destination drive attempts (once per second)": "Pogingen voor doelschijf (één per seconde)",
+  "Join numbered file parts": "Genummerde delen samenvoegen",
+  "Join split MPEG-TS files": "MPEG-TS-segmenten samenvoegen"
 }

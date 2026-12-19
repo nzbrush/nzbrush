@@ -1482,5 +1482,7 @@
   "Extract TAR archives": "TAR 압축 해제",
   "Resume disk-paused jobs when space is available": "디스크 공간 확보 시 공간 부족으로 중지된 작업 재개",
   "Wait for the download folder at startup instead of creating it": "시작 시 다운로드 폴더를 만들지 않고 대기",
-  "Destination drive attempts (once per second)": "대상 드라이브 접근 시도 횟수 (매초 1회)"
+  "Destination drive attempts (once per second)": "대상 드라이브 접근 시도 횟수 (매초 1회)",
+  "Join numbered file parts": "번호가 매겨진 분할 파일 합치기",
+  "Join split MPEG-TS files": "분할 MPEG-TS 파일 합치기"
 }

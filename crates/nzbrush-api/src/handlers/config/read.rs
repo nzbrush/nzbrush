@@ -106,6 +106,8 @@ fn build_misc_config_map(
         "fulldisk_autoresume": cfg.fulldisk_autoresume,
         "wait_for_dfolder": cfg.wait_for_dfolder,
         "wait_ext_drive": cfg.wait_ext_drive,
+        "enable_filejoin": cfg.enable_filejoin,
+        "enable_tsjoin": cfg.enable_tsjoin,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

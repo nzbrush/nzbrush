@@ -1482,5 +1482,7 @@
   "Extract TAR archives": "解壓縮 TAR 封存檔",
   "Resume disk-paused jobs when space is available": "空間足夠後自動恢復因磁碟空間不足而暫停的工作",
   "Wait for the download folder at startup instead of creating it": "啟動時等候下載目錄就緒，不自動建立",
-  "Destination drive attempts (once per second)": "目的磁碟存取嘗試次數（每秒一次）"
+  "Destination drive attempts (once per second)": "目的磁碟存取嘗試次數（每秒一次）",
+  "Join numbered file parts": "合併數字分卷檔案",
+  "Join split MPEG-TS files": "合併 MPEG-TS 分段檔案"
 }
