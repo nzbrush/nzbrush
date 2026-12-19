@@ -1009,7 +1009,8 @@ impl NzbEngine {
         let (proxy_changed, refresh) = {
             let mut live = self.config.lock();
             let refresh = live.storage_io_profile != candidate.storage_io_profile
-                || live.max_concurrent_unpack != candidate.max_concurrent_unpack;
+                || live.max_concurrent_unpack != candidate.max_concurrent_unpack
+                || live.direct_unpack_threads != candidate.direct_unpack_threads;
             *live = candidate;
             let changed =
                 self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut live);
@@ -1037,9 +1038,18 @@ impl NzbEngine {
             let prev_max = cfg.bandwidth_max_bps;
             let prev_proxy = cfg.proxy.clone();
             let prev_auth = AuthExposureSnapshot::from_config(&cfg);
-            let old_profile = (cfg.storage_io_profile, cfg.max_concurrent_unpack);
+            let old_profile = (
+                cfg.storage_io_profile,
+                cfg.max_concurrent_unpack,
+                cfg.direct_unpack_threads,
+            );
             f(&mut cfg);
-            let refresh = old_profile != (cfg.storage_io_profile, cfg.max_concurrent_unpack);
+            let refresh = old_profile
+                != (
+                    cfg.storage_io_profile,
+                    cfg.max_concurrent_unpack,
+                    cfg.direct_unpack_threads,
+                );
             let changed =
                 self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut cfg);
             (changed, cfg.clone(), refresh)

@@ -20,23 +20,29 @@ static GATES: LazyLock<Mutex<RootGates>> = LazyLock::new(Default::default);
 #[derive(Default)]
 struct State {
     running: usize,
+    direct_running: usize,
     writers: usize,
     next: u64,
-    waiting: Vec<(u64, bool)>,
+    waiting: Vec<(u64, bool, bool)>,
     last_priority: bool,
 }
 pub(crate) struct Gate {
     limit: AtomicUsize,
+    direct_limit: AtomicUsize,
     state: Mutex<State>,
     changed: Condvar,
 }
 pub(crate) struct Turn {
     gate: Arc<Gate>,
+    direct: bool,
 }
 impl Drop for Turn {
     fn drop(&mut self) {
         let mut s = self.gate.state.lock();
         s.running -= 1;
+        if self.direct {
+            s.direct_running -= 1;
+        }
         self.gate.changed.notify_all();
     }
 }
@@ -56,6 +62,8 @@ impl Gate {
             return g;
         }
         let g = Arc::new(Self::new(limit));
+        g.direct_limit
+            .store(cfg.direct_unpack_threads, Ordering::Release);
         gates.insert(roots, Arc::downgrade(&g));
         g
     }
@@ -75,6 +83,8 @@ impl Gate {
         for (path, g) in active {
             g.limit
                 .store(Self::limit_for(cfg, &path), Ordering::Release);
+            g.direct_limit
+                .store(cfg.direct_unpack_threads, Ordering::Release);
             g.changed.notify_all();
         }
     }
@@ -82,6 +92,7 @@ impl Gate {
     fn new(limit: usize) -> Self {
         Self {
             limit: AtomicUsize::new(limit),
+            direct_limit: AtomicUsize::new(0),
             state: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -101,10 +112,25 @@ impl Gate {
         stop: &AtomicBool,
         draining: &AtomicBool,
     ) -> Option<Turn> {
+        self.acquire(stop, draining, false)
+    }
+    pub(crate) fn enter_direct(
+        self: &Arc<Self>,
+        stop: &AtomicBool,
+        draining: &AtomicBool,
+    ) -> Option<Turn> {
+        self.acquire(stop, draining, true)
+    }
+    fn acquire(
+        self: &Arc<Self>,
+        stop: &AtomicBool,
+        draining: &AtomicBool,
+        direct: bool,
+    ) -> Option<Turn> {
         let mut s = self.state.lock();
         let id = s.next;
         s.next = s.next.wrapping_add(1);
-        s.waiting.push((id, false));
+        s.waiting.push((id, false, direct));
         let start = Instant::now();
         loop {
             let i = s.waiting.iter().position(|w| w.0 == id).unwrap();
@@ -115,10 +141,17 @@ impl Gate {
             }
             s.waiting[i].1 = draining.load(Ordering::Acquire);
             // Allow one finishing job to pass, then grant the FIFO head.
+            let direct_limit = self.direct_limit.load(Ordering::Acquire);
+            let direct_available = direct_limit == 0 || s.direct_running < direct_limit;
+            // A saturated direct-unpack sublimit must not block regular extraction.
+            let head = s.waiting.iter().position(|w| !w.2 || direct_available);
             let chosen = if s.last_priority {
-                0
+                head
             } else {
-                s.waiting.iter().position(|w| w.1).unwrap_or_default()
+                s.waiting
+                    .iter()
+                    .position(|w| w.1 && (!w.2 || direct_available))
+                    .or(head)
             };
             // Give a congested writer a head start, never let continuous writes
             // starve a volume. Already-running extraction is never suspended.
@@ -127,9 +160,12 @@ impl Gate {
             let limit = if busy { 1 } else { configured };
             let yielding = busy
                 && start.elapsed() < Duration::from_millis(if configured == 1 { 120 } else { 30 });
-            if s.running < limit && chosen == i && !yielding {
+            if s.running < limit && chosen == Some(i) && !yielding {
                 s.waiting.remove(i);
-                s.last_priority = i != 0;
+                s.last_priority = Some(i) != head;
+                if direct {
+                    s.direct_running += 1;
+                }
                 s.running += 1;
                 self.changed.notify_all();
                 if start.elapsed() >= Duration::from_millis(50) {
@@ -139,7 +175,10 @@ impl Gate {
                         "Unpack slot granted"
                     );
                 }
-                return Some(Turn { gate: self.clone() });
+                return Some(Turn {
+                    gate: self.clone(),
+                    direct,
+                });
             }
             self.changed.wait_for(&mut s, Duration::from_millis(20));
         }
@@ -175,6 +214,38 @@ impl Extraction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_sublimit_does_not_park_regular_extraction_and_refresh_wakes_waiter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path());
+        cfg.max_concurrent_unpack = 3;
+        cfg.direct_unpack_threads = 1;
+        let gate = Gate::for_config(&cfg);
+        let no = AtomicBool::new(false);
+        let first = gate.enter_direct(&no, &no).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            let no = AtomicBool::new(false);
+            let second = other.enter_direct(&no, &no).unwrap();
+            tx.send(second).unwrap();
+        });
+        let start = Instant::now();
+        while gate.state.lock().waiting.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        let normal = gate.enter(&no, &no).unwrap();
+        assert!(rx.try_recv().is_err());
+        cfg.direct_unpack_threads = 2;
+        Gate::refresh(&cfg);
+        let second = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(gate.state.lock().direct_running, 2);
+        drop((normal, second, first));
+        assert_eq!(gate.state.lock().direct_running, 0);
+    }
+
     #[tokio::test]
     async fn config_readers_progress_during_both_gate_refresh_paths() {
         let tmp = tempfile::tempdir().unwrap();

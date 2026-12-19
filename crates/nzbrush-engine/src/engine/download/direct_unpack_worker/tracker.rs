@@ -456,7 +456,7 @@ pub(super) fn run_direct_unpack_worker(
                     shared
                         .gate
                         .get()
-                        .and_then(|g| g.enter(&shared.stop_immediately, &shared.draining))
+                        .and_then(|g| g.enter_direct(&shared.stop_immediately, &shared.draining))
                 } else {
                     None
                 };

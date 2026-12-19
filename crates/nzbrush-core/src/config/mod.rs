@@ -1345,6 +1345,7 @@ pub struct Config {
     pub adaptive_connections: bool,
     pub tail_hedging: bool,
     pub tail_hedge_delay_ms: u64,
+    pub direct_unpack_threads: usize,
     pub max_concurrent_unpack: usize,
     pub download_timeline: bool,
     pub article_cache_limit_bytes: usize,
@@ -1513,6 +1514,7 @@ impl Default for Config {
             adaptive_connections: true,
             tail_hedging: true,
             tail_hedge_delay_ms: 2000,
+            direct_unpack_threads: 0,
             max_concurrent_unpack: 0,
             download_timeline: true,
             article_cache_limit_bytes: 64 * 1024 * 1024, // 64 MiB
