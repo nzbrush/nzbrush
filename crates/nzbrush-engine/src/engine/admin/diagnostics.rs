@@ -900,11 +900,9 @@ impl NzbEngine {
                         request_dispatched: Arc::clone(&request_dispatched),
                     })
                 }
-                Err(e) => {
+                Err(_) => {
                     tracing::warn!(
                         component = "indexer",
-                        indexer = %idx.name,
-                        error = %e,
                         "Failed to reserve indexer API quota for connection test; proceeding without quota guard"
                     );
                     None

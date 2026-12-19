@@ -167,9 +167,10 @@ def main():
         config.write_text(f'api_key="{ADMIN}"\nnzb_key="{secrets.token_hex(16)}"\n'
                           'admin_dir="admin"\ndownload_dir="incomplete"\ncomplete_dir="complete"\n'
                           'search_enabled=true\n')
-        with subprocess.Popen([args.nzbrush.resolve(), "-c", config, "serve", "--host", HOST,
+        log = Path(tmp) / "console.log"
+        with log.open("wb") as output, subprocess.Popen([args.nzbrush.resolve(), "-c", config, "serve", "--host", HOST,
                                "--port", str(port)], cwd=tmp, env={"HOME": tmp, "PATH": os.defpath},
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+                              stdout=output, stderr=subprocess.STDOUT) as child:
             try:
                 for _ in range(100):
                     if child.poll() is not None:
@@ -186,6 +187,16 @@ def main():
                     child.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     child.kill()
+        events = [line for line in log.read_text().splitlines() if "test_indexer " in line]
+        if len(events) != len(CASES):
+            raise RuntimeError(f"Expected one server log per test, got {len(events)}")
+        if any(value in line for line in events
+               for value in (ADMIN, FIXTURE_KEY, HOST, "fixture", "Set-Cookie", "<html>")):
+            raise RuntimeError("Sensitive fixture data in test logs")
+        for marker in ("test_indexer success", "test_indexer failed", "challenge", "Cloudflare",
+                       "login", "captcha", "403", "elapsed_ms="):
+            if not any(marker in line for line in events):
+                raise RuntimeError(f"Missing diagnostic marker: {marker}")
 
 
 if __name__ == "__main__":

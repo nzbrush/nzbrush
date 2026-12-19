@@ -1381,6 +1381,28 @@ pub(super) async fn handle_test_indexer(
     state: &ApiState,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
+    let started = std::time::Instant::now();
+    let mut diagnostics = nzbrush_engine::indexer::IndexerTestDiagnostics::default();
+    let mut slot = 0;
+    let response = run_indexer_test(state, params, &mut diagnostics, &mut slot).await;
+    // Only log the typed, bounded trace. The API response, error and form can
+    // contain arbitrary user or upstream text. Slot 0 means no saved match.
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let trace = serde_json::to_string(&diagnostics).unwrap_or_default();
+    if response.1["status"] == true {
+        tracing::info!(component = "indexer", slot, elapsed_ms, diagnostics = %trace, "test_indexer success");
+    } else {
+        tracing::warn!(component = "indexer", slot, elapsed_ms, api_status = response.0.as_u16(), diagnostics = %trace, "test_indexer failed");
+    }
+    response
+}
+
+async fn run_indexer_test(
+    state: &ApiState,
+    params: &HashMap<String, String>,
+    diagnostics: &mut nzbrush_engine::indexer::IndexerTestDiagnostics,
+    slot: &mut usize,
+) -> (StatusCode, Value) {
     let engine = &state.engine;
     let input = match parse_indexer_form_input(params) {
         Ok(i) => i,
@@ -1395,7 +1417,11 @@ pub(super) async fn handle_test_indexer(
     let existing = cfg_snap
         .indexers
         .iter()
-        .find(|i| i.name.eq_ignore_ascii_case(input.name.trim()));
+        .position(|i| i.name.eq_ignore_ascii_case(input.name.trim()))
+        .map(|n| {
+            *slot = n + 1;
+            &cfg_snap.indexers[n]
+        });
     let idx = match resolve_indexer_test_draft(existing, &input) {
         Ok(i) => i,
         Err(IndexerPolicyError::Validation(msg)) => {
@@ -1415,10 +1441,9 @@ pub(super) async fn handle_test_indexer(
     if !idx.api_key.is_empty() && idx.api_key != SECRET_MASK {
         secrets.push(idx.api_key.clone());
     }
-    let mut diagnostics = nzbrush_engine::indexer::IndexerTestDiagnostics::default();
     let started = std::time::Instant::now();
     let result = engine
-        .test_indexer_with_diagnostics(&idx, &mut diagnostics)
+        .test_indexer_with_diagnostics(&idx, diagnostics)
         .await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     match result {
