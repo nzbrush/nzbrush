@@ -141,11 +141,14 @@ impl NzbEngine {
             &self.active_url_fetch_ids,
             format!("url-fetch-{}", uuid::Uuid::new_v4().simple()),
         );
-        let proxy = self.config.lock().proxy.clone();
+        let (proxy, attempts) = {
+            let cfg = self.config.lock();
+            (cfg.proxy.clone(), usize::from(cfg.max_url_retries) + 1)
+        };
         let fetched = fetch_nzb_url_scheduled(
             url,
             &proxy,
-            3,
+            attempts,
             50,
             Some(self.http_scheduler.as_ref()),
             Some(&self.shutdown_notify),
@@ -156,7 +159,15 @@ impl NzbEngine {
             .filename
             .clone()
             .unwrap_or_else(|| "download.nzb".into());
-        if opts.name.is_none() {
+        if opts.source_kind == "rss"
+            && self.config.lock().rss_filenames
+            && fetched
+                .filename
+                .as_deref()
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".nzb"))
+        {
+            opts.name = Some(Self::strip_nzb_ext(&fname).to_owned());
+        } else if opts.name.is_none() {
             opts.name = fetched.dnzb_name.clone();
         }
         if opts.indexer_header_cats.is_empty() {
@@ -456,7 +467,7 @@ impl NzbEngine {
             if eng.is_shutdown_requested() || eng.cancelled_jobs.lock().contains(&bg_nzo_id) {
                 return;
             }
-            let (proxy, resolved_url) = {
+            let (proxy, resolved_url, attempts) = {
                 let cfg_snap = eng.config_snapshot();
                 match source.resolve_for_outbound(&cfg_snap, &eng.secret_store) {
                     Ok(u) => {
@@ -481,7 +492,11 @@ impl NzbEngine {
                             }
                             _ => cfg_snap.proxy,
                         };
-                        (effective_proxy, u)
+                        (
+                            effective_proxy,
+                            u,
+                            usize::from(cfg_snap.max_url_retries) + 1,
+                        )
                     }
                     Err(reason) => {
                         eng.fail_url_placeholder(&bg_nzo_id, "", &safe_url, &reason, None)
@@ -535,7 +550,7 @@ impl NzbEngine {
                     res = fetch_nzb_url_scheduled_with_check(
                         &url,
                         &proxy,
-                        3,
+                        attempts,
                         50,
                         Some(eng.http_scheduler.as_ref()),
                         Some(&eng.shutdown_notify),
@@ -864,6 +879,13 @@ mod tests {
     async fn spawn_counting_mock(
         body: &'static [u8],
     ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        spawn_counting_mock_response(body, "200 OK").await
+    }
+
+    async fn spawn_counting_mock_response(
+        body: &'static [u8],
+        status: &'static str,
+    ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
         let port = listener.local_addr().expect("local_addr").port();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -882,7 +904,7 @@ mod tests {
                     }
                     hits_c.fetch_add(1, Ordering::SeqCst);
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -892,6 +914,87 @@ mod tests {
             }
         });
         (port, hits, handle)
+    }
+
+    #[tokio::test]
+    async fn rss_filenames_prefers_attachment_and_falls_back_to_feed_title() {
+        for (prefer, attachment, expected) in [
+            (false, true, "Feed Title"),
+            (true, true, "Compact.Release"),
+            (true, false, "Feed Title"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let feed = format!(
+                "<rss version=\"2.0\"><channel><title>Local</title><item><title>Feed Title</title><guid>local-1</guid><link>{base}/get</link></item></channel></rss>"
+            );
+            let server = tokio::spawn(async move {
+                let nzb = r#"<nzb><file poster="poster" date="100" subject="&quot;file.bin&quot; yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="128" number="1">part@example.test</segment></segments></file></nzb>"#;
+                let disposition = if attachment {
+                    "Content-Disposition: attachment; filename=\"Compact.Release.nzb\"\r\n"
+                } else {
+                    ""
+                };
+                for (path, body, headers) in
+                    [("/rss", feed.as_str(), ""), ("/get", nzb, disposition)]
+                {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(buf[..n].starts_with(format!("GET {path} ").as_bytes()));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\n{headers}Content-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = Config::with_base_dir(dir.path());
+            cfg.proxy.no_proxy = vec!["*".into()];
+            cfg.rss_filenames = prefer;
+            cfg.rss_feeds.push(
+                serde_json::from_value(serde_json::json!({
+                    "name": "local", "uri": format!("{base}/rss"), "is_cart": true
+                }))
+                .unwrap(),
+            );
+            let engine = NzbEngine::new(cfg).unwrap();
+            let report = tokio::time::timeout(Duration::from_secs(5), engine.poll_rss(true))
+                .await
+                .unwrap()
+                .unwrap();
+            let jobs = engine.list_active_jobs().unwrap();
+            assert_eq!(jobs.len(), 1, "{report:?}");
+            assert_eq!(jobs[0].name, expected);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn max_url_retries_counts_only_retries_for_direct_and_background_fetch() {
+        for retries in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = Config::with_base_dir(dir.path());
+            cfg.proxy.no_proxy = vec!["*".into()];
+            cfg.max_url_retries = retries;
+            let engine = NzbEngine::new(cfg).unwrap();
+            let (port, hits, server) =
+                spawn_counting_mock_response(b"", "503 Service Unavailable").await;
+            let url = format!("http://127.0.0.1:{port}/file.nzb");
+            assert!(engine
+                .add_nzb_url(&url, AddJobOptions::default())
+                .await
+                .is_err());
+            let attempts = usize::from(retries) + 1;
+            assert_eq!(hits.load(Ordering::SeqCst), attempts);
+            let id = engine
+                .enqueue_add_url_async(url, AddJobOptions::default())
+                .unwrap();
+            wait_for_failed_history(&engine, &id).await;
+            assert_eq!(hits.load(Ordering::SeqCst), attempts * 2);
+            server.abort();
+        }
     }
 
     async fn wait_for_waiter(scheduler: &OriginHttpScheduler, origin: &OriginKey) {

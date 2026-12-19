@@ -1303,6 +1303,8 @@ pub struct Config {
 
     // Download & performance settings
     pub start_paused: bool,
+    pub rss_filenames: bool,
+    pub max_url_retries: u8,
     pub size_limit: u64,
     pub complete_free: u64,
     pub allow_incomplete_nzb: bool,
@@ -1443,6 +1445,8 @@ impl Default for Config {
             auto_backup: AutoBackupConfig::default(),
             servers: Vec::new(),
             start_paused: false,
+            rss_filenames: false,
+            max_url_retries: 2,
             size_limit: 0,
             complete_free: 0,
             allow_incomplete_nzb: false,
