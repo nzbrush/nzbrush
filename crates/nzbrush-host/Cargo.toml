@@ -11,6 +11,8 @@ nzbrush-core.workspace = true
 nzbrush-engine.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+socket2 = "0.6"
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

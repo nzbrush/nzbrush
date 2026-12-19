@@ -28,6 +28,16 @@ mod access;
 use access::{deserialize_host_whitelist, deserialize_local_ranges};
 pub use access::{validate_host_whitelist_entry, validate_local_range_entry};
 
+fn deserialize_ssdp_interval<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let seconds = u32::deserialize(d)?;
+    if !(1..=600).contains(&seconds) {
+        return Err(serde::de::Error::custom(
+            "ssdp_broadcast_interval must be 1..=600 seconds",
+        ));
+    }
+    Ok(seconds)
+}
+
 /// Post-processing level for job options.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1314,6 +1324,10 @@ pub struct Config {
     /// Optional public DNS name for an explicit, direct dual-stack HTTPS check.
     #[serde(default)]
     pub selftest_host: String,
+    /// Send one-hop SSDP announcements only on an explicitly bound private IPv4 address.
+    pub enable_broadcast: bool,
+    #[serde(deserialize_with = "deserialize_ssdp_interval")]
+    pub ssdp_broadcast_interval: u32,
     /// Trusted reverse-proxy IPs/CIDRs for X-Forwarded-For.
     pub xff_trusted_hosts: Vec<String>,
 
@@ -1517,6 +1531,8 @@ impl Default for Config {
             local_ranges: Vec::new(),
             host_whitelist: Vec::new(),
             selftest_host: String::new(),
+            enable_broadcast: false,
+            ssdp_broadcast_interval: 15,
             xff_trusted_hosts: Vec::new(),
             proxy: ProxyConfig::default(),
             logging: LoggingConfig::default(),

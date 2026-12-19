@@ -2,6 +2,8 @@
 //! and restart or stop on request. Shared by the `nzbrush` command and embedding hosts
 //! (native clients that run the engine inside their own process).
 
+mod discovery;
+
 use anyhow::Result;
 use nzbrush_api::{spawn_http_server_with_state, ApiState};
 use nzbrush_core::config::Config;
@@ -208,7 +210,10 @@ pub async fn serve(
         // 5. Periodic Schedule ticker
         let bg_loops = engine.spawn_background_loops();
 
+        // Discovery is tied to this particular listener. Dropping the future
+        // withdraws its announcement before shutdown or a listener restart.
         let should_restart = tokio::select! {
+            _ = discovery::run(&engine, http_addr) => unreachable!(),
             _ = &mut stop => {
                 tracing::info!("Shutting down NZBrush gracefully...");
                 false

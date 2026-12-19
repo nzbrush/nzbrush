@@ -1992,9 +1992,11 @@ dependencies = [
  "nzbrush-api",
  "nzbrush-core",
  "nzbrush-engine",
+ "socket2",
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

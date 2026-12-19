@@ -855,6 +855,26 @@ impl NzbEngine {
         self.config.lock().host_whitelist.clone()
     }
 
+    pub fn config_revision(&self) -> u64 {
+        self.config_revision.load(Ordering::SeqCst)
+    }
+
+    /// Reconcile hot-reloaded settings with the endpoint currently serving clients.
+    pub fn discovery_snapshot(&self, bound: std::net::SocketAddr) -> Option<Config> {
+        let mut cfg = {
+            let cfg = self.config.lock();
+            if !cfg.enable_broadcast {
+                return None;
+            }
+            cfg.clone()
+        };
+        cfg.url_base.clone_from(&self.startup_url_base);
+        cfg.https.clone_from(&self.startup_https);
+        cfg.host = bound.ip().to_string();
+        cfg.port = bound.port();
+        Some(cfg)
+    }
+
     pub fn config_snapshot(&self) -> Config {
         self.config.lock().clone()
     }

@@ -765,7 +765,7 @@ pub(crate) fn authorize_api_action(
     Ok(())
 }
 
-fn is_local_client(ip: IpAddr, ranges: &[String]) -> bool {
+pub fn is_local_client(ip: IpAddr, ranges: &[String]) -> bool {
     if ranges.is_empty() {
         return is_local_ip(ip);
     }
