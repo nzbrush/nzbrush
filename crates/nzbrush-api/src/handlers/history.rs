@@ -270,20 +270,18 @@ fn handle_history_sync(
     let slots: Vec<Value> = active_page
         .iter()
         .map(|row| {
-            let mut slot = history_to_slot(engine, &row.record);
+            let mut slot = history_to_slot(engine, &row.record, Some(row.time_added));
             slot["loaded"] = json!(row.running);
             slot["retry"] = json!(false);
             slot["can_repostprocess"] = json!(false);
             slot["needs_password"] = json!(false);
             slot["action_line"] = json!(row.action_line);
-            slot["time_added"] = json!(row.time_added);
-            slot["time_added_estimated"] = json!(false);
             slot
         })
         .chain(items.iter().map(|h| {
             // The full trace is requested only from the expanded performance view.
             let has_timeline = page.timeline_ids.contains(&h.nzo_id);
-            let mut slot = history_to_slot(engine, h);
+            let mut slot = history_to_slot(engine, h, page.added_at.get(&h.nzo_id).copied());
             if has_timeline {
                 slot["has_timeline"] = json!(true);
             }
@@ -314,11 +312,13 @@ fn handle_history_sync(
 
 /// Serialize a `HistoryRecord` to the public API schema:
 /// omits deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`.
-fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
+fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord, added_at: Option<i64>) -> Value {
     let script_line = engine.get_last_script_line(&h.nzo_id).unwrap_or_default();
-    let time_added = h
-        .completed
-        .saturating_sub((h.download_time.saturating_add(h.postproc_time)) as i64);
+    let added_at = added_at.filter(|&t| t > 0 && (h.completed <= 0 || t <= h.completed));
+    let time_added = added_at.unwrap_or_else(|| {
+        h.completed
+            .saturating_sub(h.download_time.saturating_add(h.postproc_time) as i64)
+    });
     let secrets = collect_config_secrets(&engine.config_snapshot());
     let safe_stage_log: Vec<StageLogEntry> = h
         .stage_log
@@ -363,7 +363,7 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
         "action_line": "",
         "completed": h.completed,
         "time_added": time_added,
-        "time_added_estimated": true,
+        "time_added_estimated": added_at.is_none(),
         "download_time": h.download_time,
         "postproc_time": h.postproc_time,
         "md5sum": h.content_hash,

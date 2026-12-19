@@ -15,6 +15,7 @@ pub struct HistoryFilter {
 pub struct HistoryPage {
     pub rows: Vec<HistoryRecord>,
     pub timeline_ids: std::collections::HashSet<String>,
+    pub added_at: std::collections::HashMap<String, i64>,
     pub saved_nzbs: std::collections::HashSet<String>,
     pub totals: HistoryTotals,
     pub unfiltered: usize,
@@ -148,6 +149,7 @@ impl StateStore {
         };
         // One indexed lookup per page without loading the (potentially large) XML.
         let mut timeline_ids = std::collections::HashSet::new();
+        let mut added_at = std::collections::HashMap::new();
         let mut saved_nzbs = std::collections::HashSet::new();
         if !rows.is_empty() {
             let ids: Vec<_> = rows.iter().map(|r| &r.nzo_id).collect();
@@ -159,13 +161,27 @@ impl StateStore {
                 [&ids],
                 |r| r.get::<_, String>(0),
             )?);
-            saved_nzbs.extend(query_rows(
+            // A retained job can still supply its enqueue time after payload cleanup.
+            for (id, created_at, saved) in query_rows(
                 &tx,
-                "SELECT j.nzo_id FROM json_each(?1) x JOIN jobs j ON j.nzo_id=x.value
-                 JOIN job_payloads p ON p.nzo_id=j.nzo_id WHERE j.status IN ('Completed','Failed')",
+                "SELECT j.nzo_id, j.created_at,
+                        j.status IN ('Completed','Failed') AND p.nzo_id IS NOT NULL
+                 FROM json_each(?1) x JOIN jobs j ON j.nzo_id=x.value
+                 LEFT JOIN job_payloads p ON p.nzo_id=j.nzo_id",
                 [ids],
-                |r| r.get::<_, String>(0),
-            )?);
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )? {
+                if saved {
+                    saved_nzbs.insert(id.clone());
+                }
+                added_at.insert(id, created_at);
+            }
         }
         tx.commit().map_err(db_err)?;
         drop(conn);
@@ -181,6 +197,7 @@ impl StateStore {
         }
         Ok(HistoryPage {
             timeline_ids,
+            added_at,
             saved_nzbs,
             rows: rows.into_iter().map(|h| self.resolve_history(h)).collect(),
             totals,

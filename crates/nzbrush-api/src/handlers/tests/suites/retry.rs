@@ -429,6 +429,20 @@ async fn test_retry_postproc_only_api_and_can_repostprocess_flag() {
 }
 
 #[tokio::test]
+async fn history_without_a_job_marks_the_legacy_estimate() {
+    let api = TestApiHarness::with_custom_state(|_| {}).await;
+    let mut h = test_history_record("legacy", "demo", "Completed", 1_797_503_820);
+    h.download_time = 39;
+    h.postproc_time = 0;
+    api.engine.upsert_history_record(&h).unwrap();
+    let history = api.get_json("mode=history").await;
+    let slot = &history["history"]["slots"][0];
+    assert_eq!(slot["time_added"], h.completed - 39);
+    assert_eq!(slot["time_added_estimated"], true);
+    assert_eq!(slot["has_saved_nzb"], false);
+}
+
+#[tokio::test]
 async fn history_rerun_and_export_keep_original_and_reject_active_duplicates() {
     let api = TestApiHarness::with_custom_state(|_| {}).await;
     let engine = &api.engine;
@@ -482,10 +496,11 @@ async fn history_rerun_and_export_keep_original_and_reject_active_duplicates() {
     let mut h = test_history_record(&id, "demo", "Completed", jiff::Timestamp::now().as_second());
     h.archived = true;
     engine.upsert_history_record(&h).unwrap();
-    assert_eq!(
-        api.get_json("mode=history&archive=1").await["history"]["slots"][0]["has_saved_nzb"],
-        true
-    );
+    let archived = api.get_json("mode=history&archive=1").await;
+    let slot = &archived["history"]["slots"][0];
+    assert_eq!(slot["has_saved_nzb"], true);
+    assert_eq!(slot["time_added"], job.created_at);
+    assert_eq!(slot["time_added_estimated"], false);
     let file = api.post_resp(&export).await;
     assert_eq!(file.status(), 200);
     assert_eq!(file.headers()["content-type"], "application/x-nzb");
