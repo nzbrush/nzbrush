@@ -1,4 +1,6 @@
-//! Opt-in, outbound-only SSDP. No search responder or multicast listener.
+//! Opt-in LAN discovery restricted to the selected private interface.
+mod lan;
+mod ssdp;
 use nzbrush_core::config::{validate_host_whitelist_entry, Config, HttpsConfig, HttpsMode};
 use nzbrush_engine::engine::NzbEngine;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -14,6 +16,8 @@ struct Advertisement {
     interface: Ipv4Addr,
     location: String,
     seconds: u32,
+    ranges: Vec<String>,
+    mask: Ipv4Addr,
 }
 
 fn advertisement(
@@ -21,6 +25,7 @@ fn advertisement(
     addr: SocketAddr,
     https: &HttpsConfig,
     base: &str,
+    mask: Ipv4Addr,
 ) -> Option<Advertisement> {
     let SocketAddr::V4(bound) = addr else {
         return None;
@@ -62,6 +67,8 @@ fn advertisement(
         interface: ip,
         location: format!("{scheme}://{host}:{port}{base}/"),
         seconds: cfg.ssdp_broadcast_interval,
+        ranges: cfg.local_ranges.clone(),
+        mask,
     })
 }
 
@@ -93,6 +100,55 @@ impl<F: Fn(Ipv4Addr, &str) -> std::io::Result<()>> Publisher<F> {
             warned: false,
         }
     }
+    async fn serve(&mut self, engine: &NzbEngine, addr: SocketAddr) {
+        let mut seen = None;
+        let mut search = None;
+        let mut refresh = Instant::now();
+        loop {
+            let revision = engine.config_revision();
+            if seen != Some(revision) || (self.current.is_some() && Instant::now() >= refresh) {
+                seen = Some(revision);
+                let mut next = None;
+                if let Some(cfg) = engine.discovery_snapshot(addr) {
+                    let SocketAddr::V4(local) = addr else {
+                        unreachable!()
+                    };
+                    let mask = tokio::task::spawn_blocking(move || lan::subnet(*local.ip()))
+                        .await
+                        .ok()
+                        .flatten();
+                    if revision != engine.config_revision() {
+                        continue;
+                    }
+                    if let Some(mask) = mask {
+                        next = advertisement(&cfg, addr, &cfg.https, &cfg.url_base, mask);
+                    } else {
+                        seen = None;
+                    }
+                }
+                if self.current.as_ref() != next.as_ref() {
+                    search = None;
+                    self.update(next);
+                }
+                if let Some(ad) = self.current.as_ref() {
+                    if search.is_none() {
+                        search = ssdp::Search::open(ad)
+                            .map_err(|_| tracing::warn!("SSDP search listener unavailable"))
+                            .ok();
+                    }
+                }
+                refresh = Instant::now() + Duration::from_secs(30);
+            }
+            let now = Instant::now();
+            self.tick(now);
+            if let (Some(ad), Some(listener)) = (self.current.as_ref(), &mut search) {
+                listener.tick(ad, self.id, now);
+            }
+            let ms = if self.current.is_some() { 100 } else { 1000 };
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+
     fn emit(&mut self, alive: bool) {
         let Some(ad) = &self.current else {
             return;
@@ -141,26 +197,22 @@ pub(super) async fn run(engine: &NzbEngine, addr: Option<SocketAddr>) {
     let Some(addr) = addr.filter(|a| matches!(a,SocketAddr::V4(v4) if v4.ip().is_private())) else {
         return std::future::pending().await;
     };
-    let mut publisher = Publisher::new(multicast);
-    let mut seen = None;
-    loop {
-        let revision = engine.config_revision();
-        if seen != Some(revision) {
-            seen = Some(revision);
-            publisher.update(
-                engine
-                    .discovery_snapshot(addr)
-                    .and_then(|cfg| advertisement(&cfg, addr, &cfg.https, &cfg.url_base)),
-            );
-        }
-        publisher.tick(Instant::now());
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    Publisher::new(multicast).serve(engine, addr).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+    pub(super) fn example() -> Advertisement {
+        Advertisement {
+            interface: Ipv4Addr::new(10, 2, 3, 4),
+            location: "http://10.2.3.4:8080/".into(),
+            seconds: 15,
+            ranges: vec![],
+            mask: MASK,
+        }
+    }
     #[test]
     fn interval_defaults_and_toml_bounds() {
         let tmp = tempfile::tempdir().unwrap();
@@ -180,7 +232,7 @@ mod tests {
     fn private_address_real_port_and_listener_policy_are_required() {
         let mut cfg = Config::default();
         let ad = |cfg: &Config, addr: &str| {
-            advertisement(cfg, addr.parse().unwrap(), &cfg.https, "/rush")
+            advertisement(cfg, addr.parse().unwrap(), &cfg.https, "/rush", MASK)
         };
         let local = "192.168.3.4:43210";
         assert!(ad(&cfg, local).is_none());
@@ -216,7 +268,8 @@ mod tests {
             &cfg,
             local.parse().unwrap(),
             &cfg.https,
-            "/x?apikey=private_key"
+            "/x?apikey=private_key",
+            MASK
         )
         .is_none());
     }
@@ -229,13 +282,7 @@ mod tests {
             packets.borrow_mut().push(packet.to_owned());
             Ok(())
         });
-        let enabled = || {
-            Some(Advertisement {
-                interface: Ipv4Addr::new(10, 2, 3, 4),
-                location: "http://10.2.3.4:8080/".into(),
-                seconds: 15,
-            })
-        };
+        let enabled = || Some(example());
         publisher.update(enabled());
         let now = Instant::now();
         publisher.tick(now);
