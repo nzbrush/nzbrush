@@ -108,6 +108,7 @@ async fn acme_http_proof_order_and_saved_account() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = config(&tmp);
     cfg.https.domain = "test.invalid".into();
+    cfg.host_whitelist = vec!["test.invalid".into()];
     cfg.https.mode = HttpsMode::Automatic;
     cfg.https.accept_terms = true;
     let state = api(&tmp, cfg);

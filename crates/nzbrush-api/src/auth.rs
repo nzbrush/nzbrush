@@ -3,6 +3,78 @@ use nzbrush_core::config::{Config, InetExposure};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
+fn same_host(a: &str, b: &str) -> bool {
+    fn normalize(s: &str) -> &str {
+        let s = s.trim();
+        s.strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .or_else(|| s.strip_suffix('.'))
+            .unwrap_or(s)
+    }
+    let (a, b) = (normalize(a), normalize(b));
+    a.eq_ignore_ascii_case(b)
+        || matches!((a.parse::<IpAddr>(),b.parse::<IpAddr>()), (Ok(x),Ok(y)) if x==y)
+}
+
+fn authority_host(raw: &str) -> Option<&str> {
+    let (host, suffix) = if raw.starts_with('[') {
+        raw.split_at(raw.find(']')? + 1)
+    } else {
+        raw.split_at(raw.find(':').unwrap_or(raw.len()))
+    };
+    if !suffix.is_empty() {
+        let port = suffix.strip_prefix(':')?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+            return None;
+        }
+    }
+    if host.trim() != host {
+        return None;
+    }
+    nzbrush_core::config::validate_host_whitelist_entry(host).ok()?;
+    Some(host)
+}
+
+/// A reverse proxy must preserve the intended Host; forwarded-host headers are not authorities.
+fn allowed_host(uri: &axum::http::Uri, headers: &HeaderMap, allowed: &[String]) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let mut hosts = headers.get_all(axum::http::header::HOST).iter();
+    let header = match hosts.next() {
+        Some(v) => match v.to_str().ok().and_then(authority_host) {
+            Some(host) if hosts.next().is_none() => Some(host),
+            _ => return false,
+        },
+        None => None,
+    };
+    let effective = match uri.authority() {
+        Some(authority) => match authority_host(authority.as_str()) {
+            Some(host) if header.is_none_or(|value| same_host(value, host)) => host,
+            _ => return false,
+        },
+        None => match header {
+            Some(host) => host,
+            None => return false,
+        },
+    };
+    allowed.iter().any(|s| same_host(effective, s))
+}
+
+pub(crate) async fn enforce_host(
+    axum::extract::State(engine): axum::extract::State<
+        std::sync::Arc<nzbrush_engine::engine::NzbEngine>,
+    >,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !allowed_host(req.uri(), req.headers(), &engine.host_whitelist()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
+
 /// Authenticated key scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyScope {
@@ -815,6 +887,82 @@ fn matches_trusted_proxy(ip: IpAddr, trusted: &[String], allow_wildcard: bool) -
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[tokio::test]
+    async fn host_filter_covers_ui_api_and_metrics_but_keeps_health_probes_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(temp.path());
+        cfg.url_base = "/rush".into();
+        cfg.host_whitelist = vec!["ui.example".into()];
+        let engine = nzbrush_engine::engine::NzbEngine::new(cfg).unwrap();
+        let (addr, server) = crate::spawn_http_server(engine.clone(), "127.0.0.1:0")
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let get = |path: &str| client.get(format!("http://{addr}{path}"));
+        for path in [
+            "/rush/",
+            "/rush/api?mode=version",
+            "/rush/ui/events",
+            "/metrics",
+        ] {
+            assert_eq!(
+                get(path).send().await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        for path in ["/healthz", "/rush/healthz"] {
+            assert_eq!(get(path).send().await.unwrap().status(), StatusCode::OK);
+        }
+        assert_eq!(
+            get("/rush/api?mode=version")
+                .header("host", "ui.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let old_epoch = engine.auth_epoch();
+        engine.update_config(|cfg| cfg.host_whitelist.clear());
+        assert!(engine.auth_epoch() > old_epoch);
+        assert_eq!(
+            get("/rush/api?mode=version").send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        engine.request_shutdown();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn host_filter_accepts_exact_dns_ip_and_http2_authority() {
+        let allowed = vec!["ui.example".into(), "::1".into()];
+        let mut headers = HeaderMap::new();
+        let uri = "/api".parse().unwrap();
+        let absolute = "https://ui.example/api".parse().unwrap();
+        assert!(allowed_host(&absolute, &headers, &allowed));
+        assert!(!allowed_host(&uri, &headers, &allowed));
+        for value in ["UI.example.:8080", "[::1]:8080", "[0:0:0:0:0:0:0:1]"] {
+            headers.insert("host", HeaderValue::from_static(value));
+            assert!(allowed_host(&uri, &headers, &allowed));
+        }
+        assert!(!allowed_host(&absolute, &headers, &allowed));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("ui.example"));
+        headers.insert("host", HeaderValue::from_static("other.example"));
+        assert!(!allowed_host(&uri, &headers, &allowed));
+        headers.append("host", HeaderValue::from_static("ui.example"));
+        assert!(!allowed_host(&uri, &headers, &allowed));
+        for invalid in [
+            "*",
+            "*.example",
+            "https://ui.example",
+            "ui.example:80",
+            "user@host",
+            "",
+        ] {
+            assert!(nzbrush_core::config::validate_host_whitelist_entry(invalid).is_err());
+        }
+    }
 
     #[test]
     fn explicit_local_ranges_replace_private_defaults_but_keep_authentication() {

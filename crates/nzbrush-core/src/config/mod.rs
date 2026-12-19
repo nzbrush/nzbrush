@@ -53,6 +53,44 @@ fn deserialize_local_ranges<'de, D: serde::Deserializer<'de>>(
     Ok(values)
 }
 
+/// Accept bare DNS names and IP addresses, without URLs, wildcards or ports.
+pub fn validate_host_whitelist_entry(entry: &str) -> Result<(), String> {
+    let raw = entry.trim();
+    if raw.parse::<std::net::IpAddr>().is_ok()
+        || raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+    {
+        return Ok(());
+    }
+    let host = raw.strip_suffix('.').unwrap_or(raw);
+    if host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Ok(());
+    }
+    Err("Expected an exact hostname or IP without a port in host_whitelist".into())
+}
+
+fn deserialize_host_whitelist<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<String>, D::Error> {
+    let values = Vec::<String>::deserialize(d)?;
+    for value in &values {
+        validate_host_whitelist_entry(value).map_err(serde::de::Error::custom)?;
+    }
+    Ok(values)
+}
+
 /// Post-processing level for job options.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1334,6 +1372,8 @@ pub struct Config {
     /// Client IPs/CIDRs considered local in addition to loopback. Empty uses private ranges.
     #[serde(default, deserialize_with = "deserialize_local_ranges")]
     pub local_ranges: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_host_whitelist")]
+    pub host_whitelist: Vec<String>,
     /// Trusted reverse-proxy IPs/CIDRs for X-Forwarded-For.
     pub xff_trusted_hosts: Vec<String>,
 
@@ -1533,6 +1573,7 @@ impl Default for Config {
             config_lock: false,
             inet_exposure: InetExposure::FullWeb,
             local_ranges: Vec::new(),
+            host_whitelist: Vec::new(),
             xff_trusted_hosts: Vec::new(),
             proxy: ProxyConfig::default(),
             logging: LoggingConfig::default(),

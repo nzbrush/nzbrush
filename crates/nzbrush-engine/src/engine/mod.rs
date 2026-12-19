@@ -483,6 +483,7 @@ struct AuthExposureSnapshot {
     web_password: String,
     inet_exposure: InetExposure,
     local_ranges: Vec<String>,
+    host_whitelist: Vec<String>,
     xff_trusted_hosts: Vec<String>,
 }
 
@@ -495,6 +496,7 @@ impl AuthExposureSnapshot {
             web_password: cfg.web_password.clone(),
             inet_exposure: cfg.inet_exposure,
             local_ranges: cfg.local_ranges.clone(),
+            host_whitelist: cfg.host_whitelist.clone(),
             xff_trusted_hosts: cfg.xff_trusted_hosts.clone(),
         }
     }
@@ -845,6 +847,11 @@ impl NzbEngine {
     /// Frozen listener configuration, distinct from pending changes.
     pub fn listener_https(&self) -> &nzbrush_core::config::HttpsConfig {
         &self.startup_https
+    }
+
+    /// Avoid cloning credentials and provider settings for every asset request.
+    pub fn host_whitelist(&self) -> Vec<String> {
+        self.config.lock().host_whitelist.clone()
     }
 
     pub fn config_snapshot(&self) -> Config {

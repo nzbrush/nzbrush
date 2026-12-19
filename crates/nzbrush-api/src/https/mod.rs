@@ -183,8 +183,6 @@ async fn challenge(State(state): State<ApiState>, Path(token): Path<String>) -> 
 }
 fn plain_router(state: ApiState) -> Router {
     Router::new()
-        .route("/healthz", get(healthz_handler))
-        .route("/.well-known/acme-challenge/:token", get(challenge))
         .fallback(get(|State(state): State<ApiState>, uri: Uri| async move {
             let c = &state.aux.https.listener;
             if !c.redirect_http {
@@ -204,6 +202,12 @@ fn plain_router(state: ApiState) -> Router {
             }
             Redirect::temporary(&format!("https://{}{port}{path}", c.domain)).into_response()
         }))
+        .layer(axum::middleware::from_fn_with_state(
+            state.engine.clone(),
+            crate::auth::enforce_host,
+        ))
+        .route("/healthz", get(healthz_handler))
+        .route("/.well-known/acme-challenge/:token", get(challenge))
         .with_state(state)
 }
 async fn secure_cookie(mut response: Response) -> Response {

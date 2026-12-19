@@ -256,8 +256,12 @@ pub fn build_router_with_state(state: ApiState) -> Router {
         .layer(CorsLayer::permissive());
 
     ui_routes
-        .merge(health_routes)
         .merge(api_routes)
+        .layer(axum::middleware::from_fn_with_state(
+            state.engine.clone(),
+            auth::enforce_host,
+        ))
+        .merge(health_routes)
         .with_state(state)
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
 }
