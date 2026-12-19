@@ -87,6 +87,42 @@ fn insert_test_job(
     job
 }
 
+#[test]
+fn fulldisk_autoresume_only_resumes_recovered_disk_pauses() {
+    let (tmp, engine) = build_test_engine();
+    let mut job = insert_test_job(&engine, tmp.path(), "disk", "movies", Priority::Normal);
+    std::fs::create_dir_all(&job.work_dir).unwrap();
+    job.status = JobStatus::Paused;
+    job.paused = true;
+    job.fail_message = "Download disk full: out of space".into();
+    let status = || engine.get_job("disk").unwrap().unwrap().status;
+    engine.store.update_job_progress(&job).unwrap();
+    engine.resume_after_disk_pressure().unwrap();
+    assert_eq!(status(), JobStatus::Paused);
+    engine.update_config(|cfg| {
+        cfg.fulldisk_autoresume = true;
+        cfg.min_free_space_bytes = u64::MAX;
+    });
+    engine.resume_after_disk_pressure().unwrap();
+    assert_eq!(status(), JobStatus::Paused);
+    engine.update_config(|cfg| cfg.min_free_space_bytes = 1);
+    engine.resume_after_disk_pressure().unwrap();
+    assert_eq!(status(), JobStatus::Queued);
+    job.fail_message = "Destination disk full: out of space".into();
+    engine.store.update_job_progress(&job).unwrap();
+    engine.update_config(|cfg| cfg.complete_free = u64::MAX);
+    engine.resume_after_disk_pressure().unwrap();
+    assert_eq!(status(), JobStatus::Paused);
+    engine.pause_job("disk").unwrap();
+    engine.update_config(|cfg| cfg.complete_free = 1);
+    engine.resume_after_disk_pressure().unwrap();
+    assert_eq!(status(), JobStatus::Paused);
+    assert!(!engine
+        .store
+        .resume_if_unchanged("disk", false, Some((&job.fail_message, "movies")))
+        .unwrap());
+}
+
 #[tokio::test]
 async fn global_quota_stops_force_streams_and_notifies_once_per_hold() {
     let (dir, engine) = build_test_engine();

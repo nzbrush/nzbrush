@@ -293,7 +293,7 @@ fn strip_heuristic_paths(msg: &str) -> String {
     out
 }
 
-pub(super) fn resolve_job_target_dir(cfg: &Config, category: &str) -> (PathBuf, bool) {
+pub(crate) fn resolve_job_target_dir(cfg: &Config, category: &str) -> (PathBuf, bool) {
     if let Some(cat) = cfg
         .categories
         .iter()

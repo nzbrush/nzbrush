@@ -7,6 +7,7 @@ mod postproc_run;
 mod selection;
 
 use super::checkpoint::DownloadPhaseOutcome;
+use super::control::{DESTINATION_FULL, DOWNLOAD_FULL};
 use super::*;
 use nzbrush_nntp::RequiredServerFailure;
 #[cfg(test)]
@@ -58,7 +59,11 @@ impl NzbEngine {
         let clean = sanitize_error_paths_for_config(raw_reason, cfg);
         job.status = JobStatus::Paused;
         job.paused = true;
-        job.fail_message = clean.clone();
+        job.fail_message = match disk_full_title {
+            Some(_) if is_postproc => format!("{DESTINATION_FULL}{clean}"),
+            Some(_) => format!("{DOWNLOAD_FULL}{clean}"),
+            None => clean.clone(),
+        };
         if let Err(e) = self.store.update_job_progress(job) {
             return Err((e, clean));
         }
@@ -771,7 +776,7 @@ impl NzbEngine {
         }
     }
 
-    /// Spawn all 6 background daemon loops:
+    /// Spawn background daemon loops:
     /// 1. Concurrent download worker
     /// 2. Concurrent post-processing worker (runs in parallel while next job downloads!)
     /// 3. Concurrent fast-lane post-processing worker (bypasses heavy repair/unpack head-of-line blocking)
@@ -797,6 +802,22 @@ impl NzbEngine {
             self.clone()
                 .run_queue_worker_loop(QueueWorkerKind::FastPostProc),
         ));
+
+        let disk_eng = self.clone();
+        handles.push(tokio::spawn(async move {
+            while !disk_eng.sleep_until_shutdown(Duration::from_secs(30)).await {
+                if disk_eng.config.lock().fulldisk_autoresume {
+                    let engine = disk_eng.clone();
+                    if !matches!(
+                        tokio::task::spawn_blocking(move || engine.resume_after_disk_pressure())
+                            .await,
+                        Ok(Ok(()))
+                    ) {
+                        tracing::warn!("Could not recheck disk-paused jobs");
+                    }
+                }
+            }
+        }));
 
         // 3. Watch-folder loop
         let w_eng = self.clone();

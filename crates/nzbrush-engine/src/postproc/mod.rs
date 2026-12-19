@@ -23,8 +23,9 @@ pub(crate) use fs_ops::{
 pub(crate) use fs_ops::{
     collect_intact_prefix_paths, collect_intact_prefix_paths_for_files,
     extract_braced_password_after_cat_prefix, insert_normalized_path, is_par2_file_path,
-    is_primary_par2_file_path, list_non_meta_files, sanitize_error_paths_for_config,
-    split_leading_category_prefix, sweep_orphaned_target_fs_staging_dirs, PathMatchIndex,
+    is_primary_par2_file_path, list_non_meta_files, resolve_job_target_dir,
+    sanitize_error_paths_for_config, split_leading_category_prefix,
+    sweep_orphaned_target_fs_staging_dirs, PathMatchIndex,
 };
 pub(crate) use par2_helpers::par2_set_has_complete_index;
 #[allow(unused_imports)]

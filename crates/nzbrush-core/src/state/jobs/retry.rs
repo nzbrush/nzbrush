@@ -821,13 +821,25 @@ impl StateStore {
     /// Atomically resume a non-terminal job inside one SQLite transaction. Leaves `Completed`,
     /// `Failed`, and `Deleted` rows untouched and returns `Ok(false)` for them or missing rows.
     pub fn resume_job_tx(&self, nzo_id: &str, resume_in_postproc: bool) -> Result<bool> {
+        self.resume_if_unchanged(nzo_id, resume_in_postproc, None)
+    }
+
+    /// Automatic recovery must not override a manual pause, cancellation, or category edit
+    /// committed while probing the filesystem.
+    pub fn resume_if_unchanged(
+        &self,
+        nzo_id: &str,
+        resume_in_postproc: bool,
+        expected: Option<(&str, &str)>,
+    ) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
 
         let status: Option<String> = tx
             .query_row(
-                "SELECT status FROM jobs WHERE nzo_id = ?1",
-                params![nzo_id],
+                "SELECT status FROM jobs WHERE nzo_id = ?1 AND
+                 (?2 IS NULL OR (status = 'Paused' AND paused = 1 AND fail_message = ?2 AND category = ?3))",
+                params![nzo_id, expected.map(|p| p.0), expected.map(|p| p.1)],
                 |r| r.get(0),
             )
             .optional()

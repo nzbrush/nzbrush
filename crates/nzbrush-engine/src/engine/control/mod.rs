@@ -5,7 +5,68 @@ mod tests;
 
 use super::*;
 
+pub(super) const DOWNLOAD_FULL: &str = "Download disk full: ";
+pub(super) const DESTINATION_FULL: &str = "Destination disk full: ";
+
 impl NzbEngine {
+    fn is_disk_pause(reason: &str) -> bool {
+        reason.starts_with(DOWNLOAD_FULL) || reason.starts_with(DESTINATION_FULL)
+    }
+
+    // Runs off the async runtime. Never infer a disk pause from free-form error text.
+    pub(super) fn resume_after_disk_pressure(&self) -> Result<()> {
+        use nzbrush_core::storage::disk_space::disk_space;
+        let cfg = self.config_snapshot();
+        if !cfg.fulldisk_autoresume || self.is_global_paused() {
+            return Ok(());
+        }
+        for job in self.store.list_active_jobs()? {
+            if job.status != JobStatus::Paused
+                || !job.paused
+                || !Self::is_disk_pause(&job.fail_message)
+            {
+                continue;
+            }
+            let postproc = job.fail_message.starts_with(DESTINATION_FULL);
+            // For OS-level ENOSPC with no configured threshold require some useful
+            // working space rather than immediately retrying when a few bytes free up.
+            let enough = |path: &Path, floor: u64| {
+                let threshold = if floor == 0 { 64 * 1024 * 1024 } else { floor };
+                disk_space(path).is_some_and(|space| space.available >= threshold)
+            };
+            if !job.work_dir.is_dir() || !enough(&job.work_dir, cfg.min_free_space_bytes) {
+                continue;
+            }
+            if postproc {
+                let (dest, _) = crate::postproc::resolve_job_target_dir(&cfg, &job.category);
+                if nzbrush_core::sorting::assert_within_allowed_roots(
+                    &dest,
+                    &cfg.effective_root_dirs(),
+                )
+                .is_err()
+                    || !enough(&dest, cfg.complete_free)
+                {
+                    continue;
+                }
+            }
+            let _guard = self.restore_gate.read();
+            if self.is_shutdown_requested() || !self.config.lock().fulldisk_autoresume {
+                break;
+            }
+            let resume_pp = postproc && self.can_resume_in_postproc(&job)?;
+            if self.store.resume_if_unchanged(
+                &job.nzo_id,
+                resume_pp,
+                Some((&job.fail_message, &job.category)),
+            )? {
+                self.clear_resume_pause_state(&job.nzo_id);
+                self.queue_was_active.store(true, Ordering::SeqCst);
+                self.notify_queue();
+            }
+        }
+        Ok(())
+    }
+
     // =========================================================================
     // Queue & Control Operations
     // =========================================================================
@@ -687,6 +748,10 @@ impl NzbEngine {
             return Ok(false);
         };
         let prev_status = job.status;
+        if job.status == JobStatus::Paused && Self::is_disk_pause(&job.fail_message) {
+            // An explicit pause takes precedence over automatic recovery.
+            job.fail_message.clear();
+        }
         job.paused = true;
         if job.status == JobStatus::Queued || job.status == JobStatus::Downloading {
             job.status = JobStatus::Paused;
