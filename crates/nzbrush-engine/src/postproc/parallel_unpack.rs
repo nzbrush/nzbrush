@@ -171,6 +171,7 @@ pub(super) async fn unpack_outer_archives_parallel(
     let gate = crate::unpack_io::Extraction::new(ctx.cfg, ctx.unpack_staging);
     let slot_guard = ParallelSlotDirsGuard::new(ctx.unpack_staging, first_archives.len());
     let extract_opts = ExtractOptions {
+        preserve_rar_mtime: !ctx.cfg.ignore_unrar_dates,
         flat: ctx.cfg.flat_unpack,
         keep_broken: ctx.cfg.keep_broken_archives,
     };

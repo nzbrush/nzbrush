@@ -72,6 +72,7 @@ pub fn extract_archive_set(
         all_dir_files,
         dest_dir,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat,
             keep_broken: false,
         },
@@ -95,6 +96,7 @@ pub fn extract_archive_set_cancellable(
         all_dir_files,
         dest_dir,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat,
             keep_broken: false,
         },

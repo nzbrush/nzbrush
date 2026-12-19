@@ -48,6 +48,7 @@ struct ManagedSetSlot {
 pub struct DirectUnpacker {
     unpack_dir: PathBuf,
     unpack_dir_initialized: bool,
+    preserve_rar_mtime: bool,
     flat: bool,
     crypto: SharedDirectUnpackCrypto,
     sets: Vec<ManagedSetSlot>,
@@ -78,6 +79,7 @@ impl DirectUnpacker {
         Self {
             unpack_dir,
             unpack_dir_initialized: false,
+            preserve_rar_mtime: false,
             flat,
             crypto: SharedDirectUnpackCrypto::new(passwords),
             sets: Vec::new(),
@@ -93,6 +95,15 @@ impl DirectUnpacker {
             progress: Arc::new(AtomicUsize::new(0)),
             committed: false,
         }
+    }
+
+    pub fn preserving_mtime(mut self, preserve: bool) -> Self {
+        self.preserve_rar_mtime = preserve;
+        self
+    }
+
+    pub fn preserves_mtime(&self) -> bool {
+        self.preserve_rar_mtime
     }
 
     /// Convenience constructor accepting raw password strings.
@@ -330,6 +341,7 @@ impl DirectUnpacker {
                 self.unpack_dir.clone(),
                 inline_root_mode,
                 self.flat,
+                self.preserve_rar_mtime,
                 Arc::clone(&self.crypto.nested_par2_cache),
                 Arc::clone(&self.crypto.late_par2_buffer),
             ),

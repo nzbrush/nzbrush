@@ -1165,6 +1165,7 @@ pub fn decode_rar_file_payload_ex(
     state: &mut RarArchiveDecoderState,
 ) -> std::result::Result<Vec<u8>, RarDecodeFailure> {
     let member = RarMemberSpec {
+        mtime: None,
         is_rar5,
         unpacked_size,
         unp_unknown,

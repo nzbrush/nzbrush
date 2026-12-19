@@ -657,6 +657,7 @@ fn test_rar_missing_volumes_at_file_boundaries_direct_unpack_multiset_and_hp_crc
             &vols[..2],
             &out_kb,
             ExtractOptions {
+                preserve_rar_mtime: false,
                 flat: false,
                 keep_broken: true,
             },
@@ -824,6 +825,7 @@ fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
             vols,
             &out_kb,
             ExtractOptions {
+                preserve_rar_mtime: false,
                 flat: false,
                 keep_broken: true,
             },

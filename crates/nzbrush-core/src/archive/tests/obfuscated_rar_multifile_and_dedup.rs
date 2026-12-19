@@ -766,6 +766,7 @@ fn assert_single_ep_extract_and_sources(
         all,
         out_dir,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken,
         },

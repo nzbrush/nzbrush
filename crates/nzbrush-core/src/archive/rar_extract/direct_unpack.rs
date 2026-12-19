@@ -180,6 +180,7 @@ pub(super) struct SingleSetDirectUnpacker {
     slot_dir: PathBuf,
     unpack_root: PathBuf,
     inline_root_mode: bool,
+    preserve_rar_mtime: bool,
     flat: bool,
     nested_par2_cache: Arc<Mutex<NestedPar2Cache>>,
     late_par2_buffer: Arc<Mutex<LatePar2BackfillBuffer>>,
@@ -210,6 +211,7 @@ impl SingleSetDirectUnpacker {
         unpack_root: PathBuf,
         inline_root_mode: bool,
         flat: bool,
+        preserve_rar_mtime: bool,
         nested_par2_cache: Arc<Mutex<NestedPar2Cache>>,
         late_par2_buffer: Arc<Mutex<LatePar2BackfillBuffer>>,
     ) -> Self {
@@ -218,6 +220,7 @@ impl SingleSetDirectUnpacker {
             unpack_root,
             inline_root_mode,
             flat,
+            preserve_rar_mtime,
             nested_par2_cache,
             late_par2_buffer,
             used_password: None,
@@ -1315,6 +1318,7 @@ impl SingleSetDirectUnpacker {
                     );
                     return Ok(false);
                 };
+                let mtime = fin.spec.mtime;
                 let fin_expected = fin.spec.unpacked_size;
                 let (finished_target, completed_bytes) = if fin.spec.is_stored() {
                     let Some(pair) = self.finalize_verified_active_file(
@@ -1523,6 +1527,9 @@ impl SingleSetDirectUnpacker {
                     expected_bytes = fin_expected,
                     "DirectUnpack member completed"
                 );
+                if let Some(t) = mtime.filter(|_| self.preserve_rar_mtime) {
+                    t.apply(&finished_target);
+                }
                 self.finished_files.push(finished_target);
             }
         }

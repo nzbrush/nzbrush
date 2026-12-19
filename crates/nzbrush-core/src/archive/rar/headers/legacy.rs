@@ -48,6 +48,7 @@ pub(super) fn parse<S: RarHeaderSource>(
             .filter(|&n| n <= total)
             .ok_or_else(|| NzbError::Archive("Truncated legacy RAR body".into()))?;
         if !directory {
+            let stamp = u32::from_le_bytes(h[12..16].try_into().unwrap());
             let name =
                 decode_rar4_unicode_name(src.read_slice_at(pos + 21, name_len, truncated)?, false);
             let continuation = attr & 1 != 0;
@@ -56,6 +57,7 @@ pub(super) fn parse<S: RarHeaderSource>(
             }
             more = attr & 2 != 0;
             let spec = RarMemberSpec {
+                mtime: Some(MemberTime::Dos(stamp)),
                 is_rar5: false,
                 unpacked_size: size,
                 unp_unknown: false,

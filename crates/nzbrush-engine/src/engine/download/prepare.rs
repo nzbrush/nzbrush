@@ -324,6 +324,7 @@ impl NzbEngine {
                         .take(st.next_du_order)
                         .all(|f| f.completed && job.work_dir.join(&f.filename).is_file());
                 if st.flat_unpack == cfg.flat_unpack
+                    && st.unpacker.preserves_mtime() != cfg.ignore_unrar_dates
                     && st.unpack_dir == du_unpack_dir
                     && prior_volumes_intact
                     && st.unpacker.prepare_for_resume(
@@ -361,11 +362,10 @@ impl NzbEngine {
                         let _ = self.store.record_warning("WARNING", &warn_msg);
                     }
                 }
-                Some(DirectUnpacker::with_passwords(
-                    du_unpack_dir,
-                    cfg.flat_unpack,
-                    candidates,
-                ))
+                Some(
+                    DirectUnpacker::with_passwords(du_unpack_dir, cfg.flat_unpack, candidates)
+                        .preserving_mtime(!cfg.ignore_unrar_dates),
+                )
             }
         } else {
             if let Some(mut st) = cached_du {

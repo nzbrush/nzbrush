@@ -502,6 +502,7 @@ fn assert_dangling_split_rejected_and_keep_broken_retains_sibling(
         vols,
         &out_kb,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: true,
         },
@@ -1032,5 +1033,63 @@ fn test_rar4_split_continuation_method_mismatch_does_not_panic() {
             &[],
             Some("Incompatible RAR split continuation header"),
         );
+    }
+}
+
+#[test]
+fn rar4_modified_time_policy_applies_to_direct_and_standard_extraction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vols = create_rar4_volumes(
+        &[("stamp.txt", b"payload")],
+        tmp.path(),
+        &["stamp.rar".into()],
+        None,
+    )
+    .unwrap();
+    let mut bytes = std::fs::read(&vols[0]).unwrap();
+    let hdr = &mut bytes[7 + 13..];
+    assert_eq!(hdr[2], 0x74);
+    let len = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
+    // 2001-03-04, 10:30:02 local time
+    let dos: u32 = (21 << 25) | (3 << 21) | (4 << 16) | (10 << 11) | (30 << 5) | 1;
+    hdr[20..24].copy_from_slice(&dos.to_le_bytes());
+    let crc = crc32fast::hash(&hdr[2..len]) as u16;
+    hdr[..2].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&vols[0], bytes).unwrap();
+    let expected = jiff::civil::DateTime::new(2001, 3, 4, 10, 30, 2, 0)
+        .unwrap()
+        .to_zoned_datetime(crate::schedule::local_timezone())
+        .unwrap()
+        .timestamp()
+        .as_second() as u64;
+    for direct in [true, false] {
+        for preserve in [true, false] {
+            let dest = tmp.path().join(format!("out-{direct}-{preserve}"));
+            if direct {
+                let mut du = DirectUnpacker::new(dest.clone(), false).preserving_mtime(preserve);
+                assert!(du.feed_volume(&vols[0]).unwrap());
+                du.finish().unwrap();
+            } else {
+                let opts = ExtractOptions {
+                    preserve_rar_mtime: preserve,
+                    ..Default::default()
+                };
+                assert!(matches!(
+                    extract_archive_set_with_options(&vols[0], &vols, &dest, opts, &[], None)
+                        .unwrap(),
+                    ExtractOutcome::Success(_)
+                ));
+            }
+            let path = dest.join("stamp.txt");
+            assert_eq!(std::fs::read(&path).unwrap(), b"payload");
+            let seconds = std::fs::metadata(path)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert_eq!(seconds == expected, preserve, "direct={direct} t={seconds}");
+        }
     }
 }

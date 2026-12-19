@@ -27,6 +27,7 @@ pub(super) async fn unpack_outer_archives_sequential(
     ctx: &mut OuterUnpackFoldCtx<'_>,
 ) -> Result<Option<PostProcResult>> {
     let extract_opts = ExtractOptions {
+        preserve_rar_mtime: !ctx.cfg.ignore_unrar_dates,
         flat: ctx.cfg.flat_unpack,
         keep_broken: ctx.cfg.keep_broken_archives,
     };
@@ -57,6 +58,7 @@ pub(super) async fn unpack_outer_archives_with_partial_reuse(
     ctx: &mut OuterUnpackFoldCtx<'_>,
 ) -> Result<Option<PostProcResult>> {
     let extract_opts = ExtractOptions {
+        preserve_rar_mtime: !ctx.cfg.ignore_unrar_dates,
         flat: ctx.cfg.flat_unpack,
         keep_broken: ctx.cfg.keep_broken_archives,
     };

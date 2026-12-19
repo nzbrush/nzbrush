@@ -831,6 +831,7 @@ pub fn safe_join_extract_path(dest_dir: &Path, member: &str, flat: bool) -> Resu
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExtractOptions {
+    pub preserve_rar_mtime: bool,
     pub flat: bool,
     pub keep_broken: bool,
 }
@@ -1253,8 +1254,8 @@ pub(super) fn extract_with_alternate_volume_fallback(
     // Run primary cleanly (`keep_broken: false`) first so a damaged primary never leaves partial
     // files in `dest_dir` before intact alternate volume candidates are tried.
     let clean_opts = ExtractOptions {
-        flat: options.flat,
         keep_broken: false,
+        ..options
     };
     let primary_outcome = run_plan(primary, clean_opts)?;
     if matches!(primary_outcome, ExtractOutcome::Success(_)) {

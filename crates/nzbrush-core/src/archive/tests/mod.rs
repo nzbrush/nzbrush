@@ -77,6 +77,7 @@ fn assert_obfuscated_rar_discovery_and_extract(
         shuffled,
         out_dir,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: false,
         },
@@ -131,6 +132,7 @@ fn assert_locked_obfuscated_rar_wrong_password(
             shuffled,
             &out_locked,
             ExtractOptions {
+            preserve_rar_mtime:false,
                 flat: false,
                 keep_broken: false,
             },
@@ -322,6 +324,7 @@ fn assert_keep_broken_clean_corrupt_then_partial(
         vols,
         &out_false,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: false,
         },
@@ -346,6 +349,7 @@ fn assert_keep_broken_clean_corrupt_then_partial(
         vols,
         &out_true,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: true,
         },

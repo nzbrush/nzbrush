@@ -13,6 +13,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 mod legacy;
+mod time;
+use time::MemberTime;
 pub const RAR4_SIGNATURE: &[u8; 7] = b"Rar!\x1a\x07\x00";
 pub const RAR5_SIGNATURE: &[u8; 8] = b"Rar!\x1a\x07\x01\x00";
 
@@ -78,6 +80,7 @@ pub struct Rar5EncryptionInfo {
 /// Shared decompression, checksum, and encryption metadata for a RAR4 or RAR5 file member.
 #[derive(Debug, Clone)]
 pub struct RarMemberSpec {
+    pub(in crate::archive) mtime: Option<MemberTime>,
     pub is_rar5: bool,
     pub unpacked_size: u64,
     pub unp_unknown: bool,
@@ -109,6 +112,7 @@ impl RarMemberSpec {
         cont: &Self,
         split_after: bool,
     ) -> bool {
+        self.mtime = self.mtime.or(cont.mtime);
         if cont.has_crc32 || cont.blake2sp.is_some() || !split_after {
             self.file_crc32 = cont.file_crc32;
             self.has_crc32 = cont.has_crc32;
@@ -838,10 +842,15 @@ fn parse_rar5_from_source<S: RarHeaderSource>(
                 let unpacked_size = read_vint(hdr_slice, &mut cur)?;
                 let unp_unknown = (file_flags & RAR5_FHFL_UNPUNKNOWN) != 0;
                 let _attrs = read_vint(hdr_slice, &mut cur)?;
+                let mut mtime = None;
                 if (file_flags & RAR5_FHFL_UTIME) != 0 {
                     if head_end.saturating_sub(cur) < 4 {
                         return Err(NzbError::Archive("Truncated RAR5 file mtime".into()));
                     }
+                    mtime = Some(MemberTime::Unix(
+                        u32::from_le_bytes(hdr_slice[cur..cur + 4].try_into().unwrap()),
+                        0,
+                    ));
                     cur += 4;
                 }
                 let has_crc32 = (file_flags & RAR5_FHFL_CRC32) != 0;
@@ -937,6 +946,8 @@ fn parse_rar5_from_source<S: RarHeaderSource>(
                                     use_hash_key: (enc_flags & RAR5_FHCRYPT_CHKSUM) != 0,
                                 });
                             }
+                        } else if rec_type == 3 {
+                            mtime = MemberTime::extra(&rec_slice[ex..]).or(mtime);
                         } else if rec_type == RAR5_FHEXTRA_HASH {
                             let hash_type = read_vint(rec_slice, &mut ex)?;
                             if hash_type == RAR5_HTYPE_BLAKE2 && rec_end.saturating_sub(ex) >= 32 {
@@ -954,6 +965,7 @@ fn parse_rar5_from_source<S: RarHeaderSource>(
 
                 if (file_flags & RAR5_FHFL_DIRECTORY) == 0 {
                     let spec = RarMemberSpec {
+                        mtime,
                         is_rar5: true,
                         unpacked_size,
                         unp_unknown,
@@ -1271,6 +1283,9 @@ fn parse_rar4_from_source<S: RarHeaderSource>(
             }
             if !is_dir {
                 let spec = RarMemberSpec {
+                    mtime: Some(MemberTime::Dos(u32::from_le_bytes(
+                        hdr_buf[20..24].try_into().unwrap(),
+                    ))),
                     is_rar5: false,
                     unpacked_size: unp_size,
                     unp_unknown: false,

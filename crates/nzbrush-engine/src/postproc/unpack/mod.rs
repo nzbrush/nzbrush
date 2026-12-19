@@ -676,6 +676,7 @@ pub(super) async fn run_unpack_stage_for_lane(
                     "Nested archive sets discovered for recursive unpack"
                 );
                 let extract_opts = ExtractOptions {
+                    preserve_rar_mtime: !cfg.ignore_unrar_dates,
                     flat: cfg.flat_unpack,
                     keep_broken: cfg.keep_broken_archives,
                 };

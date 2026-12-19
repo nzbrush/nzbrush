@@ -493,6 +493,7 @@ fn test_keep_broken_rar_corrupt_crc_retains_partial_output_and_still_honors_canc
         &vols,
         &out_cancel,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: true,
         },
@@ -524,6 +525,7 @@ fn test_keep_broken_rar_corrupt_crc_retains_partial_output_and_still_honors_canc
         &enc_vols,
         &out_pw,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: true,
         },
@@ -590,6 +592,7 @@ fn test_keep_broken_7z_tracks_only_corrupt_files() {
         std::slice::from_ref(&sz_path),
         &out_true,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: true,
         },
@@ -676,6 +679,7 @@ fn test_extract_tar_write_side_error_propagates_err_even_with_keep_broken() {
             &tar_path,
             &out_dir,
             ExtractOptions {
+                preserve_rar_mtime: false,
                 flat: false,
                 keep_broken: true,
             },
@@ -812,6 +816,7 @@ fn test_rar_hp_password_candidates_keep_broken_no_error_pollution() {
             set_vols,
             &out_dir,
             ExtractOptions {
+            preserve_rar_mtime:false,
                 flat: false,
                 keep_broken: true,
             },
@@ -851,6 +856,7 @@ fn test_rar_hp_password_candidates_keep_broken_no_error_pollution() {
         &trunc_vols,
         &out_trunc,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: true,
         },

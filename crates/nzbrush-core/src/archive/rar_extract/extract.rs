@@ -777,6 +777,9 @@ fn extract_rar_volumes(
                 password_confirmed,
             ) {
                 Ok(()) => {
+                    if let Some(t) = entry.spec.mtime.filter(|_| options.preserve_rar_mtime) {
+                        t.apply(&target);
+                    }
                     if was_renamed {
                         collision_renames += 1;
                     }

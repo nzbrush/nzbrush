@@ -593,6 +593,7 @@ fn test_7z_wrong_password_lzma2_early_eos_never_returns_false_success() {
         &vols,
         &out_wrong,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: true,
         },
@@ -628,6 +629,7 @@ fn test_7z_wrong_password_lzma2_early_eos_never_returns_false_success() {
         &vols,
         &out_ok,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: false,
         },
@@ -720,6 +722,7 @@ fn test_7z_unencrypted_truncated_lzma2_and_corrupt_crc_rejection() {
         &trunc_vols,
         &out_corrupt,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: false,
         },
@@ -745,6 +748,7 @@ fn test_7z_unencrypted_truncated_lzma2_and_corrupt_crc_rejection() {
         &trunc_vols,
         &out_kb,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: true,
         },
@@ -780,6 +784,7 @@ fn test_7z_unencrypted_truncated_lzma2_and_corrupt_crc_rejection() {
         &bad_crc_vols,
         &out_bad_crc,
         ExtractOptions {
+            preserve_rar_mtime: false,
             flat: false,
             keep_broken: false,
         },
@@ -886,6 +891,7 @@ fn test_7z_create_volumes_encrypt_header_truly_encrypts_header() {
             &vols,
             &out_wrong,
             ExtractOptions {
+                preserve_rar_mtime: false,
                 flat: false,
                 keep_broken: false,
             },
@@ -916,6 +922,7 @@ fn test_7z_create_volumes_encrypt_header_truly_encrypts_header() {
             &vols,
             &out_ok,
             ExtractOptions {
+                preserve_rar_mtime: false,
                 flat: false,
                 keep_broken: false,
             },
@@ -1068,6 +1075,7 @@ fn test_resolve_password_candidates_preserves_whitespace_and_nzb_meta_extract() 
             &vols,
             &out_dir,
             ExtractOptions {
+                preserve_rar_mtime: false,
                 flat: false,
                 keep_broken: false,
             },
