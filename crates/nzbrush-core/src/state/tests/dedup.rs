@@ -902,3 +902,40 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
     // 5. Empty NZB returns 0 from `nzb_deduplicated_declared_bytes`.
     assert_eq!(nzb_deduplicated_declared_bytes(&empty_nzb()), 0);
 }
+
+#[cfg(test)]
+mod corrections {
+    use crate::config::{Config, DupAction};
+    use crate::dedup::{check_duplicate, DupDecision};
+    use crate::state::StateStore;
+    use crate::state::{JobRecord, JobStatus};
+    #[test]
+    fn corrections_skip_only_the_first_smart_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.no_smart_dupes = DupAction::Pause;
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let mut job = JobRecord::test_new("old", dir.path().join("old"));
+        job.status = JobStatus::Queued;
+        job.name = "Series.S01E03.HD".into();
+        store
+            .insert_job(&job, &crate::state::test_helpers::empty_nzb())
+            .unwrap();
+        let unique = |c: &Config, title| {
+            check_duplicate(&store, c, title, "different").unwrap() == DupDecision::Unique
+        };
+        assert!(!unique(&cfg, "Series.S01E03.PROPER.HD"));
+        cfg.dupes_propercheck = true;
+        assert!(!unique(&cfg, "Series.S01E03.Reality.HD"));
+        for title in [
+            "Series.S01E03.proper.HD",
+            "Series.S01E03.REAL",
+            "Series.S01E03.REPACK",
+        ] {
+            assert!(unique(&cfg, title));
+        }
+        job.name = "Series.S01E03.REPACK.HD".into();
+        store.update_job(&job).unwrap();
+        assert!(!unique(&cfg, "Series.S01E03.PROPER.HD"));
+    }
+}

@@ -655,58 +655,7 @@ impl NzbEngine {
         let mut duplicate_of: Option<String> = None;
         let mut dup_audit: Option<DupAudit> = None;
         if fail_immediately.is_none() && rerun_from.is_none() {
-            let mut dup_decision =
-                check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
-            // If smart-dedup matched the placeholder being replaced, re-check ignoring it.
-            if let (Some(ph), DupDecision::Duplicate { matched_nzo_id, .. }) =
-                (placeholder, &dup_decision)
-            {
-                if matched_nzo_id == &ph.nzo_id {
-                    let smart_action = if cfg.no_smart_dupes != DupAction::Off {
-                        cfg.no_smart_dupes
-                    } else {
-                        cfg.no_series_dupes
-                    };
-                    let mut fallback = DupDecision::Unique;
-                    if smart_action != DupAction::Off {
-                        if let Some(new_key) = smart_dedup_key(&job_name) {
-                            for j in self.store.list_active_jobs()? {
-                                if j.nzo_id != ph.nzo_id
-                                    && j.status != JobStatus::Fetching
-                                    && smart_dedup_key(&j.name).as_deref() == Some(new_key.as_str())
-                                {
-                                    fallback = DupDecision::Duplicate {
-                                        action: smart_action,
-                                        matched_nzo_id: j.nzo_id,
-                                        reason: format!(
-                                            "Smart duplicate match ({new_key}) in queue"
-                                        ),
-                                    };
-                                    break;
-                                }
-                            }
-                            if matches!(fallback, DupDecision::Unique) {
-                                for h in self.store.list_history(false, false, None, None)? {
-                                    if h.status == "Completed"
-                                        && smart_dedup_key(&h.name).as_deref()
-                                            == Some(new_key.as_str())
-                                    {
-                                        fallback = DupDecision::Duplicate {
-                                            action: smart_action,
-                                            matched_nzo_id: h.nzo_id,
-                                            reason: format!(
-                                                "Smart duplicate match ({new_key}) in history"
-                                            ),
-                                        };
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    dup_decision = fallback;
-                }
-            }
+            let dup_decision = check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
             match dup_decision {
                 DupDecision::Unique => {}
                 DupDecision::Duplicate {

@@ -56,6 +56,14 @@ pub fn smart_dedup_key(title: &str) -> Option<String> {
     }
 }
 
+fn is_correction(title: &str) -> bool {
+    title.split(|c: char| !c.is_alphanumeric()).any(|token| {
+        ["PROPER", "REAL", "REPACK"]
+            .iter()
+            .any(|tag| token.eq_ignore_ascii_case(tag))
+    })
+}
+
 /// Evaluate duplicate detection against active queue & completed history.
 pub fn check_duplicate(
     store: &StateStore,
@@ -83,8 +91,14 @@ pub fn check_duplicate(
 
     if smart_action != DupAction::Off {
         if let Some(new_key) = smart_dedup_key(title) {
+            // Only the first correction bypasses smart checks, never exact matches.
+            let corrected = cfg.dupes_propercheck && is_correction(title);
+            let matches = |other: &str| {
+                (!corrected || is_correction(other))
+                    && smart_dedup_key(other).as_ref() == Some(&new_key)
+            };
             for job in store.list_active_jobs()? {
-                if smart_dedup_key(&job.name).as_deref() == Some(new_key.as_str()) {
+                if job.status != crate::state::JobStatus::Fetching && matches(&job.name) {
                     return Ok(DupDecision::Duplicate {
                         action: smart_action,
                         matched_nzo_id: job.nzo_id,
@@ -93,9 +107,7 @@ pub fn check_duplicate(
                 }
             }
             for hist in store.list_history(false, false, None, None)? {
-                if hist.status == "Completed"
-                    && smart_dedup_key(&hist.name).as_deref() == Some(new_key.as_str())
-                {
+                if hist.status == "Completed" && matches(&hist.name) {
                     return Ok(DupDecision::Duplicate {
                         action: smart_action,
                         matched_nzo_id: hist.nzo_id,

@@ -68,7 +68,7 @@ use nzbrush_core::config::{
     ProxyConfig, RssFeedConfig, ScheduleAction, ScheduleItem, ServerConfig, SortingRule,
     SECRET_MASK,
 };
-use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
+use nzbrush_core::dedup::{check_duplicate, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::indexer_policy::{
     resolve_indexer_save, validate_indexer_url, IndexerFormInput, IndexerKeyIntent,

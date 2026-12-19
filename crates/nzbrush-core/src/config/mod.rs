@@ -1429,6 +1429,7 @@ pub struct Config {
     // Categories, Sorting, Dedup, RSS, Indexers, Notifications, Schedules
     pub categories: Vec<CategoryConfig>,
     pub sorting: Vec<SortingRule>,
+    pub dupes_propercheck: bool,
     pub no_dupes: DupAction,
     pub no_series_dupes: DupAction,
     pub no_smart_dupes: DupAction,
@@ -1568,6 +1569,7 @@ impl Default for Config {
             par2_bin: None,
             categories: Vec::new(),
             sorting: Vec::new(),
+            dupes_propercheck: false,
             no_dupes: DupAction::Off,
             no_series_dupes: DupAction::Off,
             no_smart_dupes: DupAction::Off,
