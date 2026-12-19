@@ -127,6 +127,7 @@ fn build_misc_config_map(
         "fast_fail": cfg.fast_fail,
         "req_completion_rate": cfg.req_completion_rate,
         "direct_decode": cfg.direct_decode,
+        "nomedia_marker": cfg.nomedia_marker,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

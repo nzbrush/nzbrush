@@ -184,6 +184,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["f-wait_for_dfolder", "wait_for_dfolder", "Wait for the download folder at startup instead of creating it"],
       ["f-wait_ext_drive", "wait_ext_drive", "Destination drive attempts (once per second)"],
       ["f-permissions", "permissions", "Unix permissions for completed downloads (blank to inherit)"],
+      ["f-nomedia_marker", "nomedia_marker", "Temporary media scanner marker (blank to disable)"],
       ["f-watchsecs", "watch_dir_scan_secs", "Watch Scan Interval (seconds)"],
       ["f-roots", "allowed_root_dirs", "Allowed root directories"],
       ["f-download", "download_dir", "Temporary Download Folder (download_dir)"],

@@ -1636,6 +1636,14 @@ pub fn pipeline_depth_bounds(raw_base: usize, configured_max: usize) -> (usize, 
     }
 }
 
+pub fn valid_media_marker(name: &str) -> bool {
+    !name.starts_with("._nzbrush_")
+        && !name.ends_with('.')
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+        && name.len() <= 255
+}
+
 pub fn parse_completion_rate(raw: &str) -> Option<f64> {
     raw.trim()
         .parse::<f64>()

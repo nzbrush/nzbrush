@@ -905,6 +905,7 @@
             ${uiCheck({ id: "f-wait_for_dfolder", param: "wait_for_dfolder", checked: !!m.wait_for_dfolder, label: I18N.t("Wait for the download folder at startup instead of creating it") })}
             ${uiField({ id: "f-wait_ext_drive", param: "wait_ext_drive", trim: true, type: "number", min: 1, max: 60, label: I18N.t("Destination drive attempts (once per second)"), value: m.wait_ext_drive ?? 5 })}
             ${uiField({ id: "f-permissions", param: "permissions", trim: true, label: I18N.t("Unix permissions for completed downloads (blank to inherit)"), value: m.permissions || "", placeholder: "0775" })}
+            ${uiField({ id: "f-nomedia_marker", param: "nomedia_marker", trim: true, label: I18N.t("Temporary media scanner marker (blank to disable)"), value: m.nomedia_marker || "", placeholder: ".nomedia" })}
             ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, label: `${I18N.t("Watch Scan Interval (seconds)")} · ${settingTiming("next_cycle")}`, value: m.watch_dir_scan_secs || 5 })}
             ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: listLabel(I18N.t("Allowed root directories"), "hot"), value: (m.allowed_root_dirs || []).join(", ") })}
           </div>

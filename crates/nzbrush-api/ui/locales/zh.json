@@ -1509,5 +1509,6 @@
   "Local IP for NNTP connections (blank for automatic)": "NNTP 出站本机 IP（留空自动选择）",
   "Stop early if most files are missing their first segment": "多数文件缺少首段时提前终止",
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "含 PAR2 的预检达标率（100–200%，0 表示仅抽查）",
-  "Write each segment immediately with Direct Write": "启用直接写入时逐段立即写盘"
+  "Write each segment immediately with Direct Write": "启用直接写入时逐段立即写盘",
+  "Temporary media scanner marker (blank to disable)": "阻止媒体扫描的临时标记文件（留空禁用）"
 }

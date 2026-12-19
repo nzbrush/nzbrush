@@ -374,6 +374,13 @@ pub fn import_legacy_ini_with_context(
         bool_setting!("direct_decode", direct_decode),
         bool_setting!("par2_quick_verify", par2_streaming_verify),
         bool_setting!("quota_resume", quota_resume),
+        ("nomedia_marker", "nomedia_marker", false, |v, c| {
+            if !crate::config::valid_media_marker(v) {
+                return MiscOutcome::Warning("Invalid nomedia_marker".into());
+            }
+            c.nomedia_marker = v.into();
+            MiscOutcome::Applied
+        }),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

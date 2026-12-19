@@ -1509,5 +1509,6 @@
   "Local IP for NNTP connections (blank for automatic)": "Lokale IP für NNTP (leer für automatische Auswahl)",
   "Stop early if most files are missing their first segment": "Bei fehlendem erstem Segment der meisten Dateien früh abbrechen",
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Prüfschwelle mit PAR2 (100–200 %, 0 = Stichprobe)",
-  "Write each segment immediately with Direct Write": "Bei direktem Schreiben jedes Segment sofort speichern"
+  "Write each segment immediately with Direct Write": "Bei direktem Schreiben jedes Segment sofort speichern",
+  "Temporary media scanner marker (blank to disable)": "Temporäre Markierung für Medienscanner (leer zum Deaktivieren)"
 }

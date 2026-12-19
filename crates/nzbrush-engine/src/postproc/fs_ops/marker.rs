@@ -21,10 +21,7 @@ pub(in crate::postproc) fn acquire(
     flat_files: &[PathBuf],
 ) -> Option<Marker> {
     if name.is_empty()
-        || name.starts_with("._nzbrush_")
-        || name.ends_with('.')
-        || name.contains(['/', '\\', ':', '\0'])
-        || name.chars().any(char::is_control)
+        || !nzbrush_core::config::valid_media_marker(name)
         || flat_files.iter().any(|p| p.starts_with(name))
     {
         return None;

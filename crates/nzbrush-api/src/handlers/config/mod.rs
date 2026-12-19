@@ -555,6 +555,14 @@ fn apply_misc_setting(
             return misc_ok("req_completion_rate", v);
         }
         "direct_decode" => misc_bool!(direct_decode),
+        "nomedia_marker" => {
+            let v = value.trim();
+            if !nzbrush_core::config::valid_media_marker(v) {
+                return bad_request("Invalid nomedia_marker");
+            }
+            c.nomedia_marker = v.into();
+            return misc_ok("nomedia_marker", v);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),
