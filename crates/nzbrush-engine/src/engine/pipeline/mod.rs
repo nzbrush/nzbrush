@@ -819,6 +819,8 @@ impl NzbEngine {
             }
         }));
 
+        handles.push(tokio::spawn(self.clone().run_update_checks()));
+
         // 3. Watch-folder loop
         let w_eng = self.clone();
         handles.push(tokio::spawn(async move {
