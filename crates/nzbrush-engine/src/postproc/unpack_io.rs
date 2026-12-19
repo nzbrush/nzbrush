@@ -49,16 +49,21 @@ impl Gate {
         if let Some(g) = GATES.lock().get(&roots).and_then(Weak::upgrade) {
             return g;
         }
-        let hdd = detect_storage_io_profile(key, cfg.storage_io_profile).profile
-            == ResolvedStorageProfile::Hdd;
+        let limit = Self::limit_for(cfg, key);
         let mut gates = GATES.lock();
         gates.retain(|_, v| v.strong_count() > 0);
         if let Some(g) = gates.get(&roots).and_then(Weak::upgrade) {
             return g;
         }
-        let g = Arc::new(Self::new(cfg.unpack_limit(hdd)));
+        let g = Arc::new(Self::new(limit));
         gates.insert(roots, Arc::downgrade(&g));
         g
+    }
+    fn limit_for(cfg: &Config, path: &std::path::Path) -> usize {
+        let hdd = cfg.max_concurrent_unpack == 0
+            && detect_storage_io_profile(path, cfg.storage_io_profile).profile
+                == ResolvedStorageProfile::Hdd;
+        cfg.unpack_limit(hdd)
     }
     pub(crate) fn refresh(cfg: &Config) {
         let active: Vec<_> = GATES
@@ -68,11 +73,8 @@ impl Gate {
             .filter_map(|((_, path), g)| Some((path.clone(), g.upgrade()?)))
             .collect();
         for (path, g) in active {
-            let profile = detect_storage_io_profile(&path, cfg.storage_io_profile);
-            g.limit.store(
-                cfg.unpack_limit(profile.profile == ResolvedStorageProfile::Hdd),
-                Ordering::Release,
-            );
+            g.limit
+                .store(Self::limit_for(cfg, &path), Ordering::Release);
             g.changed.notify_all();
         }
     }
@@ -173,6 +175,50 @@ impl Extraction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn config_readers_progress_during_both_gate_refresh_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = crate::engine::NzbEngine::new(Config::with_base_dir(tmp.path())).unwrap();
+        let gate = Gate::for_config(&engine.config_snapshot());
+        for limit in [3, 4] {
+            // Stop refresh at its registry lookup, irrespective of filesystem speed.
+            let registry = GATES.lock();
+            let writer = engine.clone();
+            let worker = std::thread::spawn(move || {
+                if limit == 3 {
+                    writer
+                        .try_update_config_with(|cfg| {
+                            cfg.max_concurrent_unpack = limit;
+                            Ok::<_, nzbrush_core::error::NzbError>(())
+                        })
+                        .unwrap();
+                } else {
+                    writer.update_config(|cfg| cfg.max_concurrent_unpack = limit);
+                }
+            });
+            let start = Instant::now();
+            let visible = loop {
+                if engine
+                    .config
+                    .try_lock()
+                    .is_some_and(|cfg| cfg.max_concurrent_unpack == limit)
+                {
+                    break true;
+                }
+                if start.elapsed() > Duration::from_secs(3) {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let before = gate.limit.load(Ordering::Acquire);
+            drop(registry);
+            worker.join().unwrap();
+            assert!(visible);
+            assert_ne!(before, limit);
+            assert_eq!(gate.limit.load(Ordering::Acquire), limit);
+        }
+    }
+
     #[test]
     fn remote_output_shares_destination_slots_and_live_profile_changes() {
         use nzbrush_core::config::StorageIoProfile;

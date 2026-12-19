@@ -122,7 +122,13 @@ pub(crate) async fn dispatch_web_api(
             let engine = engine.clone();
             run_blocking_api("special_meta", move || handle_special_meta(&cfg, &engine)).await
         }
-        "reset_special" => handle_reset_special(engine, &params),
+        "reset_special" => {
+            let engine = engine.clone();
+            run_blocking_api("reset_special", move || {
+                handle_reset_special(&engine, &params)
+            })
+            .await
+        }
         "browse" | "browse_dir" => {
             let legacy = mode == "browse";
             let engine = engine.clone();

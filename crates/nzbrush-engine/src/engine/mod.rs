@@ -1002,17 +1002,20 @@ impl NzbEngine {
         let result = f(&mut candidate)?;
         self.persist_config_snapshot(&candidate).map_err(E::from)?;
 
-        let proxy_changed = {
+        let (proxy_changed, refresh) = {
             let mut live = self.config.lock();
-            if live.storage_io_profile != candidate.storage_io_profile
-                || live.max_concurrent_unpack != candidate.max_concurrent_unpack
-            {
-                crate::unpack_io::Gate::refresh(&candidate);
-            }
+            let refresh = live.storage_io_profile != candidate.storage_io_profile
+                || live.max_concurrent_unpack != candidate.max_concurrent_unpack;
             *live = candidate;
-            self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut live)
+            let changed =
+                self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut live);
+            (changed, refresh.then(|| live.clone()))
         };
         self.config_revision.fetch_add(1, Ordering::SeqCst);
+        // Serialize refreshes with writers, but never hold the reader lock across filesystem I/O.
+        if let Some(snapshot) = refresh {
+            crate::unpack_io::Gate::refresh(&snapshot);
+        }
         drop(_write_guard);
 
         if proxy_changed {
@@ -1024,22 +1027,23 @@ impl NzbEngine {
 
     pub fn update_config<F: FnOnce(&mut Config)>(&self, f: F) {
         let _write_guard = self.config_write_lock.lock();
-        let (proxy_changed, snapshot) = {
+        let (proxy_changed, snapshot, refresh) = {
             let mut cfg = self.config.lock();
             let prev_max = cfg.bandwidth_max_bps;
             let prev_proxy = cfg.proxy.clone();
             let prev_auth = AuthExposureSnapshot::from_config(&cfg);
             let old_profile = (cfg.storage_io_profile, cfg.max_concurrent_unpack);
             f(&mut cfg);
-            if old_profile != (cfg.storage_io_profile, cfg.max_concurrent_unpack) {
-                crate::unpack_io::Gate::refresh(&cfg);
-            }
+            let refresh = old_profile != (cfg.storage_io_profile, cfg.max_concurrent_unpack);
             let changed =
                 self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut cfg);
-            (changed, cfg.clone())
+            (changed, cfg.clone(), refresh)
         };
         let _ = self.persist_config_snapshot(&snapshot);
         self.config_revision.fetch_add(1, Ordering::SeqCst);
+        if refresh {
+            crate::unpack_io::Gate::refresh(&snapshot);
+        }
         drop(_write_guard);
         if proxy_changed {
             self.reset_provider_state_after_proxy_change();

@@ -576,7 +576,9 @@ async fn route_api_mode_inner(
             }
             (StatusCode::OK, json!({ "status": true }))
         }
-        "set_config" | "config" => handle_set_config(&state, &params),
+        "set_config" | "config" => {
+            run_blocking_api("set_config", move || handle_set_config(&state, &params)).await
+        }
         "del_config" => handle_del_config(&engine, &params),
         "set_server" => handle_set_server(&engine, &params),
         "del_server" => handle_del_server(&engine, &params),
