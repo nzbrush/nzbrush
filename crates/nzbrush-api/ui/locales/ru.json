@@ -1453,5 +1453,13 @@
   "Access denied by the server": "Сервер отказал в доступе",
   "Redirects: {n}": "Перенаправлений: {n}",
   "Path changed": "Путь изменён",
-  "Testing…": "Проверка…"
+  "Testing…": "Проверка…",
+  "Searching…": "Поиск…",
+  "Successful": "Успешно",
+  "Skipped (quota)": "Пропущено из-за квоты",
+  "Searching · {done} / {total} indexers finished": "Поиск · завершено {done} из {total} индексаторов",
+  "Waiting for indexers: {count}": "Ожидание ответа от индексаторов: {count}…",
+  "Results found: {count}": "Найдено результатов: {count}",
+  "Cancel search": "Отменить поиск",
+  "Search cancelled": "Поиск отменён"
 }

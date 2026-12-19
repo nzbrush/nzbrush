@@ -1453,5 +1453,13 @@
   "Access denied by the server": "服务器拒绝访问",
   "Redirects: {n}": "重定向 {n} 次",
   "Path changed": "路径已变化",
-  "Testing…": "测试中…"
+  "Testing…": "测试中…",
+  "Searching…": "搜索中…",
+  "Successful": "成功",
+  "Skipped (quota)": "配额不足跳过",
+  "Searching · {done} / {total} indexers finished": "正在搜索 · 已完成 {done} / {total} 个索引器",
+  "Waiting for indexers: {count}": "正在等待 {count} 个索引器响应…",
+  "Results found: {count}": "找到 {count} 条结果",
+  "Cancel search": "取消搜索",
+  "Search cancelled": "搜索已取消"
 }

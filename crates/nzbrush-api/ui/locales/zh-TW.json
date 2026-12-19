@@ -1453,5 +1453,13 @@
   "Access denied by the server": "伺服器拒絕存取",
   "Redirects: {n}": "重新導向 {n} 次",
   "Path changed": "路徑已變更",
-  "Testing…": "測試中…"
+  "Testing…": "測試中…",
+  "Searching…": "搜尋中…",
+  "Successful": "成功",
+  "Skipped (quota)": "配額不足略過",
+  "Searching · {done} / {total} indexers finished": "正在搜尋 · 已完成 {done} / {total} 個索引器",
+  "Waiting for indexers: {count}": "正在等待 {count} 個索引器回應…",
+  "Results found: {count}": "找到 {count} 筆結果",
+  "Cancel search": "取消搜尋",
+  "Search cancelled": "已取消搜尋"
 }

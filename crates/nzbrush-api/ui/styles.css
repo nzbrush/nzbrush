@@ -3441,6 +3441,23 @@ tr.q-drop-invalid td {
   display: none;
 }
 
+#search-progress .search-status-row { align-items: flex-start; }
+#search-progress-details { flex: 1 1 15rem; min-width: 0; overflow-wrap: anywhere; }
+#search-progress-label { cursor: pointer; font-weight: 600; }
+#search-progress-sources { list-style: none; padding: 0; margin: .6rem 0; }
+#search-progress-sources li {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .3rem .8rem;
+  border-block-start: 1px solid var(--border);
+  padding-block: .35rem;
+  font-variant-numeric: tabular-nums;
+}
+#search-progress-track { height: .35rem; margin-block: .45rem; }
+#search-progress-fill { transition: width .18s ease-out; }
+#search-progress-wait { overflow-wrap: anywhere; }
+
 .search-status-stack {
   display: flex;
   flex-direction: column;

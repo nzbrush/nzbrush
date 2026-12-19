@@ -2508,3 +2508,44 @@ test("invalid events suppress browser bubbles and focus only the first field per
   assert.match(read("views-config.js"), /addEventListener\("invalid", handleInvalid, true\)/);
   assert.match(read("views-config-fields.js"), /bindConfigValidation\(panel\)/);
 });
+
+test("live indexer search handles split UTF-8, read-only previews, cancellation and late frames", async () => {
+  let signal;
+  let stream;
+  const { window, getEl, fireDomReady } = createWebUiHarness({
+    TextDecoder,
+    async fetch(url, opts) {
+      if (!url.includes("search_indexers")) return new Response("{}");
+      assert.match(url, /output=ndjson/);
+      signal = opts.signal;
+      return new Response(new ReadableStream({ start(c) { stream = c; } }), {
+        headers: { "Content-Type": "application/x-ndjson" },
+      });
+    },
+  });
+  fireDomReady();
+  const app = window.NZB_APP;
+  getEl("panel-search").hidden = false;
+  app.state.authStatus = "authenticated";
+  app.state.searchCapsLoaded = true;
+  const body = getEl("search-body");
+  body.insertAdjacentHTML = (_, rows) => { body.innerHTML += rows; };
+  getEl("search-q").value = "linux";
+  getEl("search-form").dispatch("submit");
+  const bytes = new TextEncoder().encode('{"sources":["快","B"]}\n{"index":0,"state":"success","elapsed_ms":87,"items":[{"title":"<test>"}]}\n');
+  stream.enqueue(bytes.slice(0, 15));
+  stream.enqueue(bytes.slice(15));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(getEl("search-progress-label").textContent, /1 \/ 2/);
+  assert.match(getEl("search-progress-sources").innerHTML, /快/);
+  assert.match(body.innerHTML, /&lt;test&gt;/);
+  assert.doesNotMatch(body.innerHTML, /<button|<input/);
+  getEl("btn-search-cancel").dispatch("click");
+  assert.equal(signal.aborted, true);
+  stream.enqueue(new TextEncoder().encode('{"status":true,"search":{"items":[]}}\n'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.state.searchData, null);
+  assert.equal(app.state.searchLoading, false);
+  assert.equal(getEl("search-progress").hidden, true);
+  assert.equal(body.innerHTML, "");
+});

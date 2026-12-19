@@ -1453,5 +1453,13 @@
   "Access denied by the server": "เซิร์ฟเวอร์ปฏิเสธการเข้าถึง",
   "Redirects: {n}": "เปลี่ยนเส้นทาง {n} ครั้ง",
   "Path changed": "เส้นทางเปลี่ยนไป",
-  "Testing…": "กำลังทดสอบ…"
+  "Testing…": "กำลังทดสอบ…",
+  "Searching…": "กำลังค้นหา…",
+  "Successful": "สำเร็จ",
+  "Skipped (quota)": "ข้ามเพราะโควตาหมด",
+  "Searching · {done} / {total} indexers finished": "กำลังค้นหา · เสร็จแล้ว {done} / {total} ตัวจัดทำดัชนี",
+  "Waiting for indexers: {count}": "กำลังรอการตอบกลับจากตัวจัดทำดัชนี {count} ราย…",
+  "Results found: {count}": "พบ {count} รายการ",
+  "Cancel search": "ยกเลิกการค้นหา",
+  "Search cancelled": "ยกเลิกการค้นหาแล้ว"
 }

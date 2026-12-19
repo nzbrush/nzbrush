@@ -1453,5 +1453,13 @@
   "Access denied by the server": "Server hat Zugriff verweigert",
   "Redirects: {n}": "Weiterleitungen: {n}",
   "Path changed": "Pfad geändert",
-  "Testing…": "Teste…"
+  "Testing…": "Teste…",
+  "Searching…": "Suche läuft…",
+  "Successful": "Erfolgreich",
+  "Skipped (quota)": "Übersprungen (Kontingent)",
+  "Searching · {done} / {total} indexers finished": "Suche · {done} von {total} Indexern fertig",
+  "Waiting for indexers: {count}": "Warte auf Antwort von {count} Indexern…",
+  "Results found: {count}": "Treffer: {count}",
+  "Cancel search": "Suche abbrechen",
+  "Search cancelled": "Suche abgebrochen"
 }

@@ -1453,5 +1453,13 @@
   "Access denied by the server": "Acesso negado pelo servidor",
   "Redirects: {n}": "Redirecionamentos: {n}",
   "Path changed": "Caminho alterado",
-  "Testing…": "Testando…"
+  "Testing…": "Testando…",
+  "Searching…": "Pesquisando…",
+  "Successful": "Com sucesso",
+  "Skipped (quota)": "Ignorados por cota",
+  "Searching · {done} / {total} indexers finished": "Pesquisando · {done} de {total} indexadores concluídos",
+  "Waiting for indexers: {count}": "Aguardando resposta de {count} indexadores…",
+  "Results found: {count}": "Resultados encontrados: {count}",
+  "Cancel search": "Cancelar pesquisa",
+  "Search cancelled": "Pesquisa cancelada"
 }

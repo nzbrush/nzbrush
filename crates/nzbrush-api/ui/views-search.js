@@ -4,6 +4,94 @@
   const SHARED = window.NZB_VIEWS_SHARED;
   const { esc } = APP;
 
+  let searchRun = null;
+  let cancelled = false;
+
+  function searchDuration(ms) {
+    return new Intl.NumberFormat(I18N.locale(), {
+      style: "unit", unit: ms < 1000 ? "millisecond" : "second", maximumFractionDigits: 1,
+    }).format(ms < 1000 ? ms : ms / 1000);
+  }
+
+  function paintProgress(run) {
+    const box = document.getElementById("search-progress");
+    if (!box) return;
+    box.hidden = !run || (!run.pending && !run.sources.length);
+    if (box.hidden) return;
+    const labels = {
+      pending: I18N.t("Searching…"), success: I18N.t("Successful"),
+      failed: I18N.t("Failed"), timeout: I18N.t("Timeout"), skipped: I18N.t("Skipped (quota)"),
+    };
+    const total = run.sources.length;
+    const done = run.sources.filter(s => s.state !== "pending").length;
+    const summary = document.getElementById("search-progress-label");
+    if (run.pending) {
+      summary.textContent = total ? I18N.t("Searching · {done} / {total} indexers finished", { done, total }) : labels.pending;
+    } else {
+      const stats = [];
+      if (run.sources.some(s => s.state === "success")) {
+        stats.push(I18N.t("Results found: {count}", { count: run.count }));
+      }
+      for (const state of ["success", "failed", "timeout", "skipped"]) {
+        const n = run.sources.filter(s => s.state === state).length;
+        if (n) stats.push(`${labels[state]} ${n}`);
+      }
+      stats.push(searchDuration(run.elapsed));
+      summary.textContent = stats.join(" · ");
+    }
+    document.getElementById("btn-search-cancel").hidden = !run.pending;
+    document.getElementById("search-progress-track").hidden = !run.pending || !total;
+    const fill = document.getElementById("search-progress-fill");
+    if (fill.style) fill.style.width = (total ? done * 100 / total : 0) + "%";
+    const wait = document.getElementById("search-progress-wait");
+    wait.hidden = !run.pending || !run.slow || total === done;
+    wait.textContent = wait.hidden ? "" : I18N.t("Waiting for indexers: {count}", { count: total - done });
+    document.getElementById("search-progress-sources").innerHTML = run.sources.map(s => {
+      const timing = s.state === "pending" || s.state === "skipped" ? "" : " · " + searchDuration(s.elapsed);
+      return `<li><span>${esc(s.name)}</span><span>${esc(labels[s.state] + timing)}</span></li>`;
+    }).join("");
+  }
+
+  function appendPreview(tbody, source) {
+    if (!source.items?.length) return;
+    const rows = source.items.map(item => `<tr>
+      <td class="col-check" data-label="${esc(I18N.t("Select"))}"></td>
+      <td class="job-title" data-label="${esc(I18N.t("Title"))}"><span class="search-title-text">${esc(item.title)}</span></td>
+      <td data-label="${esc(I18N.t("Indexer"))}"><span class="pill">${esc(source.name)}</span></td>
+      <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(item.size_bytes))}</td>
+      <td data-label="${esc(I18N.t("Category"))}">${esc(item.category || "—")}</td>
+      <td data-label="${esc(I18N.t("Published"))}" class="col-hide-sm">${esc(I18N.formatTimestamp(item.pub_date))}</td>
+      <td data-label="${esc(I18N.t("Action"))}" class="muted">${esc(I18N.t("Preview"))}</td>
+    </tr>`).join("");
+    tbody.insertAdjacentHTML("beforeend", rows);
+  }
+
+  function receiveProgress(run, frame) {
+    if (run !== searchRun || !run.pending || run.identity !== APP.getIdentitySeq()) return;
+    if (Array.isArray(frame.sources)) {
+      run.sources = frame.sources.map(name => ({ name, state: "pending" }));
+    } else {
+      const source = run.sources[frame.index];
+      if (!source || source.state !== "pending") return;
+      Object.assign(source, { state: frame.state, elapsed: frame.elapsed_ms, items: frame.items });
+      run.arrivals.push(source);
+      appendPreview(document.getElementById("search-body"), source);
+    }
+    paintProgress(run);
+  }
+
+  function stopSearch() {
+    if (!searchRun?.pending) return;
+    clearTimeout(searchRun.timer);
+    searchRun.pending = false;
+    APP.state.channelAbort.indexer_search?.abort();
+    searchRun = null;
+    APP.state.searchLoading = false;
+    APP.state.searchData = null;
+    APP.state.searchError = "";
+    lastSearchRender = null;
+  }
+
   let lastSearchRender = null;
   let lastSearchDataRef = null;
   let lastSearchCapsRef = null;
@@ -262,18 +350,15 @@
     const batchAddBtn = document.getElementById("btn-search-add-selected");
     const filterCountEl = document.getElementById("search-filter-count");
 
+    paintProgress(searchRun);
     if (st.searchLoading) {
-      statusBox.innerHTML = `<div class="banner info" role="status"><span>${esc(I18N.t("Querying enabled indexers in parallel..."))}</span></div>`;
+      statusBox.innerHTML = "";
+      if (toolbar) toolbar.hidden = true;
+      tbody.innerHTML = "";
+      if (pager) pager.innerHTML = "";
+      for (const source of searchRun?.arrivals || []) appendPreview(tbody, source);
       if (selectAllEl) selectAllEl.disabled = true;
       if (batchAddBtn) batchAddBtn.disabled = true;
-      tbody.querySelectorAll("button, input.search-sel").forEach((el) => {
-        el.disabled = true;
-      });
-      if (pager) {
-        pager.querySelectorAll("button").forEach((el) => {
-          el.disabled = true;
-        });
-      }
       return;
     }
     if (st.searchError) {
@@ -317,6 +402,12 @@
         filterCountEl.hidden = true;
         filterCountEl.textContent = "";
       }
+      if (cancelled) {
+        statusBox.textContent = I18N.t("Search cancelled");
+        tbody.innerHTML = "";
+        if (pager) pager.innerHTML = "";
+        return;
+      }
       statusBox.innerHTML = `<div class="muted">${esc(I18N.t("Enter a search query to search all enabled indexers concurrently. Download links use opaque server-side tokens so indexer API keys are never exposed in the browser."))}</div>`;
       tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(I18N.t("No search executed yet."))}</td></tr>`;
       if (pager) pager.innerHTML = "";
@@ -331,7 +422,7 @@
     const queriedCount = Math.max(0, enabledCount - quotaSkipped.length);
     const errText = errors.map(([n, e]) => `${esc(n)}: ${esc(e)}`).join(" | ");
     const cacheAgeSecs = Number(d.cache_age_secs || 0);
-    const cacheBadge = d.cached
+    const cacheBadge = !queriedCount && !d.cached ? "" : d.cached
       ? `<span class="pill info" title="${esc(I18N.t("Served from cache ({secs}s ago)", { secs: cacheAgeSecs }))}">${esc(I18N.t("Cached ({secs}s ago)", { secs: cacheAgeSecs }))}</span>`
       : `<span class="pill ok" title="${esc(I18N.t("Live results from indexers"))}">${esc(I18N.t("Live"))}</span>`;
     const cachedControls = `<span class="search-cache-meta">${cacheBadge}<button type="button" class="secondary sm" id="btn-search-refresh" title="${esc(I18N.t("Bypass cache and re-query indexers"))}">${esc(I18N.t("Refresh"))}</button></span>`;
@@ -345,7 +436,9 @@
         `<div class="banner warn"><span>${esc(I18N.t("No enabled indexers configured. Add and enable an indexer under Config → Indexers."))}</span></div>`
       );
     } else {
-      if (errors.length && !items.length) {
+      if (searchRun?.sources.length && !errors.length && queriedCount > 0) {
+        banners.push(`<div class="search-status-row">${cachedControls}</div>`);
+      } else if (errors.length && errors.length === queriedCount) {
         banners.push(
           `<div class="banner danger search-status-row" role="alert"><span>${esc(I18N.t("All queried indexers failed"))}: ${errText}</span>${cachedControls}</div>`
         );
@@ -355,6 +448,8 @@
         );
       } else if (queriedCount === 0 && quotaSkipped.length > 0 && !items.length) {
         // All enabled indexers were skipped due to quota; the dedicated quota banner below is shown alone.
+      } else if (d.cached) {
+        banners.push(`<div class="banner info search-status-row"><span>${esc(I18N.t("Results found: {count}", { count: items.length }))}</span>${cachedControls}</div>`);
       } else if (!items.length) {
         banners.push(
           `<div class="banner info search-status-row"><span>${esc(I18N.t("No results. Indexers queried: {n}.", { n: queriedCount }))}</span>${cachedControls}</div>`
@@ -489,6 +584,9 @@
   async function executeIndexerSearch(opts = {}) {
     const st = APP.state;
     const q = String(st.searchQuery || "").trim();
+    stopSearch();
+    cancelled = false;
+    searchRun = null;
     if (!hasRunnableSearch(st)) {
       st.searchLoading = false;
       st.searchData = null;
@@ -497,6 +595,12 @@
       return;
     }
     const startIdentity = APP.getIdentitySeq();
+    const run = { identity: startIdentity, pending: true, sources: [], arrivals: [] };
+    searchRun = run;
+    run.timer = setTimeout(() => {
+      if (searchRun === run && run.pending) { run.slow = true; paintProgress(run); }
+    }, 2000);
+    st.searchData = null;
     st.searchLoading = true;
     st.searchError = "";
     renderSearch();
@@ -520,10 +624,17 @@
     if (opts && opts.nocache) params.nocache = "1";
     const res = await APP.apiRequest(
       "search_indexers",
-      params,
-      { channel: "indexer_search" }
+      { ...params, output: "ndjson" },
+      { channel: "indexer_search", onSearchFrame: frame => receiveProgress(run, frame) }
     );
-    if (res.stale || APP.getIdentitySeq() !== startIdentity) return;
+    clearTimeout(run.timer);
+    if (searchRun !== run || res.stale || APP.getIdentitySeq() !== startIdentity) return;
+    run.pending = false;
+    run.elapsed = res.data?.elapsed_ms || 0;
+    run.count = res.data?.search?.items?.length || 0;
+    run.arrivals = [];
+    for (const source of run.sources) delete source.items;
+    if (!res.ok || !run.sources.length) searchRun = null;
     st.searchLoading = false;
     st.searchError = res.ok ? "" : res.error || I18N.t("Search failed");
     st.searchData = res.ok ? (res.data && res.data.search) || { items: [], errors: [] } : null;
@@ -622,6 +733,9 @@
       APP.state.searchImdbId = document.getElementById("search-imdbid").value;
       APP.state.searchTmdbId = document.getElementById("search-tmdbid").value;
       if (!hasRunnableSearch(APP.state)) {
+        stopSearch();
+        searchRun = null;
+        APP.state.searchData = null;
         APP.state.searchError = I18N.t("Enter a search query or structured ID.");
         renderSearch();
         document.getElementById("search-q")?.focus();
@@ -629,6 +743,13 @@
       }
       APP.state.searchOffset = 0;
       executeIndexerSearch();
+    });
+    document.getElementById("btn-search-cancel").addEventListener("click", () => {
+      if (!searchRun?.pending) return;
+      stopSearch();
+      cancelled = true;
+      renderSearch();
+      document.getElementById("search-q")?.focus();
     });
     document.getElementById("search-status-box").addEventListener("click", (ev) => {
       if (ev.target.closest("#btn-search-refresh")) {
@@ -711,6 +832,14 @@
   }
 
   SHARED.registerReset(() => {
+    stopSearch();
+    cancelled = false;
+    searchRun = null;
+    paintProgress(null);
+    for (const id of ["search-progress-sources", "search-progress-label", "search-progress-wait", "search-body", "search-status-box"]) {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = "";
+    }
     selectedSearchTokens.clear();
     queuedSearchTokens.clear();
     searchBatchAdding = false;

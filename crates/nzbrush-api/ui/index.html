@@ -327,6 +327,17 @@
                   <input id="search-tmdbid" type="text" inputmode="numeric" maxlength="16" placeholder="TMDb ID" data-i18n-placeholder="TMDb ID" aria-label="TMDb ID" data-i18n-aria-label="TMDb ID" style="flex:0 1 9rem;min-width:0;" />
                 </div>
               </form>
+              <div id="search-progress" hidden>
+                <div class="search-status-row">
+                  <details id="search-progress-details">
+                    <summary id="search-progress-label" aria-live="polite"></summary>
+                    <ul id="search-progress-sources"></ul>
+                  </details>
+                  <button type="button" id="btn-search-cancel" class="secondary sm" data-i18n="Cancel search">Cancel search</button>
+                </div>
+                <div id="search-progress-track" class="progress-bar" aria-hidden="true"><div id="search-progress-fill" class="progress-fill"></div></div>
+                <div id="search-progress-wait" class="muted" role="status" hidden></div>
+              </div>
               <div id="search-status-box" aria-live="polite"></div>
               <div id="search-toolbar" class="search-toolbar row-between" hidden>
                 <div class="row search-controls">

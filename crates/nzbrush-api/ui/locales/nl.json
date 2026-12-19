@@ -1453,5 +1453,13 @@
   "Access denied by the server": "Toegang geweigerd door de server",
   "Redirects: {n}": "Omleidingen: {n}",
   "Path changed": "Pad gewijzigd",
-  "Testing…": "Bezig met testen…"
+  "Testing…": "Bezig met testen…",
+  "Searching…": "Zoeken…",
+  "Successful": "Geslaagd",
+  "Skipped (quota)": "Overgeslagen (quotum)",
+  "Searching · {done} / {total} indexers finished": "Zoeken · {done} van {total} indexers klaar",
+  "Waiting for indexers: {count}": "Wachten op {count} indexers…",
+  "Results found: {count}": "Resultaten gevonden: {count}",
+  "Cancel search": "Zoeken annuleren",
+  "Search cancelled": "Zoeken geannuleerd"
 }

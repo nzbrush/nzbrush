@@ -1453,5 +1453,13 @@
   "Access denied by the server": "サーバーがアクセスを拒否しました",
   "Redirects: {n}": "リダイレクト {n} 回",
   "Path changed": "パス変更あり",
-  "Testing…": "テスト中…"
+  "Testing…": "テスト中…",
+  "Searching…": "検索中…",
+  "Successful": "成功",
+  "Skipped (quota)": "上限到達でスキップ",
+  "Searching · {done} / {total} indexers finished": "検索中 · インデクサー {done} / {total} 件完了",
+  "Waiting for indexers: {count}": "残り {count} 件の応答を待っています…",
+  "Results found: {count}": "検索結果 {count} 件",
+  "Cancel search": "検索をキャンセル",
+  "Search cancelled": "検索をキャンセルしました"
 }

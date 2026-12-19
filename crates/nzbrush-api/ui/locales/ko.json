@@ -1453,5 +1453,13 @@
   "Access denied by the server": "서버에서 접근을 거부했습니다",
   "Redirects: {n}": "리디렉션 {n}회",
   "Path changed": "경로 변경됨",
-  "Testing…": "테스트 중…"
+  "Testing…": "테스트 중…",
+  "Searching…": "검색 중…",
+  "Successful": "성공",
+  "Skipped (quota)": "한도 초과로 건너뜀",
+  "Searching · {done} / {total} indexers finished": "검색 중 · 인덱서 {done} / {total}개 완료",
+  "Waiting for indexers: {count}": "인덱서 {count}개의 응답을 기다리는 중…",
+  "Results found: {count}": "검색 결과 {count}개",
+  "Cancel search": "검색 취소",
+  "Search cancelled": "검색이 취소되었습니다"
 }

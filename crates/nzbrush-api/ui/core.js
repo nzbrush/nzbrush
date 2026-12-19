@@ -655,6 +655,34 @@
     return state.channelSeq[tok.channel] !== tok.seq;
   }
 
+  // Each intermediate line is a preview. Only the terminal status frame is
+  // an API result. Never replay an interrupted request against paid sources.
+  async function readSearchStream(resp, onFrame, stale) {
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (!stale()) {
+        const { done, value } = await reader.read();
+        if (stale() || done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let end;
+        while ((end = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, end);
+          buffer = buffer.slice(end + 1);
+          if (!line.trim()) continue;
+          const frame = JSON.parse(line);
+          if (typeof frame.status === "boolean") return frame;
+          if (stale()) break;
+          onFrame(frame);
+        }
+      }
+      throw new Error("Incomplete search");
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+  }
+
   async function apiRequest(mode, params = {}, opts = {}) {
     const { method = "GET", body = null, channel = null, allowErrorStatus = false } = opts;
     const tok = nextChannelToken(channel);
@@ -710,6 +738,15 @@
       return { stale: true, ok: false, httpStatus: resp.status, error: tr("Stale response ignored") };
     }
 
+    if (opts.onSearchFrame && resp.ok && resp.headers.get("content-type")?.startsWith("application/x-ndjson")) {
+      const stale = () => idSeq !== state.identitySeq || isTokenStale(tok) || tok?.signal.aborted;
+      try {
+        const data = await readSearchStream(resp, opts.onSearchFrame, stale);
+        return { ok: data.status, httpStatus: resp.status, stale: stale(), data, error: data.error };
+      } catch {
+        return { ok: false, stale: stale(), error: tr("Search failed") };
+      }
+    }
     if (opts.nzb && resp.ok && resp.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() === "application/x-nzb") {
       try {
         const blob = await resp.blob();
