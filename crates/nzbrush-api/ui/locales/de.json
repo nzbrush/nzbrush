@@ -1539,5 +1539,11 @@
   "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "Direkte Geschwindigkeitstests erlauben (je 16 MiB für IPv4 und IPv6)",
   "Public speed test file path (at least 64 KiB)": "Pfad zur öffentlichen Testdatei (mind. 64 KiB)",
   "Test speed": "Geschwindigkeit testen",
-  "Show desktop tray icon after restart (Linux requires yad)": "Nach Neustart Tray-Symbol anzeigen (Linux benötigt yad)"
+  "Show desktop tray icon after restart (Linux requires yad)": "Nach Neustart Tray-Symbol anzeigen (Linux benötigt yad)",
+  "Publish new job folders by renaming a staged folder": "Neue Auftragsordner nach Vorbereitung durch Umbenennen bereitstellen",
+  "Rename the new item": "Neuen Eintrag umbenennen",
+  "Skip existing files": "Vorhandene Dateien überspringen",
+  "Overwrite existing files permanently": "Vorhandene Dateien unwiderruflich überschreiben",
+  "Fail the job": "Auftrag als fehlgeschlagen markieren",
+  "When output names conflict": "Bei Namenskonflikten im Ziel"
 }

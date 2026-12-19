@@ -338,6 +338,7 @@ fn build_switch_plan(
     include_switch!(ionice);
     include_switch!(disable_archive);
     include_switch!(tray_icon);
+    include_switch!(folder_rename);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -518,6 +519,7 @@ fn apply_switch_plan(
             "ionice" => candidate.ionice = parsed_cfg.ionice.clone(),
             "disable_archive" => candidate.disable_archive = parsed_cfg.disable_archive,
             "tray_icon" => candidate.tray_icon = parsed_cfg.tray_icon,
+            "folder_rename" => candidate.folder_rename = parsed_cfg.folder_rename,
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

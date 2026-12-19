@@ -304,6 +304,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["sw-max_url_retries", "max_url_retries", "NZB URL retries"],
       ["sw-propdelay", "propagation_delay", "Wait after posting (minutes)"],
       ["sw-auto_sort", "auto_sort", "Sort within each priority when adding jobs"],
+      ["sw-publish_conflict", "publish_conflict", "When output names conflict"],
+      ["sw-folder_rename", "folder_rename", "Publish new job folders by renaming a staged folder"],
       ["sw-max_foldername_length", "max_foldername_length", "Maximum folder name length (characters)"],
       ["sw-nice", "nice", "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)"],
       ["sw-ionice", "ionice", "Post-processing I/O priority (0 = highest, 7 = lowest)"],

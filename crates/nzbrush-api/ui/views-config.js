@@ -94,6 +94,9 @@
     if (!form) return;
     bindSave(form, async (submitted) => {
       const entries = APP.collectFormEntries(form);
+      if (entries.some(([k,v]) => k === "publish_conflict" && v === "overwrite") &&
+          APP.state.config?.misc?.publish_conflict !== "overwrite" &&
+          !await confirmChange(document.getElementById("sw-publish_conflict"), I18N.t("This cannot be undone."), "", I18N.t("Overwrite existing files permanently"), I18N.t("When output names conflict"))) return;
       const res = await saveMiscPair("batch", JSON.stringify(entries));
       if (!res.ok) return form.showSaveError(res);
       APP.formSaved(submitted);
@@ -924,6 +927,8 @@
             ${timingBadge("next_use")}
             ${checks(ppChecks)}
             <div class="grid-2">
+              ${uiSelect({ id: "sw-publish_conflict", param: "publish_conflict", label: I18N.t("When output names conflict"), selected:m.publish_conflict || "rename", options:[["rename",I18N.t("Rename the new item")],["skip",I18N.t("Skip existing files")],["overwrite",I18N.t("Overwrite existing files permanently")],["fail",I18N.t("Fail the job")]] })}
+              ${uiCheck({ id: "sw-folder_rename", param: "folder_rename", label: I18N.t("Publish new job folders by renaming a staged folder"), checked:m.folder_rename !== false })}
               ${uiField({ id: "sw-max_foldername_length", param: "max_foldername_length", trim: true, type: "number", min: 1, max: 245, label: I18N.t("Maximum folder name length (characters)"), value: m.max_foldername_length ?? 245 })}
               ${m.postproc_priority_supported ? uiField({ id: "sw-nice", param: "nice", label: I18N.t("Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)"), type:"number", min:0, max:19, value:m.nice ?? 0 }) : ""}
               ${m.postproc_priority_supported ? uiSelect({ id: "sw-ionice", param: "ionice", label: I18N.t("Post-processing I/O priority (0 = highest, 7 = lowest)"), options:[["",I18N.t("Inherit")], ...Array.from({length:8},(_,i)=>[String(i),String(i)]), ["idle",I18N.t("Idle")]], selected:m.ionice || "" }) : ""}

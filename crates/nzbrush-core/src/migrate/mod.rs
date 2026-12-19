@@ -518,6 +518,7 @@ pub fn import_legacy_ini_with_context(
         }),
         bool_setting!("disable_archive", disable_archive),
         bool_setting!("tray_icon", tray_icon),
+        bool_setting!("folder_rename", folder_rename),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

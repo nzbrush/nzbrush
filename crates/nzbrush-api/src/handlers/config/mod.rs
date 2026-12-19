@@ -696,6 +696,29 @@ fn apply_misc_setting(
         }
         "disable_archive" => misc_bool!(disable_archive),
         "tray_icon" => misc_bool!(tray_icon),
+        "publish_conflict" | "overwrite_files" => {
+            use nzbrush_core::config::PublishConflict;
+            if keyword == "overwrite_files" {
+                let Some(overwrite) = crate::web_api::parse_bool_opt(Some(value)) else {
+                    return bad_request("Invalid overwrite_files");
+                };
+                c.publish_conflict = if overwrite {
+                    PublishConflict::Overwrite
+                } else {
+                    PublishConflict::Rename
+                };
+                return misc_ok("overwrite_files", overwrite);
+            }
+            c.publish_conflict = match value.trim().to_ascii_lowercase().as_str() {
+                "rename" => PublishConflict::Rename,
+                "skip" => PublishConflict::Skip,
+                "overwrite" => PublishConflict::Overwrite,
+                "fail" => PublishConflict::Fail,
+                _ => return bad_request("Invalid publish_conflict"),
+            };
+            return misc_ok("publish_conflict", c.publish_conflict);
+        }
+        "folder_rename" => misc_bool!(folder_rename),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

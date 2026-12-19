@@ -1539,5 +1539,11 @@
   "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "允許直連測速（IPv4 與 IPv6 各最多 16 MiB）",
   "Public speed test file path (at least 64 KiB)": "公開測速檔案路徑（至少 64 KiB）",
   "Test speed": "測速",
-  "Show desktop tray icon after restart (Linux requires yad)": "重新啟動後顯示系統匣圖示（Linux 需安裝 yad）"
+  "Show desktop tray icon after restart (Linux requires yad)": "重新啟動後顯示系統匣圖示（Linux 需安裝 yad）",
+  "Publish new job folders by renaming a staged folder": "新任務目錄備妥後整批重新命名發佈",
+  "Rename the new item": "重新命名新檔案或目錄",
+  "Skip existing files": "略過現有檔案",
+  "Overwrite existing files permanently": "永久覆寫現有檔案",
+  "Fail the job": "將任務標記為失敗",
+  "When output names conflict": "輸出名稱衝突時"
 }

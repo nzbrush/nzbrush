@@ -952,6 +952,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
         ("ionice", "idle"),
         ("ipv6_staging", "1"),
         ("selftest_path", "/test.bin"),
+        ("publish_conflict", "skip"),
         ("selftest_host", "ip.example.org"),
         ("local_ranges", "127.0.0.1, 10.2.0.0/16"),
         ("quota_day", "7 19:30"),
@@ -985,6 +986,10 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
     }
     assert!(!saved.verify_xff_header);
     assert_eq!(saved.frame_ancestors, ["https://ui.example"]);
+    assert_eq!(
+        saved.publish_conflict,
+        nzbrush_core::config::PublishConflict::Skip
+    );
     assert_eq!(saved.ssdp_broadcast_interval, 38);
     assert_eq!(saved.local_ranges, ["127.0.0.1", "10.2.0.0/16"]);
     assert_eq!(saved.rss_odd_titles, ["example.org"]);
@@ -1000,6 +1005,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
         ("nice", "20"),
         ("ionice", "8"),
         ("selftest_path", "/test.bin?key=bad"),
+        ("publish_conflict", "bogus"),
         ("selftest_host", "untrusted.invalid/?q=test"),
         ("local_ranges", "10.0.0.0/99"),
         ("host_whitelist", "example.com:555"),
