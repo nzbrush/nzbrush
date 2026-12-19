@@ -297,6 +297,9 @@ fn build_switch_plan(
     include_switch!(enable_season_sorting);
     include_switch!(ext_rename_ignore);
     include_switch!(max_foldername_length);
+    include_switch!(ignore_unrar_dates);
+    include_switch!(par2_file_threads);
+    include_switch!(direct_unpack_threads);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -431,6 +434,11 @@ fn apply_switch_plan(
             }
             "max_foldername_length" => {
                 candidate.max_foldername_length = parsed_cfg.max_foldername_length
+            }
+            "ignore_unrar_dates" => candidate.ignore_unrar_dates = parsed_cfg.ignore_unrar_dates,
+            "par2_file_threads" => candidate.par2_file_threads = parsed_cfg.par2_file_threads,
+            "direct_unpack_threads" => {
+                candidate.direct_unpack_threads = parsed_cfg.direct_unpack_threads
             }
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,

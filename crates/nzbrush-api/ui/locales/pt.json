@@ -1499,5 +1499,8 @@
   "Detect individual episodes in season packs": "Detectar episódios em pacotes de temporada",
   "Keep these extensions during deobfuscation": "Preservar estas extensões ao desofuscar",
   "Maximum folder name length (characters)": "Tamanho máximo do nome da pasta (caracteres)",
-  "Multipart label (%1 = part number)": "Rótulo de partes (%1 = número)"
+  "Multipart label (%1 = part number)": "Rótulo de partes (%1 = número)",
+  "Use extraction time instead of original RAR timestamps": "Usar a hora de extração para arquivos RAR",
+  "PAR2 file verification threads (0 = inherit)": "Threads de verificação PAR2 (0 = herdar)",
+  "Concurrent Direct Unpack sessions (0 = inherit)": "Extrações diretas simultâneas (0 = herdar)"
 }

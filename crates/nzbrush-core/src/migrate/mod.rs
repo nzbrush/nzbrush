@@ -316,6 +316,38 @@ pub fn import_legacy_ini_with_context(
                 }
             },
         ),
+        bool_setting!("ignore_unrar_dates", ignore_unrar_dates),
+        ("par2_file_threads", "par2_file_threads", true, |v, c| {
+            if let Some(x) = v
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (0..=64).contains(n))
+            {
+                c.par2_file_threads = x;
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Warning("Invalid par2_file_threads".into())
+            }
+        }),
+        (
+            "direct_unpack_threads",
+            "direct_unpack_threads",
+            true,
+            |v, c| {
+                if let Some(x) = v
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (0..=4).contains(n))
+                {
+                    c.direct_unpack_threads = x;
+                    MiscOutcome::Applied
+                } else {
+                    MiscOutcome::Warning("Invalid direct_unpack_threads".into())
+                }
+            },
+        ),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

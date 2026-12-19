@@ -1499,5 +1499,8 @@
   "Detect individual episodes in season packs": "Определять серии в раздачах целых сезонов",
   "Keep these extensions during deobfuscation": "Сохранять эти расширения при восстановлении имён",
   "Maximum folder name length (characters)": "Максимальная длина имени папки в символах",
-  "Multipart label (%1 = part number)": "Метка части (%1 — номер)"
+  "Multipart label (%1 = part number)": "Метка части (%1 — номер)",
+  "Use extraction time instead of original RAR timestamps": "Использовать время распаковки для файлов из RAR",
+  "PAR2 file verification threads (0 = inherit)": "Потоки проверки PAR2 (0 — наследовать)",
+  "Concurrent Direct Unpack sessions (0 = inherit)": "Одновременные распаковки при загрузке (0 — наследовать)"
 }

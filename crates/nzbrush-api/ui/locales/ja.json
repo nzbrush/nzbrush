@@ -1499,5 +1499,8 @@
   "Detect individual episodes in season packs": "シーズンパックから各話を識別",
   "Keep these extensions during deobfuscation": "ファイル名復元時に保持する拡張子",
   "Maximum folder name length (characters)": "フォルダー名の最大文字数",
-  "Multipart label (%1 = part number)": "分割ラベル（%1 は連番）"
+  "Multipart label (%1 = part number)": "分割ラベル（%1 は連番）",
+  "Use extraction time instead of original RAR timestamps": "RAR の更新日時を展開日時に設定",
+  "PAR2 file verification threads (0 = inherit)": "PAR2 ファイル検証スレッド数（0 は継承）",
+  "Concurrent Direct Unpack sessions (0 = inherit)": "同時直接展開数（0 は継承）"
 }

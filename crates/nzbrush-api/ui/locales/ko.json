@@ -1499,5 +1499,8 @@
   "Detect individual episodes in season packs": "시즌 묶음에서 개별 에피소드 인식",
   "Keep these extensions during deobfuscation": "파일명 복원 시 유지할 확장자",
   "Maximum folder name length (characters)": "폴더 이름 최대 글자 수",
-  "Multipart label (%1 = part number)": "분할 파일 표시 (%1은 번호)"
+  "Multipart label (%1 = part number)": "분할 파일 표시 (%1은 번호)",
+  "Use extraction time instead of original RAR timestamps": "RAR 파일 수정 시각을 압축 해제 시각으로 설정",
+  "PAR2 file verification threads (0 = inherit)": "PAR2 파일 검증 스레드 수 (0은 상속)",
+  "Concurrent Direct Unpack sessions (0 = inherit)": "동시 직접 압축 해제 수 (0은 상속)"
 }

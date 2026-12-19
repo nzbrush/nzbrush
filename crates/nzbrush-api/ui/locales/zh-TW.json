@@ -1499,5 +1499,8 @@
   "Detect individual episodes in season packs": "從整季套件辨識各集",
   "Keep these extensions during deobfuscation": "還原檔名時保留這些副檔名",
   "Maximum folder name length (characters)": "目錄名稱長度上限（字元）",
-  "Multipart label (%1 = part number)": "多檔案編號格式（%1 為序號）"
+  "Multipart label (%1 = part number)": "多檔案編號格式（%1 為序號）",
+  "Use extraction time instead of original RAR timestamps": "解壓 RAR 時將檔案修改時間設為解壓時間",
+  "PAR2 file verification threads (0 = inherit)": "PAR2 檔案驗證執行緒數（0 為繼承）",
+  "Concurrent Direct Unpack sessions (0 = inherit)": "邊下載邊解壓縮並行數（0 為繼承）"
 }

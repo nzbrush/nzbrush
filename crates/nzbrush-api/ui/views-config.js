@@ -940,6 +940,7 @@
     ];
     const ppChecks = [
       ["sw-flat", "flat_unpack", I18N.t("Ignore subfolders when unpacking")],
+      ["sw-ignore_unrar_dates", "ignore_unrar_dates", I18N.t("Use extraction time instead of original RAR timestamps")],
       ["sw-enable_unrar", "enable_unrar", I18N.t("Extract RAR archives")],
       ["sw-enable_7zip", "enable_7zip", I18N.t("Extract 7z archives")],
       ["sw-enable_tar", "enable_tar", I18N.t("Extract TAR archives")],
@@ -976,6 +977,8 @@
               ${uiField({ id: "sw-propdelay", param: "propagation_delay", type: "number", min: 0, label: I18N.t("Wait after posting (minutes)"), value: m.propagation_delay ?? 0 })}
               ${uiSelect({ id: "sw-auto_sort", param: "auto_sort", label: I18N.t("Sort within each priority when adding jobs"), options: [["", I18N.t("Off")], ["remaining asc", I18N.t("Most progress first")], ["remaining_bytes asc", I18N.t("Least remaining data first")], ["avg_age desc", I18N.t("Post age, oldest first")], ["avg_age asc", I18N.t("Post age, newest first")], ["name asc", I18N.t("Name, A → Z")], ["name desc", I18N.t("Name, Z → A")], ["size asc", I18N.t("Size, smallest first")], ["size desc", I18N.t("Size, largest first")]], selected: m.auto_sort || "" })}
               ${uiField({ id: "sw-max_foldername_length", param: "max_foldername_length", trim: true, type: "number", min: 1, max: 245, label: I18N.t("Maximum folder name length (characters)"), value: m.max_foldername_length ?? 245 })}
+              ${uiField({ id: "sw-par2_file_threads", param: "par2_file_threads", trim: true, type: "number", min: 0, max: 64, label: I18N.t("PAR2 file verification threads (0 = inherit)"), value: m.par2_file_threads ?? 0 })}
+              ${uiField({ id: "sw-direct_unpack_threads", param: "direct_unpack_threads", trim: true, type: "number", min: 0, max: 4, label: I18N.t("Concurrent Direct Unpack sessions (0 = inherit)"), value: m.direct_unpack_threads ?? 0 })}
               ${uiField({ id: "sw-size_limit", param: "size_limit", trim: true, label: I18N.t("Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"), value: m.size_limit ?? 0 })}
             </div>
           </div>

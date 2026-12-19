@@ -515,6 +515,27 @@ fn apply_misc_setting(
             c.max_foldername_length = v;
             return misc_ok("max_foldername_length", v);
         }
+        "ignore_unrar_dates" => misc_bool!(ignore_unrar_dates),
+        "par2_file_threads" => {
+            let Ok(v) = value.trim().parse::<usize>() else {
+                return bad_request("Invalid par2_file_threads");
+            };
+            if !(0..=64).contains(&v) {
+                return bad_request("Invalid par2_file_threads");
+            }
+            c.par2_file_threads = v;
+            return misc_ok("par2_file_threads", v);
+        }
+        "direct_unpack_threads" => {
+            let Ok(v) = value.trim().parse::<usize>() else {
+                return bad_request("Invalid direct_unpack_threads");
+            };
+            if !(0..=4).contains(&v) {
+                return bad_request("Invalid direct_unpack_threads");
+            }
+            c.direct_unpack_threads = v;
+            return misc_ok("direct_unpack_threads", v);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

@@ -1499,5 +1499,8 @@
   "Detect individual episodes in season packs": "Afleveringen in seizoenspakketten herkennen",
   "Keep these extensions during deobfuscation": "Deze extensies bij naamherstel behouden",
   "Maximum folder name length (characters)": "Maximale mapnaamlengte (tekens)",
-  "Multipart label (%1 = part number)": "Deellabel (%1 = nummer)"
+  "Multipart label (%1 = part number)": "Deellabel (%1 = nummer)",
+  "Use extraction time instead of original RAR timestamps": "Uitpaktijd als wijzigingstijd voor RAR gebruiken",
+  "PAR2 file verification threads (0 = inherit)": "Threads voor PAR2-bestandscontrole (0 = overnemen)",
+  "Concurrent Direct Unpack sessions (0 = inherit)": "Gelijktijdige directe uitpaksessies (0 = overnemen)"
 }
