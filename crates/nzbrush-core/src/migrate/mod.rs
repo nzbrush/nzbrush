@@ -486,6 +486,7 @@ pub fn import_legacy_ini_with_context(
                 MiscOutcome::Warning("Invalid ionice".into())
             }
         }),
+        bool_setting!("disable_archive", disable_archive),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

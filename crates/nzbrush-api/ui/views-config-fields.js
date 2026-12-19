@@ -327,6 +327,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["sw-quota_day", "quota_day", "Quota reset day (1 = Monday, optional HH:MM)"],
       ["sw-qperiod", "quota_period", "Quota Period"],
       ["sw-qresume", "quota_resume", "Auto-resume queue when quota period resets"],
+      ["sw-disable_archive", "disable_archive", "Skip archiving by default when deleting history"],
       ["sw-hret", "history_retention", "History Retention Policy"],
     ],
     sorting: [

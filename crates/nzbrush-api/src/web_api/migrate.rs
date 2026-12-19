@@ -336,6 +336,7 @@ fn build_switch_plan(
     include_switch!(keep_awake);
     include_switch!(nice);
     include_switch!(ionice);
+    include_switch!(disable_archive);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -514,6 +515,7 @@ fn apply_switch_plan(
             "keep_awake" => candidate.keep_awake = parsed_cfg.keep_awake,
             "nice" => candidate.nice = parsed_cfg.nice,
             "ionice" => candidate.ionice = parsed_cfg.ionice.clone(),
+            "disable_archive" => candidate.disable_archive = parsed_cfg.disable_archive,
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

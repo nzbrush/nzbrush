@@ -1533,5 +1533,7 @@
   "Trusted HTTPS origins allowed to embed this interface": "Origini HTTPS attendibili per incorporare l’interfaccia",
   "Quota reset time zone (IANA)": "Fuso orario di azzeramento quota (IANA)",
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "Incremento nice CPU in post-elaborazione (0 eredita, 19 priorità minima)",
-  "Post-processing I/O priority (0 = highest, 7 = lowest)": "Priorità I/O dopo il download (0 massima, 7 minima)"
+  "Post-processing I/O priority (0 = highest, 7 = lowest)": "Priorità I/O dopo il download (0 massima, 7 minima)",
+  "Skip archiving by default when deleting history": "Per impostazione predefinita salta l’archiviazione quando elimini la cronologia",
+  "Archive entries and keep files": "Archivia voci e conserva i file"
 }

@@ -1533,5 +1533,7 @@
   "Trusted HTTPS origins allowed to embed this interface": "Vertrouwde HTTPS-bronnen die de interface mogen insluiten",
   "Quota reset time zone (IANA)": "Tijdzone voor quotumherstel (IANA)",
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "Nice-verhoging voor nabewerking (0 overnemen, 19 laagste prioriteit)",
-  "Post-processing I/O priority (0 = highest, 7 = lowest)": "I/O-prioriteit nabewerking (0 hoogst, 7 laagst)"
+  "Post-processing I/O priority (0 = highest, 7 = lowest)": "I/O-prioriteit nabewerking (0 hoogst, 7 laagst)",
+  "Skip archiving by default when deleting history": "Standaard niet archiveren bij het verwijderen van geschiedenis",
+  "Archive entries and keep files": "Items archiveren en bestanden behouden"
 }

@@ -1533,5 +1533,7 @@
   "Trusted HTTPS origins allowed to embed this interface": "Доверенные источники HTTPS для встраивания интерфейса",
   "Quota reset time zone (IANA)": "Часовой пояс сброса квоты (IANA)",
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "Добавка nice при обработке (0 наследовать, 19 низший приоритет)",
-  "Post-processing I/O priority (0 = highest, 7 = lowest)": "Приоритет ввода-вывода при обработке (0 высший, 7 низший)"
+  "Post-processing I/O priority (0 = highest, 7 = lowest)": "Приоритет ввода-вывода при обработке (0 высший, 7 низший)",
+  "Skip archiving by default when deleting history": "По умолчанию удалять историю без архивации",
+  "Archive entries and keep files": "Архивировать записи и сохранить файлы"
 }

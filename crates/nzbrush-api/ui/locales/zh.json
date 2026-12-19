@@ -1533,5 +1533,7 @@
   "Trusted HTTPS origins allowed to embed this interface": "允许嵌入本界面的可信 HTTPS 来源",
   "Quota reset time zone (IANA)": "配额重置时区（IANA）",
   "Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)": "后处理 CPU 降优先级幅度（0 继承，19 最低）",
-  "Post-processing I/O priority (0 = highest, 7 = lowest)": "后处理 I/O 优先级（0 最高，7 最低）"
+  "Post-processing I/O priority (0 = highest, 7 = lowest)": "后处理 I/O 优先级（0 最高，7 最低）",
+  "Skip archiving by default when deleting history": "删除历史记录时默认跳过归档",
+  "Archive entries and keep files": "归档记录并保留文件"
 }

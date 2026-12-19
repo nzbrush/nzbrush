@@ -119,6 +119,33 @@ fn handle_history_sync(
                         .filter(|s| !s.is_empty())
                         .collect(),
                 };
+                // Explicit file removal and archived purges must remain destructive only
+                // when requested. Ordinary deletes follow the administrator's preference.
+                let permanent = match params.get("permanent") {
+                    None => engine.config_snapshot().disable_archive,
+                    Some(v) => match web_api::parse_bool_opt(Some(v)) {
+                        Some(v) => v,
+                        None => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                json!({"status":false,"error":"Invalid permanent flag"}),
+                            )
+                        }
+                    },
+                };
+                if !permanent && !del_files && !include_archived {
+                    let mut failed = Vec::new();
+                    let total = target_ids.len();
+                    for id in target_ids {
+                        if !engine.archive_history_item(&id, true).unwrap_or(false) {
+                            failed.push(id);
+                        }
+                    }
+                    return (
+                        StatusCode::OK,
+                        json!({"status":failed.is_empty(),"archived":total-failed.len(),"failed_ids":failed,"del_files":false}),
+                    );
+                }
                 return (
                     StatusCode::OK,
                     run_batch_delete(target_ids, del_files, "history", |id, df| {
@@ -295,6 +322,7 @@ fn handle_history_sync(
         json!({
             "history": {
                 "version": API_VERSION,
+                "disable_archive":engine.config_snapshot().disable_archive,
                 "noofslots": totals.count + ppslots,
                 "noofslots_total": final_unfiltered + active_total,
                 "ppslots": ppslots,

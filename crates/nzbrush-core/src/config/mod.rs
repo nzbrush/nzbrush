@@ -1203,6 +1203,7 @@ pub struct Config {
     /// History retention policy ("all", "keep:<N>", "days:<N>", "archive").
     #[serde(deserialize_with = "deserialize_history_retention")]
     pub history_retention: String,
+    pub disable_archive: bool,
     pub config_lock: bool,
     pub inet_exposure: InetExposure,
     pub verify_xff_header: bool,
@@ -1422,6 +1423,7 @@ impl Default for Config {
             ui_color_scheme: "auto".to_string(),
             ui_theme: "rush".to_string(),
             ui_refresh_secs: 2,
+            disable_archive: true,
             history_retention: "all".to_string(),
             config_lock: false,
             inet_exposure: InetExposure::FullWeb,

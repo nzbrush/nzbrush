@@ -140,6 +140,7 @@ fn build_misc_config_map(
         "keep_awake": cfg.keep_awake,
         "nice": cfg.nice,
         "ionice": cfg.ionice,
+        "disable_archive": cfg.disable_archive,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

@@ -1623,3 +1623,26 @@ async fn special_depth_tracks_fixed_base_and_adaptive_ceiling() {
         assert_eq!(item["fixed_depth"], fixed);
     }
 }
+
+#[tokio::test]
+async fn history_archive_default_can_be_overridden_explicitly() {
+    let api = TestApiHarness::new(false).await;
+    api.engine
+        .upsert_history_record(&test_history_record("arch1", "one", "Completed", 21))
+        .unwrap();
+    api.engine.update_config(|c| c.disable_archive = false);
+    let route = "mode=history&name=delete&value=arch1";
+    assert_eq!(api.post_json(route).await["archived"], 1);
+    assert!(
+        api.engine
+            .get_history_item("arch1")
+            .unwrap()
+            .unwrap()
+            .archived
+    );
+    assert_eq!(
+        api.post_json(&format!("{route}&permanent=1")).await["status"],
+        true
+    );
+    assert!(api.engine.get_history_item("arch1").unwrap().is_none());
+}

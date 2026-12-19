@@ -509,6 +509,10 @@
 
   /* History Delete / Purge Confirmation Modal */
   function confirmHistoryDelete({ scopeLabel, valueParam, targetNames = [], targetPaths = [], showArchiveOption = false, triggerEl = null }) {
+    const history = APP.state.history;
+    const targets = new Set(valueParam.split(","));
+    const offerArchive = history?.disable_archive === false && !(history.slots || []).some(row => row.archive && targets.has(row.nzo_id));
+    let archiving = false;
     openDeleteConfirmModal({
       title: I18N.t("Confirm History Cleanup"),
       headerHtml: `<p><strong>${esc(I18N.t("Scope:"))}</strong> ${esc(scopeLabel)}</p>`,
@@ -517,6 +521,7 @@
       paths: targetPaths,
       pathHeadingHtml: I18N.t("Affected storage path(s) if deleting files"),
       optionsHtml:
+        (offerArchive ? uiCheck({id:"h-del-soft", checked:true, label:I18N.t("Archive entries and keep files")}) : "") +
         uiCheck({ id: "h-del-files-chk", labelHtml: `<strong>${esc(I18N.t("Also permanently delete output files on disk"))}</strong> (<code>del_files=1</code>). ${esc(I18N.t("Leave unchecked to keep completed files."))}` }) +
         (showArchiveOption
           ? uiCheck({ id: "h-del-archive-chk", labelHtml: `<strong>${esc(I18N.t("Include archived entries"))}</strong> (${esc(I18N.t("Leave unchecked to skip archived entries."))})` })
@@ -527,12 +532,16 @@
       confirmLabel: I18N.t("Confirm Cleanup"),
       triggerEl,
       mode: "history",
-      buildParams: () => ({
-        name: "delete",
-        value: valueParam,
-        del_files: document.getElementById("h-del-files-chk").checked ? "1" : "0",
-        archive: document.getElementById("h-del-archive-chk")?.checked ? "1" : "0",
-      }),
+      buildParams: () => {
+        archiving = !!document.getElementById("h-del-soft")?.checked;
+        return {
+          name: "delete",
+          permanent: archiving ? "0" : "1",
+          value: valueParam,
+          del_files: !archiving && document.getElementById("h-del-files-chk").checked ? "1" : "0",
+          archive: !archiving && document.getElementById("h-del-archive-chk")?.checked ? "1" : "0",
+        };
+      },
       partialRecordLabel: I18N.t("history record removed, but files NOT deleted"),
       defaultErrMsg: I18N.t("History delete failed"),
       onSuccess: () => {
@@ -542,11 +551,24 @@
           APP.state.selectedHistoryIds.clear();
         }
       },
-      okMsg: (delFiles) =>
+      okMsg: (delFiles) => archiving ? I18N.t("Archived") :
         delFiles === "1"
           ? I18N.t("History and files deleted ({scope}).", { scope: scopeLabel })
           : I18N.t("History removed. Output files kept ({scope}).", { scope: scopeLabel }),
     });
+    const soft = document.getElementById("h-del-soft");
+    if (soft) {
+      const sync = () => {
+        for (const id of ["h-del-files-chk", "h-del-archive-chk"]) {
+          const option = document.getElementById(id);
+          if (!option) continue;
+          if (soft.checked) option.checked = false;
+          option.disabled = soft.checked;
+        }
+      };
+      soft.addEventListener("change", sync);
+      sync();
+    }
   }
 
   /* ==================== HISTORY ROW ACTIONS ==================== */

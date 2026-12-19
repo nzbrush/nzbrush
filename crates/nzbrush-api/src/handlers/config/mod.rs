@@ -681,6 +681,7 @@ fn apply_misc_setting(
             c.ionice = v;
             return misc_ok("ionice", &c.ionice);
         }
+        "disable_archive" => misc_bool!(disable_archive),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

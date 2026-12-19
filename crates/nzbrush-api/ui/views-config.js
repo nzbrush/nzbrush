@@ -990,6 +990,7 @@
               ${uiSelect({ id: "sw-qperiod", param: "quota_period", label: I18N.t("Quota Period"), options: [["none", I18N.t("None (Disabled)")], ["day", I18N.t("Daily")], ["week", I18N.t("Weekly")], ["month", I18N.t("Monthly")], ["manual", I18N.t("Manual reset")]], selected: m.quota_period || "none" })}
             </div>
             ${uiCheck({ id: "sw-qresume", param: "quota_resume", checked: !!m.quota_resume, label: I18N.t("Auto-resume queue when quota period resets") })}
+            ${uiCheck({ id: "sw-disable_archive", param: "disable_archive", label: I18N.t("Skip archiving by default when deleting history"), checked:m.disable_archive !== false })}
             ${uiField({ id: "sw-hret", param: "history_retention", trim: true, labelHtml: `${esc(I18N.t("History Retention Policy"))} (<code>all</code>, <code>keep:100</code>, <code>days:30</code>, <code>archive</code>)`, value: m.history_retention || "all" })}
             <div class="muted" id="sw-hret-preview"></div>
           </div>
