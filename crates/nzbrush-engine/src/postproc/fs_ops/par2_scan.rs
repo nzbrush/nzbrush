@@ -1230,9 +1230,19 @@ pub(in crate::postproc) fn find_par2_files_with_intact(
     dir: &Path,
     intact_downloaded_paths: &HashSet<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
+    Ok(scan_par2_candidates(dir, intact_downloaded_paths, &[])?.0)
+}
+
+pub(in crate::postproc) fn scan_par2_candidates(
+    dir: &Path,
+    intact_downloaded_paths: &HashSet<PathBuf>,
+    consumed_volumes: &[PathBuf],
+) -> Result<(Vec<PathBuf>, usize)> {
+    let consumed: HashSet<&Path> = consumed_volumes.iter().map(PathBuf::as_path).collect();
+    let mut reused = 0;
     let mut out = Vec::new();
     if !dir.exists() {
-        return Ok(out);
+        return Ok((out, reused));
     }
     for entry in std::fs::read_dir(dir)? {
         let p = entry?.path();
@@ -1240,6 +1250,16 @@ pub(in crate::postproc) fn find_par2_files_with_intact(
             continue;
         }
         let is_par2 = if intact_downloaded_paths.contains(&p) {
+            // A split suffix alone is ambiguous: a disguised PAR2 can be .r00.
+            if consumed.contains(p.as_path())
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(nzbrush_core::archive::parse_rar_volume_name)
+                    .is_some()
+            {
+                reused += 1;
+                continue;
+            }
             is_primary_par2_file_path(&p)
         } else {
             is_par2_file_path(&p)
@@ -1249,10 +1269,35 @@ pub(in crate::postproc) fn find_par2_files_with_intact(
         }
     }
     out.sort();
-    Ok(out)
+    Ok((out, reused))
 }
 
 #[allow(dead_code)]
 pub(in crate::postproc) fn find_par2_files(dir: &Path) -> Result<Vec<PathBuf>> {
     find_par2_files_with_intact(dir, &HashSet::new())
+}
+
+#[test]
+fn reuse_consumed_split_volumes_but_probe_disguised_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut known = Vec::new();
+    for i in 0..609 {
+        let path = dir.path().join(format!(
+            "test.{}{:02}",
+            (b'r' + (i / 100) as u8) as char,
+            i % 100
+        ));
+        std::fs::write(&path, [1; 64]).unwrap();
+        known.push(path);
+    }
+    let hidden = dir.path().join("other.r01");
+    let mut hdr = [0; 64];
+    hdr[..8].copy_from_slice(b"PAR2\0PKT");
+    std::fs::write(&hidden, hdr).unwrap();
+    let intact = known.iter().chain([&hidden]).cloned().collect();
+    let reference = find_par2_files_with_intact(dir.path(), &intact).unwrap();
+    assert_eq!(reference, [hidden]);
+    let (found, skipped) = scan_par2_candidates(dir.path(), &intact, &known).unwrap();
+    assert_eq!(found, reference);
+    assert_eq!(skipped, 609);
 }

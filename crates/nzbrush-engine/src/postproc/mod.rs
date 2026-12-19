@@ -320,6 +320,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         job,
         primary_group,
         streaming_par2,
+        direct_unpack_report
+            .as_ref()
+            .map_or(&[][..], |r| r.source_volumes.as_slice()),
         fetcher,
         faults,
         &cancel,

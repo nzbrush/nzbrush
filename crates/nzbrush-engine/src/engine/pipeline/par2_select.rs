@@ -223,9 +223,10 @@ pub(super) struct DiscoveredPar2Coverage {
 pub(super) fn inspect_discovered_par2_coverage(
     work_dir: &Path,
     target_set_ids: &HashSet<[u8; 16]>,
-    collect_protected_names: bool,
+    required_stems: Option<&HashSet<String>>,
 ) -> DiscoveredPar2Coverage {
     use std::io::Read;
+    let collect_protected_names = required_stems.is_some();
     let mut out = DiscoveredPar2Coverage {
         stems: HashSet::new(),
         obfuscated_par2_names: HashSet::new(),
@@ -237,11 +238,39 @@ pub(super) fn inspect_discovered_par2_coverage(
     let Ok(rd) = std::fs::read_dir(work_dir) else {
         return out;
     };
+    // Resolve ordinary complete indexes first. Only probe arbitrary data
+    // files for disguised indexes when some recovery stem is still unknown.
+    let mut candidates = Vec::new();
+    let mut named = HashSet::new();
     for entry in rd.flatten() {
         let p = entry.path();
         if !p.is_file() {
             continue;
         }
+        if let Some(stem) = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(par2_base_stem)
+        {
+            if required_stems.is_some_and(|wanted| wanted.contains(&stem)) {
+                let mut hdr = [0u8; 48];
+                if std::fs::File::open(&p)
+                    .and_then(|mut f| f.read_exact(&mut hdr))
+                    .is_ok()
+                    && &hdr[..8] == b"PAR2\0PKT"
+                    && target_set_ids.contains(&<[u8; 16]>::try_from(&hdr[32..48]).unwrap())
+                {
+                    named.insert(stem);
+                    if required_stems.is_some_and(|wanted| named.len() == wanted.len()) {
+                        out.stems = named;
+                        return out;
+                    }
+                }
+            }
+        }
+        candidates.push(p);
+    }
+    for p in candidates {
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -299,7 +328,7 @@ pub(super) fn find_par2_stems_for_sets(
     work_dir: &Path,
     target_set_ids: &HashSet<[u8; 16]>,
 ) -> HashSet<String> {
-    inspect_discovered_par2_coverage(work_dir, target_set_ids, false).stems
+    inspect_discovered_par2_coverage(work_dir, target_set_ids, None).stems
 }
 
 /// Inspect already-downloaded `.par2` files in `work_dir` to find the base stem(s) belonging to
@@ -379,4 +408,29 @@ pub(super) fn describe_par2_pause(pause: &Par2FetchPause) -> String {
             format!("required_server(server={}): {}", rf.server_name, rf.reason)
         }
     }
+}
+
+#[test]
+fn named_coverage_requires_every_stem_and_matching_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut header = [0u8; 48];
+    header[..8].copy_from_slice(b"PAR2\0PKT");
+    header[32..].fill(1);
+    for name in ["video.par2", "hidden.r01"] {
+        std::fs::write(dir.path().join(name), header).unwrap();
+    }
+    let scan = |wanted: &[&str], id| {
+        inspect_discovered_par2_coverage(
+            dir.path(),
+            &HashSet::from([[id; 16]]),
+            Some(&wanted.iter().map(|s| s.to_string()).collect()),
+        )
+    };
+    let hit = scan(&["video"], 1);
+    assert!(hit.stems.contains("video"));
+    assert!(hit.obfuscated_par2_names.is_empty());
+    assert!(scan(&["video", "another"], 1)
+        .obfuscated_par2_names
+        .contains("hidden.r01"));
+    assert!(scan(&["video"], 2).stems.is_empty());
 }

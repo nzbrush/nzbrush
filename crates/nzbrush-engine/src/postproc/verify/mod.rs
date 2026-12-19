@@ -79,6 +79,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
     job: &mut JobRecord,
     primary_group: &str,
     streaming_par2: Option<Arc<StreamingPar2Verifier>>,
+    consumed_volumes: &[PathBuf],
     fetcher: &F,
     faults: &FaultInjector,
     cancel: &Arc<AtomicBool>,
@@ -100,6 +101,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
 
     let (par2_paths, loaded) = match discover_and_bootstrap_par2_sets(
         job,
+        consumed_volumes,
         fetcher,
         cancel,
         fast_lane,

@@ -20,7 +20,7 @@ pub(crate) use par2_scan::{
     is_primary_par2_file_path,
 };
 #[allow(unused_imports)]
-pub(super) use par2_scan::{find_par2_files, find_par2_files_with_intact};
+pub(super) use par2_scan::{find_par2_files, find_par2_files_with_intact, scan_par2_candidates};
 #[allow(unused_imports)]
 pub(super) use sfv::{
     decode_cp1252, find_sfv_files, has_unsafe_sfv_path, select_best_case_insensitive_match,

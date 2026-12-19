@@ -37,6 +37,7 @@ pub(super) enum Par2BootstrapOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn discover_and_bootstrap_par2_sets<F: Par2VolumeFetcher>(
     job: &mut JobRecord,
+    consumed_volumes: &[PathBuf],
     fetcher: &F,
     cancel: &Arc<AtomicBool>,
     fast_lane: bool,
@@ -50,7 +51,13 @@ pub(super) async fn discover_and_bootstrap_par2_sets<F: Par2VolumeFetcher>(
     let mut intact_downloaded_paths =
         file_snapshot.collect_intact_prefix_paths(&job.work_dir, true);
     *completeness_us = completeness_us.saturating_add(duration_us(t_intact.elapsed()));
-    let mut par2_paths = find_par2_files_with_intact(&job.work_dir, &intact_downloaded_paths)?;
+    // The DirectUnpack report contains only volumes from successful sets. Use
+    // this hint just for the first scan, never after repair or bootstrap.
+    let (mut par2_paths, reused_volumes) = super::super::fs_ops::scan_par2_candidates(
+        &job.work_dir,
+        &intact_downloaded_paths,
+        consumed_volumes,
+    )?;
 
     let scan_ms = t_intact.elapsed().as_millis() as u64;
     let load_start = Instant::now();
@@ -113,7 +120,7 @@ pub(super) async fn discover_and_bootstrap_par2_sets<F: Par2VolumeFetcher>(
         }
     }
 
-    tracing::info!(component="par2", nzo_id=%job.nzo_id, scan_ms, load_ms,
+    tracing::info!(component="par2", nzo_id=%job.nzo_id, reused_volumes, scan_ms, load_ms,
         bootstrap_ms=bootstrap_start.elapsed().as_millis() as u64,
         discovery_ms=t_intact.elapsed().as_millis() as u64, "PAR2 discovery finished");
     for p in &par2_paths {

@@ -941,10 +941,17 @@ impl EnginePar2Fetcher {
                 protected_filenames_lower: HashSet::new(),
             }
         } else {
+            let wanted: HashSet<_> = all_remaining
+                .iter()
+                .map(|v| {
+                    par2_base_stem(&v.filename)
+                        .unwrap_or_else(|| v.filename.trim().to_ascii_lowercase())
+                })
+                .collect();
             let work_dir_stems = self.work_dir.clone();
             let set_ids_owned = discovered_set_ids.clone();
             tokio::task::spawn_blocking(move || {
-                inspect_discovered_par2_coverage(&work_dir_stems, &set_ids_owned, true)
+                inspect_discovered_par2_coverage(&work_dir_stems, &set_ids_owned, Some(&wanted))
             })
             .await
             .unwrap_or(DiscoveredPar2Coverage {
