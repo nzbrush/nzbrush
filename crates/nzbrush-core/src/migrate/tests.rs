@@ -1079,3 +1079,23 @@ history_retention_option = all
     assert!(report.imported_keys.is_empty());
     assert!(!report.warnings.join(" ").contains("SECRET"));
 }
+
+#[test]
+fn legacy_security_exceptions_are_reported_without_exposing_values() {
+    let dir = tempdir().unwrap();
+    let flags = [
+        "allow_old_ssl_tls",
+        "enable_https_verification",
+        "x_frame_options",
+        "verify_xff_header",
+        "overwrite_files",
+    ];
+    let (_,report)=import_legacy_ini("[misc]\nallow_old_ssl_tls=1\nenable_https_verification=0\nx_frame_options=0\nverify_xff_header=0\noverwrite_files=1\n",dir.path().to_owned()).unwrap();
+    for key in flags {
+        assert!(
+            report.warnings.iter().any(|msg| msg.starts_with(key)),
+            "{key}"
+        );
+        assert!(!report.imported_keys.iter().any(|s| s == key));
+    }
+}

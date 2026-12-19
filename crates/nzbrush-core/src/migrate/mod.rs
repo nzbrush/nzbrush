@@ -160,6 +160,36 @@ pub fn import_legacy_ini_with_context(
             misc.insert("history_retention".into(), option);
         }
     }
+    // Flag legacy exceptions that cannot be migrated without widening trust.
+    for (key, exception, reason) in [
+        ("allow_old_ssl_tls", true, "NNTP requires TLS 1.2 or newer"),
+        (
+            "enable_https_verification",
+            false,
+            "HTTPS verification stays enabled. Add a trusted CA certificate instead",
+        ),
+        (
+            "x_frame_options",
+            false,
+            "Embedding stays restricted. Specify trusted HTTPS origins locally",
+        ),
+        (
+            "verify_xff_header",
+            false,
+            "Review forwarded client IP handling and trusted proxies locally",
+        ),
+        (
+            "overwrite_files",
+            true,
+            "To allow file replacement, explicitly select Overwrite in the publish settings",
+        ),
+    ] {
+        if misc.get(key).and_then(|raw| parse_ini_bool_checked(raw)) == Some(exception) {
+            report
+                .warnings
+                .push(format!("{key} not imported. {reason}."));
+        }
+    }
     // Apply [misc]
     enum MiscOutcome {
         Applied,
