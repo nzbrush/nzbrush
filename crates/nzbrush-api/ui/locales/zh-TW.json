@@ -1443,5 +1443,8 @@
   "Maximum pipeline depth": "管線深度上限",
   "Effective limit": "實際上限",
   "Storage type": "儲存裝置類型",
-  "Fixed depth": "固定深度"
+  "Fixed depth": "固定深度",
+  "Enter the full API URL. NZBrush does not append /api.": "請填寫完整的 API 網址，NZBrush 不會自動加上 /api。",
+  "Received an HTML page. Check the API URL and access restrictions.": "收到的是 HTML 網頁。請檢查 API 網址和存取限制。",
+  "Invalid XML response. Check the API URL.": "回傳的 XML 無效，請檢查 API 網址。"
 }

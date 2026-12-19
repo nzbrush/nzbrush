@@ -1443,5 +1443,8 @@
   "Maximum pipeline depth": "Maximale Pipeline-Tiefe",
   "Effective limit": "Effektives Limit",
   "Storage type": "Speichertyp",
-  "Fixed depth": "Feste Tiefe"
+  "Fixed depth": "Feste Tiefe",
+  "Enter the full API URL. NZBrush does not append /api.": "Vollständige API-URL eingeben. NZBrush fügt /api nicht automatisch hinzu.",
+  "Received an HTML page. Check the API URL and access restrictions.": "HTML-Seite empfangen. API-URL und Zugriffsbeschränkungen prüfen.",
+  "Invalid XML response. Check the API URL.": "Ungültige XML-Antwort. API-URL prüfen."
 }

@@ -1443,5 +1443,8 @@
   "Maximum pipeline depth": "최대 파이프라인 깊이",
   "Effective limit": "적용된 상한",
   "Storage type": "저장 장치 유형",
-  "Fixed depth": "고정 깊이"
+  "Fixed depth": "고정 깊이",
+  "Enter the full API URL. NZBrush does not append /api.": "API URL 전체를 입력하세요. NZBrush는 /api를 자동으로 추가하지 않습니다.",
+  "Received an HTML page. Check the API URL and access restrictions.": "HTML 페이지가 반환되었습니다. API URL과 접근 제한을 확인하세요.",
+  "Invalid XML response. Check the API URL.": "XML 응답이 올바르지 않습니다. API URL을 확인하세요."
 }

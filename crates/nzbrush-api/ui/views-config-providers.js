@@ -274,6 +274,21 @@
     if (chk) chk.checked = false;
   }
 
+  function indexerTestFailure(r) {
+    const d = r.data?.diagnostics;
+    if (!d) return r.error;
+    const parts = ["t=caps"];
+    if (d.http_status != null) parts.push(`HTTP ${d.http_status}`);
+    if (d.api_code != null) parts.push(`Newznab ${d.api_code}`);
+    if (d.decoded_bytes != null) parts.push(`${d.decoded_bytes} B`);
+    if (r.data.latency_ms != null) parts.push(`${r.data.latency_ms} ms`);
+    if (d.stage === "html") parts.push(I18N.t("Received an HTML page. Check the API URL and access restrictions."));
+    else if (d.stage === "parse") parts.push(I18N.t("Invalid XML response. Check the API URL."));
+    else if (d.http_status === 404) parts.push(I18N.t("Enter the full API URL. NZBrush does not append /api."));
+    else parts.push(r.error);
+    return parts.join(" · ");
+  }
+
   function indexerTestSummary(data) {
     if (data && data.caps) {
       const maxLimit = data.caps.max_limit;
@@ -416,6 +431,7 @@
             ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), value: editing ? editing.url : "", placeholder: "https://indexer.example/api", required: true })}
             ${uiField({ id: "idx-key", type: "password", autocomplete: "new-password", label: editingKeyConfigured ? I18N.t("Replace API key") : I18N.t("API Key"), value: "", placeholder: editingKeyConfigured ? I18N.t("Configured — leave blank to keep") : I18N.t("Optional API key") })}
           </div>
+          <p class="muted" id="idx-url-hint">${esc(I18N.t("Enter the full API URL. NZBrush does not append /api."))}</p>
           <div id="idx-url-change-banner" aria-live="polite" hidden></div>
           <div class="row">
             ${uiCheck({ id: "idx-en", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
@@ -529,6 +545,7 @@
       }
     };
     if (urlInput) {
+      urlInput.setAttribute("aria-describedby", "idx-url-hint");
       urlInput.addEventListener("input", syncUrlChangeNotice);
       urlInput.addEventListener("change", syncUrlChangeNotice);
     }
@@ -662,7 +679,7 @@
           } else {
             out.innerHTML = r.ok
               ? `<div class="banner ok" role="status"><span>${esc(indexerTestSummary(r.data))} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
-              : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(r.error)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
+              : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(indexerTestFailure(r))} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
           }
           btn.disabled = false;
         },
@@ -673,7 +690,7 @@
         params: (b) => ({ name: b.dataset.idxTest }),
         refresh: false,
         okMsg: (r, b) => `${b.dataset.idxTest} · ${indexerTestSummary(r.data)}`,
-        errMsg: (r) => `${I18N.t("Test failed")}: ${r.error}`,
+        errMsg: (r) => `${I18N.t("Test failed")}: ${indexerTestFailure(r)}`,
       },
       {
         selector: "[data-idx-toggle]",

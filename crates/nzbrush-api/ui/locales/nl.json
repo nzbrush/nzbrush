@@ -1443,5 +1443,8 @@
   "Maximum pipeline depth": "Maximale pijplijndiepte",
   "Effective limit": "Effectieve limiet",
   "Storage type": "Opslagtype",
-  "Fixed depth": "Vaste diepte"
+  "Fixed depth": "Vaste diepte",
+  "Enter the full API URL. NZBrush does not append /api.": "Vul de volledige API-URL in. NZBrush voegt geen /api toe.",
+  "Received an HTML page. Check the API URL and access restrictions.": "HTML-pagina ontvangen. Controleer de API-URL en de toegangsbeperkingen.",
+  "Invalid XML response. Check the API URL.": "Ongeldig XML-antwoord. Controleer de API-URL."
 }

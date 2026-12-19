@@ -1443,5 +1443,8 @@
   "Maximum pipeline depth": "Максимальная глубина конвейера",
   "Effective limit": "Действующий предел",
   "Storage type": "Тип накопителя",
-  "Fixed depth": "Фиксированная глубина"
+  "Fixed depth": "Фиксированная глубина",
+  "Enter the full API URL. NZBrush does not append /api.": "Введите полный адрес API. NZBrush не добавляет /api автоматически.",
+  "Received an HTML page. Check the API URL and access restrictions.": "Получена HTML-страница. Проверьте адрес API и ограничения доступа.",
+  "Invalid XML response. Check the API URL.": "Некорректный ответ XML. Проверьте адрес API."
 }
