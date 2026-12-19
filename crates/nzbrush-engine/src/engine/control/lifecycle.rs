@@ -288,7 +288,7 @@ impl NzbEngine {
                 .cloned()
                 .map(|s| cfg.runtime_server(s))
                 .collect(),
-            cfg.proxy.clone(),
+            cfg.nntp_network(),
             cfg.articles_per_request,
             cfg.max_art_tries,
             cfg.bandwidth_limit_bps,

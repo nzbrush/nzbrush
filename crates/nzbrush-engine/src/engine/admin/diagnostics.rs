@@ -84,7 +84,7 @@ impl NzbEngine {
         test_cfg.timeout_secs = timeout.as_secs();
         match tokio::time::timeout(
             timeout + Duration::from_secs(1),
-            NntpConnection::connect(&test_cfg, &cfg.proxy),
+            NntpConnection::connect(&test_cfg, &cfg.nntp_network()),
         )
         .await
         {

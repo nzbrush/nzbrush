@@ -66,6 +66,18 @@ pub async fn connect_tcp_with_proxy(
     timeout: Duration,
 ) -> NntpResult<TcpStream> {
     let bypassed = is_no_proxy(target_host, &proxy.no_proxy);
+    let source = match proxy.outgoing_nntp_ip.trim() {
+        "" => None,
+        raw => Some(
+            raw.parse::<IpAddr>()
+                .map_err(|_| NntpError::ConnectFailed("Invalid outgoing NNTP IP address".into()))?,
+        ),
+    };
+    let default_family = if proxy.nntp_ipv4_only {
+        IpVersion::V4Only
+    } else {
+        IpVersion::Auto
+    };
 
     if !bypassed {
         if let Some(ref socks_url) = proxy.socks5_url {
@@ -73,7 +85,7 @@ pub async fn connect_tcp_with_proxy(
             if !trimmed.is_empty() && !has_http_scheme_prefix(trimmed) {
                 return tokio::time::timeout(
                     timeout,
-                    connect_via_socks5(trimmed, target_host, target_port),
+                    connect_via_socks5(trimmed, target_host, target_port, default_family, source),
                 )
                 .await
                 .map_err(|_| NntpError::Timeout)?;
@@ -83,7 +95,13 @@ pub async fn connect_tcp_with_proxy(
         if let Some(proxy_url) = proxy.nntp_http_connect_proxy() {
             return tokio::time::timeout(
                 timeout,
-                connect_via_http_connect(proxy_url, target_host, target_port),
+                connect_via_http_connect(
+                    proxy_url,
+                    target_host,
+                    target_port,
+                    default_family,
+                    source,
+                ),
             )
             .await
             .map_err(|_| NntpError::Timeout)?;
@@ -93,18 +111,33 @@ pub async fn connect_tcp_with_proxy(
     // Direct TCP connect with optional IPv4/IPv6 filtering
     tokio::time::timeout(
         timeout,
-        connect_direct(target_host, target_port, ip_version),
+        connect_direct(
+            target_host,
+            target_port,
+            if ip_version == IpVersion::Auto {
+                default_family
+            } else {
+                ip_version
+            },
+            source,
+        ),
     )
     .await
     .map_err(|_| NntpError::Timeout)?
 }
 
-async fn connect_direct(host: &str, port: u16, ip_version: IpVersion) -> NntpResult<TcpStream> {
+async fn connect_direct(
+    host: &str,
+    port: u16,
+    ip_version: IpVersion,
+    source: Option<IpAddr>,
+) -> NntpResult<TcpStream> {
     let addrs: Vec<SocketAddr> = lookup_host((host, port))
         .await
         .map_err(|e| {
             NntpError::ConnectFailed(format!("DNS resolve failed for {host}:{port}: {e}"))
         })?
+        .filter(|addr| source.is_none_or(|ip| ip.is_ipv4() == addr.is_ipv4()))
         .filter(|addr| match ip_version {
             IpVersion::Auto => true,
             IpVersion::V4Only => addr.is_ipv4(),
@@ -137,8 +170,14 @@ async fn connect_direct(host: &str, port: u16, ip_version: IpVersion) -> NntpRes
                     let _ = sock.set_recv_buffer_size(SOCKET_RECV_BUF_BYTES);
                 }
                 let _ = sock.set_nodelay(true);
+                if let Some(ip) = source {
+                    sock.bind(SocketAddr::new(ip, 0)).map_err(|e| {
+                        NntpError::ConnectFailed(format!("Cannot bind outgoing NNTP IP: {e}"))
+                    })?;
+                }
                 sock.connect(addr).await
             }
+            Err(e) if source.is_some() => Err(e),
             Err(_) => TcpStream::connect(addr).await,
         };
         match connect_res {
@@ -161,25 +200,23 @@ async fn connect_proxy_endpoint(
     parsed: &Url,
     proxy_port: u16,
     kind: &str,
+    family: IpVersion,
+    source: Option<IpAddr>,
 ) -> NntpResult<TcpStream> {
-    let display_host = parsed.host_str().unwrap_or("");
-    let stream = match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            TcpStream::connect(SocketAddr::new(IpAddr::V4(ip), proxy_port)).await
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            TcpStream::connect(SocketAddr::new(IpAddr::V6(ip), proxy_port)).await
-        }
-        Some(url::Host::Domain(domain)) => TcpStream::connect((domain, proxy_port)).await,
-        None => {
-            return Err(NntpError::Proxy(format!("{kind} URL missing host")));
-        }
-    }
-    .map_err(|e| {
-        NntpError::ConnectFailed(format!(
-            "Cannot connect to {kind} proxy {display_host}:{proxy_port}: {e}"
-        ))
-    })?;
+    let display_host = parsed
+        .host_str()
+        .ok_or_else(|| NntpError::Proxy(format!("{kind} URL missing host")))?;
+    let host = display_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(display_host);
+    let stream = connect_direct(host, proxy_port, family, source)
+        .await
+        .map_err(|e| {
+            NntpError::ConnectFailed(format!(
+                "Cannot connect to {kind} proxy {display_host}:{proxy_port}: {e}"
+            ))
+        })?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
@@ -189,11 +226,13 @@ async fn connect_via_socks5(
     proxy_url: &str,
     target_host: &str,
     target_port: u16,
+    family: IpVersion,
+    source: Option<IpAddr>,
 ) -> NntpResult<TcpStream> {
     let parsed = parse_and_validate_socks5_url(proxy_url)?;
     let proxy_port = parsed.port().unwrap_or(1080);
 
-    let mut stream = connect_proxy_endpoint(&parsed, proxy_port, "SOCKS5").await?;
+    let mut stream = connect_proxy_endpoint(&parsed, proxy_port, "SOCKS5", family, source).await?;
 
     let has_auth = !parsed.username().is_empty() || parsed.password().is_some();
     if has_auth {
@@ -361,9 +400,11 @@ async fn connect_via_http_connect(
     proxy_url: &str,
     target_host: &str,
     target_port: u16,
+    family: IpVersion,
+    source: Option<IpAddr>,
 ) -> NntpResult<TcpStream> {
     let (parsed, _proxy_host, proxy_port) = parse_http_connect_proxy_endpoint(proxy_url)?;
-    let mut stream = connect_proxy_endpoint(&parsed, proxy_port, "HTTP").await?;
+    let mut stream = connect_proxy_endpoint(&parsed, proxy_port, "HTTP", family, source).await?;
 
     let authority = if target_host.contains(':') && !target_host.starts_with('[') {
         format!("[{target_host}]:{target_port}")
@@ -461,6 +502,73 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn outgoing_nntp_ip_is_enforced_for_every_local_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = nzbrush_core::config::Config {
+            outgoing_nntp_ip: "127.0.0.1".into(),
+            ..Default::default()
+        };
+        let timeout = Duration::from_secs(2);
+        let direct = connect_tcp_with_proxy(
+            "127.0.0.1",
+            addr.port(),
+            IpVersion::Auto,
+            &cfg.nntp_network(),
+            timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(direct.local_addr().unwrap().ip(), addr.ip());
+        drop(listener.accept().await.unwrap());
+        for source in ["::1", "invalid", "192.0.2.99"] {
+            cfg.outgoing_nntp_ip = source.into();
+            for route in ["direct", "socks5", "http"] {
+                cfg.proxy.socks5_url = (route == "socks5").then(|| format!("socks5://{addr}"));
+                cfg.proxy.http_proxy = (route == "http").then(|| format!("http://{addr}"));
+                let outcome = connect_tcp_with_proxy(
+                    "127.0.0.1",
+                    addr.port(),
+                    IpVersion::Auto,
+                    &cfg.nntp_network(),
+                    timeout,
+                )
+                .await;
+                assert!(matches!(outcome, Err(NntpError::ConnectFailed(_))));
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_servers_filters_auto_without_clobbering_explicit_v6() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let cfg = nzbrush_core::config::Config {
+            ipv6_servers: false,
+            ..Default::default()
+        };
+        let timeout = Duration::from_secs(2);
+        let network = cfg.nntp_network();
+        assert!(
+            connect_tcp_with_proxy("::1", port, IpVersion::Auto, &network, timeout)
+                .await
+                .is_err()
+        );
+        assert!(
+            connect_tcp_with_proxy("::1", port, IpVersion::V6Only, &network, timeout)
+                .await
+                .is_ok()
+        );
+    }
+
     #[test]
     fn socks_scheme_guard_accepts_only_socks_schemes() {
         assert!(is_socks_proxy_url("socks5://127.0.0.1:1080"));
@@ -518,6 +626,7 @@ mod tests {
             https_proxy: Some("https://127.0.0.1:1".into()),
             no_proxy: Vec::new(),
             nntp_over_http_connect: nzbrush_core::config::NntpHttpConnectMode::Disabled,
+            ..Default::default()
         };
 
         let stream = connect_tcp_with_proxy(

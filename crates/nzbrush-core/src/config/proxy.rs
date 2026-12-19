@@ -64,8 +64,13 @@ struct ProxyConfigWire {
 }
 
 /// Proxy settings.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ProxyConfig {
+    /// Runtime-only dial policy resolved from the global settings.
+    #[serde(skip)]
+    pub nntp_ipv4_only: bool,
+    #[serde(skip)]
+    pub outgoing_nntp_ip: String,
     /// SOCKS5 URL e.g. `socks5://user:pass@127.0.0.1:1080` or `socks5h://...`.
     pub socks5_url: Option<String>,
     /// HTTP/HTTPS forward proxy URL (NZBrush extension).
@@ -108,6 +113,7 @@ impl<'de> Deserialize<'de> for ProxyConfig {
             https_proxy,
             no_proxy: raw.no_proxy,
             nntp_over_http_connect: mode,
+            ..Self::default()
         })
     }
 }

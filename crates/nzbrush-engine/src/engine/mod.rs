@@ -888,13 +888,11 @@ impl NzbEngine {
         self.pool
             .apply_article_defaults(cfg.articles_per_request, cfg.max_art_tries);
         self.pool.sync_tuning(cfg);
+        let network = cfg.nntp_network();
+        let changed = network != *prev_proxy;
         self.pool
-            .apply_network_config(cfg.proxy.clone(), cfg.bandwidth_limit_bps);
-        cfg.proxy.socks5_url != prev_proxy.socks5_url
-            || cfg.proxy.http_proxy != prev_proxy.http_proxy
-            || cfg.proxy.https_proxy != prev_proxy.https_proxy
-            || cfg.proxy.no_proxy != prev_proxy.no_proxy
-            || cfg.proxy.nntp_over_http_connect != prev_proxy.nntp_over_http_connect
+            .apply_network_config(network, cfg.bandwidth_limit_bps);
+        changed
     }
 
     pub fn live_open_handles_capacity(&self) -> usize {
@@ -999,7 +997,7 @@ impl NzbEngine {
         let _write_guard = self.config_write_lock.lock();
         let mut candidate = self.config.lock().clone();
         let prev_max = candidate.bandwidth_max_bps;
-        let prev_proxy = candidate.proxy.clone();
+        let prev_proxy = candidate.nntp_network();
         let prev_auth = AuthExposureSnapshot::from_config(&candidate);
 
         let result = f(&mut candidate)?;
@@ -1036,7 +1034,7 @@ impl NzbEngine {
         let (proxy_changed, snapshot, refresh) = {
             let mut cfg = self.config.lock();
             let prev_max = cfg.bandwidth_max_bps;
-            let prev_proxy = cfg.proxy.clone();
+            let prev_proxy = cfg.nntp_network();
             let prev_auth = AuthExposureSnapshot::from_config(&cfg);
             let old_profile = (
                 cfg.storage_io_profile,

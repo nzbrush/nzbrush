@@ -813,7 +813,7 @@ impl ProviderPool {
     pub fn apply_network_config(&self, proxy: ProxyConfig, bandwidth_limit_bps: u64) {
         let proxy_changed = {
             let mut guard = self.proxy.lock();
-            let changed = !proxy_configs_equal(&guard, &proxy);
+            let changed = *guard != proxy;
             *guard = proxy;
             changed
         };
@@ -1275,12 +1275,4 @@ impl ProviderPool {
     pub(super) fn checkin_conn(&self, provider: &ProviderRuntime, conn: NntpConnection) {
         provider.push_idle_conn(conn);
     }
-}
-
-fn proxy_configs_equal(a: &ProxyConfig, b: &ProxyConfig) -> bool {
-    a.socks5_url == b.socks5_url
-        && a.http_proxy == b.http_proxy
-        && a.https_proxy == b.https_proxy
-        && a.no_proxy == b.no_proxy
-        && a.nntp_over_http_connect == b.nntp_over_http_connect
 }

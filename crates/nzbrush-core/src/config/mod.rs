@@ -1332,6 +1332,8 @@ pub struct Config {
     pub size_limit: u64,
     pub replace_underscores: bool,
     pub enable_all_par: bool,
+    pub ipv6_servers: bool,
+    pub outgoing_nntp_ip: String,
     pub nomedia_marker: String,
     pub permissions: String,
     pub fulldisk_autoresume: bool,
@@ -1507,6 +1509,8 @@ impl Default for Config {
             size_limit: 0,
             replace_underscores: false,
             enable_all_par: false,
+            ipv6_servers: true,
+            outgoing_nntp_ip: String::new(),
             nomedia_marker: String::new(),
             permissions: String::new(),
             fulldisk_autoresume: false,
@@ -1658,6 +1662,15 @@ pub fn parse_publish_permissions(raw: &str) -> Option<u32> {
 }
 
 impl Config {
+    /// Apply global socket defaults only to NNTP connections, never HTTP fetches.
+    pub fn nntp_network(&self) -> ProxyConfig {
+        ProxyConfig {
+            nntp_ipv4_only: !self.ipv6_servers,
+            outgoing_nntp_ip: self.outgoing_nntp_ip.trim().to_owned(),
+            ..self.proxy.clone()
+        }
+    }
+
     /// Resolve a runtime copy only. Never persist inherited settings as overrides.
     pub fn runtime_server(&self, mut server: ServerConfig) -> ServerConfig {
         let legacy_fixed = !server.adaptive_pipeline && server.adaptive_pipeline_override.is_none();

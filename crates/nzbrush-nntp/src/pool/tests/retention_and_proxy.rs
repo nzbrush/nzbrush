@@ -416,6 +416,18 @@ async fn test_apply_network_config_and_upsert_server_drain_idle_reset_auth_and_r
     assert_eq!(m1["s1"].0, 1);
     assert_eq!(m1["s1"].1, 1);
 
+    let mut settings = nzbrush_core::config::Config::default();
+    pool.apply_network_config(settings.nntp_network(), 0);
+    assert_eq!(pool.active_connection_count(), 1);
+    settings.ipv6_servers = false;
+    pool.apply_network_config(settings.nntp_network(), 0);
+    assert_eq!(pool.active_connection_count(), 0);
+    assert!(pool.stat_article("<warm@test>", None, None).await.unwrap());
+    settings.outgoing_nntp_ip = "127.0.0.1".into();
+    pool.apply_network_config(settings.nntp_network(), 0);
+    assert_eq!(pool.active_connection_count(), 0);
+    assert!(pool.stat_article("<warm@test>", None, None).await.unwrap());
+
     let (proxy_addr, _proxy_srv) = spawn_raw_tcp_mock(|mut sock, _| async move {
         let mut buf = [0u8; 512];
         let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
