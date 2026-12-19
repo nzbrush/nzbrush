@@ -1487,5 +1487,7 @@
   "Join split MPEG-TS files": "MPEG-TS-segmenten samenvoegen",
   "Sort within each priority when adding jobs": "Bij toevoegen binnen elke prioriteit sorteren",
   "Most progress first": "Meeste voortgang eerst",
-  "Least remaining data first": "Minste resterende gegevens eerst"
+  "Least remaining data first": "Minste resterende gegevens eerst",
+  "Allow only listed extensions (files without an extension are allowed)": "Alleen vermelde extensies en bestanden zonder extensie toestaan",
+  "Action for disallowed extensions": "Actie bij niet-toegestane extensies"
 }

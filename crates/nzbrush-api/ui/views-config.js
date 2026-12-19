@@ -989,7 +989,8 @@
             ${timingBadge("next_use")}
             ${uiSelect({ id: "sw-pwrar", param: "pause_on_pwrar", label: I18N.t("Encrypted Archive Policy (pause_on_pwrar)"), options: [[0, I18N.t("0 - Ignore / try anyway")], [1, I18N.t("1 - Pause job")], [2, I18N.t("2 - Abort / fail job")]], selected: Number(m.pause_on_pwrar || 0) })}
             ${uiField({ id: "sw-unwext", param: "unwanted_extensions", label: listLabel(I18N.t("File extensions to check")), value: (m.unwanted_extensions || []).join(", "), placeholder: "exe, scr, vbs" })}
-            ${uiSelect({ id: "sw-unwmode", param: "unwanted_extensions_mode", label: I18N.t("Action on extension match"), options: [[0, I18N.t("0 - Off")], [1, I18N.t("1 - Pause")], [2, I18N.t("2 - Fail")]], selected: Number(m.unwanted_extensions_mode || 0) })}
+            ${uiCheck({ id: "sw-extension_allowlist", param: "extension_allowlist", checked: !!m.extension_allowlist, label: I18N.t("Allow only listed extensions (files without an extension are allowed)") })}
+            ${uiSelect({ id: "sw-unwmode", param: "unwanted_extensions_mode", label: I18N.t("Action for disallowed extensions"), options: [[0, I18N.t("0 - Off")], [1, I18N.t("1 - Pause")], [2, I18N.t("2 - Fail")]], selected: Number(m.unwanted_extensions_mode || 0) })}
             ${uiField({ id: "sw-cleanup", param: "cleanup_list", label: listLabel(I18N.t("File extensions to remove after processing")), value: (m.cleanup_list || []).join(", "), placeholder: "nfo, sfv, srr" })}
             ${uiField({ id: "sw-qcignore", param: "quick_check_ext_ignore", label: listLabel(I18N.t("File extensions to ignore during PAR2 quick checks")), value: (m.quick_check_ext_ignore || []).join(", "), placeholder: "nfo, sfv, srr" })}
             <div class="grid-3">

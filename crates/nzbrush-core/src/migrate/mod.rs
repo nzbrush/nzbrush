@@ -256,6 +256,33 @@ pub fn import_legacy_ini_with_context(
             c.auto_sort = v.trim().into();
             MiscOutcome::Applied
         }),
+        (
+            "action_on_unwanted_extensions",
+            "unwanted_extensions_mode",
+            true,
+            |v, c| {
+                use crate::config::UnwantedExtAction;
+                c.unwanted_extensions_mode = match v {
+                    "0" => UnwantedExtAction::Off,
+                    "1" => UnwantedExtAction::Pause,
+                    "2" => UnwantedExtAction::Fail,
+                    _ => {
+                        return MiscOutcome::Warning("Invalid action_on_unwanted_extensions".into())
+                    }
+                };
+                MiscOutcome::Applied
+            },
+        ),
+        (
+            "unwanted_extensions",
+            "unwanted_extensions",
+            false,
+            |v, c| {
+                c.unwanted_extensions = split_ini_list(v);
+                MiscOutcome::Applied
+            },
+        ),
+        bool_setting!("unwanted_extensions_mode", extension_allowlist),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),
@@ -434,6 +461,7 @@ pub fn import_legacy_ini_with_context(
             }
         }
     }
+    crate::policy::extensions::ExtensionPolicy::new(&cfg)?;
     for (ini_key, setter) in [
         (
             "api_key",

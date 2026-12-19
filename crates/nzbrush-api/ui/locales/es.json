@@ -1487,5 +1487,7 @@
   "Join split MPEG-TS files": "Unir segmentos MPEG-TS",
   "Sort within each priority when adding jobs": "Ordenar por nivel de prioridad al añadir tareas",
   "Most progress first": "Mayor progreso primero",
-  "Least remaining data first": "Menos datos restantes primero"
+  "Least remaining data first": "Menos datos restantes primero",
+  "Allow only listed extensions (files without an extension are allowed)": "Permitir solo las extensiones indicadas y archivos sin extensión",
+  "Action for disallowed extensions": "Acción para extensiones no permitidas"
 }

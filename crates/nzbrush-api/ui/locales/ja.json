@@ -1487,5 +1487,7 @@
   "Join split MPEG-TS files": "分割 MPEG-TS ファイルを結合",
   "Sort within each priority when adding jobs": "追加時に同じ優先度のジョブを並べ替え",
   "Most progress first": "進捗が多い順",
-  "Least remaining data first": "残り容量が少ない順"
+  "Least remaining data first": "残り容量が少ない順",
+  "Allow only listed extensions (files without an extension are allowed)": "指定した拡張子のみ許可（拡張子なしも許可）",
+  "Action for disallowed extensions": "禁止された拡張子の処理"
 }

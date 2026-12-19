@@ -109,6 +109,7 @@ fn build_misc_config_map(
         "enable_filejoin": cfg.enable_filejoin,
         "enable_tsjoin": cfg.enable_tsjoin,
         "auto_sort": cfg.auto_sort,
+        "extension_allowlist": cfg.extension_allowlist,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

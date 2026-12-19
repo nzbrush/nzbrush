@@ -1487,5 +1487,7 @@
   "Join split MPEG-TS files": "合并 MPEG-TS 分段文件",
   "Sort within each priority when adding jobs": "添加任务时按优先级分组排序",
   "Most progress first": "下载进度最高优先",
-  "Least remaining data first": "剩余数据量最少优先"
+  "Least remaining data first": "剩余数据量最少优先",
+  "Allow only listed extensions (files without an extension are allowed)": "仅允许列表中的扩展名（无扩展名的文件放行）",
+  "Action for disallowed extensions": "遇到不允许的扩展名时"
 }

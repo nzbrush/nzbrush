@@ -1007,3 +1007,20 @@ new_nzb_on_failure = 1";
         .iter()
         .any(|k| k == "disconnect_on_empty_queue"));
 }
+
+#[test]
+fn extension_mode_and_action_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg,report)=import_legacy_ini("[misc]\nunwanted_extensions_mode = 1\naction_on_unwanted_extensions = 2\nunwanted_extensions = mkv, srt\nquota_period = x\n",dir.path().to_owned()).unwrap();
+    assert!(cfg.extension_allowlist);
+    assert_eq!(
+        cfg.unwanted_extensions_mode,
+        crate::config::UnwantedExtAction::Fail
+    );
+    assert_eq!(cfg.unwanted_extensions, ["mkv", "srt"]);
+    assert_eq!(cfg.quota_period, QuotaPeriod::Manual);
+    assert!(report
+        .imported_keys
+        .iter()
+        .any(|k| k == "extension_allowlist"));
+}

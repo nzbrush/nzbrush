@@ -287,6 +287,9 @@ fn build_switch_plan(
     include_switch!(enable_filejoin);
     include_switch!(enable_tsjoin);
     include_switch!(auto_sort);
+    include_switch!(unwanted_extensions);
+    include_switch!(unwanted_extensions_mode);
+    include_switch!(extension_allowlist);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -400,6 +403,13 @@ fn apply_switch_plan(
             "enable_filejoin" => candidate.enable_filejoin = parsed_cfg.enable_filejoin,
             "enable_tsjoin" => candidate.enable_tsjoin = parsed_cfg.enable_tsjoin,
             "auto_sort" => candidate.auto_sort = parsed_cfg.auto_sort.clone(),
+            "unwanted_extensions" => {
+                candidate.unwanted_extensions = parsed_cfg.unwanted_extensions.clone()
+            }
+            "unwanted_extensions_mode" => {
+                candidate.unwanted_extensions_mode = parsed_cfg.unwanted_extensions_mode
+            }
+            "extension_allowlist" => candidate.extension_allowlist = parsed_cfg.extension_allowlist,
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,
@@ -668,6 +678,7 @@ pub(super) fn handle_migrate_apply(
         if import_switches {
             let switch_plan = build_switch_plan(candidate, &parsed, &imported_key_set);
             out.imported_switches = apply_switch_plan(candidate, &parsed, &switch_plan);
+            nzbrush_core::policy::extensions::ExtensionPolicy::new(candidate)?;
         }
 
         Ok(out)

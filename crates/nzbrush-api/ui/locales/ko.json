@@ -1487,5 +1487,7 @@
   "Join split MPEG-TS files": "분할 MPEG-TS 파일 합치기",
   "Sort within each priority when adding jobs": "추가 시 같은 우선순위 내에서 정렬",
   "Most progress first": "진행률 높은 순",
-  "Least remaining data first": "남은 용량 적은 순"
+  "Least remaining data first": "남은 용량 적은 순",
+  "Allow only listed extensions (files without an extension are allowed)": "목록에 있는 확장자만 허용 (확장자 없는 파일 허용)",
+  "Action for disallowed extensions": "허용되지 않는 확장자 처리"
 }

@@ -291,6 +291,16 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Val
             let (status, body) = bad_request("Invalid quota_day");
             return Err(SaveError(status, body));
         }
+        if settings.iter().any(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "unwanted_extensions" | "unwanted_extensions_mode" | "extension_allowlist"
+            )
+        }) && nzbrush_core::policy::extensions::ExtensionPolicy::new(candidate).is_err()
+        {
+            let (status, body) = bad_request("Invalid or oversized extension pattern");
+            return Err(SaveError(status, body));
+        }
         let cli_overridden = engine.cli_overridden_fields();
         let host_changed =
             !cli_overridden.contains(&"host") && original_listener.0 != candidate.host;
@@ -454,6 +464,7 @@ fn apply_misc_setting(
             c.auto_sort = mode.into();
             return misc_ok("auto_sort", mode);
         }
+        "extension_allowlist" => misc_bool!(extension_allowlist),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),
