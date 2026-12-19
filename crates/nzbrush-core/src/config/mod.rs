@@ -1633,6 +1633,13 @@ pub fn pipeline_depth_bounds(raw_base: usize, configured_max: usize) -> (usize, 
     }
 }
 
+pub fn parse_completion_rate(raw: &str) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| *v == 0. || (100.0..=200.0).contains(v))
+}
+
 pub fn valid_auto_sort(mode: &str) -> bool {
     matches!(
         mode,

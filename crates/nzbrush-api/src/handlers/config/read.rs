@@ -124,6 +124,8 @@ fn build_misc_config_map(
         "no_penalties": cfg.no_penalties,
         "ipv6_servers": cfg.ipv6_servers,
         "outgoing_nntp_ip": cfg.outgoing_nntp_ip,
+        "fast_fail": cfg.fast_fail,
+        "req_completion_rate": cfg.req_completion_rate,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

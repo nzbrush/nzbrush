@@ -1505,5 +1505,7 @@
   "Concurrent Direct Unpack sessions (0 = inherit)": "同時直接展開数（0 は継承）",
   "Limit NNTP connection cooldowns to one minute": "NNTP 接続失敗時の待機を最長 1 分に制限",
   "Allow IPv6 for automatic NNTP connections": "NNTP 自動接続で IPv6 を許可",
-  "Local IP for NNTP connections (blank for automatic)": "NNTP 接続元 IP（空欄で自動）"
+  "Local IP for NNTP connections (blank for automatic)": "NNTP 接続元 IP（空欄で自動）",
+  "Stop early if most files are missing their first segment": "大半のファイルで先頭セグメントがない場合に早期終了",
+  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "PAR2 込みの事前確認しきい値（100～200%、0 は抽出確認）"
 }

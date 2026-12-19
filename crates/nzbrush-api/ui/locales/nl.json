@@ -1505,5 +1505,7 @@
   "Concurrent Direct Unpack sessions (0 = inherit)": "Gelijktijdige directe uitpaksessies (0 = overnemen)",
   "Limit NNTP connection cooldowns to one minute": "Wachttijd bij NNTP-verbindingsfouten beperken tot één minuut",
   "Allow IPv6 for automatic NNTP connections": "IPv6 toestaan bij automatische NNTP-verbindingen",
-  "Local IP for NNTP connections (blank for automatic)": "Lokaal IP voor NNTP (leeg voor automatisch)"
+  "Local IP for NNTP connections (blank for automatic)": "Lokaal IP voor NNTP (leeg voor automatisch)",
+  "Stop early if most files are missing their first segment": "Vroeg stoppen als het eerste segment bij de meeste bestanden ontbreekt",
+  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Controledrempel met PAR2 (100–200%, 0 = steekproef)"
 }

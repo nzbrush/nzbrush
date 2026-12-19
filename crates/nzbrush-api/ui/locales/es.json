@@ -1505,5 +1505,7 @@
   "Concurrent Direct Unpack sessions (0 = inherit)": "Extracciones directas simultáneas (0 = heredar)",
   "Limit NNTP connection cooldowns to one minute": "Limitar la espera de reconexión NNTP a un minuto",
   "Allow IPv6 for automatic NNTP connections": "Permitir IPv6 para conexiones NNTP automáticas",
-  "Local IP for NNTP connections (blank for automatic)": "IP local de NNTP (vacío para automático)"
+  "Local IP for NNTP connections (blank for automatic)": "IP local de NNTP (vacío para automático)",
+  "Stop early if most files are missing their first segment": "Detener si falta el primer segmento de la mayoría de archivos",
+  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Umbral de comprobación con PAR2 (100–200 %, 0 = muestreo)"
 }

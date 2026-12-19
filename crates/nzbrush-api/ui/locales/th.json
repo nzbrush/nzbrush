@@ -1505,5 +1505,7 @@
   "Concurrent Direct Unpack sessions (0 = inherit)": "จำนวนงานแตกไฟล์ระหว่างดาวน์โหลด (0 = ใช้ค่าหลัก)",
   "Limit NNTP connection cooldowns to one minute": "จำกัดเวลารอเชื่อมต่อ NNTP ใหม่ไม่เกินหนึ่งนาที",
   "Allow IPv6 for automatic NNTP connections": "อนุญาต IPv6 เมื่อเชื่อมต่อ NNTP อัตโนมัติ",
-  "Local IP for NNTP connections (blank for automatic)": "IP ในเครื่องสำหรับ NNTP (เว้นว่างเพื่อเลือกอัตโนมัติ)"
+  "Local IP for NNTP connections (blank for automatic)": "IP ในเครื่องสำหรับ NNTP (เว้นว่างเพื่อเลือกอัตโนมัติ)",
+  "Stop early if most files are missing their first segment": "หยุดก่อนหากไฟล์ส่วนใหญ่ขาดส่วนแรก",
+  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "เกณฑ์ตรวจล่วงหน้ารวม PAR2 (100–200%, 0 = สุ่มตรวจ)"
 }

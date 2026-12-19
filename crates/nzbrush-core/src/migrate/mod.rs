@@ -357,6 +357,20 @@ pub fn import_legacy_ini_with_context(
             c.outgoing_nntp_ip = v.into();
             MiscOutcome::Applied
         }),
+        bool_setting!("fast_fail", fast_fail),
+        (
+            "req_completion_rate",
+            "req_completion_rate",
+            true,
+            |v, c| {
+                if let Some(n) = crate::config::parse_completion_rate(v) {
+                    c.req_completion_rate = n;
+                    MiscOutcome::Applied
+                } else {
+                    MiscOutcome::Warning("Invalid req_completion_rate".into())
+                }
+            },
+        ),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

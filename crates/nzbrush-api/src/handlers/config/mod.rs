@@ -546,6 +546,14 @@ fn apply_misc_setting(
             c.outgoing_nntp_ip = v.into();
             return misc_ok("outgoing_nntp_ip", v);
         }
+        "fast_fail" => misc_bool!(fast_fail),
+        "req_completion_rate" => {
+            let Some(v) = nzbrush_core::config::parse_completion_rate(value) else {
+                return bad_request("Expected 0 or 100..200");
+            };
+            c.req_completion_rate = v;
+            return misc_ok("req_completion_rate", v);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

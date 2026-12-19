@@ -1505,5 +1505,7 @@
   "Concurrent Direct Unpack sessions (0 = inherit)": "동시 직접 압축 해제 수 (0은 상속)",
   "Limit NNTP connection cooldowns to one minute": "NNTP 연결 재시도 대기를 1분으로 제한",
   "Allow IPv6 for automatic NNTP connections": "NNTP 자동 연결에 IPv6 허용",
-  "Local IP for NNTP connections (blank for automatic)": "NNTP 연결용 로컬 IP (비우면 자동)"
+  "Local IP for NNTP connections (blank for automatic)": "NNTP 연결용 로컬 IP (비우면 자동)",
+  "Stop early if most files are missing their first segment": "대부분 파일의 첫 조각이 없으면 조기 종료",
+  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "PAR2 포함 사전 검사 기준 (100~200%, 0은 표본 검사)"
 }
