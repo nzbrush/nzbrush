@@ -46,6 +46,36 @@ impl Drop for Turn {
         self.gate.changed.notify_all();
     }
 }
+struct DirectDemand<'a> {
+    queued: &'a AtomicUsize,
+    near_end: bool,
+}
+
+// Called only under write pressure. Queue length includes the current
+// volume. Scale the writer's head start down as ready volumes accumulate,
+// but retain at least one scheduler tick until the actual drain.
+fn writer_head_start(
+    configured: usize,
+    demand: Option<&DirectDemand<'_>>,
+    draining: bool,
+) -> Duration {
+    let regular_ms = if configured == 1 { 120 } else { 30 };
+    let Some(demand) = demand else {
+        return Duration::from_millis(regular_ms);
+    };
+    if draining {
+        return Duration::ZERO;
+    }
+    if demand.near_end {
+        return Duration::from_millis(20);
+    }
+    if configured == 1 {
+        let ready = demand.queued.load(Ordering::Acquire).clamp(1, 6) as u64;
+        return Duration::from_millis(regular_ms / ready);
+    }
+    Duration::from_millis(regular_ms)
+}
+
 impl Gate {
     pub(crate) fn for_config(cfg: &Config) -> Arc<Self> {
         Self::for_root(cfg, &cfg.download_dir)
@@ -112,21 +142,24 @@ impl Gate {
         stop: &AtomicBool,
         draining: &AtomicBool,
     ) -> Option<Turn> {
-        self.acquire(stop, draining, false)
+        self.acquire(stop, draining, None)
     }
     pub(crate) fn enter_direct(
         self: &Arc<Self>,
         stop: &AtomicBool,
         draining: &AtomicBool,
+        queued: &AtomicUsize,
+        near_end: bool,
     ) -> Option<Turn> {
-        self.acquire(stop, draining, true)
+        self.acquire(stop, draining, Some(DirectDemand { queued, near_end }))
     }
     fn acquire(
         self: &Arc<Self>,
         stop: &AtomicBool,
         draining: &AtomicBool,
-        direct: bool,
+        demand: Option<DirectDemand<'_>>,
     ) -> Option<Turn> {
+        let direct = demand.is_some();
         let mut s = self.state.lock();
         let id = s.next;
         s.next = s.next.wrapping_add(1);
@@ -159,7 +192,7 @@ impl Gate {
             let configured = self.limit.load(Ordering::Acquire);
             let limit = if busy { 1 } else { configured };
             let yielding = busy
-                && start.elapsed() < Duration::from_millis(if configured == 1 { 120 } else { 30 });
+                && start.elapsed() < writer_head_start(configured, demand.as_ref(), s.waiting[i].1);
             if s.running < limit && chosen == Some(i) && !yielding {
                 s.waiting.remove(i);
                 s.last_priority = Some(i) != head;
@@ -215,6 +248,61 @@ impl Extraction {
 mod tests {
     use super::*;
     #[test]
+    fn direct_backlog_shortens_only_the_writer_head_start() {
+        let queued = AtomicUsize::new(1);
+        let demand = DirectDemand {
+            queued: &queued,
+            near_end: false,
+        };
+        for (count, ms) in [(1, 120), (2, 60), (3, 40), (6, 20), (24, 20)] {
+            queued.store(count, Ordering::Release);
+            assert_eq!(
+                writer_head_start(1, Some(&demand), false),
+                Duration::from_millis(ms)
+            );
+        }
+        assert_eq!(
+            writer_head_start(2, Some(&demand), false),
+            Duration::from_millis(30)
+        );
+        assert_eq!(writer_head_start(1, None, true), Duration::from_millis(120));
+        queued.store(1, Ordering::Release);
+        let tail = DirectDemand {
+            near_end: true,
+            ..demand
+        };
+        assert_eq!(
+            writer_head_start(1, Some(&tail), false),
+            Duration::from_millis(20)
+        );
+        assert_eq!(writer_head_start(1, Some(&tail), true), Duration::ZERO);
+    }
+
+    #[test]
+    fn draining_direct_still_obeys_writer_serialization_and_cancellation() {
+        let gate = Arc::new(Gate::new(3));
+        let stop = AtomicBool::new(false);
+        let draining = AtomicBool::new(true);
+        let queued = AtomicUsize::new(6);
+        gate.writer_pressure(true);
+        let held = gate.enter_direct(&stop, &draining, &queued, true).unwrap();
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| gate.enter_direct(&stop, &draining, &queued, true));
+            let start = Instant::now();
+            while gate.state.lock().waiting.is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Release);
+            assert!(worker.join().unwrap().is_none());
+        });
+        assert!(gate.state.lock().waiting.is_empty());
+        drop(held);
+        gate.writer_pressure(false);
+        assert_eq!(gate.state.lock().running, 0);
+    }
+
+    #[test]
     fn direct_sublimit_does_not_park_regular_extraction_and_refresh_wakes_waiter() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = Config::with_base_dir(tmp.path());
@@ -222,12 +310,16 @@ mod tests {
         cfg.direct_unpack_threads = 1;
         let gate = Gate::for_config(&cfg);
         let no = AtomicBool::new(false);
-        let first = gate.enter_direct(&no, &no).unwrap();
+        let first = gate
+            .enter_direct(&no, &no, &AtomicUsize::new(1), false)
+            .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let other = Arc::clone(&gate);
         let worker = std::thread::spawn(move || {
             let no = AtomicBool::new(false);
-            let second = other.enter_direct(&no, &no).unwrap();
+            let second = other
+                .enter_direct(&no, &no, &AtomicUsize::new(1), false)
+                .unwrap();
             tx.send(second).unwrap();
         });
         let start = Instant::now();

@@ -453,10 +453,24 @@ pub(super) fn run_direct_unpack_worker(
                         )
                 });
                 let _turn = if ready {
-                    shared
-                        .gate
-                        .get()
-                        .and_then(|g| g.enter_direct(&shared.stop_immediately, &shared.draining))
+                    shared.gate.get().and_then(|g| {
+                        // File order also includes non-RAR items. Use actual
+                        // consumed volumes only when a single set is known.
+                        let near_end = du_opt.as_ref().is_some_and(|du| {
+                            matches!(
+                                du_tracker
+                                    .total_vols
+                                    .checked_sub(du.consumed_volume_count()),
+                                Some(1..=3)
+                            )
+                        });
+                        g.enter_direct(
+                            &shared.stop_immediately,
+                            &shared.draining,
+                            &shared.queued_vols,
+                            near_end,
+                        )
+                    })
                 } else {
                     None
                 };
