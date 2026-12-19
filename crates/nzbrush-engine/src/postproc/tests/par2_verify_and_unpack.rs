@@ -1472,3 +1472,40 @@ async fn join_switches_are_independent_and_preserve_originals_on_gaps_or_conflic
         assert!(read("gap").is_none());
     }
 }
+
+#[tokio::test]
+async fn multipart_sort_labels_number_only_colliding_targets_in_natural_order() {
+    use nzbrush_core::config::{SortType, SortingRule};
+    let tmp = tempfile::tempdir().unwrap();
+    let names = ["movie.CD10.mkv", "movie.CD2.mkv", "extras.mp4"];
+    let mut h = PostProcTestHarness::new(tmp.path(), "Movie.Name.2000", &names);
+    h.no_deobfuscate().set_pp(PostProcessLevel::Delete);
+    h.cfg.sorting.push(SortingRule {
+        name: "movie".into(),
+        enabled: true,
+        sort_type: SortType::Movie,
+        categories: vec![],
+        template: "%title (%y)/%title (%y).%ext".into(),
+        min_size_bytes: 0,
+        multipart_label: "CD%1".into(),
+    });
+    for name in names {
+        h.write_work_file(name, name.as_bytes());
+    }
+    h.mark_all_completed(&names);
+    let res = h.run_ok().await;
+    let PostProcResult::Completed { final_files, .. } = res else {
+        panic!("{res:?}")
+    };
+    for (orig, name) in [
+        (names[1], "Movie Name (2000) CD1.mkv"),
+        (names[0], "Movie Name (2000) CD2.mkv"),
+        (names[2], "Movie Name (2000).mp4"),
+    ] {
+        let path = final_files
+            .iter()
+            .find(|p| p.ends_with(name))
+            .unwrap_or_else(|| panic!("{final_files:?}"));
+        assert_eq!(std::fs::read(path).unwrap(), orig.as_bytes());
+    }
+}

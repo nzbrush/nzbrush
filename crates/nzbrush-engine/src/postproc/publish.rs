@@ -1,4 +1,5 @@
 mod join;
+mod multipart;
 use super::archive_ops::{has_explicit_archive_or_volume_ext, infer_preserved_package_extension};
 use super::fs_ops::{
     self, append_broken_suffix, list_non_meta_files, move_dir_contents_locked,
@@ -865,6 +866,7 @@ pub(super) async fn stage_and_publish_output(
     // Apply Sorting, Deobfuscation & Magic-byte extension recovery (in memory first!)
     let mut planned: Vec<PlannedPublishFile> = Vec::with_capacity(candidate_files.len());
     let mut deobf_renames: Vec<String> = Vec::new();
+    let mut multipart = multipart::Sequences::default();
     for (idx, (root_dir, src)) in candidate_files.into_iter().enumerate() {
         let from_unpack_staging = idx < unpack_candidate_count;
         let fsize = match std::fs::metadata(&src) {
@@ -910,6 +912,9 @@ pub(super) async fn stage_and_publish_output(
         } else {
             plan.relative_output_path
         };
+        if let Some(rule) = plan.matched_rule.as_deref() {
+            multipart.record(cfg, rule, fsize, &rel_out, idx);
+        }
         validate_safe_publish_rel_path(&local_publish_staging, &rel_out)?;
         planned.push(PlannedPublishFile {
             root_dir,
@@ -918,6 +923,12 @@ pub(super) async fn stage_and_publish_output(
             from_unpack_staging,
         });
     }
+    multipart.apply(
+        cfg,
+        &local_publish_staging,
+        &mut planned,
+        &mut deobf_renames,
+    )?;
     if !deobf_renames.is_empty() {
         tracing::info!(
             component = "postproc",
