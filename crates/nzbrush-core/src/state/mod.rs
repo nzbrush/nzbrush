@@ -901,6 +901,7 @@ impl StateStore {
                 ("stage_timings_json", "TEXT"),
             ],
         )?;
+        records::timelines::init(conn)?;
         ensure_columns(conn, "rss_items", &[("url_secret_ref", "TEXT")])?;
 
         // Migrate any legacy inline `jobs.nzb_xml` payloads out of hot `jobs` rows into

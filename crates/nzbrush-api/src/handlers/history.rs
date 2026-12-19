@@ -264,7 +264,7 @@ fn handle_history_sync(
     };
     let totals = page.totals;
     let final_unfiltered = page.unfiltered;
-    let mut items = page.rows;
+    let items = page.rows;
 
     // explicitly omit deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`
     let slots: Vec<Value> = active_page
@@ -280,12 +280,9 @@ fn handle_history_sync(
             slot["time_added_estimated"] = json!(false);
             slot
         })
-        .chain(items.iter_mut().map(|h| {
+        .chain(items.iter().map(|h| {
             // The full trace is requested only from the expanded performance view.
-            let has_timeline = h
-                .perf_telemetry
-                .as_mut()
-                .is_some_and(|p| !std::mem::take(&mut p.timeline).is_empty());
+            let has_timeline = page.timeline_ids.contains(&h.nzo_id);
             let mut slot = history_to_slot(engine, h);
             if has_timeline {
                 slot["has_timeline"] = json!(true);
@@ -524,11 +521,10 @@ pub(in crate::handlers) fn inspect(
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
     if params.get("timeline").is_some_and(|v| v == "1") {
-        if let Some(h) = params
+        if let Some(perf) = params
             .get("value")
-            .and_then(|id| engine.get_history_item(id).ok().flatten())
+            .and_then(|id| engine.history_timeline(id).ok().flatten())
         {
-            let perf = h.perf_telemetry.unwrap_or_default();
             let hint = perf
                 .likely_pressure()
                 .map(|(signal, ms)| json!({"signal":signal,"ms":ms}));

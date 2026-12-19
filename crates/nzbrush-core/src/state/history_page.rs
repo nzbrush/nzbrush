@@ -14,6 +14,7 @@ pub struct HistoryFilter {
 
 pub struct HistoryPage {
     pub rows: Vec<HistoryRecord>,
+    pub timeline_ids: std::collections::HashSet<String>,
     pub saved_nzbs: std::collections::HashSet<String>,
     pub totals: HistoryTotals,
     pub unfiltered: usize,
@@ -146,11 +147,18 @@ impl StateStore {
             query_rows(&tx, &sql, params_from_iter(values.iter()), row_to_history)?
         };
         // One indexed lookup per page without loading the (potentially large) XML.
+        let mut timeline_ids = std::collections::HashSet::new();
         let mut saved_nzbs = std::collections::HashSet::new();
         if !rows.is_empty() {
             let ids: Vec<_> = rows.iter().map(|r| &r.nzo_id).collect();
             let ids =
                 serde_json::to_string(&ids).map_err(|e| super::NzbError::Storage(e.to_string()))?;
+            timeline_ids.extend(query_rows(
+                &tx,
+                "SELECT t.nzo_id FROM json_each(?1) x JOIN history_timelines t ON t.nzo_id=x.value",
+                [&ids],
+                |r| r.get::<_, String>(0),
+            )?);
             saved_nzbs.extend(query_rows(
                 &tx,
                 "SELECT j.nzo_id FROM json_each(?1) x JOIN jobs j ON j.nzo_id=x.value
@@ -162,6 +170,7 @@ impl StateStore {
         tx.commit().map_err(db_err)?;
         drop(conn);
         Ok(HistoryPage {
+            timeline_ids,
             saved_nzbs,
             rows: rows.into_iter().map(|h| self.resolve_history(h)).collect(),
             totals,

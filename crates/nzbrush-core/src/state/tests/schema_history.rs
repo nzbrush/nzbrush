@@ -760,3 +760,82 @@ fn script_logs_job_index_is_added_to_existing_database() {
     let store = StateStore::open(&db_path).unwrap();
     assert!(index_exists(&store.conn.lock(), "idx_script_logs_job"));
 }
+
+#[test]
+fn timeline_migrates_once_and_follows_archive_replace_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let mut rec = HistoryRecord::test_new("trace", "test", "Completed");
+    let perf = JobPerfTelemetry {
+        timeline: vec![
+            DownloadInterval {
+                bytes: 123,
+                ms: 1000,
+                ..Default::default()
+            };
+            300
+        ],
+        ..Default::default()
+    };
+    let store = StateStore::open(&path).unwrap();
+    store.upsert_history(&rec).unwrap();
+    {
+        let conn = store.conn.lock();
+        conn.execute_batch("DROP TABLE history_timelines").unwrap();
+        conn.execute(
+            "UPDATE history SET perf_json=?1",
+            [serde_json::to_string(&perf).unwrap()],
+        )
+        .unwrap();
+    }
+    drop(store);
+    for _ in 0..2 {
+        let store = StateStore::open(&path).unwrap();
+        assert!(store
+            .get_history_item("trace")
+            .unwrap()
+            .unwrap()
+            .perf_telemetry
+            .unwrap()
+            .timeline
+            .is_empty());
+        assert_eq!(
+            store.history_timeline("trace").unwrap().unwrap().timeline,
+            perf.timeline
+        );
+        let sizes:(usize,usize)=store.conn.lock().query_row("SELECT length(perf_json),length(timeline) FROM history JOIN history_timelines USING(nzo_id)",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert!(sizes.0 < 2048 && sizes.1 < 2048);
+    }
+    let store = StateStore::open(&path).unwrap();
+    store.upsert_history(&rec).unwrap();
+    assert!(store
+        .history_timeline("trace")
+        .unwrap()
+        .unwrap()
+        .timeline
+        .is_empty());
+    rec.perf_telemetry = Some(perf);
+    store.upsert_history(&rec).unwrap();
+    store.archive_history_item("trace", true).unwrap();
+    store.purge_history().unwrap();
+    assert_eq!(
+        store
+            .history_timeline("trace")
+            .unwrap()
+            .unwrap()
+            .timeline
+            .len(),
+        300
+    );
+    store.archive_history_item("trace", false).unwrap();
+    store.delete_history_item("trace").unwrap();
+    assert_eq!(
+        store
+            .conn
+            .lock()
+            .query_row("SELECT count(*) FROM history_timelines", [], |r| r
+                .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+}

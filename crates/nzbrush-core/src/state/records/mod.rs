@@ -2,6 +2,7 @@ mod history_complete;
 mod indexer_quota;
 mod orphan_repair;
 mod persistence;
+pub(super) mod timelines;
 
 pub use indexer_quota::{IndexerApiQuotaReservation, IndexerApiQuotaStatus};
 
@@ -61,9 +62,11 @@ impl StateStore {
     }
 
     pub fn upsert_history(&self, rec: &HistoryRecord) -> Result<()> {
+        let (perf_json, trace) = timelines::split(rec.perf_telemetry.clone())?;
         let mut reclaim_candidates = Vec::new();
         {
-            let conn = self.conn.lock();
+            let writer = self.conn.lock();
+            let conn = writer.unchecked_transaction().map_err(db_err)?;
             let existing_hist: Option<(Option<String>, Option<String>)> = conn
                 .query_row(
                     "SELECT password, failure_url FROM history WHERE nzo_id = ?1",
@@ -105,11 +108,7 @@ impl StateStore {
             }
             let stage_log_json =
                 serde_json::to_string(&rec.stage_log).unwrap_or_else(|_| "[]".into());
-            let perf_json = rec
-                .perf_telemetry
-                .as_ref()
-                .and_then(|p| serde_json::to_string(p).ok())
-                .unwrap_or_default();
+
             let stage_timings_json: Option<String> = rec
                 .stage_timings
                 .as_ref()
@@ -154,6 +153,8 @@ impl StateStore {
                 ],
             )
             .map_err(db_err)?;
+            timelines::replace(&conn, &rec.nzo_id, trace)?;
+            conn.commit().map_err(db_err)?;
         }
         self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         Ok(())

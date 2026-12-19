@@ -265,7 +265,14 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
     assert!(tail.article_latency_samples > 0);
     assert!(tail.session_bytes.unwrap() > 0);
     assert_eq!(
-        perf_a.timeline.iter().map(|p| p.bytes).sum::<u64>(),
+        eng_a
+            .history_timeline(&id_a)
+            .unwrap()
+            .unwrap()
+            .timeline
+            .iter()
+            .map(|p| p.bytes)
+            .sum::<u64>(),
         tail.session_bytes.unwrap()
     );
     let duration = tail.session_ms.unwrap();

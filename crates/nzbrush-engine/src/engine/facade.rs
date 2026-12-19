@@ -143,6 +143,13 @@ impl NzbEngine {
             .list_history(archived, failed_only, category, search)
     }
 
+    pub fn history_timeline(
+        &self,
+        id: &str,
+    ) -> Result<Option<nzbrush_core::state::JobPerfTelemetry>> {
+        self.store.history_timeline(id)
+    }
+
     pub fn get_history_item(&self, nzo_id: &str) -> Result<Option<HistoryRecord>> {
         self.store.get_history_item(nzo_id)
     }
