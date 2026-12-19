@@ -1048,7 +1048,8 @@ fn sweep_gc_trash_tombstones_in_dir(dir: &Path) -> usize {
 ///   releasing the locks; recursive deletion runs strictly outside all locks. For committed
 ///   `.nzbrush_trash_gc_*` tombstones in `download_dir`, skips any tombstone currently reserved,
 ///   queued, or actively unlinking in this process's `nzbrush-async-gc` worker.
-/// - Never follows symlinks and never deletes regular files or paths outside `allowed_root_dirs`.
+/// - Never follows symlinks or deletes outside allowed roots. A stale media marker is
+///   removed only with a matching unlocked private hardlink for a known job.
 pub(crate) fn sweep_orphaned_target_fs_staging_dirs<F>(
     cfg: &Config,
     known_job_ids: &HashMap<String, String>,
@@ -1081,6 +1082,8 @@ where
             let os_name = entry.file_name();
             let name = os_name.to_string_lossy();
             let entry_path = entry.path();
+            #[cfg(unix)]
+            marker::recover(&entry_path, &name, known_job_ids);
             if super::async_gc::is_gc_trash_tombstone_name(&name) {
                 if !super::async_gc::is_live_async_gc_tombstone(&entry_path)
                     && std::fs::symlink_metadata(&entry_path)

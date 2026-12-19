@@ -1343,6 +1343,7 @@ pub(super) async fn stage_and_publish_output(
             &target_base_c,
             &marker_name,
             if omit_subdir { &retained_rel_paths } else { &[] },
+            &job_snap.nzo_id,
         );
         let mut remote_staging_guard = remote_staging_guard;
         let mut used_direct_work_dir_rename = false;
