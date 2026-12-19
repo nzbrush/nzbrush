@@ -1317,6 +1317,10 @@ pub(super) async fn stage_and_publish_output(
     }
     let pre_publish_stages = std::mem::take(&mut stages);
     let expected_publish_count = cleanup.retained_files.len();
+    #[cfg(unix)]
+    let publish_mode = nzbrush_core::config::parse_publish_permissions(&cfg.permissions);
+    #[cfg(not(unix))]
+    let publish_mode: Option<u32> = None;
     let target_base_c = target_base.clone();
     let span = tracing::Span::current();
 
@@ -1580,7 +1584,18 @@ pub(super) async fn stage_and_publish_output(
         if used_direct_work_dir_rename && stash_dir.exists() {
             super::async_gc::retire_work_dir_after_publish(&stash_dir, Some(&target_base_c));
         }
-        super::async_gc::retire_work_dir_after_publish(&work_dir_c, Some(&target_base_c));
+        #[cfg(unix)]
+        if let Some(mode) = publish_mode {
+            // Drop staging hardlinks before checking link counts. Never chmod a
+            // published inode that still has another name outside the job.
+            if !used_direct_work_dir_rename {
+                let _ = std::fs::remove_dir_all(&work_dir_c);
+            }
+            super::fs_ops::permissions::apply(&dest_c, &final_files, omit_subdir, mode);
+        }
+        if publish_mode.is_none() {
+            super::async_gc::retire_work_dir_after_publish(&work_dir_c, Some(&target_base_c));
+        }
         let cleanup_us = u64::try_from(cleanup_start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         Ok::<_, NzbError>(PublishBlockingOutcome {

@@ -1,5 +1,29 @@
 use super::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_permissions_apply_to_job_directory_and_data_only() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = PostProcTestHarness::new(tmp.path(), "perms", &["sample.bin"]);
+    h.cfg.permissions = "0775".into();
+    h.write_work_file("sample.bin", b"payload");
+    h.mark_all_completed(&["sample.bin"]);
+    let PostProcResult::Completed {
+        final_dir,
+        final_files,
+        ..
+    } = h.run_ok().await
+    else {
+        panic!("expected published data");
+    };
+    assert_eq!(std::fs::metadata(final_dir).unwrap().mode() & 0o777, 0o775);
+    assert_eq!(
+        std::fs::metadata(&final_files[0]).unwrap().mode() & 0o777,
+        0o664
+    );
+}
+
 #[tokio::test]
 async fn wait_ext_drive_retries_a_temporarily_inaccessible_parent() {
     let tmp = tempfile::tempdir().unwrap();

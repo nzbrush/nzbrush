@@ -1,5 +1,7 @@
 mod fast_copy;
 mod par2_scan;
+#[cfg(unix)]
+pub(super) mod permissions;
 mod sfv;
 
 pub(super) use fast_copy::{

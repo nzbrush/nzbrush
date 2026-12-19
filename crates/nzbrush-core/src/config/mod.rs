@@ -1331,6 +1331,7 @@ pub struct Config {
     pub size_limit: u64,
     pub replace_underscores: bool,
     pub enable_all_par: bool,
+    pub permissions: String,
     pub fulldisk_autoresume: bool,
     pub wait_ext_drive: u32,
     pub wait_for_dfolder: bool,
@@ -1493,6 +1494,7 @@ impl Default for Config {
             size_limit: 0,
             replace_underscores: false,
             enable_all_par: false,
+            permissions: String::new(),
             fulldisk_autoresume: false,
             wait_ext_drive: 5,
             wait_for_dfolder: false,
@@ -1615,6 +1617,20 @@ pub fn valid_auto_sort(mode: &str) -> bool {
             | "size asc"
             | "size desc"
     )
+}
+
+/// Optional Unix mode for completed downloads. Do not accept special bits.
+pub fn parse_publish_permissions(raw: &str) -> Option<u32> {
+    let raw = raw.trim();
+    let digits = if raw.len() == 4 {
+        raw.strip_prefix('0')?
+    } else {
+        raw
+    };
+    if digits.len() != 3 || !digits.bytes().all(|n| matches!(n, b'0'..=b'7')) {
+        return None;
+    }
+    u32::from_str_radix(digits, 8).ok()
 }
 
 impl Config {
