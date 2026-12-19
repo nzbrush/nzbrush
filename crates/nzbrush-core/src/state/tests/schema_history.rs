@@ -260,6 +260,7 @@ fn history_perf_telemetry_roundtrip_and_legacy_schema_migration() {
 
     // 3. Upsert a history record with full `JobPerfTelemetry` and verify lossless round-trip.
     let sample_perf = JobPerfTelemetry {
+        timeline: vec![],
         tail: None,
         last_article_received_ms: Some(412),
         last_request_finished_ms: Some(420),

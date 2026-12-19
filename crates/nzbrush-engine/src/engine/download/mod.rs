@@ -10,6 +10,7 @@ mod stream_loop;
 mod summary;
 mod tail_hedges;
 mod tail_metrics;
+mod timeline;
 
 use async_finalize::PendingFinalizingFile;
 #[cfg(test)]
@@ -553,6 +554,7 @@ impl DownloadPipelineTelemetry {
             };
 
         DownloadPerfSnapshot {
+            timeline: Vec::new(),
             tail: nzbrush_core::state::DownloadTailTelemetry {
                 session_bytes: None,
                 session_ms: None,
@@ -619,6 +621,7 @@ struct PreparedDownload<'a> {
 }
 
 struct DownloadTeardownState {
+    timeline: Vec<nzbrush_core::state::DownloadInterval>,
     cfg: Config,
     dl_start: Instant,
     bytes_downloaded_at_start: u64,

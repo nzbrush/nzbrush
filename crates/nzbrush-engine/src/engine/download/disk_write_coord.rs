@@ -66,6 +66,7 @@ pub(super) struct DiskPollStep {
 }
 
 pub(super) struct DiskQueueBudget {
+    pub(super) queued_bytes: usize,
     pub(super) has_pending_work: bool,
     pub(super) can_dispatch_work: bool,
     pub(super) disk_backpressured: bool,
@@ -281,6 +282,7 @@ impl DiskWriteCoordinator {
             || self.pool.is_downstream_backpressured()
             || self.queued_bytes >= self.bp_low_bytes;
         DiskQueueBudget {
+            queued_bytes: self.queued_bytes,
             has_pending_work,
             can_dispatch_work,
             disk_backpressured,

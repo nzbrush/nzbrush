@@ -276,6 +276,7 @@ impl NzbEngine {
         let control_for_stream = stream_control.clone();
         use crate::engine::live_download::{Reading, Signal};
         let mut probe = self.live_downloads.register(&job.nzo_id);
+        let mut timeline = super::timeline::Timeline::new(dl_start);
         let mut flight_started = Instant::now();
         let mut tail_metrics = super::tail_metrics::TailMetrics::new();
         let mut hedges = super::tail_hedges::TailHedges::default();
@@ -574,7 +575,9 @@ impl NzbEngine {
                                     ..Default::default()
                                 },
                             );
+                            timeline.handles(Instant::now(), telemetry.accepted_bytes, true);
                             let permit_res = self.acquire_handle_permit_interruptible(job).await;
+                            timeline.handles(Instant::now(), telemetry.accepted_bytes, false);
                             probe.clear_handle_wait();
                             if let Some(since) = file_admission_blocked_since.take() {
                                 telemetry
@@ -888,6 +891,7 @@ impl NzbEngine {
                         .values()
                         .any(|af| af.awaiting_finalize_op.is_some()));
             let DiskQueueBudget {
+                queued_bytes,
                 has_pending_work: has_disk_work,
                 can_dispatch_work: disk_ok_for_wait,
                 disk_backpressured: disk_bp_for_wait,
@@ -1018,6 +1022,22 @@ impl NzbEngine {
                 } else {
                     Signal::Unknown
                 };
+                timeline.observe(
+                    select_started,
+                    telemetry.accepted_bytes,
+                    super::timeline::Reading {
+                        connections: control.active_connection_count(),
+                        inflight,
+                        queued: queued_bytes,
+                        memory: resident_for_wait,
+                        signal: super::timeline::pressure(
+                            signal,
+                            decode_tasks.len() >= decode_limit,
+                            control.has_retrying_work(),
+                            self.pool.speed_limit_bps() > 0,
+                        ),
+                    },
+                );
                 probe.record(
                     select_started,
                     Reading {
@@ -1776,6 +1796,7 @@ impl NzbEngine {
         self.complete_download_phase(
             job,
             DownloadTeardownState {
+                timeline: timeline.finish(exit_now, telemetry.accepted_bytes),
                 cfg,
                 dl_start,
                 bytes_downloaded_at_start,

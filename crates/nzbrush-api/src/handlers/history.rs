@@ -264,7 +264,7 @@ fn handle_history_sync(
     };
     let totals = page.totals;
     let final_unfiltered = page.unfiltered;
-    let items = page.rows;
+    let mut items = page.rows;
 
     // explicitly omit deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`
     let slots: Vec<Value> = active_page
@@ -280,8 +280,16 @@ fn handle_history_sync(
             slot["time_added_estimated"] = json!(false);
             slot
         })
-        .chain(items.iter().map(|h| {
+        .chain(items.iter_mut().map(|h| {
+            // The full trace is requested only from the expanded performance view.
+            let has_timeline = h
+                .perf_telemetry
+                .as_mut()
+                .is_some_and(|p| !std::mem::take(&mut p.timeline).is_empty());
             let mut slot = history_to_slot(engine, h);
+            if has_timeline {
+                slot["has_timeline"] = json!(true);
+            }
             slot["has_saved_nzb"] = json!(page.saved_nzbs.contains(&h.nzo_id));
             slot
         }))
@@ -515,6 +523,25 @@ pub(in crate::handlers) fn inspect(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
+    if params.get("timeline").is_some_and(|v| v == "1") {
+        if let Some(h) = params
+            .get("value")
+            .and_then(|id| engine.get_history_item(id).ok().flatten())
+        {
+            let perf = h.perf_telemetry.unwrap_or_default();
+            let hint = perf
+                .likely_pressure()
+                .map(|(signal, ms)| json!({"signal":signal,"ms":ms}));
+            return (
+                StatusCode::OK,
+                json!({"status":true,"timeline":perf.timeline,"pressure":hint}),
+            );
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            json!({"status":false,"error":"History unavailable"}),
+        );
+    }
     let start = params
         .get("start")
         .and_then(|s| s.parse().ok())

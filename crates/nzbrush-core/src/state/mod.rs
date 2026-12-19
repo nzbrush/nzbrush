@@ -16,7 +16,7 @@ pub use batch::{
 };
 pub use history_page::{HistoryFilter, HistoryPage};
 pub use jobs::{QueueMoveReport, QueueMoveTarget};
-pub use perf::{DownloadTailTelemetry, JobPerfTelemetry, StageTimings};
+pub use perf::{DownloadInterval, DownloadTailTelemetry, JobPerfTelemetry, StageTimings};
 pub use records::{IndexerApiQuotaReservation, IndexerApiQuotaStatus};
 pub use segments::FileSegmentSummary;
 

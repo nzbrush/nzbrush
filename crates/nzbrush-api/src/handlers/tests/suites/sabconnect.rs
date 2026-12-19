@@ -458,6 +458,7 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
     let now = jiff::Timestamp::now().as_second();
 
     let telemetry = JobPerfTelemetry {
+        timeline: vec![],
         tail: Some(nzbrush_core::state::DownloadTailTelemetry {
             last_1pct_ms: Some(34),
             hedges_sent: 2,
@@ -498,7 +499,19 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
     perf_rec.download_time = 2;
     perf_rec.postproc_time = 1;
     perf_rec.perf_telemetry = Some(telemetry.clone());
+    perf_rec.perf_telemetry.as_mut().unwrap().timeline.push(
+        nzbrush_core::state::DownloadInterval {
+            ms: 1000,
+            bytes: 1048576,
+            ..Default::default()
+        },
+    );
     engine.upsert_history_record(&perf_rec).unwrap();
+    let trace = api
+        .api_client()
+        .get_json("mode=history_inspect&value=job-with-perf&timeline=1")
+        .await;
+    assert_eq!(trace["timeline"][0]["bytes"], 1048576);
 
     let mut legacy_rec = test_history_record("job-legacy", "legacy_job", "Completed", now - 10);
     legacy_rec.category = "tv".into();
@@ -513,6 +526,8 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
 
         let s_perf = &slots[0];
         assert_eq!(s_perf["nzo_id"], "job-with-perf");
+        assert_eq!(s_perf["has_timeline"], true);
+        assert!(s_perf["perf_telemetry"].get("timeline").is_none());
         assert_eq!(s_perf["perf_telemetry"]["tail"]["last_1pct_ms"], 34);
         assert_eq!(
             s_perf["perf_telemetry"]["tail"]["hedge_copy_wire_bytes"],

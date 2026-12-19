@@ -99,6 +99,7 @@ impl DirectUnpackStats {
 /// Millisecond performance snapshot captured during the download phase (including DirectUnpack).
 #[derive(Debug, Clone)]
 pub(super) struct DownloadPerfSnapshot {
+    pub(super) timeline: Vec<nzbrush_core::state::DownloadInterval>,
     pub(super) tail: nzbrush_core::state::DownloadTailTelemetry,
     pub(super) last_article_received_ms: Option<u64>,
     pub(super) last_request_finished_ms: Option<u64>,
