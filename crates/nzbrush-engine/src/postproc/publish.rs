@@ -1332,12 +1332,18 @@ pub(super) async fn stage_and_publish_output(
     let publish_mode = nzbrush_core::config::parse_publish_permissions(&cfg.permissions);
     #[cfg(not(unix))]
     let publish_mode: Option<u32> = None;
+    let marker_name = cfg.nomedia_marker.trim().to_owned();
     let target_base_c = target_base.clone();
     let span = tracing::Span::current();
 
     let publish_res = tokio::task::spawn_blocking(move || {
         let _enter = span.enter();
         let publish_lock_ref = publish_lock.as_deref();
+        let _marker = super::fs_ops::marker::acquire(
+            &target_base_c,
+            &marker_name,
+            if omit_subdir { &retained_rel_paths } else { &[] },
+        );
         let mut remote_staging_guard = remote_staging_guard;
         let mut used_direct_work_dir_rename = false;
         let dest_cross_fs =

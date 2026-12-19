@@ -1,4 +1,5 @@
 mod fast_copy;
+pub(super) mod marker;
 mod par2_scan;
 #[cfg(unix)]
 pub(super) mod permissions;
