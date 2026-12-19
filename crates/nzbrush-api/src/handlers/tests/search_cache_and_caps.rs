@@ -371,9 +371,30 @@ async fn test_search_cache_pagination_nocache_invalidation_errors_and_caps_detec
     assert_eq!(search_hits.load(Ordering::SeqCst), 1);
     assert_eq!(quota_used().await, 1);
 
-    let p2 = api
-        .get_json("mode=search_indexers&q=ubuntu&offset=25&limit=25")
+    use serde_json::Value;
+    let cached = api
+        .get_text("mode=search_indexers&output=ndjson&q=ubuntu&offset=0&limit=25")
         .await;
+    assert_eq!(cached.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&cached).unwrap()["search"]["cached"],
+        true
+    );
+    let stream = api
+        .get_text("mode=search_indexers&output=ndjson&q=ubuntu&offset=25&limit=25")
+        .await;
+    assert!(!stream.contains(CACHE_KEY_1));
+    let frames: Vec<Value> = stream
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["sources"][0], "cache-idx");
+    assert_eq!(frames[1]["state"], "success");
+    assert_eq!(frames[1]["items"][0]["title"], "Ubuntu.Page2.Gen1");
+    assert!(!frames[1].to_string().contains("download_"));
+    let p2 = &frames[2];
+    assert!(p2["search"]["items"][0]["download_token"].is_string());
     assert_eq!(p2["status"], true);
     assert_eq!(p2["search"]["cached"], false);
     assert_eq!(p2["search"]["items"][0]["title"], "Ubuntu.Page2.Gen1");

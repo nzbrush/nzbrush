@@ -890,6 +890,47 @@ pub async fn search_indexers_query_scheduled_with_hooks(
     pre_send_check_factory: Option<IndexerPreSendCheckFactory>,
     quota_check_factory: Option<IndexerQuotaCheckFactory>,
 ) -> IndexerSearchResponse {
+    search_with_progress(
+        cfg,
+        query,
+        offset,
+        limit,
+        scheduler,
+        cancel,
+        search_budget,
+        pre_send_check_factory,
+        quota_check_factory,
+        &mut |_| {},
+    )
+    .await
+}
+
+/// A single terminal observation. Borrowed items are only used for a redacted
+/// preview. Final ordering, deduplication and token issuance remain unchanged.
+pub struct SearchStep<'a> {
+    pub index: usize,
+    pub state: &'static str,
+    pub elapsed_ms: u64,
+    pub items: &'a [IndexerSearchItem],
+}
+
+pub type SearchObserver<'a> = dyn FnMut(SearchStep<'_>) + Send + 'a;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_with_progress(
+    cfg: &Config,
+    query: &IndexerSearchQuery,
+    offset: usize,
+    limit: usize,
+    scheduler: Option<&Arc<OriginHttpScheduler>>,
+    cancel: Option<&Arc<Notify>>,
+    search_budget: Duration,
+    pre_send_check_factory: Option<IndexerPreSendCheckFactory>,
+    quota_check_factory: Option<IndexerQuotaCheckFactory>,
+    observe: &mut SearchObserver<'_>,
+) -> IndexerSearchResponse {
+    let started = tokio::time::Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
     let mut resp = IndexerSearchResponse::default();
     if !cfg.search_enabled {
         return resp;
@@ -906,6 +947,12 @@ pub async fn search_indexers_query_scheduled_with_hooks(
         let on_abort = if let Some(ref quota_factory) = quota_check_factory {
             match quota_factory(&idx) {
                 IndexerSearchQuotaDecision::Skipped(skipped) => {
+                    observe(SearchStep {
+                        index: order_idx,
+                        state: "skipped",
+                        elapsed_ms: 0,
+                        items: &[],
+                    });
                     resp.quota_skipped.push(skipped);
                     continue;
                 }
@@ -921,6 +968,8 @@ pub async fn search_indexers_query_scheduled_with_hooks(
         let sched_clone = scheduler.cloned();
         let cancel_clone = cancel.cloned();
         let pre_send_check = pre_send_check_factory.as_ref().and_then(|f| f(&idx));
+        // Own the reservation even if the task is dropped before its first poll.
+        let guard = LocalAbortGuard::new(on_abort);
         join_set.spawn(async move {
             let name = idx.name.clone();
             let auth_scope = AuthScopeKey::for_indexer(&idx.id, &idx.name, idx.credential_version);
@@ -934,10 +983,15 @@ pub async fn search_indexers_query_scheduled_with_hooks(
                 cancel_clone.as_ref(),
                 Some(auth_scope),
                 pre_send_check,
-                on_abort,
+                guard,
             )
             .await;
-            (order_idx, name, result)
+            (
+                order_idx,
+                name,
+                result,
+                started.elapsed().as_millis() as u64,
+            )
         });
     }
 
@@ -945,9 +999,19 @@ pub async fn search_indexers_query_scheduled_with_hooks(
     let mut outcomes = Vec::with_capacity(pending.len());
     while !join_set.is_empty() {
         match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-            Ok(Some(Ok(outcome))) => {
-                pending.remove(&outcome.0);
-                outcomes.push(outcome);
+            Ok(Some(Ok((index, name, result, elapsed_ms)))) => {
+                pending.remove(&index);
+                let (state, items) = match &result {
+                    Ok((items, _)) => ("success", items.as_slice()),
+                    Err(_) => ("failed", &[][..]),
+                };
+                observe(SearchStep {
+                    index,
+                    state,
+                    elapsed_ms,
+                    items,
+                });
+                outcomes.push((index, name, result));
             }
             Ok(Some(Err(_))) => {}
             Ok(None) => break,
@@ -958,12 +1022,27 @@ pub async fn search_indexers_query_scheduled_with_hooks(
                 let timeout_msg = format!(
                     "Search timed out after {budget_secs}s; partial results returned from faster indexers"
                 );
-                for (order_idx, name) in pending {
+                for (order_idx, name) in std::mem::take(&mut pending) {
+                    observe(SearchStep {
+                        index: order_idx,
+                        state: "timeout",
+                        elapsed_ms: elapsed(),
+                        items: &[],
+                    });
                     outcomes.push((order_idx, name, Err(timeout_msg.clone())));
                 }
                 break;
             }
         }
+    }
+    for (index, name) in pending {
+        observe(SearchStep {
+            index,
+            state: "failed",
+            elapsed_ms: elapsed(),
+            items: &[],
+        });
+        outcomes.push((index, name, Err("Search worker stopped".into())));
     }
     outcomes.sort_by_key(|(order_idx, _, _)| *order_idx);
 
@@ -1076,7 +1155,7 @@ pub(crate) async fn test_indexer_traced(
         cancel,
         None,
         pre_send_check,
-        None,
+        LocalAbortGuard::new(None),
         Some(trace),
     )
     .await?;
@@ -1120,6 +1199,15 @@ struct LocalAbortGuard {
     request_dispatched: Arc<AtomicBool>,
 }
 
+impl LocalAbortGuard {
+    fn new(on_abort: Option<Box<dyn FnOnce() + Send>>) -> Self {
+        Self {
+            on_abort,
+            request_dispatched: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 impl Drop for LocalAbortGuard {
     fn drop(&mut self) {
         if !self.request_dispatched.load(Ordering::Acquire) {
@@ -1140,15 +1228,9 @@ async fn fetch_indexer_xml_scheduled(
     cancel: Option<&Arc<Notify>>,
     auth_scope: Option<AuthScopeKey>,
     pre_send_check: Option<PreSendCheck>,
-    on_abort: Option<Box<dyn FnOnce() + Send>>,
+    guard: LocalAbortGuard,
     mut trace: Option<&mut IndexerTestDiagnostics>,
 ) -> Result<(String, Option<crate::origin_rate_limit::OriginPermitGuard>), String> {
-    let request_dispatched = Arc::new(AtomicBool::new(false));
-    let _abort_guard = LocalAbortGuard {
-        on_abort,
-        request_dispatched: Arc::clone(&request_dispatched),
-    };
-
     let url_str = url.to_string();
     let safe_url = redact_url_secrets(&url_str);
     let mut redirect_cfg = if has_credentials {
@@ -1160,8 +1242,8 @@ async fn fetch_indexer_xml_scheduled(
         redirect_cfg.extra_secrets.push(idx.api_key.clone());
     }
     redirect_cfg.auth_scope = auth_scope.clone();
-    redirect_cfg.pre_send_check = if _abort_guard.on_abort.is_some() {
-        let dispatched = Arc::clone(&request_dispatched);
+    redirect_cfg.pre_send_check = if guard.on_abort.is_some() {
+        let dispatched = Arc::clone(&guard.request_dispatched);
         Some(Arc::new(move || {
             if let Some(ref check) = pre_send_check {
                 check()?;
@@ -1304,7 +1386,7 @@ async fn query_single_indexer_scheduled(
     cancel: Option<&Arc<Notify>>,
     auth_scope: Option<AuthScopeKey>,
     pre_send_check: Option<PreSendCheck>,
-    on_abort: Option<Box<dyn FnOnce() + Send>>,
+    guard: LocalAbortGuard,
 ) -> Result<(Vec<IndexerSearchItem>, Option<u64>), String> {
     let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
     let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
@@ -1379,7 +1461,7 @@ async fn query_single_indexer_scheduled(
         cancel,
         auth_scope,
         pre_send_check,
-        on_abort,
+        guard,
         None,
     )
     .await?;

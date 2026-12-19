@@ -98,6 +98,63 @@ pub(super) async fn handle_search_indexers(
     cfg: &Config,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
+    search_response(state, cfg, params, None).await
+}
+
+type ProgressTx = tokio::sync::mpsc::UnboundedSender<Value>;
+
+/// The body owns the search future. Disconnecting drops the JoinSet and
+/// releases unsent reservations without a background job or a polling ID.
+pub(super) fn stream_search(
+    state: ApiState,
+    cfg: Config,
+    params: HashMap<String, String>,
+    epoch: u64,
+) -> axum::response::Response {
+    use std::future::Future;
+    let engine = state.engine.clone();
+    // One start frame, at most one update per configured indexer, then one final frame.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut work = Box::pin(async move {
+        let started = std::time::Instant::now();
+        let (_, mut payload) = search_response(&state, &cfg, &params, Some(&tx)).await;
+        payload["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
+        let _ = tx.send(payload);
+    });
+    let mut done = false;
+    let stream = futures::stream::poll_fn(move |cx| {
+        if engine.auth_epoch() != epoch {
+            return std::task::Poll::Ready(None);
+        }
+        if !done {
+            done = work.as_mut().poll(cx).is_ready();
+        }
+        if engine.auth_epoch() != epoch {
+            return std::task::Poll::Ready(None);
+        }
+        rx.poll_recv(cx).map(|frame| {
+            frame.map(|value| {
+                let mut line = value.to_string();
+                line.push('\n');
+                Ok::<_, std::convert::Infallible>(line)
+            })
+        })
+    });
+    axum::response::Response::builder()
+        .header("content-type", "application/x-ndjson")
+        .header("cache-control", "no-store, no-transform")
+        .header("x-accel-buffering", "no")
+        .header("x-content-type-options", "nosniff")
+        .body(axum::body::Body::from_stream(stream))
+        .expect("static search response headers")
+}
+
+async fn search_response(
+    state: &ApiState,
+    cfg: &Config,
+    params: &HashMap<String, String>,
+    progress: Option<&ProgressTx>,
+) -> (StatusCode, Value) {
     let engine = &state.engine;
     let search_query = match IndexerSearchQuery::from_raw_params(
         params
@@ -215,9 +272,54 @@ pub(super) async fn handle_search_indexers(
     }
 
     let mut all_secrets = collect_indexer_secrets(&cfg.indexers);
-    let res = engine
-        .search_indexers_query(&search_query, offset, limit)
-        .await;
+    let res = if let Some(tx) = progress.filter(|_| cfg.search_enabled && enabled_count > 0) {
+        let sources: Vec<_> = cfg.indexers.iter().filter(|i| i.enabled).collect();
+        let names: Vec<_> = sources
+            .iter()
+            .map(|i| sanitize_upstream_field(&i.name, &all_secrets))
+            .collect();
+        let _ = tx.send(json!({"sources": names}));
+        let mut seen = std::collections::HashSet::new();
+        let mut observe = |step: nzbrush_engine::indexer::SearchStep<'_>| {
+            let idx = sources[step.index];
+            let live = engine.config_snapshot();
+            let valid = live.search_enabled
+                && !idx.id.is_empty()
+                && live.indexers.iter().any(|i| {
+                    i.enabled && i.id == idx.id && i.credential_version == idx.credential_version
+                });
+            // Preview only display text. Never send a raw resource or mint a
+            // download token until the final, configuration-ordered merge.
+            let mut items = Vec::new();
+            if valid && !step.items.is_empty() {
+                let mut secrets = collect_indexer_secrets(&live.indexers);
+                secrets.extend(all_secrets.iter().cloned());
+                for item in step.items {
+                    if !seen.insert(item.download_url.clone()) {
+                        continue;
+                    }
+                    let mut redactions = secrets.clone();
+                    redactions.extend(collect_url_secret_values(&item.download_url));
+                    items.push(json!({
+                        "title": sanitize_upstream_field(&item.title, &redactions),
+                        "category": sanitize_upstream_field(&item.category, &redactions),
+                        "size_bytes": item.size_bytes, "pub_date": item.pub_date,
+                    }));
+                }
+            }
+            let _ = tx.send(
+                json!({"index":step.index, "state":if valid {step.state} else {"failed"},
+                "elapsed_ms":step.elapsed_ms, "items":items}),
+            );
+        };
+        engine
+            .search_indexers_observed(cfg, &search_query, offset, limit, &mut observe)
+            .await
+    } else {
+        engine
+            .search_indexers_query(&search_query, offset, limit)
+            .await
+    };
 
     // Slow-search race guard: capture a fresh config snapshot after the network calls
     // complete and only mint tokens for indexers whose id, enabled state, and

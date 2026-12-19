@@ -74,17 +74,21 @@ async fn search_budget_returns_partial_fast_results_and_releases_slow_permits() 
     };
 
     let started = std::time::Instant::now();
-    let resp = search_indexers_scheduled_with_budget(
+    let mut steps = Vec::new();
+    let resp = search_with_progress(
         &cfg,
-        "sample",
-        None,
+        &IndexerSearchQuery::simple("sample", None),
         0,
         10,
         Some(&scheduler),
         None,
         Duration::from_millis(250),
+        None,
+        None,
+        &mut |step| steps.push((step.state, step.items.len())),
     )
     .await;
+    assert_eq!(steps, [("success", 1), ("timeout", 0)]);
     let elapsed = started.elapsed();
 
     fast_handle.abort();

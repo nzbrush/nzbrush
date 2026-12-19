@@ -70,6 +70,7 @@ pub(super) async fn dispatch_api(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
+    let auth_epoch = engine.auth_epoch();
     let cfg = engine.config_snapshot();
     let api_logging = cfg.logging.api_logging;
     let client = resolve_client_access(&cfg, peer, &headers);
@@ -261,6 +262,12 @@ pub(super) async fn dispatch_api(
             emit_api_audit_log(api_logging, &mode, response.status(), req_start);
             return response;
         }
+    }
+
+    if mode == "search_indexers" && output_fmt == "ndjson" {
+        let response = crate::handlers::search::stream_search(state, cfg, params, auth_epoch);
+        emit_api_audit_log(api_logging, &mode, response.status(), req_start);
+        return response;
     }
 
     let caller = ApiCaller {

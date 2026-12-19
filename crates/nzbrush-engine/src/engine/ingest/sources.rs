@@ -1,9 +1,8 @@
 use super::super::*;
 use super::{redact_braced_passwords, sanitize_log_filename};
 use crate::indexer::{
-    search_indexers_query_scheduled_with_hooks, test_indexer_detailed_scheduled_with_check,
-    IndexerQuotaCheckFactory, IndexerQuotaSkipped, IndexerSearchQuery, IndexerSearchQuotaDecision,
-    IndexerTestResult,
+    search_with_progress, test_indexer_detailed_scheduled_with_check, IndexerQuotaCheckFactory,
+    IndexerQuotaSkipped, IndexerSearchQuery, IndexerSearchQuotaDecision, IndexerTestResult,
 };
 use crate::origin_rate_limit::OriginKey;
 use crate::rss::{fetch_rss_feed_detailed_scheduled_tracked, ParsedRssEntry};
@@ -1306,6 +1305,18 @@ impl NzbEngine {
         limit: usize,
     ) -> IndexerSearchResponse {
         let cfg = self.config_snapshot();
+        self.search_indexers_observed(&cfg, query, offset, limit, &mut |_| {})
+            .await
+    }
+
+    pub async fn search_indexers_observed(
+        &self,
+        cfg: &Config,
+        query: &IndexerSearchQuery,
+        offset: usize,
+        limit: usize,
+        observe: &mut crate::indexer::SearchObserver<'_>,
+    ) -> IndexerSearchResponse {
         let live_config = Arc::clone(&self.config);
         let shutdown_flag = Arc::clone(&self.shutdown_requested);
         let check_factory: IndexerPreSendCheckFactory = Arc::new(move |pre_idx: &IndexerConfig| {
@@ -1395,8 +1406,8 @@ impl NzbEngine {
                 }
             }
         });
-        search_indexers_query_scheduled_with_hooks(
-            &cfg,
+        search_with_progress(
+            cfg,
             query,
             offset,
             limit,
@@ -1405,6 +1416,7 @@ impl NzbEngine {
             DEFAULT_SEARCH_BUDGET,
             Some(check_factory),
             Some(quota_factory),
+            observe,
         )
         .await
     }
