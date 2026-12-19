@@ -52,6 +52,8 @@ pub(super) async fn discover_and_bootstrap_par2_sets<F: Par2VolumeFetcher>(
     *completeness_us = completeness_us.saturating_add(duration_us(t_intact.elapsed()));
     let mut par2_paths = find_par2_files_with_intact(&job.work_dir, &intact_downloaded_paths)?;
 
+    let scan_ms = t_intact.elapsed().as_millis() as u64;
+    let load_start = Instant::now();
     let mut loaded = if par2_paths.is_empty() {
         LoadedPar2Sets::default()
     } else {
@@ -73,6 +75,8 @@ pub(super) async fn discover_and_bootstrap_par2_sets<F: Par2VolumeFetcher>(
         })
         .map(|(sid, _)| *sid)
         .collect();
+    let load_ms = load_start.elapsed().as_millis() as u64;
+    let bootstrap_start = Instant::now();
     if fast_lane
         && fetcher
             .has_missing_index_volumes(&initial_discovered_set_ids)
@@ -109,6 +113,9 @@ pub(super) async fn discover_and_bootstrap_par2_sets<F: Par2VolumeFetcher>(
         }
     }
 
+    tracing::info!(component="par2", nzo_id=%job.nzo_id, scan_ms, load_ms,
+        bootstrap_ms=bootstrap_start.elapsed().as_millis() as u64,
+        discovery_ms=t_intact.elapsed().as_millis() as u64, "PAR2 discovery finished");
     for p in &par2_paths {
         insert_normalized_path(par2_detected_paths, p.clone());
     }

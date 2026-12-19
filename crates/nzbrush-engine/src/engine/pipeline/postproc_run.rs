@@ -187,6 +187,7 @@ impl NzbEngine {
             script = %script_label,
             "Post-processing started"
         );
+        let notify_start = Instant::now();
         self.notifier
             .dispatch(
                 &cfg,
@@ -198,6 +199,7 @@ impl NzbEngine {
             )
             .await;
 
+        let notify_ms = notify_start.elapsed().as_millis() as u64;
         let idx_pw = self
             .indexer_passwords
             .lock()
@@ -233,7 +235,9 @@ impl NzbEngine {
             })
             .unwrap_or_default();
         let job_id = job.nzo_id.clone();
+        let exit_start = Instant::now();
         self.await_direct_unpack_worker_exit(&job.nzo_id).await;
+        tracing::info!(component="postproc", nzo_id=%job.nzo_id, notify_ms, worker_exit_ms=exit_start.elapsed().as_millis() as u64, setup_ms=pp_start.elapsed().as_millis() as u64, "Post-processing setup finished");
         #[cfg(test)]
         {
             let gate = self
