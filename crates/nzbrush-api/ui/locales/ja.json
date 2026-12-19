@@ -1446,5 +1446,11 @@
   "Fixed depth": "固定深度",
   "Enter the full API URL. NZBrush does not append /api.": "API の URL をすべて入力してください。NZBrush は /api を自動で追加しません。",
   "Received an HTML page. Check the API URL and access restrictions.": "HTML ページが返されました。API の URL とアクセス制限を確認してください。",
-  "Invalid XML response. Check the API URL.": "XML 応答が無効です。API の URL を確認してください。"
+  "Invalid XML response. Check the API URL.": "XML 応答が無効です。API の URL を確認してください。",
+  "Possible browser verification": "ブラウザー確認の可能性あり",
+  "Possible login page": "ログイン画面の可能性あり",
+  "Possible CAPTCHA": "CAPTCHA の可能性あり",
+  "Access denied by the server": "サーバーがアクセスを拒否しました",
+  "Redirects: {n}": "リダイレクト {n} 回",
+  "Path changed": "パス変更あり"
 }

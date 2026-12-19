@@ -1446,5 +1446,11 @@
   "Fixed depth": "Profundidade fixa",
   "Enter the full API URL. NZBrush does not append /api.": "Insira a URL completa da API. O NZBrush não acrescenta /api.",
   "Received an HTML page. Check the API URL and access restrictions.": "Foi recebida uma página HTML. Verifique a URL da API e as restrições de acesso.",
-  "Invalid XML response. Check the API URL.": "Resposta XML inválida. Verifique a URL da API."
+  "Invalid XML response. Check the API URL.": "Resposta XML inválida. Verifique a URL da API.",
+  "Possible browser verification": "Possível verificação do navegador",
+  "Possible login page": "Possível página de login",
+  "Possible CAPTCHA": "Possível CAPTCHA",
+  "Access denied by the server": "Acesso negado pelo servidor",
+  "Redirects: {n}": "Redirecionamentos: {n}",
+  "Path changed": "Caminho alterado"
 }

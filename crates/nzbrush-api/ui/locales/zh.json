@@ -1446,5 +1446,11 @@
   "Fixed depth": "固定深度",
   "Enter the full API URL. NZBrush does not append /api.": "请填写完整的 API 地址，NZBrush 不会自动补上 /api。",
   "Received an HTML page. Check the API URL and access restrictions.": "收到的是 HTML 网页。请检查 API 地址和访问限制。",
-  "Invalid XML response. Check the API URL.": "返回的 XML 无效，请检查 API 地址。"
+  "Invalid XML response. Check the API URL.": "返回的 XML 无效，请检查 API 地址。",
+  "Possible browser verification": "疑似浏览器验证页",
+  "Possible login page": "疑似登录页",
+  "Possible CAPTCHA": "疑似验证码页面",
+  "Access denied by the server": "服务器拒绝访问",
+  "Redirects: {n}": "重定向 {n} 次",
+  "Path changed": "路径已变化"
 }

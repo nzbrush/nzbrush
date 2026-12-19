@@ -282,11 +282,32 @@
     if (d.api_code != null) parts.push(`Newznab ${d.api_code}`);
     if (d.decoded_bytes != null) parts.push(`${d.decoded_bytes} B`);
     if (r.data.latency_ms != null) parts.push(`${r.data.latency_ms} ms`);
-    if (d.stage === "html") parts.push(I18N.t("Received an HTML page. Check the API URL and access restrictions."));
+    const hint = d.connection?.page_hint;
+    if (hint === "challenge") parts.push(I18N.t("Possible browser verification"));
+    else if (hint === "login") parts.push(I18N.t("Possible login page"));
+    else if (hint === "captcha") parts.push(I18N.t("Possible CAPTCHA"));
+    else if (hint === "denied" || d.http_status === 403) parts.push(I18N.t("Access denied by the server"));
+    else if (d.stage === "html" || hint === "html") parts.push(I18N.t("Received an HTML page. Check the API URL and access restrictions."));
     else if (d.stage === "parse") parts.push(I18N.t("Invalid XML response. Check the API URL."));
     else if (d.http_status === 404) parts.push(I18N.t("Enter the full API URL. NZBrush does not append /api."));
     else parts.push(r.error);
     return parts.join(" · ");
+  }
+
+  function indexerConnectionDetails(data) {
+    const c = data?.diagnostics?.connection;
+    if (!c) return "";
+    const route = value => value === "direct" ? I18N.t("Direct") : value;
+    const path = c.path === "custom" ? I18N.t("Custom") : c.path;
+    const lines = [
+      `GET · ${path} · t=caps${c.has_api_key ? " · apikey=•••" : ""}`,
+      `User-Agent · ${c.user_agent}`,
+      [route(c.route), c.final_route && c.final_route !== c.route ? "→ " + route(c.final_route) : "", c.peer_family, c.server_hint].filter(Boolean).join(" · "),
+    ];
+    if (c.redirects != null) {
+      lines.push(I18N.t("Redirects: {n}", { n: c.redirects }) + (c.path_changed ? " · " + I18N.t("Path changed") : ""));
+    }
+    return lines.map(line => `<div>${esc(line)}</div>`).join("");
   }
 
   function indexerTestSummary(data) {
@@ -671,6 +692,10 @@
           const out = document.getElementById("idx-test-out");
           out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing indexer draft (configuration will NOT be modified)..."))}</span></div>`;
           const r = await APP.apiRequest("test_indexer", buildIndexerParams(), { method: "POST" });
+          if (r.stale || !out.isConnected) {
+            btn.disabled = false;
+            return;
+          }
           if (!r.ok && r.httpStatus === 409) {
             const msg = I18N.t("Indexer was modified elsewhere. Refresh and try again.");
             out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(msg)}</span></div>`;
@@ -680,17 +705,35 @@
             out.innerHTML = r.ok
               ? `<div class="banner ok" role="status"><span>${esc(indexerTestSummary(r.data))} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
               : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(indexerTestFailure(r))} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
+            const details = indexerConnectionDetails(r.data);
+            if (details) out.insertAdjacentHTML("beforeend", `<div class="banner info"><div>${details}</div></div>`);
           }
           btn.disabled = false;
         },
       },
       {
         selector: "[data-idx-test]",
-        mode: "test_indexer",
-        params: (b) => ({ name: b.dataset.idxTest }),
-        refresh: false,
-        okMsg: (r, b) => `${b.dataset.idxTest} · ${indexerTestSummary(r.data)}`,
-        errMsg: (r) => `${I18N.t("Test failed")}: ${indexerTestFailure(r)}`,
+        onClick: async (btn) => {
+          const name = btn.dataset.idxTest;
+          btn.disabled = true;
+          try {
+            const r = await APP.apiRequest("test_indexer", { name }, { method: "POST" });
+            if (r.stale || !btn.isConnected) return;
+            if (r.ok) return APP.showToast(`${name} · ${indexerTestSummary(r.data)}`, "ok");
+            const message = indexerTestFailure(r);
+            if (document.getElementById("active-modal-backdrop") || !btn.getClientRects().length) {
+              return APP.showToast(message, "danger", true);
+            }
+            const body = document.createElement("div");
+            const details = indexerConnectionDetails(r.data);
+            body.innerHTML = `<div class="banner danger"><div>${esc(message)}</div></div>`
+              + (details ? `<div class="banner info"><div>${details}</div></div>` : "");
+            APP.openModal({ title: `${I18N.t("Test failed")} · ${name}`, bodyEl: body,
+              triggerEl: btn, actions: [{ label: I18N.t("close") }] });
+          } finally {
+            btn.disabled = false;
+          }
+        },
       },
       {
         selector: "[data-idx-toggle]",

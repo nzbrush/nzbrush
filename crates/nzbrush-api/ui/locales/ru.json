@@ -1446,5 +1446,11 @@
   "Fixed depth": "Фиксированная глубина",
   "Enter the full API URL. NZBrush does not append /api.": "Введите полный адрес API. NZBrush не добавляет /api автоматически.",
   "Received an HTML page. Check the API URL and access restrictions.": "Получена HTML-страница. Проверьте адрес API и ограничения доступа.",
-  "Invalid XML response. Check the API URL.": "Некорректный ответ XML. Проверьте адрес API."
+  "Invalid XML response. Check the API URL.": "Некорректный ответ XML. Проверьте адрес API.",
+  "Possible browser verification": "Возможна проверка браузера",
+  "Possible login page": "Возможно, страница входа",
+  "Possible CAPTCHA": "Возможна CAPTCHA",
+  "Access denied by the server": "Сервер отказал в доступе",
+  "Redirects: {n}": "Перенаправлений: {n}",
+  "Path changed": "Путь изменён"
 }

@@ -1446,5 +1446,11 @@
   "Fixed depth": "ความลึกคงที่",
   "Enter the full API URL. NZBrush does not append /api.": "ป้อน URL ของ API ให้ครบถ้วน NZBrush จะไม่เติม /api ให้โดยอัตโนมัติ",
   "Received an HTML page. Check the API URL and access restrictions.": "ได้รับหน้า HTML โปรดตรวจสอบ URL ของ API และข้อจำกัดการเข้าถึง",
-  "Invalid XML response. Check the API URL.": "การตอบกลับ XML ไม่ถูกต้อง โปรดตรวจสอบ URL ของ API"
+  "Invalid XML response. Check the API URL.": "การตอบกลับ XML ไม่ถูกต้อง โปรดตรวจสอบ URL ของ API",
+  "Possible browser verification": "อาจมีการตรวจสอบเบราว์เซอร์",
+  "Possible login page": "อาจเป็นหน้าเข้าสู่ระบบ",
+  "Possible CAPTCHA": "อาจมี CAPTCHA",
+  "Access denied by the server": "เซิร์ฟเวอร์ปฏิเสธการเข้าถึง",
+  "Redirects: {n}": "เปลี่ยนเส้นทาง {n} ครั้ง",
+  "Path changed": "เส้นทางเปลี่ยนไป"
 }
