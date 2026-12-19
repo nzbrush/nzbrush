@@ -18,7 +18,8 @@ pub(in crate::postproc) struct Joined {
     pub sources: HashSet<PathBuf>,
 }
 
-// Numeric suffixes split arbitrary files; TS sets also use name.001.ts.
+// Both name.ts.001 and name.001.ts are MPEG-TS sets. The output type
+// selects the user switch; the suffix pattern only groups compatible parts.
 // Keep the naming schemes separate to avoid splicing unrelated recordings.
 fn part(path: &Path, cfg: &Config) -> Option<(PathBuf, bool, u32)> {
     let name = path.file_name()?.to_str()?;
