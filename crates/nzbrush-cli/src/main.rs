@@ -249,8 +249,109 @@ async fn main() -> Result<()> {
                 port,
                 http: true,
             };
-            serve(&opts, wait_for_termination_signal(), |_| {}).await
+            // Only the first interactive CLI startup may open a browser. An
+            // API-triggered restart or an embedded host must never launch one.
+            let mut first = true;
+            serve(&opts, wait_for_termination_signal(), |event| {
+                if let nzbrush_host::Lifecycle::Started(running) = event {
+                    if std::mem::take(&mut first) {
+                        open_local_ui(&running);
+                    }
+                }
+            })
+            .await
         }
+    }
+}
+
+fn local_ui_url(mut addr: std::net::SocketAddr, base: &str) -> Option<String> {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return None;
+    }
+    let path = base.trim().trim_matches('/');
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+        || path.split('/').any(|s| matches!(s, "." | ".."))
+    {
+        return None;
+    }
+    Some(if path.is_empty() {
+        format!("http://{addr}/")
+    } else {
+        format!("http://{addr}/{path}/")
+    })
+}
+
+fn open_local_ui(running: &nzbrush_host::Running) {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some())
+    {
+        return;
+    }
+    let cfg = running.engine.config_snapshot();
+    if !cfg.auto_browser {
+        return;
+    }
+    let Some(url) = running
+        .http_addr
+        .and_then(|addr| local_ui_url(addr, &cfg.url_base))
+    else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = std::process::Command::new("rundll32.exe");
+            cmd.arg("url.dll,FileProtocolHandler");
+            cmd
+        };
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let mut cmd = std::process::Command::new("xdg-open");
+        if !cmd
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            tracing::warn!("Could not open local Web UI");
+        }
+    });
+}
+
+#[test]
+fn browser_target_is_always_a_local_http_ui_without_query_parameters() {
+    let addr = "0.0.0.0:9876".parse().unwrap();
+    assert_eq!(
+        local_ui_url(addr, "/rush/").as_deref(),
+        Some("http://127.0.0.1:9876/rush/")
+    );
+    assert_eq!(
+        local_ui_url("[::]:8080".parse().unwrap(), "").as_deref(),
+        Some("http://[::1]:8080/")
+    );
+    assert!(local_ui_url("192.0.2.3:8080".parse().unwrap(), "").is_none());
+    for base in [
+        "https://invalid.example",
+        "../x",
+        "a?foo=bar",
+        "user@host",
+        "x#fragment",
+    ] {
+        assert!(local_ui_url(addr, base).is_none());
     }
 }
 
