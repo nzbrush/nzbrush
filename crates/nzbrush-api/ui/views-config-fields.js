@@ -740,5 +740,52 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     if (preview && s.mode !== "off") preview.textContent = "https://" + s.domain + (s.port === 443 ? "" : ":" + s.port) + (m.url_base ? "/" + m.url_base.replace(/^\/+|\/+$/g, "") : "") + "/";
   }
 
-  return { bindConfigValidation, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+  function openDirBrowserModal(targetInputId, triggerEl) {
+    const input = document.getElementById(targetInputId);
+    let currentPath = input ? input.value.trim() : "";
+    const wrap = document.createElement("div");
+    wrap.className = "stack";
+    wrap.innerHTML = `
+      <div class="row-between">
+        <strong class="mono" id="dir-cur-path">${esc(I18N.t("loading"))}</strong>
+        <button type="button" class="secondary sm" id="dir-up-btn">${esc(I18N.t("Up"))}</button>
+      </div>
+      <div id="dir-list" class="stack" style="max-height:260px;overflow:auto;"></div>
+      <div id="dir-err" class="field-error"></div>
+    `;
+
+    async function loadDir(p) {
+      const r = await APP.apiRequest("browse_dir", p ? { path: p } : {});
+      const listEl = wrap.querySelector("#dir-list");
+      const errEl = wrap.querySelector("#dir-err");
+      if (!r.ok) {
+        errEl.textContent = r.error || I18N.t("Cannot read directory");
+        return;
+      }
+      errEl.textContent = "";
+      currentPath = r.data.current || "";
+      wrap.querySelector("#dir-cur-path").textContent = currentPath;
+      const upBtn = wrap.querySelector("#dir-up-btn");
+      upBtn.disabled = !r.data.parent;
+      upBtn.onclick = () => r.data.parent && loadDir(r.data.parent);
+      const dirs = r.data.directories || [];
+      listEl.innerHTML = dirs.length
+        ? dirs.map((d) => `<button type="button" class="secondary sm" style="justify-content:flex-start;" data-dir-path="${esc(d.path)}">${esc(d.name)}/</button>`).join("")
+        : `<div class="muted">${esc(I18N.t("No subdirectories"))}</div>`;
+      listEl.querySelectorAll("[data-dir-path]").forEach((b) => b.addEventListener("click", () => loadDir(b.dataset.dirPath)));
+    }
+
+    APP.openModal({
+      title: I18N.t("Browse Server Directories"),
+      bodyEl: wrap,
+      triggerEl,
+      actions: [
+        { label: I18N.t("cancel"), className: "secondary" },
+        { label: I18N.t("Select Current Directory"), className: "primary", onClick: () => { if (input && currentPath) input.value = currentPath; } },
+      ],
+    });
+    loadDir(currentPath);
+  }
+
+  return { bindConfigValidation, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
 };
