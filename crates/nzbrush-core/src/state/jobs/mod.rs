@@ -28,7 +28,7 @@ impl StateStore {
     }
 
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
-        self.insert_new_job(job, nzb, None).map(|_| ())
+        self.enqueue_sorted(job, nzb, None, "").map(|_| ())
     }
 
     /// Recheck the source and active duplicates under the same writer lock as insertion.
@@ -38,17 +38,19 @@ impl StateStore {
         job: &JobRecord,
         nzb: &NzbDocument,
     ) -> Result<bool> {
-        self.insert_new_job(job, nzb, Some(source))
+        self.enqueue_sorted(job, nzb, Some(source), "")
     }
 
-    fn insert_new_job(
+    /// Insert and order eligible jobs before the first scheduler-visible commit.
+    pub fn enqueue_sorted(
         &self,
         job: &JobRecord,
         nzb: &NzbDocument,
         source: Option<&str>,
+        auto_sort: &str,
     ) -> Result<bool> {
         let mut created = Vec::new();
-        let result = self.prepare_and_insert_job(job, nzb, source, &mut created);
+        let result = self.prepare_and_insert_job(job, nzb, source, auto_sort, &mut created);
         // The transaction and writer guard have both been dropped here.
         if !matches!(result, Ok(true)) {
             self.reclaim_unreferenced_secret_refs(&created);
@@ -61,6 +63,7 @@ impl StateStore {
         job: &JobRecord,
         nzb: &NzbDocument,
         source: Option<&str>,
+        auto_sort: &str,
         created: &mut Vec<String>,
     ) -> Result<bool> {
         let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
@@ -104,6 +107,7 @@ impl StateStore {
             )
             .map_err(db_err)?;
         }
+        ordering::auto_sort_in_tx(&tx, auto_sort)?;
         tx.commit().map_err(db_err)?;
         Ok(true)
     }
@@ -171,6 +175,16 @@ impl StateStore {
         job: &mut JobRecord,
         nzb: &NzbDocument,
         original: Option<&JobRecord>,
+    ) -> Result<bool> {
+        self.replace_fetched_placeholder_sorted(job, nzb, original, "")
+    }
+
+    pub fn replace_fetched_placeholder_sorted(
+        &self,
+        job: &mut JobRecord,
+        nzb: &NzbDocument,
+        original: Option<&JobRecord>,
+        auto_sort: &str,
     ) -> Result<bool> {
         let id = job.nzo_id.clone();
         let snapshot = |conn: &Connection| {
@@ -250,6 +264,7 @@ impl StateStore {
                 )
                 .map_err(db_err)?;
             }
+            ordering::auto_sort_in_tx(&tx, auto_sort)?;
             tx.commit().map_err(db_err)?;
             Ok(true)
         });

@@ -916,9 +916,12 @@ impl NzbEngine {
             }
             let safe_job_name = sanitize_log_filename(&job.name);
             let candidate = job.password.clone();
-            let replaced = self
-                .store
-                .replace_fetched_placeholder(&mut job, &nzb, Some(ph))?;
+            let replaced = self.store.replace_fetched_placeholder_sorted(
+                &mut job,
+                &nzb,
+                Some(ph),
+                &cfg.auto_sort,
+            )?;
             if job.password != candidate {
                 password_source = if job.password.is_some() {
                     "manual"
@@ -950,7 +953,9 @@ impl NzbEngine {
         if let Some(source) = rerun_from {
             std::fs::create_dir_all(&cfg.download_dir)?;
             std::fs::create_dir(&work_dir)?;
-            let inserted = self.store.insert_history_rerun(source, &job, &nzb);
+            let inserted = self
+                .store
+                .enqueue_sorted(&job, &nzb, Some(source), &cfg.auto_sort);
             if !matches!(inserted, Ok(true)) {
                 let _ = std::fs::remove_dir(&work_dir);
             }
@@ -969,7 +974,8 @@ impl NzbEngine {
         }
 
         if placeholder.is_none() && rerun_from.is_none() {
-            self.store.insert_job(&job, &nzb)?;
+            self.store
+                .enqueue_sorted(&job, &nzb, None, &cfg.auto_sort)?;
         }
         if let Some(hpw) = opts.indexer_header_pw {
             if let Err(e) = self.store.set_job_indexer_password(&nzo_id, &hpw) {

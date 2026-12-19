@@ -73,6 +73,54 @@ fn persist_order_rows_in_tx(
     Ok(())
 }
 
+/// Only reorder pending slots. Active downloads, unfinished URL fetches and
+/// post-processing jobs retain their positions. All SQL expressions are literals.
+pub(super) fn auto_sort_in_tx(tx: &rusqlite::Transaction<'_>, mode: &str) -> Result<()> {
+    let order = match mode.trim() {
+        "remaining asc" => "COALESCE(1.0 * bytes_downloaded / NULLIF(bytes_total, 0), 0) DESC",
+        "remaining_bytes asc" => "MAX(0, bytes_total - bytes_downloaded) ASC",
+        "avg_age desc" => "post_date IS NULL, post_date ASC",
+        "avg_age asc" => "post_date IS NULL, post_date DESC",
+        "name asc" => "name COLLATE NOCASE ASC",
+        "name desc" => "name COLLATE NOCASE DESC",
+        "size asc" => "bytes_total ASC",
+        "size desc" => "bytes_total DESC",
+        _ => return Ok(()),
+    };
+    let sorted = query_rows(
+        tx,
+        &format!(
+            "SELECT nzo_id, priority, queue_order FROM jobs WHERE status IN ('Queued', 'Paused')
+        ORDER BY priority DESC, {order}, queue_order ASC, rowid ASC"
+        ),
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i32>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+    )?;
+    let mut update = tx
+        .prepare_cached("UPDATE jobs SET queue_order=?2 WHERE nzo_id=?1")
+        .map_err(db_err)?;
+    for tier in sorted.chunk_by(|a, b| a.1 == b.1) {
+        let mut slots: Vec<_> = tier.iter().map(|row| row.2).collect();
+        slots.sort_unstable();
+        // Two concurrent ingests can have sampled the same next_queue_order.
+        for i in 1..slots.len() {
+            slots[i] = slots[i].max(slots[i - 1].saturating_add(1));
+        }
+        for ((id, _, current), slot) in tier.iter().zip(slots) {
+            if *current != slot {
+                update.execute(params![id, slot]).map_err(db_err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl StateStore {
     /// Sort active jobs by `name`, `size`, `avg_age`/`age`, `priority`, or `cat` and persist `queue_order`.
     pub fn sort_active_jobs(&self, sort_by: &str, ascending: bool) -> Result<bool> {
@@ -403,6 +451,93 @@ mod tests {
             .filter(|j| !j.status.is_postproc())
             .map(|j| j.nzo_id)
             .collect()
+    }
+
+    #[test]
+    fn enqueue_sort_is_stable_by_priority_and_handles_url_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        for (id, name, bytes, done, date, priority, status, pos) in [
+            (
+                "one",
+                "z",
+                100,
+                80,
+                30,
+                Priority::Normal,
+                JobStatus::Paused,
+                1,
+            ),
+            (
+                "two",
+                "a",
+                10,
+                1,
+                10,
+                Priority::Normal,
+                JobStatus::Queued,
+                2,
+            ),
+            (
+                "three",
+                "m",
+                50,
+                10,
+                20,
+                Priority::Normal,
+                JobStatus::Queued,
+                2,
+            ),
+            (
+                "first",
+                "zz",
+                500,
+                0,
+                50,
+                Priority::High,
+                JobStatus::Queued,
+                3,
+            ),
+        ] {
+            let mut job = JobRecord::test_new(id, dir.path().join(id));
+            job.name = name.into();
+            job.priority = priority;
+            job.bytes_total = bytes;
+            job.bytes_downloaded = done;
+            job.post_date = Some(date);
+            job.status = status;
+            job.queue_order = pos;
+            store
+                .enqueue_sorted(&job, &empty_nzb(), None, "name asc")
+                .unwrap();
+        }
+        assert_eq!(movable_ids(&store), ["first", "two", "three", "one"]);
+        for (mode, expected) in [
+            ("name desc", ["one", "three", "two"]),
+            ("size asc", ["two", "three", "one"]),
+            ("size desc", ["one", "three", "two"]),
+            ("avg_age desc", ["two", "three", "one"]),
+            ("avg_age asc", ["one", "three", "two"]),
+            ("remaining_bytes asc", ["two", "one", "three"]),
+            ("remaining asc", ["one", "three", "two"]),
+        ] {
+            let mut conn = store.conn.lock();
+            let tx = conn.transaction().unwrap();
+            auto_sort_in_tx(&tx, mode).unwrap();
+            tx.commit().unwrap();
+            drop(conn);
+            assert_eq!(movable_ids(&store)[1..], expected, "{mode}");
+        }
+        let mut job = JobRecord::test_new("url", dir.path().join("url"));
+        job.status = JobStatus::Fetching;
+        job.queue_order = 5;
+        store.insert_placeholder_job(&job).unwrap();
+        job.status = JobStatus::Queued;
+        job.name = "b".into();
+        assert!(store
+            .replace_fetched_placeholder_sorted(&mut job, &empty_nzb(), None, "name asc")
+            .unwrap());
+        assert_eq!(movable_ids(&store), ["first", "two", "url", "three", "one"]);
     }
 
     #[test]
