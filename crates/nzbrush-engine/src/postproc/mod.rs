@@ -14,6 +14,7 @@ mod unpack;
 pub(crate) mod unpack_io;
 mod verify;
 
+pub(crate) use archive_ops::has_explicit_archive_or_volume_ext;
 #[allow(unused_imports)]
 pub(crate) use async_gc::{flush_async_gc, pending_async_gc_count, retire_work_dir_after_publish};
 pub(crate) use du_reuse::is_archive_or_volume_path;

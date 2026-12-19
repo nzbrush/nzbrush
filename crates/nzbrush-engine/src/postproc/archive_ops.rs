@@ -1127,7 +1127,7 @@ pub(super) fn parse_split_7z_volume_with_dedup(path: &Path) -> Option<(String, u
 /// Returns `true` if `path` carries an explicit standard archive or split-volume filename
 /// extension (`.zip`, `.rar`, `.7z`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.tbz2`, `.xz`, `.txz`,
 /// `.r00`..`.z99`, `.001`..`.999`, or split `.zip`/`.7z`/RAR volume patterns).
-pub(super) fn has_explicit_archive_or_volume_ext(path: &Path) -> bool {
+pub(crate) fn has_explicit_archive_or_volume_ext(path: &Path) -> bool {
     if parse_split_zip_volume_with_dedup(path).is_some()
         || parse_split_7z_volume_with_dedup(path).is_some()
     {

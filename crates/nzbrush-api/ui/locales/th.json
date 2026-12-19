@@ -1520,7 +1520,7 @@
   "Listen on IPv4 and IPv6 for localhost (restart required)": "รับการเชื่อมต่อ IPv4 และ IPv6 บน localhost (ต้องเริ่มใหม่)",
   "Warn about unauthorized API access": "เตือนเมื่อมีการเข้าถึง API โดยไม่ได้รับอนุญาต",
   "Check password files and folder conflicts at startup": "ตรวจไฟล์รหัสผ่านและโฟลเดอร์ที่ขัดกันเมื่อเริ่มระบบ",
-  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "ตรวจทั้งชื่อใน NZB และไฟล์ผลลัพธ์ อย่าลืมอนุญาตนามสกุลไฟล์บีบอัดและ PAR2 ที่จำเป็น รายการอนุญาตว่างจะบล็อกทุกนามสกุล",
+  "Checks NZB filenames and final outputs. Only list archive and PAR2 extensions if you keep these files. An empty allowlist blocks all extensions.": "ตรวจชื่อไฟล์ใน NZB และผลลัพธ์สุดท้าย อนุญาตนามสกุลไฟล์บีบอัดและ PAR2 เมื่อเก็บไฟล์เหล่านี้ไว้เท่านั้น รายการว่างจะบล็อกทุกนามสกุล",
   "Check GitHub for new NZBrush releases daily": "ตรวจสอบ NZBrush รุ่นใหม่บน GitHub ทุกวัน",
   "Local IPs or CIDRs (replaces private network defaults)": "IP หรือ CIDR ในพื้นที่ (แทนที่เครือข่ายส่วนตัวเริ่มต้น)",
   "Allowed hosts (include your current host, omit ports)": "โฮสต์ที่อนุญาต (รวมโฮสต์ปัจจุบัน ไม่ระบุพอร์ต)",

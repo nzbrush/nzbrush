@@ -1520,7 +1520,7 @@
   "Listen on IPv4 and IPv6 for localhost (restart required)": "localhost で IPv4 と IPv6 を使用（再起動が必要）",
   "Warn about unauthorized API access": "未認証の API アクセスを警告",
   "Check password files and folder conflicts at startup": "起動時にパスワードファイルとフォルダーの競合を確認",
-  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "NZB 内と出力先の両方を確認します。必要な圧縮ファイルと PAR2 の拡張子も許可してください。空の許可リストは全拡張子を拒否します。",
+  "Checks NZB filenames and final outputs. Only list archive and PAR2 extensions if you keep these files. An empty allowlist blocks all extensions.": "NZB 内のファイル名と出力を確認します。書庫や PAR2 を残す場合のみ拡張子を許可してください。空の許可リストは全拡張子を拒否します。",
   "Check GitHub for new NZBrush releases daily": "GitHub で NZBrush の新バージョンを毎日確認",
   "Local IPs or CIDRs (replaces private network defaults)": "ローカル IP または CIDR（既定のプライベートネットワークを置換）",
   "Allowed hosts (include your current host, omit ports)": "許可するホスト（現在のホストを含め、ポートは省略）",

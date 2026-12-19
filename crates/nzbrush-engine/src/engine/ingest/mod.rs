@@ -734,6 +734,22 @@ impl NzbEngine {
         let extensions = nzbrush_core::policy::extensions::ExtensionPolicy::new(&cfg)?;
         let blocked = fail_immediately.is_none()
             && nzb.files.iter().any(|file| {
+                // Input volumes removed by post-processing are not output files.
+                // Always enforce the policy again on the actual publication plan.
+                if cfg.extension_allowlist
+                    && !cfg.unwanted_extensions.is_empty()
+                    && ((pp_level == PostProcessLevel::Delete
+                        && crate::postproc::has_explicit_archive_or_volume_ext(Path::new(
+                            &file.filename,
+                        )))
+                        || (matches!(
+                            pp_level,
+                            PostProcessLevel::Delete | PostProcessLevel::Unpack
+                        ) && cfg.enable_par_cleanup
+                            && file.is_par2()))
+                {
+                    return false;
+                }
                 std::path::Path::new(&file.filename)
                     .extension()
                     .and_then(|ext| ext.to_str())
@@ -1252,6 +1268,51 @@ mod tests {
     <segments><segment bytes="128" number="1">seg1@example.com</segment></segments>
   </file>
 </nzb>"#
+    }
+
+    #[tokio::test]
+    async fn allowlist_defers_transient_volumes_but_not_retained_archives_or_blocklists() {
+        for (allow, pp, paused) in [
+            (true, PostProcessLevel::Delete, false),
+            (true, PostProcessLevel::Unpack, true),
+            (false, PostProcessLevel::Delete, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+            cfg.extension_allowlist = allow;
+            cfg.enable_par_cleanup = true;
+            cfg.unwanted_extensions_mode = nzbrush_core::config::UnwantedExtAction::Pause;
+            cfg.unwanted_extensions = vec![if allow { "mkv" } else { "rar" }.into()];
+            let engine = NzbEngine::new(cfg).unwrap();
+            let xml = std::str::from_utf8(minimal_nzb_bytes()).unwrap();
+            let entry = &xml[xml.find("<file ").unwrap()..xml.find("</nzb>").unwrap()];
+            let body = ["rar", "r00", "par2"]
+                .map(|ext| {
+                    entry
+                        .replace("sample.bin", &format!("film.{ext}"))
+                        .replace("seg1", &format!("seg-{ext}"))
+                })
+                .join("");
+            let add = engine
+                .add_nzb_bytes(
+                    "film.nzb",
+                    xml.replace(entry, &body).as_bytes(),
+                    AddJobOptions {
+                        pp: Some(pp),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                engine.get_job(&add.nzo_ids[0]).unwrap().unwrap().status,
+                if paused {
+                    JobStatus::Paused
+                } else {
+                    JobStatus::Queued
+                }
+            );
+        }
     }
 
     #[tokio::test]

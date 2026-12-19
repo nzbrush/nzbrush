@@ -1520,7 +1520,7 @@
   "Listen on IPv4 and IPv6 for localhost (restart required)": "Op localhost luisteren via IPv4 en IPv6 (herstart vereist)",
   "Warn about unauthorized API access": "Waarschuwen voor ongeoorloofde API-toegang",
   "Check password files and folder conflicts at startup": "Wachtwoordbestanden en mapconflicten controleren bij opstarten",
-  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "Controleert namen in de NZB en uitvoerbestanden. Sta ook de benodigde archief- en PAR2-extensies toe. Een lege toelatingslijst blokkeert alle extensies.",
+  "Checks NZB filenames and final outputs. Only list archive and PAR2 extensions if you keep these files. An empty allowlist blocks all extensions.": "Controleert NZB-bestandsnamen en uitvoer. Sta archief- en PAR2-extensies alleen toe als je deze bestanden bewaart. Een lege lijst blokkeert alle extensies.",
   "Check GitHub for new NZBrush releases daily": "Dagelijks op GitHub naar nieuwe NZBrush-versies zoeken",
   "Local IPs or CIDRs (replaces private network defaults)": "Lokale IP’s of CIDR’s (vervangen standaard privénetwerken)",
   "Allowed hosts (include your current host, omit ports)": "Toegestane hosts (inclusief huidige host, zonder poorten)",

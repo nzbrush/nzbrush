@@ -1520,7 +1520,7 @@
   "Listen on IPv4 and IPv6 for localhost (restart required)": "localhost 同时监听 IPv4 和 IPv6（需重启）",
   "Warn about unauthorized API access": "API 访问未获授权时发出警告",
   "Check password files and folder conflicts at startup": "启动时检查密码文件和目录冲突",
-  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "同时检查 NZB 中的文件名和最终文件。使用允许列表时请包含所需的压缩包和 PAR2 扩展名。列表为空会拦截所有带扩展名的文件。",
+  "Checks NZB filenames and final outputs. Only list archive and PAR2 extensions if you keep these files. An empty allowlist blocks all extensions.": "检查 NZB 文件名和最终输出。只有保留压缩包或 PAR2 文件时才需将其扩展名加入允许列表。空列表会拦截所有扩展名。",
   "Check GitHub for new NZBrush releases daily": "每天在 GitHub 检查 NZBrush 新版本",
   "Local IPs or CIDRs (replaces private network defaults)": "本地 IP 或 CIDR（替代默认私有网段）",
   "Allowed hosts (include your current host, omit ports)": "允许访问的主机名或 IP（请包含当前主机，不填端口）",
