@@ -259,7 +259,7 @@
     for (const id of st.selectedHistoryIds) {
       const cur = slotById.get(id);
       if (cur) selectedHistoryMeta.set(id, {
-        nzo_id: id, status: cur.status, retry: !!cur.retry, name: cur.name, completed: cur.completed,
+        nzo_id: id, status: cur.status, archive: !!cur.archive, retry: !!cur.retry, name: cur.name, completed: cur.completed,
         bytes: cur.bytes, download_time: cur.download_time, perf_telemetry: cur.perf_telemetry, has_timeline: cur.has_timeline,
       });
       const meta = cur || selectedHistoryMeta.get(id);
@@ -510,8 +510,16 @@
   /* History Delete / Purge Confirmation Modal */
   function confirmHistoryDelete({ scopeLabel, valueParam, targetNames = [], targetPaths = [], showArchiveOption = false, triggerEl = null }) {
     const history = APP.state.history;
-    const targets = new Set(valueParam.split(","));
-    const offerArchive = history?.disable_archive === false && !(history.slots || []).some(row => row.archive && targets.has(row.nzo_id));
+    // Waiting post-processing jobs appear in History but have no archive row.
+    // Never turn a mixed selection into a permanent delete by default.
+    const ids = valueParam.split(",");
+    const visible = new Map((history?.slots || []).map(row => [row.nzo_id, row]));
+    const eligible = ids.filter(id => {
+      const row = visible.get(id) || selectedHistoryMeta.get(id);
+      return !row || (!row.archive && ["Completed", "Failed"].includes(row.status));
+    });
+    const offerArchive = history?.disable_archive === false && eligible.length > 0;
+    const subset = eligible.length !== ids.length;
     let archiving = false;
     openDeleteConfirmModal({
       title: I18N.t("Confirm History Cleanup"),
@@ -521,7 +529,7 @@
       paths: targetPaths,
       pathHeadingHtml: I18N.t("Affected storage path(s) if deleting files"),
       optionsHtml:
-        (offerArchive ? uiCheck({id:"h-del-soft", checked:true, label:I18N.t("Archive entries and keep files")}) : "") +
+        (offerArchive ? uiCheck({id:"h-del-soft", checked:true, label:I18N.t("Archive entries and keep files") + (subset ? " (" + eligible.length + "/" + ids.length + ")" : "")}) : "") +
         uiCheck({ id: "h-del-files-chk", labelHtml: `<strong>${esc(I18N.t("Also permanently delete output files on disk"))}</strong> (<code>del_files=1</code>). ${esc(I18N.t("Leave unchecked to keep completed files."))}` }) +
         (showArchiveOption
           ? uiCheck({ id: "h-del-archive-chk", labelHtml: `<strong>${esc(I18N.t("Include archived entries"))}</strong> (${esc(I18N.t("Leave unchecked to skip archived entries."))})` })
@@ -537,7 +545,7 @@
         return {
           name: "delete",
           permanent: archiving ? "0" : "1",
-          value: valueParam,
+          value: archiving ? eligible.join(",") : valueParam,
           del_files: !archiving && document.getElementById("h-del-files-chk").checked ? "1" : "0",
           archive: !archiving && document.getElementById("h-del-archive-chk")?.checked ? "1" : "0",
         };
@@ -546,7 +554,7 @@
       defaultErrMsg: I18N.t("History delete failed"),
       onSuccess: () => {
         if (valueParam !== "all" && valueParam !== "failed" && valueParam !== "completed") {
-          for (const id of valueParam.split(",")) APP.state.selectedHistoryIds.delete(id);
+          for (const id of archiving ? eligible : ids) APP.state.selectedHistoryIds.delete(id);
         } else {
           APP.state.selectedHistoryIds.clear();
         }

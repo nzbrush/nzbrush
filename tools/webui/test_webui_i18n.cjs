@@ -323,6 +323,7 @@ function createWebUiHarness(options = {}) {
   vm.runInContext(read("core.js"), context);
   vm.runInContext(read("views-main.js"), context);
   vm.runInContext(read("views-queue.js"), context);
+  if (options.historyDeleteModal) window.NZB_APP.openDeleteConfirmModal = options.historyDeleteModal;
   vm.runInContext(read("views-history.js"), context);
   vm.runInContext(read("views-search.js"), context);
   vm.runInContext(read("views-wizard.js"), context);
@@ -2621,4 +2622,26 @@ test("queue rows and header share the sampled clock estimate across repaints and
     assert.equal(getEl("stat-eta").textContent, "13:12");
     assert.ok(getEl("queue-body").innerHTML.includes('data-label="Estimated finish">13:12</td>'));
   }
+});
+
+test("archive-first history cleanup keeps waiting jobs out of archive requests", () => {
+  let modal;
+  const {window, fireDomReady, getEl} = createWebUiHarness({historyDeleteModal: m => { modal = m; }});
+  fireDomReady();
+  const state = window.NZB_APP.state;
+  state.history = {disable_archive:false, slots:[
+    {nzo_id:"pending", status:"Queued"}, {nzo_id:"done", status:"Completed"}
+  ]};
+  state.selectedHistoryIds.add("pending");
+  getEl("btn-h-batch-delete").dispatch("click");
+  assert.doesNotMatch(modal.optionsHtml, /h-del-soft/);
+  state.selectedHistoryIds.add("done");
+  getEl("btn-h-batch-delete").dispatch("click");
+  assert.match(modal.optionsHtml, /h-del-soft/);
+  getEl("h-del-soft").checked = true;
+  const params = modal.buildParams();
+  assert.equal(params.value, "done");
+  assert.equal(params.permanent, "0");
+  modal.onSuccess(params);
+  assert.deepEqual([...state.selectedHistoryIds], ["pending"]);
 });
