@@ -1,5 +1,6 @@
 //! Opt-in LAN discovery restricted to the selected private interface.
 mod lan;
+mod mdns;
 mod ssdp;
 use nzbrush_core::config::{validate_host_whitelist_entry, Config, HttpsConfig, HttpsMode};
 use nzbrush_engine::engine::NzbEngine;
@@ -18,6 +19,7 @@ struct Advertisement {
     seconds: u32,
     ranges: Vec<String>,
     mask: Ipv4Addr,
+    allow_local_name: bool,
 }
 
 fn advertisement(
@@ -69,6 +71,7 @@ fn advertisement(
         seconds: cfg.ssdp_broadcast_interval,
         ranges: cfg.local_ranges.clone(),
         mask,
+        allow_local_name: cfg.host_whitelist.is_empty(),
     })
 }
 
@@ -103,6 +106,7 @@ impl<F: Fn(Ipv4Addr, &str) -> std::io::Result<()>> Publisher<F> {
     async fn serve(&mut self, engine: &NzbEngine, addr: SocketAddr) {
         let mut seen = None;
         let mut search = None;
+        let mut bonjour = None;
         let mut refresh = Instant::now();
         loop {
             let revision = engine.config_revision();
@@ -128,9 +132,13 @@ impl<F: Fn(Ipv4Addr, &str) -> std::io::Result<()>> Publisher<F> {
                 }
                 if self.current.as_ref() != next.as_ref() {
                     search = None;
+                    bonjour = None;
                     self.update(next);
                 }
                 if let Some(ad) = self.current.as_ref() {
+                    if bonjour.is_none() {
+                        bonjour = mdns::Bonjour::open(ad, self.id);
+                    }
                     if search.is_none() {
                         search = ssdp::Search::open(ad)
                             .map_err(|_| tracing::warn!("SSDP search listener unavailable"))
@@ -143,6 +151,9 @@ impl<F: Fn(Ipv4Addr, &str) -> std::io::Result<()>> Publisher<F> {
             self.tick(now);
             if let (Some(ad), Some(listener)) = (self.current.as_ref(), &mut search) {
                 listener.tick(ad, self.id, now);
+            }
+            if let (Some(ad), Some(listener)) = (&self.current, &mut bonjour) {
+                listener.tick(ad, now);
             }
             let ms = if self.current.is_some() { 100 } else { 1000 };
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -211,6 +222,7 @@ mod tests {
             seconds: 15,
             ranges: vec![],
             mask: MASK,
+            allow_local_name: true,
         }
     }
     #[test]

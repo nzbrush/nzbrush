@@ -52,12 +52,17 @@ impl Listener {
         socket.join_multicast_v4(group.ip(), &ad.interface)?;
         socket.set_multicast_if_v4(&ad.interface)?;
         socket.set_multicast_loop_v4(false)?;
-        socket.set_multicast_ttl_v4(1)?;
+        // mDNS uses link-local multicast (224.0.0.251) with TTL 255.
+        socket.set_multicast_ttl_v4(if group.port() == 5353 { 255 } else { 1 })?;
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket: socket.into(),
             next: Instant::now(),
         })
+    }
+
+    pub fn announce(&self, group: SocketAddrV4, data: &[u8]) {
+        let _ = self.socket.send_to(data, group);
     }
 
     /// Bounded work per tick, no per-peer allocations or backlog of responses.
