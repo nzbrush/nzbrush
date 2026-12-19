@@ -259,6 +259,7 @@ fn build_switch_plan(
     live_cfg: &Config,
     parsed_cfg: &Config,
     imported_keys: &HashSet<String>,
+    warnings: &mut Vec<String>,
 ) -> Vec<SwitchPlanItem> {
     let mut plan = Vec::new();
     macro_rules! include_switch {
@@ -420,6 +421,22 @@ fn build_switch_plan(
         json!(live_cfg.quota_size_bytes),
         json!(parsed_cfg.quota_size_bytes),
     );
+    // Validate the effective pair, including any live half omitted from the INI.
+    let incoming = |key: &str| plan.iter().any(|item| item.name == key);
+    let period = if incoming("quota_period") {
+        parsed_cfg.quota_period
+    } else {
+        live_cfg.quota_period
+    };
+    let day = if incoming("quota_day") {
+        &parsed_cfg.quota_day
+    } else {
+        &live_cfg.quota_day
+    };
+    if (incoming("quota_period") || incoming("quota_day")) && period.reset_at(day).is_none() {
+        warnings.push("Invalid quota_day for quota_period; keeping existing quota schedule".into());
+        plan.retain(|item| !matches!(item.name, "quota_period" | "quota_day"));
+    }
     plan
 }
 
@@ -593,7 +610,7 @@ pub(super) fn handle_migrate_preview(
     };
 
     let secrets = collect_ini_secrets(&parsed, &ini_text);
-    let warnings = scrub_warnings(&report.warnings, &secrets);
+    let mut warnings = scrub_warnings(&report.warnings, &secrets);
 
     let servers: Vec<Value> = parsed
         .servers
@@ -649,7 +666,7 @@ pub(super) fn handle_migrate_preview(
         .collect();
 
     let imported_key_set: HashSet<String> = report.imported_keys.iter().cloned().collect();
-    let switches = build_switch_plan(&live_cfg, &parsed, &imported_key_set);
+    let switches = build_switch_plan(&live_cfg, &parsed, &imported_key_set, &mut warnings);
 
     (
         StatusCode::OK,
@@ -711,7 +728,7 @@ pub(super) fn handle_migrate_apply(
     };
 
     let secrets = collect_ini_secrets(&parsed, &ini_text);
-    let warnings = scrub_warnings(&report.warnings, &secrets);
+    let mut warnings = scrub_warnings(&report.warnings, &secrets);
     let parsed_cats = imported_categories(&parsed, &report);
     let imported_key_set: HashSet<String> = report.imported_keys.iter().cloned().collect();
 
@@ -786,7 +803,8 @@ pub(super) fn handle_migrate_apply(
         }
 
         if import_switches {
-            let switch_plan = build_switch_plan(candidate, &parsed, &imported_key_set);
+            let switch_plan =
+                build_switch_plan(candidate, &parsed, &imported_key_set, &mut warnings);
             out.imported_switches = apply_switch_plan(candidate, &parsed, &switch_plan);
             nzbrush_core::policy::extensions::ExtensionPolicy::new(candidate)?;
         }
@@ -818,6 +836,7 @@ pub(super) fn handle_migrate_apply(
         StatusCode::OK,
         json!({
             "status": true,
+            "restart_required": !engine.pending_restart_fields().is_empty(),
             "imported": {
                 "servers": outcome.imported_servers,
                 "categories": outcome.imported_categories,

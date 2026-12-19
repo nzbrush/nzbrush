@@ -771,3 +771,30 @@ async fn test_migrate_csv_and_logging_preview_match_apply() {
     assert!(cfg.logging.api_logging);
     assert_eq!(cfg.history_retention, "days:60");
 }
+
+#[tokio::test]
+async fn migrate_checks_partial_quota_against_live_period_and_reports_restart() {
+    let api = harness_with_config(|cfg| {
+        cfg.quota_period = QuotaPeriod::Week;
+        cfg.quota_day = "2".into();
+        cfg.tray_icon = false;
+    })
+    .await;
+    let ini = "[misc]\nquota_day = 15\ntray_icon = 1\n";
+    for mode in ["migrate_preview", "migrate_apply"] {
+        let res = api
+            .post_form_json(
+                &format!("mode={mode}"),
+                &[("ini_text", ini), ("import_switches", "1")],
+            )
+            .await;
+        assert_eq!(res["status"], true);
+        assert!(res["warnings"].to_string().contains("quota_day"));
+        if mode == "migrate_preview" {
+            assert!(!res["switches"].to_string().contains("quota_day"));
+        } else {
+            assert_eq!(res["restart_required"], true);
+        }
+    }
+    assert_eq!(api.engine.config_snapshot().quota_day, "2");
+}
