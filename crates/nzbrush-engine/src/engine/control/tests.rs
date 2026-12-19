@@ -289,6 +289,46 @@ async fn graceful_shutdown_flush_completes_cleanly() {
 }
 
 #[tokio::test]
+async fn startup_replays_only_queue_events_after_manual_pause() {
+    let (_dir, engine) = build_test_engine();
+    let now = Timestamp::now();
+    let when = nzbrush_core::schedule::local_timezone().to_datetime(now);
+    engine.update_config(|cfg| {
+        cfg.preserve_paused_state = true;
+        cfg.schedules = vec![nzbrush_core::config::ScheduleItem {
+            id: "resume".into(),
+            enabled: true,
+            days: vec![],
+            hour: when.hour() as u8,
+            minute: when.minute() as u8,
+            priority: 0,
+            action: ScheduleAction::ResumeDownload,
+        }];
+    });
+    engine.pause_global(None).await;
+    let cfg = engine.config_snapshot();
+    drop(engine);
+    let engine = NzbEngine::new(cfg.clone()).unwrap();
+    assert!(engine.is_global_paused());
+    engine.run_schedules_at(now).await.unwrap();
+    assert!(engine.is_global_paused());
+    engine
+        .store
+        .save_queue_pause(-1, now.as_second() - 120)
+        .unwrap();
+    drop(engine);
+    let engine = NzbEngine::new(cfg).unwrap();
+    assert!(!engine.is_global_paused());
+    assert_eq!(
+        engine
+            .store
+            .get_state_meta_i64("queue_pause_until")
+            .unwrap(),
+        Some(0)
+    );
+}
+
+#[tokio::test]
 async fn remember_manual_and_timed_pause_across_restarts_only_when_enabled() {
     let (dir, engine) = build_test_engine();
     engine.pause_global(None).await;

@@ -447,6 +447,14 @@ impl NzbEngine {
         }
 
         // Replay manual state first so a scheduled resume while offline still takes effect.
+        let changed = if preserve {
+            engine
+                .store
+                .get_state_meta_i64("queue_pause_changed_at")?
+                .unwrap_or(0)
+        } else {
+            0
+        };
         if let Some(saved) = engine.store.get_state_meta_i64("queue_pause_until")? {
             if preserve && (saved == -1 || saved > Timestamp::now().as_second()) {
                 if saved != -1 {
@@ -454,15 +462,29 @@ impl NzbEngine {
                 }
                 engine.global_paused.store(true, Ordering::SeqCst);
             } else if saved != 0 {
-                engine.store.set_state_meta_i64("queue_pause_until", 0)?;
+                engine.store.save_queue_pause(0, changed)?;
             }
         }
 
         // Apply startup schedule recomputation
         let startup_actions = {
             let c = engine.config.lock();
-            startup_effective_actions(&c.schedules, Timestamp::now())
+            nzbrush_core::schedule::startup_actions_after_pause(
+                &c.schedules,
+                Timestamp::now(),
+                changed,
+            )
         };
+        if preserve
+            && startup_actions.iter().any(|act| {
+                matches!(
+                    act,
+                    ScheduleAction::PauseDownload | ScheduleAction::ResumeDownload
+                )
+            })
+        {
+            engine.store.save_queue_pause(0, 0)?;
+        }
         for act in startup_actions {
             engine.apply_sync_schedule_action(&act);
         }

@@ -83,7 +83,7 @@ use nzbrush_core::par2::{
     compute_par2_range_crc_fragments, load_par2_metadata_files, verify_par2_range_fast,
     Par2FileSpec, Par2SliceCrcFragment, StreamingPar2Snapshot, StreamingPar2Verifier,
 };
-use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
+use nzbrush_core::schedule::due_schedules_at;
 use nzbrush_core::sorting::assert_within_allowed_roots;
 use nzbrush_core::state::{
     CleanRestartFileRecord, HistoryRecord, JobFileRecord, JobRecord, JobSegmentRecord, JobSource,

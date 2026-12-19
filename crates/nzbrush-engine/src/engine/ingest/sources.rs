@@ -1485,6 +1485,28 @@ impl NzbEngine {
     pub async fn run_schedules_at(&self, now: Timestamp) -> Result<usize> {
         let items = self.config.lock().schedules.clone();
         let due = due_schedules_at(&items, now);
+        // On the first tick after restart, do not replay this minute over a later user action.
+        let newer_pause = self.preserve_paused_state.load(Ordering::Acquire)
+            && due.iter().any(|item| {
+                matches!(
+                    item.action,
+                    ScheduleAction::PauseDownload | ScheduleAction::ResumeDownload
+                )
+            })
+            && self
+                .store
+                .get_state_meta_i64("queue_pause_changed_at")?
+                .is_some_and(|ts| ts > 0 && ts.div_euclid(60) == now.as_second().div_euclid(60));
+        let due: Vec<_> = due
+            .into_iter()
+            .filter(|item| {
+                !newer_pause
+                    || !matches!(
+                        item.action,
+                        ScheduleAction::PauseDownload | ScheduleAction::ResumeDownload
+                    )
+            })
+            .collect();
         let count = due.len();
         for item in due {
             tracing::info!(

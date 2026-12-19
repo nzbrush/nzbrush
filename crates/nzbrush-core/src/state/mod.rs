@@ -959,6 +959,15 @@ impl StateStore {
         Ok(())
     }
 
+    /// Save the queue timer and the decision it belongs to in one SQLite statement.
+    pub fn save_queue_pause(&self, until: i64, changed_at: i64) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO state_meta(key,value) VALUES ('queue_pause_until',?1),('queue_pause_changed_at',?2)",
+            params![until,changed_at],
+        ).map_err(db_err)?;
+        Ok(())
+    }
+
     /// Return the Unix timestamp (seconds) of the last successful automatic backup, if any.
     pub fn get_auto_backup_last_run(&self) -> Result<Option<i64>> {
         self.get_state_meta_i64(AUTO_BACKUP_LAST_RUN_META_KEY)

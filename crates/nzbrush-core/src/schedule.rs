@@ -102,13 +102,23 @@ fn due_schedules_in_tz(items: &[ScheduleItem], now: Timestamp, tz: &TimeZone) ->
 /// Recompute the effective stateful schedule actions at startup by scanning backward across the past 7 days
 /// in local system time (handling midnight and day-of-week wraparound cleanly).
 pub fn startup_effective_actions(items: &[ScheduleItem], now: Timestamp) -> Vec<ScheduleAction> {
-    startup_effective_actions_in_tz(items, now, &local_timezone())
+    startup_actions_after_pause(items, now, 0)
+}
+
+/// Keep non-queue schedules independent of the most recent user queue decision.
+pub fn startup_actions_after_pause(
+    items: &[ScheduleItem],
+    now: Timestamp,
+    changed: i64,
+) -> Vec<ScheduleAction> {
+    startup_effective_actions_in_tz(items, now, &local_timezone(), changed)
 }
 
 fn startup_effective_actions_in_tz(
     items: &[ScheduleItem],
     now: Timestamp,
     tz: &TimeZone,
+    changed: i64,
 ) -> Vec<ScheduleAction> {
     let mut events: Vec<(i64, i32, ScheduleAction)> = Vec::new();
     let dt = tz.to_datetime(now);
@@ -130,6 +140,29 @@ fn startup_effective_actions_in_tz(
             let mut delta = ((now_dow - d as i64) * 24 * 60) + (now_min - item_min);
             if delta < 0 {
                 delta += week_mins;
+            }
+            if changed > 0
+                && matches!(
+                    it.action,
+                    ScheduleAction::PauseDownload | ScheduleAction::ResumeDownload
+                )
+            {
+                // Resolve the civil date in the schedule zone, even across DST.
+                let days_back = (delta + item_min - now_min) / 1440;
+                let mut date = dt.date();
+                for _ in 0..days_back {
+                    if let Ok(prev) = date.yesterday() {
+                        date = prev;
+                    }
+                }
+                if it.hour >= 24
+                    || it.minute >= 60
+                    || tz
+                        .to_timestamp(date.at(it.hour as i8, it.minute as i8, 0, 0))
+                        .is_ok_and(|event| event.as_second() <= changed)
+                {
+                    continue;
+                }
             }
             events.push((delta, it.priority, it.action.clone()));
         }
@@ -249,7 +282,7 @@ mod tests {
         let one_min_later = Offset::UTC
             .to_timestamp(jiff::civil::date(2026, 12, 3).at(19, 34, 0, 0))
             .unwrap();
-        let startup = startup_effective_actions_in_tz(&items, one_min_later, &tz_plus8);
+        let startup = startup_effective_actions_in_tz(&items, one_min_later, &tz_plus8, 0);
         assert!(matches!(
             startup.last(),
             Some(ScheduleAction::PauseDownload)

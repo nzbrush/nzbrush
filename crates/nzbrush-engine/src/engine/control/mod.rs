@@ -75,7 +75,10 @@ impl NzbEngine {
     // Serialize these rare writes with timer changes. Never persist provider or quota holds.
     fn save_user_pause(&self, until: i64) {
         if self.preserve_paused_state.load(Ordering::Acquire) {
-            if let Err(err) = self.store.set_state_meta_i64("queue_pause_until", until) {
+            if let Err(err) = self
+                .store
+                .save_queue_pause(until, Timestamp::now().as_second())
+            {
                 tracing::warn!(%err, "Could not persist queue pause");
             }
         }
@@ -95,7 +98,9 @@ impl NzbEngine {
                 self.save_user_pause(timer.map_or(-1, |t| t.as_second()));
             }
         } else {
-            self.save_user_pause(0);
+            if let Err(err) = self.store.save_queue_pause(0, 0) {
+                tracing::warn!(%err,"Could not clear persisted pause");
+            }
             self.preserve_paused_state.store(false, Ordering::Release);
         }
     }
