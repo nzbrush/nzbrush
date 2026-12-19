@@ -222,6 +222,7 @@ struct OpenDiskFile {
 /// writes, preallocations, truncations, and finalizations off the async NNTP download coordinator.
 pub struct DiskWriter {
     cmd_tx: Option<mpsc::Sender<DiskWriteCommand>>,
+    group_writes: Arc<AtomicBool>,
     abort_flag: Arc<AtomicBool>,
     write_delay_ms: Arc<AtomicU64>,
     #[cfg(test)]
@@ -246,6 +247,8 @@ impl DiskWriter {
         let open_handle_count = Arc::new(AtomicUsize::new(0));
 
         let abort_worker = Arc::clone(&abort_flag);
+        let group_writes = Arc::new(AtomicBool::new(false));
+        let locality = group_writes.clone();
         let delay_worker = Arc::clone(&write_delay_ms);
         let crc_delay_worker = Arc::clone(&crc_delay_ms);
         let open_count_worker = Arc::clone(&open_handle_count);
@@ -255,6 +258,7 @@ impl DiskWriter {
             .spawn(move || {
                 run_disk_writer_loop(
                     cmd_rx,
+                    locality,
                     metrics,
                     fault_probe,
                     abort_worker,
@@ -268,6 +272,7 @@ impl DiskWriter {
 
         Ok(Self {
             cmd_tx: Some(cmd_tx),
+            group_writes,
             abort_flag,
             write_delay_ms,
             #[cfg(test)]
@@ -288,6 +293,9 @@ impl DiskWriter {
         Ok((writer, ev_rx))
     }
 
+    pub fn set_rotational(&self, hdd: bool) {
+        self.group_writes.store(hdd, Ordering::Relaxed);
+    }
     pub fn set_write_delay_ms(&self, delay_ms: u64) {
         self.write_delay_ms.store(delay_ms, Ordering::Release);
     }
@@ -661,9 +669,87 @@ fn execute_crc_job(
     })
 }
 
+// Never wait for lookahead. Only reorder a closed window of independent files.
+// Each file keeps FIFO order. Any non-write command fences both sides.
+fn next_command(
+    rx: &mpsc::Receiver<DiskWriteCommand>,
+    ready: &mut VecDeque<DiskWriteCommand>,
+    hdd: bool,
+) -> Option<DiskWriteCommand> {
+    if let Some(cmd) = ready.pop_front() {
+        return Some(cmd);
+    }
+    let first = rx.recv().ok()?;
+    let DiskWriteCommand::WriteBatch(ref b) = first else {
+        return Some(first);
+    };
+    if !hdd {
+        return Some(first);
+    }
+    let mut bytes = b.total_bytes;
+    let mut keys = [0usize; 16];
+    keys[0] = b.file_index;
+    let mut count = 1;
+    while count < keys.len() && bytes < 32 * 1024 * 1024 {
+        let Ok(next) = rx.try_recv() else { break };
+        let DiskWriteCommand::WriteBatch(ref b) = next else {
+            ready.push_back(next);
+            break;
+        };
+        bytes = bytes.saturating_add(b.total_bytes);
+        let i = keys[..count]
+            .iter()
+            .rposition(|k| *k == b.file_index)
+            .map_or(count, |p| p + 1);
+        keys.copy_within(i..count, i + 1);
+        keys[i] = b.file_index;
+        ready.insert(i - 1, next);
+        count += 1;
+    }
+    Some(first)
+}
+
+#[cfg(test)]
+#[test]
+fn hdd_groups_files_without_crossing_a_barrier() {
+    let (tx, rx) = mpsc::channel();
+    let mut ready = VecDeque::new();
+    for (idx, k) in [1, 2, 1, 3, 2, 0, 2, 1].into_iter().enumerate() {
+        tx.send(if k == 0 {
+            DiskWriteCommand::FlushBarrier {
+                op_id: 0,
+                file_index: 2,
+                close_handle: false,
+            }
+        } else {
+            DiskWriteCommand::WriteBatch(DiskWriteBatch::new(
+                k,
+                idx.to_string(),
+                PathBuf::new(),
+                None,
+                vec![],
+                vec![],
+                0,
+                Arc::default(),
+            ))
+        })
+        .unwrap();
+    }
+    drop(tx);
+    let mut got = Vec::new();
+    while let Some(cmd) = next_command(&rx, &mut ready, true) {
+        got.push(match cmd {
+            DiskWriteCommand::WriteBatch(b) => b.filename.parse::<usize>().unwrap(),
+            _ => 99,
+        });
+    }
+    assert_eq!(got, [0, 2, 1, 4, 3, 99, 6, 7]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_disk_writer_loop<F>(
     cmd_rx: mpsc::Receiver<DiskWriteCommand>,
+    locality: Arc<AtomicBool>,
     metrics: Arc<StorageMetrics>,
     fault_probe: Option<StorageFaultProbe>,
     abort_flag: Arc<AtomicBool>,
@@ -684,7 +770,8 @@ fn run_disk_writer_loop<F>(
     let mut open_files: HashMap<usize, OpenDiskFile> = HashMap::new();
     let current_fault = || -> Option<StorageFault> { fault_probe.as_ref().and_then(|p| p()) };
 
-    while let Ok(cmd) = cmd_rx.recv() {
+    let mut ready = VecDeque::new();
+    while let Some(cmd) = next_command(&cmd_rx, &mut ready, locality.load(Ordering::Relaxed)) {
         match cmd {
             DiskWriteCommand::WriteBatch(mut batch) => {
                 if abort_flag.load(Ordering::Acquire) {
