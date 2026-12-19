@@ -1515,5 +1515,6 @@
   "Open the Web UI on interactive startup": "从终端交互启动时打开网页界面",
   "Listen on IPv4 and IPv6 for localhost (restart required)": "localhost 同时监听 IPv4 和 IPv6（需重启）",
   "Warn about unauthorized API access": "API 访问未获授权时发出警告",
-  "Check password files and folder conflicts at startup": "启动时检查密码文件和目录冲突"
+  "Check password files and folder conflicts at startup": "启动时检查密码文件和目录冲突",
+  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "同时检查 NZB 中的文件名和最终文件。使用允许列表时请包含所需的压缩包和 PAR2 扩展名。列表为空会拦截所有带扩展名的文件。"
 }

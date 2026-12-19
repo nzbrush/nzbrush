@@ -27,7 +27,7 @@ function setup(lang = "en") {
 }
 
 test("settings are searchable by section, localized label, English and raw key without reading values", () => {
-  const { findSettings, SEARCH_FIELDS, i18n } = setup("ja");
+  const { findSettings, SEARCH_FIELDS, i18n, queueChecks, ppChecks, duplicateChecks } = setup("ja");
   const meta = [{ key: "special_test", description: "Special description", current: "NEVER_INDEX_THIS" }];
   const find = query => findSettings(query, meta);
   assert.equal(find("direct_write")[0].id, "sw-directwrite");
@@ -39,9 +39,10 @@ test("settings are searchable by section, localized label, English and raw key w
   assert.equal(find("NEVER_INDEX_THIS").length, 0);
   assert.equal(Object.keys(SEARCH_FIELDS).length, 12);
   const template = [read("views-config.js"), ...sections.filter(source => source !== script)].join("\n");
+  const sharedChecks = new Set([...queueChecks, ...ppChecks, ...duplicateChecks].map(([id]) => id));
   for (const fields of Object.values(SEARCH_FIELDS)) {
     for (const [id, , label] of fields) {
-      assert.ok(template.includes('"' + id + '"'), id);
+      assert.ok(template.includes('"' + id + '"') || sharedChecks.has(id), id);
       const source = i18n.settingLabel(label, "en");
       for (const [lang, catalog] of Object.entries(catalogs)) {
         if (!label.includes("{column}")) assert.ok(catalog[source], lang + " " + source);

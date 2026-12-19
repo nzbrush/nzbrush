@@ -1515,5 +1515,6 @@
   "Open the Web UI on interactive startup": "Webinterface openen bij interactief starten",
   "Listen on IPv4 and IPv6 for localhost (restart required)": "Op localhost luisteren via IPv4 en IPv6 (herstart vereist)",
   "Warn about unauthorized API access": "Waarschuwen voor ongeoorloofde API-toegang",
-  "Check password files and folder conflicts at startup": "Wachtwoordbestanden en mapconflicten controleren bij opstarten"
+  "Check password files and folder conflicts at startup": "Wachtwoordbestanden en mapconflicten controleren bij opstarten",
+  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "Controleert namen in de NZB en uitvoerbestanden. Sta ook de benodigde archief- en PAR2-extensies toe. Een lege toelatingslijst blokkeert alle extensies."
 }

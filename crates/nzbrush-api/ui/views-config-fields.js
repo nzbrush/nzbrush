@@ -134,6 +134,54 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
   }
 
   // Only static metadata goes into the index. Never read settings, form values or saved names.
+  const queueChecks = [
+    ["sw-directwrite", "direct_write", "Direct Write (write decoded segments straight to disk)"],
+    ["sw-direct_decode", "direct_decode", "Write each segment immediately with Direct Write"],
+    ["sw-directunpack", "direct_unpack", "Direct Unpack (extract RAR volumes while downloading)"],
+    ["sw-preserve_paused_state", "preserve_paused_state", "Remember pause state across restarts"],
+    ["sw-pause_on_post_processing", "pause_on_post_processing", "Pause downloads during post-processing (except Force)"],
+    ["sw-queue_complete_pers", "queue_complete_pers", "Keep the queue completion script for future runs"],
+    ["sw-start_paused", "start_paused", "Pause downloads on startup"],
+    ["sw-precheck", "pre_check", "Pre-Check articles before downloading"],
+    ["sw-new_nzb_on_failure", "new_nzb_on_failure", "Request a replacement NZB on failure if available"],
+    ["sw-fast_fail", "fast_fail", "Stop early if most files are missing their first segment"],
+    ["sw-failhopeless", "fail_hopeless_jobs", "Abort hopeless jobs when missing blocks exceed recovery"],
+    ["sw-allowinc", "allow_incomplete_nzb", "Try to read incomplete NZB files"],
+    ["sw-rss_filenames", "rss_filenames", "Use NZB filenames for RSS downloads"],
+    ["sw-toponly", "top_only", "Wait for the first job if its category is paused or propagation is pending"],
+    ["sw-no_penalties", "no_penalties", "Limit NNTP connection cooldowns to one minute"],
+    ["sw-ipv6_servers", "ipv6_servers", "Allow IPv6 for automatic NNTP connections"],
+    ["sw-disconn", "disconnect_on_empty_queue", "Close idle NNTP connections when the queue is empty"],
+  ];
+  const ppChecks = [
+    ["sw-flat", "flat_unpack", "Ignore subfolders when unpacking"],
+    ["sw-ignore_unrar_dates", "ignore_unrar_dates", "Use extraction time instead of original RAR timestamps"],
+    ["sw-enable_unrar", "enable_unrar", "Extract RAR archives"],
+    ["sw-enable_7zip", "enable_7zip", "Extract 7z archives"],
+    ["sw-enable_tar", "enable_tar", "Extract TAR archives"],
+    ["sw-enable_filejoin", "enable_filejoin", "Join numbered file parts"],
+    ["sw-enable_tsjoin", "enable_tsjoin", "Join split MPEG-TS files"],
+    ["sw-rec", "enable_recursive", "Process nested archives and PAR2 files"],
+    ["sw-keepbroken", "keep_broken_archives", "Keep Broken Archives (retain intact/partial files with .broken marker)"],
+    ["sw-sfv", "sfv_check", "SFV Verification"],
+    ["sw-enable_par_cleanup", "enable_par_cleanup", "Remove PAR2 files after repair (off downloads all volumes)"],
+    ["sw-process_unpacked_par2", "process_unpacked_par2", "Process PAR2 files found inside archives"],
+    ["sw-enable_all_par", "enable_all_par", "Download all PAR2 recovery volumes"],
+    ["sw-onlyver", "only_process_verified", "Only unpack verified jobs during post-processing"],
+    ["sw-enable_season_sorting", "enable_season_sorting", "Detect individual episodes in season packs"],
+    ["sw-deobf", "deobfuscate_final_filenames", "Deobfuscate final filenames"],
+    ["sw-repsp", "replace_spaces", "Replace spaces with underscores"],
+    ["sw-replace_underscores", "replace_underscores", "Replace underscores with spaces"],
+    ["sw-repdot", "replace_dots", "Replace dots with spaces"],
+    ["sw-repill", "replace_illegal", "Replace illegal filesystem characters"],
+    ["sw-scriptfail", "script_can_fail", "Mark job Failed if post-processing script exits non-zero"],
+  ];
+  const duplicateChecks = [
+    ["sw-dupes_propercheck", "dupes_propercheck", "Allow the first PROPER, REAL or REPACK release in smart duplicate checks"],
+    ["sw-warn_dupl_jobs", "warn_dupl_jobs", "Warn when a duplicate is paused or rejected"],
+    ["sw-backup_for_duplicates", "backup_for_duplicates", "Check NZB backup filenames for duplicates"],
+  ];
+
   const SEARCH_FIELDS = {
     general: [
       ["cfg-https", "https", "HTTPS"],
@@ -237,6 +285,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["c-groups", "groups", "Indexer categories and newsgroups"],
     ],
     switches: [
+      ...queueChecks, ...ppChecks, ...duplicateChecks,
       ["sw-defpp", "default_pp", "Default Post-Processing Level"],
       ["sw-retries", "max_art_tries", "Max Article Retries"],
       ["sw-max_url_retries", "max_url_retries", "NZB URL retries"],
@@ -266,47 +315,6 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["sw-qperiod", "quota_period", "Quota Period"],
       ["sw-qresume", "quota_resume", "Auto-resume queue when quota period resets"],
       ["sw-hret", "history_retention", "History Retention Policy"],
-      ["sw-directwrite", "direct_write", "Direct Write (write decoded segments straight to disk)"],
-      ["sw-direct_decode", "direct_decode", "Write each segment immediately with Direct Write"],
-      ["sw-directunpack", "direct_unpack", "Direct Unpack (extract RAR volumes while downloading)"],
-      ["sw-preserve_paused_state", "preserve_paused_state", "Remember pause state across restarts"],
-      ["sw-pause_on_post_processing", "pause_on_post_processing", "Pause downloads during post-processing (except Force)"],
-      ["sw-queue_complete_pers", "queue_complete_pers", "Keep the queue completion script for future runs"],
-      ["sw-dupes_propercheck", "dupes_propercheck", "Allow the first PROPER, REAL or REPACK release in smart duplicate checks"],
-      ["sw-warn_dupl_jobs", "warn_dupl_jobs", "Warn when a duplicate is paused or rejected"],
-      ["sw-backup_for_duplicates", "backup_for_duplicates", "Check NZB backup filenames for duplicates"],
-      ["sw-start_paused", "start_paused", "Pause downloads on startup"],
-      ["sw-precheck", "pre_check", "Pre-Check articles before downloading"],
-      ["sw-new_nzb_on_failure", "new_nzb_on_failure", "Request a replacement NZB on failure if available"],
-      ["sw-fast_fail", "fast_fail", "Stop early if most files are missing their first segment"],
-      ["sw-failhopeless", "fail_hopeless_jobs", "Abort hopeless jobs when missing blocks exceed recovery"],
-      ["sw-allowinc", "allow_incomplete_nzb", "Try to read incomplete NZB files"],
-      ["sw-rss_filenames", "rss_filenames", "Use NZB filenames for RSS downloads"],
-      ["sw-toponly", "top_only", "Wait for the first job if its category is paused or propagation is pending"],
-      ["sw-no_penalties", "no_penalties", "Limit NNTP connection cooldowns to one minute"],
-      ["sw-ipv6_servers", "ipv6_servers", "Allow IPv6 for automatic NNTP connections"],
-      ["sw-disconn", "disconnect_on_empty_queue", "Close idle NNTP connections when the queue is empty"],
-      ["sw-flat", "flat_unpack", "Ignore subfolders when unpacking"],
-      ["sw-ignore_unrar_dates", "ignore_unrar_dates", "Use extraction time instead of original RAR timestamps"],
-      ["sw-enable_unrar", "enable_unrar", "Extract RAR archives"],
-      ["sw-enable_7zip", "enable_7zip", "Extract 7z archives"],
-      ["sw-enable_tar", "enable_tar", "Extract TAR archives"],
-      ["sw-enable_filejoin", "enable_filejoin", "Join numbered file parts"],
-      ["sw-enable_tsjoin", "enable_tsjoin", "Join split MPEG-TS files"],
-      ["sw-rec", "enable_recursive", "Process nested archives and PAR2 files"],
-      ["sw-keepbroken", "keep_broken_archives", "Keep Broken Archives (retain intact/partial files with .broken marker)"],
-      ["sw-sfv", "sfv_check", "SFV Verification"],
-      ["sw-enable_par_cleanup", "enable_par_cleanup", "Remove PAR2 files after repair (off downloads all volumes)"],
-      ["sw-process_unpacked_par2", "process_unpacked_par2", "Process PAR2 files found inside archives"],
-      ["sw-enable_all_par", "enable_all_par", "Download all PAR2 recovery volumes"],
-      ["sw-onlyver", "only_process_verified", "Only unpack verified jobs during post-processing"],
-      ["sw-enable_season_sorting", "enable_season_sorting", "Detect individual episodes in season packs"],
-      ["sw-deobf", "deobfuscate_final_filenames", "Deobfuscate final filenames"],
-      ["sw-repsp", "replace_spaces", "Replace spaces with underscores"],
-      ["sw-replace_underscores", "replace_underscores", "Replace underscores with spaces"],
-      ["sw-repdot", "replace_dots", "Replace dots with spaces"],
-      ["sw-repill", "replace_illegal", "Replace illegal filesystem characters"],
-      ["sw-scriptfail", "script_can_fail", "Mark job Failed if post-processing script exits non-zero"],
     ],
     sorting: [
       ["so-name", "name", "Rule Name"],
@@ -787,5 +795,5 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     loadDir(currentPath);
   }
 
-  return { bindConfigValidation, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+  return { bindConfigValidation, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
 };

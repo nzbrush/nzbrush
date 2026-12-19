@@ -1515,5 +1515,6 @@
   "Open the Web UI on interactive startup": "Открывать веб-интерфейс при интерактивном запуске",
   "Listen on IPv4 and IPv6 for localhost (restart required)": "Слушать IPv4 и IPv6 на localhost (требуется перезапуск)",
   "Warn about unauthorized API access": "Предупреждать о неавторизованном доступе к API",
-  "Check password files and folder conflicts at startup": "Проверять файл паролей и конфликты папок при запуске"
+  "Check password files and folder conflicts at startup": "Проверять файл паролей и конфликты папок при запуске",
+  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "Проверяются имена в NZB и итоговые файлы. Добавьте нужные расширения архивов и PAR2. Пустой список разрешённых блокирует все расширения."
 }

@@ -1515,5 +1515,6 @@
   "Open the Web UI on interactive startup": "Weboberfläche beim interaktiven Start öffnen",
   "Listen on IPv4 and IPv6 for localhost (restart required)": "Für localhost auf IPv4 und IPv6 lauschen (Neustart nötig)",
   "Warn about unauthorized API access": "Bei unbefugtem API-Zugriff warnen",
-  "Check password files and folder conflicts at startup": "Passwortdatei und Ordnerkonflikte beim Start prüfen"
+  "Check password files and folder conflicts at startup": "Passwortdatei und Ordnerkonflikte beim Start prüfen",
+  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "Prüft NZB-Dateinamen und Ausgabedateien. Auch benötigte Archiv- und PAR2-Endungen erlauben. Eine leere Positivliste sperrt alle Endungen."
 }

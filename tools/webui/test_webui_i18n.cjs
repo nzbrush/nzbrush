@@ -146,7 +146,13 @@ test("switches validate retention and save all fields in one request", async () 
   scope.window.NZB_VIEWS_CONFIG.renderConfig();
   elements["sw-replace_underscores"].update();
   assert.equal(elements["sw-repsp"].checked, false);
-  for (const key of ["start_paused", "enable_all_par", "new_nzb_on_failure", "replace_underscores", "rss_filenames", "size_limit", "max_url_retries"]) {
+  for (const key of ["start_paused", "enable_all_par", "new_nzb_on_failure", "replace_underscores", "rss_filenames", "size_limit", "max_url_retries",
+    "direct_decode", "backup_for_duplicates", "warn_dupl_jobs", "dupes_propercheck", "queue_complete_pers",
+    "auto_sort", "quota_day", "req_completion_rate", "fast_fail", "pause_on_post_processing", "preserve_paused_state",
+    "extension_allowlist", "rss_odd_titles", "par2_file_threads", "direct_unpack_threads", "enable_filejoin",
+    "enable_tsjoin", "enable_par_cleanup", "process_unpacked_par2", "enable_7zip", "enable_tar", "enable_unrar",
+    "max_foldername_length", "ext_rename_ignore", "enable_season_sorting", "ignore_unrar_dates",
+    "outgoing_nntp_ip", "ipv6_servers", "no_penalties"]) {
     assert.ok(fields.some(([param]) => param === key), key);
   }
   for (const value of ["keep:0", "days:4294967296", "days:-1", "other"]) {

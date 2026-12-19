@@ -1515,5 +1515,6 @@
   "Open the Web UI on interactive startup": "대화형 시작 시 웹 UI 열기",
   "Listen on IPv4 and IPv6 for localhost (restart required)": "localhost에서 IPv4 및 IPv6 수신 (재시작 필요)",
   "Warn about unauthorized API access": "권한 없는 API 접근 경고",
-  "Check password files and folder conflicts at startup": "시작 시 비밀번호 파일과 폴더 충돌 검사"
+  "Check password files and folder conflicts at startup": "시작 시 비밀번호 파일과 폴더 충돌 검사",
+  "Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension.": "NZB 및 결과 파일 이름을 검사합니다. 필요한 압축 파일과 PAR2 확장자도 허용하세요. 빈 허용 목록은 모든 확장자를 차단합니다."
 }

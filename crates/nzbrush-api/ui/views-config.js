@@ -68,7 +68,7 @@
   const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
 
   const {
-    openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
+    queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
   } = window.NZB_CONFIG_FIELDS(section => {
     creatingSection = section;
     invalidateAndRender();
@@ -878,51 +878,9 @@
   function renderSwitches(host, cfg, lockBanner) {
     const m = cfg.misc || {};
     const scripts = APP.state.scripts || ["None"];
-    const queueChecks = [
-      ["sw-directwrite", "direct_write", I18N.t("Direct Write (write decoded segments straight to disk)")],
-      ["sw-direct_decode", "direct_decode", I18N.t("Write each segment immediately with Direct Write")],
-      ["sw-directunpack", "direct_unpack", I18N.t("Direct Unpack (extract RAR volumes while downloading)")],
-      ["sw-preserve_paused_state", "preserve_paused_state", I18N.t("Remember pause state across restarts")],
-      ["sw-pause_on_post_processing", "pause_on_post_processing", I18N.t("Pause downloads during post-processing (except Force)")],
-      ["sw-queue_complete_pers", "queue_complete_pers", I18N.t("Keep the queue completion script for future runs")],
-      ["sw-dupes_propercheck", "dupes_propercheck", I18N.t("Allow the first PROPER, REAL or REPACK release in smart duplicate checks")],
-      ["sw-warn_dupl_jobs", "warn_dupl_jobs", I18N.t("Warn when a duplicate is paused or rejected")],
-      ["sw-backup_for_duplicates", "backup_for_duplicates", I18N.t("Check NZB backup filenames for duplicates")],
-      ["sw-start_paused", "start_paused", I18N.t("Pause downloads on startup")],
-      ["sw-precheck", "pre_check", I18N.t("Pre-Check articles before downloading")],
-      ["sw-new_nzb_on_failure", "new_nzb_on_failure", I18N.t("Request a replacement NZB on failure if available")],
-      ["sw-fast_fail", "fast_fail", I18N.t("Stop early if most files are missing their first segment")],
-      ["sw-failhopeless", "fail_hopeless_jobs", I18N.t("Abort hopeless jobs when missing blocks exceed recovery")],
-      ["sw-allowinc", "allow_incomplete_nzb", I18N.t("Try to read incomplete NZB files")],
-      ["sw-rss_filenames", "rss_filenames", I18N.t("Use NZB filenames for RSS downloads")],
-      ["sw-toponly", "top_only", I18N.t("Wait for the first job if its category is paused or propagation is pending")],
-      ["sw-no_penalties", "no_penalties", I18N.t("Limit NNTP connection cooldowns to one minute")],
-      ["sw-ipv6_servers", "ipv6_servers", I18N.t("Allow IPv6 for automatic NNTP connections")],
-      ["sw-disconn", "disconnect_on_empty_queue", I18N.t("Close idle NNTP connections when the queue is empty")],
-    ];
-    const ppChecks = [
-      ["sw-flat", "flat_unpack", I18N.t("Ignore subfolders when unpacking")],
-      ["sw-ignore_unrar_dates", "ignore_unrar_dates", I18N.t("Use extraction time instead of original RAR timestamps")],
-      ["sw-enable_unrar", "enable_unrar", I18N.t("Extract RAR archives")],
-      ["sw-enable_7zip", "enable_7zip", I18N.t("Extract 7z archives")],
-      ["sw-enable_tar", "enable_tar", I18N.t("Extract TAR archives")],
-      ["sw-enable_filejoin", "enable_filejoin", I18N.t("Join numbered file parts")],
-      ["sw-enable_tsjoin", "enable_tsjoin", I18N.t("Join split MPEG-TS files")],
-      ["sw-rec", "enable_recursive", I18N.t("Process nested archives and PAR2 files")],
-      ["sw-keepbroken", "keep_broken_archives", I18N.t("Keep Broken Archives (retain intact/partial files with .broken marker)")],
-      ["sw-sfv", "sfv_check", I18N.t("SFV Verification")],
-      ["sw-enable_par_cleanup", "enable_par_cleanup", I18N.t("Remove PAR2 files after repair (off downloads all volumes)")],
-      ["sw-process_unpacked_par2", "process_unpacked_par2", I18N.t("Process PAR2 files found inside archives")],
-      ["sw-enable_all_par", "enable_all_par", I18N.t("Download all PAR2 recovery volumes")],
-      ["sw-onlyver", "only_process_verified", I18N.t("Only unpack verified jobs during post-processing")],
-      ["sw-enable_season_sorting", "enable_season_sorting", I18N.t("Detect individual episodes in season packs")],
-      ["sw-deobf", "deobfuscate_final_filenames", I18N.t("Deobfuscate final filenames")],
-      ["sw-repsp", "replace_spaces", I18N.t("Replace spaces with underscores")],
-      ["sw-replace_underscores", "replace_underscores", I18N.t("Replace underscores with spaces")],
-      ["sw-repdot", "replace_dots", I18N.t("Replace dots with spaces")],
-      ["sw-repill", "replace_illegal", I18N.t("Replace illegal filesystem characters")],
-      ["sw-scriptfail", "script_can_fail", I18N.t("Mark job Failed if post-processing script exits non-zero")],
-    ];
+    const checks = rows => rows.map(([id, param, label]) =>
+      uiCheck({ id, param, checked: !!m[param], label: I18N.t(label) })
+    ).join("");
 
     host.innerHTML = `
       ${lockBanner}
@@ -932,15 +890,12 @@
             <h2>${esc(I18N.t("Queue & Download Switches"))}</h2>
             ${timingBadge("next_use")}
             ${uiSelect({ id: "sw-defpp", param: "default_pp", label: `${I18N.t("Default Post-Processing Level")} · ${settingTiming("job")}`, optionsHtml: APP.ppOptions({ selected: Number(m.default_pp ?? 3) }) })}
-            ${queueChecks.map(([id, param, label]) => uiCheck({ id, param, checked: !!m[param], label })).join("")}
+            ${checks(queueChecks)}
             <div class="grid-2">
               ${uiField({ id: "sw-retries", param: "max_art_tries", type: "number", min: 1, label: `${I18N.t("Max Article Retries")} · ${settingTiming("next_use")}`, value: m.max_art_tries ?? 3 })}
               ${uiField({ id: "sw-max_url_retries", param: "max_url_retries", type: "number", min: 0, max: 255, label: I18N.t("NZB URL retries"), value: m.max_url_retries ?? 2 })}
               ${uiField({ id: "sw-propdelay", param: "propagation_delay", type: "number", min: 0, label: I18N.t("Wait after posting (minutes)"), value: m.propagation_delay ?? 0 })}
               ${uiSelect({ id: "sw-auto_sort", param: "auto_sort", label: I18N.t("Sort within each priority when adding jobs"), options: [["", I18N.t("Off")], ["remaining asc", I18N.t("Most progress first")], ["remaining_bytes asc", I18N.t("Least remaining data first")], ["avg_age desc", I18N.t("Post age, oldest first")], ["avg_age asc", I18N.t("Post age, newest first")], ["name asc", I18N.t("Name, A → Z")], ["name desc", I18N.t("Name, Z → A")], ["size asc", I18N.t("Size, smallest first")], ["size desc", I18N.t("Size, largest first")]], selected: m.auto_sort || "" })}
-              ${uiField({ id: "sw-max_foldername_length", param: "max_foldername_length", trim: true, type: "number", min: 1, max: 245, label: I18N.t("Maximum folder name length (characters)"), value: m.max_foldername_length ?? 245 })}
-              ${uiField({ id: "sw-par2_file_threads", param: "par2_file_threads", trim: true, type: "number", min: 0, max: 64, label: I18N.t("PAR2 file verification threads (0 = inherit)"), value: m.par2_file_threads ?? 0 })}
-              ${uiField({ id: "sw-direct_unpack_threads", param: "direct_unpack_threads", trim: true, type: "number", min: 0, max: 4, label: I18N.t("Concurrent Direct Unpack sessions (0 = inherit)"), value: m.direct_unpack_threads ?? 0 })}
               ${uiField({ id: "sw-outgoing_nntp_ip", param: "outgoing_nntp_ip", trim: true, label: I18N.t("Local IP for NNTP connections (blank for automatic)"), value: m.outgoing_nntp_ip || "" })}
               ${uiField({ id: "sw-req_completion_rate", param: "req_completion_rate", trim: true, label: I18N.t("Pre-check threshold including PAR2 (100–200%, 0 = sample only)"), value: m.req_completion_rate ?? 0 })}
               ${uiField({ id: "sw-rss_odd_titles", param: "rss_odd_titles", label: listLabel(I18N.t("RSS download hosts that should use NZB filenames")), value: (m.rss_odd_titles || []).join(", "), placeholder: "example.org" })}
@@ -951,8 +906,11 @@
           <div class="card stack">
             <h2>${esc(I18N.t("Post-Processing, Naming & Archives"))}</h2>
             ${timingBadge("next_use")}
-            ${ppChecks.map(([id, param, label]) => uiCheck({ id, param, checked: !!m[param], label })).join("")}
+            ${checks(ppChecks)}
             <div class="grid-2">
+              ${uiField({ id: "sw-max_foldername_length", param: "max_foldername_length", trim: true, type: "number", min: 1, max: 245, label: I18N.t("Maximum folder name length (characters)"), value: m.max_foldername_length ?? 245 })}
+              ${uiField({ id: "sw-par2_file_threads", param: "par2_file_threads", trim: true, type: "number", min: 0, max: 64, label: I18N.t("PAR2 file verification threads (0 = inherit)"), value: m.par2_file_threads ?? 0 })}
+              ${uiField({ id: "sw-direct_unpack_threads", param: "direct_unpack_threads", trim: true, type: "number", min: 0, max: 4, label: I18N.t("Concurrent Direct Unpack sessions (0 = inherit)"), value: m.direct_unpack_threads ?? 0 })}
               ${uiSelect({ id: "sw-prescript", param: "pre_script", label: I18N.t("Pre-Queue Script"), options: I18N.scriptOptions(scripts), selected: m.pre_script || "None" })}
               ${uiSelect({ id: "sw-endscript", param: "end_queue_script", label: I18N.t("End-of-Queue Script"), options: I18N.scriptOptions(scripts), selected: m.end_queue_script || "None" })}
             </div>
@@ -966,6 +924,7 @@
             ${uiSelect({ id: "sw-pwrar", param: "pause_on_pwrar", label: I18N.t("Encrypted Archive Policy (pause_on_pwrar)"), options: [[0, I18N.t("0 - Ignore / try anyway")], [1, I18N.t("1 - Pause job")], [2, I18N.t("2 - Abort / fail job")]], selected: Number(m.pause_on_pwrar || 0) })}
             ${uiField({ id: "sw-unwext", param: "unwanted_extensions", label: listLabel(I18N.t("File extensions to check")), value: (m.unwanted_extensions || []).join(", "), placeholder: "exe, scr, vbs" })}
             ${uiCheck({ id: "sw-extension_allowlist", param: "extension_allowlist", checked: !!m.extension_allowlist, label: I18N.t("Allow only listed extensions (files without an extension are allowed)") })}
+            <div class="muted">${esc(I18N.t("Checks NZB filenames and output files. Include required archive and PAR2 extensions in the allowlist. An empty allowlist blocks every extension."))}</div>
             ${uiSelect({ id: "sw-unwmode", param: "unwanted_extensions_mode", label: I18N.t("Action for disallowed extensions"), options: [[0, I18N.t("0 - Off")], [1, I18N.t("1 - Pause")], [2, I18N.t("2 - Fail")]], selected: Number(m.unwanted_extensions_mode || 0) })}
             ${uiField({ id: "sw-cleanup", param: "cleanup_list", label: listLabel(I18N.t("File extensions to remove after processing")), value: (m.cleanup_list || []).join(", "), placeholder: "nfo, sfv, srr" })}
             ${uiField({ id: "sw-ext_rename_ignore", param: "ext_rename_ignore", label: listLabel(I18N.t("Keep these extensions during deobfuscation")), value: (m.ext_rename_ignore || []).join(", ") })}
@@ -975,6 +934,7 @@
               ${uiSelect({ id: "sw-noserdup", param: "no_series_dupes", label: I18N.t("Series Dupes"), options: dupOptions(), selected: Number(m.no_series_dupes || 0) })}
               ${uiSelect({ id: "sw-nosmartdup", param: "no_smart_dupes", label: I18N.t("Smart Dupes"), options: dupOptions(), selected: Number(m.no_smart_dupes || 0) })}
             </div>
+            ${checks(duplicateChecks)}
           </div>
 
           <div class="card stack">
