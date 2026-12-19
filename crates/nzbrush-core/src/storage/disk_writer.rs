@@ -669,6 +669,40 @@ fn execute_crc_job(
     })
 }
 
+// A metadata-only fence for a different file still runs in FIFO order.
+// Only carry a scheduling hint to the *next* closed window, never a command.
+fn affinity_after_fence(previous: Option<usize>, cmd: &DiskWriteCommand) -> Option<usize> {
+    match cmd {
+        DiskWriteCommand::FlushBarrier { file_index, .. }
+        | DiskWriteCommand::CloseFile { file_index, .. } => {
+            previous.filter(|last| last != file_index)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn unrelated_barriers_keep_only_the_previous_hdd_hint() {
+    let barrier = DiskWriteCommand::FlushBarrier {
+        op_id: 1,
+        file_index: 2,
+        close_handle: true,
+    };
+    let close = DiskWriteCommand::CloseFile {
+        op_id: None,
+        file_index: 2,
+    };
+    for cmd in [barrier, close] {
+        assert_eq!(affinity_after_fence(Some(1), &cmd), Some(1));
+        assert_eq!(affinity_after_fence(Some(2), &cmd), None);
+        assert_eq!(affinity_after_fence(None, &cmd), None);
+    }
+    assert_eq!(
+        affinity_after_fence(Some(1), &DiskWriteCommand::CloseAllAndShutdown),
+        None
+    );
+}
+
 // Never wait for lookahead. Only reorder a closed window of independent files.
 // Each file keeps FIFO order. Any non-write command fences both sides.
 fn next_command(
@@ -844,8 +878,7 @@ fn run_disk_writer_loop<F>(
     let mut queue_peak = Duration::ZERO;
     let mut service = Duration::ZERO;
     while let Some(cmd) = next_command(&cmd_rx, &mut ready, preferred) {
-        // Fences, non-HDD commands and failed writes invalidate affinity.
-        preferred = None;
+        preferred = affinity_after_fence(preferred, &cmd);
         match cmd {
             DiskWriteCommand::WriteBatch(mut batch) => {
                 if abort_flag.load(Ordering::Acquire) {
