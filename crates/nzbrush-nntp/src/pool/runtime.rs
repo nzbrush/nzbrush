@@ -87,6 +87,7 @@ pub struct ProviderRuntime {
     health: ProviderHealth,
     stats: ProviderStats,
     slots: Arc<ConnSlots>,
+    connection_window: Mutex<super::connection_window::Window>,
     #[cfg(test)]
     hp_preempt_hook: Mutex<Option<Arc<HpPreemptTestHook>>>,
 }
@@ -130,6 +131,7 @@ impl ProviderRuntime {
             health,
             stats,
             slots: Arc::new(ConnSlots::new(max_conns)),
+            connection_window: Mutex::new(super::connection_window::Window::new(max_conns)),
             #[cfg(test)]
             hp_preempt_hook: Mutex::new(None),
         }
@@ -220,10 +222,28 @@ impl ProviderRuntime {
             self.slots.bump_generation();
         }
         drop(self.slots.drain_idle());
-        self.slots.set_max_conns(new_max);
+        {
+            let mut window = self.connection_window.lock();
+            *window = super::connection_window::Window::new(new_max);
+            self.slots.set_max_conns(new_max);
+        }
         self.health.reset_all_failures();
         self.health
             .refresh_local_quota(new_quota_bytes, self.stats.quota_bytes_used());
+    }
+
+    pub(super) fn observe_connections(&self, bytes: u64, busy: bool, unlimited: bool) {
+        let enabled = unlimited && self.is_adaptive_pipeline();
+        let mut window = self.connection_window.lock();
+        if let Some(cap) = window.sample(
+            Instant::now(),
+            bytes,
+            busy && !self.has_idle_capacity(),
+            enabled,
+        ) {
+            self.slots.set_max_conns(cap);
+            tracing::debug!(component = "nntp", cap, "Adjusted active connection budget");
+        }
     }
 
     pub(super) fn on_proxy_config_changed(&self) {

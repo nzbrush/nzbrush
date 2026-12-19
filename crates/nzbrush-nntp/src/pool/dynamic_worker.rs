@@ -1086,6 +1086,7 @@ impl ProviderPool {
                     provider.on_article_success(blen, Timestamp::now());
                     self.record_downloaded_bytes(blen, &control).await;
 
+                    let saturated;
                     let mut post_wake = FairShareWake::None;
                     {
                         let mut st = shared.lock();
@@ -1110,6 +1111,7 @@ impl ProviderPool {
                         let queue_has_backlog = !self.is_downstream_backpressured()
                             && !local_memory_waited
                             && st.queue.iter().any(|q| !q.done_providers[p_idx]);
+                        saturated = queue_has_backlog;
                         if queue_has_backlog
                             && provider.is_adaptive_pipeline()
                             && self.limiter.limit_bps() == 0
@@ -1198,6 +1200,13 @@ impl ProviderPool {
                         }
                     }
                     post_wake.notify(&work_notify);
+                    if !high_priority && !provider.has_high_priority_waiters() {
+                        provider.observe_connections(
+                            blen,
+                            saturated,
+                            self.limiter.limit_bps() == 0,
+                        );
+                    }
 
                     let mut topup_conn_err: Option<NntpError> = None;
                     if !to_send.is_empty() {

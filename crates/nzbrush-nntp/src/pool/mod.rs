@@ -1,5 +1,6 @@
 mod adaptive_depth;
 mod batch;
+mod connection_window;
 mod dynamic_error;
 mod dynamic_queue;
 mod dynamic_stream;
