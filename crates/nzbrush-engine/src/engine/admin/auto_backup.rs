@@ -152,9 +152,51 @@ struct MatchedBackupEntry {
     modified_at: i64,
 }
 
-/// Dedicated automatic backup directory inside `admin_dir`.
+/// Override the dedicated backup directory without moving existing snapshots.
 pub fn auto_backup_dir(cfg: &Config) -> PathBuf {
-    cfg.admin_dir.join("backups")
+    cfg.backup_dir
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.components().collect())
+        .unwrap_or_else(|| cfg.admin_dir.join("backups"))
+}
+
+/// Custom directories may be shared with other applications. Never tighten
+/// their permissions or expose their contents if the directory is not private.
+fn check_custom_backup_dir(cfg: &Config, dir: &Path) -> Result<()> {
+    if cfg.backup_dir.as_deref() != Some(dir) {
+        return Ok(());
+    }
+    if !dir.is_absolute()
+        || dir.parent().is_none()
+        || dir
+            .components()
+            .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        return Err(NzbError::Config(
+            "Expected an absolute backup directory".into(),
+        ));
+    }
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(NzbError::SecurityBoundary(
+            "Expected a dedicated backup directory".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(NzbError::SecurityBoundary(
+                "Custom backup directory must be private (0700)".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Strictly parse an automatic backup filename (`auto_config_YYYYMMDD_HHMMSS[_NN].toml` or
@@ -227,7 +269,7 @@ fn format_utc_stamp(ts: Timestamp) -> String {
     )
 }
 
-fn ensure_backup_dir(dir: &Path) -> Result<()> {
+fn ensure_backup_dir(dir: &Path, _managed: bool) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -255,6 +297,11 @@ fn ensure_backup_dir(dir: &Path) -> Result<()> {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = meta.permissions().mode() & 0o777;
                 if (mode & 0o077) != 0 {
+                    if !_managed {
+                        return Err(NzbError::SecurityBoundary(
+                            "Custom backup directory must be private (0700)".into(),
+                        ));
+                    }
                     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
                         |e| {
                             tracing::warn!(
@@ -825,7 +872,11 @@ impl NzbEngine {
                 None => base_due,
             })
         };
-        let files = list_auto_backup_files(&backup_dir);
+        let files = if check_custom_backup_dir(&cfg, &backup_dir).is_ok() {
+            list_auto_backup_files(&backup_dir)
+        } else {
+            Vec::new()
+        };
         AutoBackupStatus {
             enabled: cfg.auto_backup.enabled,
             interval: cfg.auto_backup.interval,
@@ -961,7 +1012,12 @@ impl NzbEngine {
         };
 
         let backup_dir = auto_backup_dir(cfg);
-        if let Err(e) = ensure_backup_dir(&backup_dir) {
+        if let Err(e) = check_custom_backup_dir(cfg, &backup_dir).and_then(|_| {
+            ensure_backup_dir(
+                &backup_dir,
+                cfg.backup_dir.as_deref() != Some(backup_dir.as_path()),
+            )
+        }) {
             return fail_run(run_state, &[], e);
         }
 
@@ -1092,7 +1148,7 @@ impl NzbEngine {
         })
     }
 
-    /// Read a retained automatic backup file (`.db` or `.toml`) from `admin_dir/backups` after
+    /// Read a retained automatic backup file (`.db` or `.toml`) from the active directory after
     /// strict filename, symlink, canonical-parent, and size checks.
     ///
     /// For `.db` snapshots created before the current scrub version, bytes are served from a
@@ -1104,6 +1160,7 @@ impl NzbEngine {
         let cfg = self.config_snapshot();
         let backup_dir = auto_backup_dir(&cfg);
         let _guard = self.auto_backup_lock.lock();
+        check_custom_backup_dir(&cfg, &backup_dir)?;
         let entry = resolve_auto_backup_file(&backup_dir, filename)?;
 
         if entry.size_bytes > MAX_AUTO_BACKUP_DOWNLOAD_BYTES {
@@ -1392,6 +1449,7 @@ impl NzbEngine {
         let cfg = self.config_snapshot();
         let backup_dir = auto_backup_dir(&cfg);
         let mut run_state = self.auto_backup_lock.lock();
+        check_custom_backup_dir(&cfg, &backup_dir)?;
         let entry = resolve_auto_backup_file(&backup_dir, filename)?;
 
         if entry.kind != AutoBackupKind::StateDb {
@@ -1485,6 +1543,7 @@ impl NzbEngine {
         let cfg = self.config_snapshot();
         let backup_dir = auto_backup_dir(&cfg);
         let _guard = self.auto_backup_lock.lock();
+        check_custom_backup_dir(&cfg, &backup_dir)?;
         let entry = resolve_auto_backup_file(&backup_dir, filename)?;
 
         if entry.kind != AutoBackupKind::StateDb {

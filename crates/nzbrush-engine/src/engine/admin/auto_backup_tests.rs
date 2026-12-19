@@ -237,7 +237,7 @@ fn rotation_keeps_newest_n_handles_collisions_and_never_touches_manual_or_symlin
     engine.update_config(|c| c.auto_backup.retention_count = 2);
 
     let bdir = auto_backup_dir(&engine.config_snapshot());
-    ensure_backup_dir(&bdir).unwrap();
+    ensure_backup_dir(&bdir, true).unwrap();
 
     // Plant manual backups, custom files, a subdirectory, and a symlink with a matching name.
     let manual_cfg = bdir.join("nzbrush_config_backup.toml");
@@ -1600,4 +1600,58 @@ async fn preview_auto_backup_and_uploaded_backup_classify_fetching_conflict_and_
 
     // 5. Live DB remains completely untouched by all preview calls.
     assert!(engine.store.get_job(&live_only_id).unwrap().is_some());
+}
+
+#[test]
+fn custom_directory_drives_snapshot_listing_restore_and_rotation() {
+    let tmp = TempDir::new().unwrap();
+    let (engine, _) = test_engine_with_secrets(&tmp);
+    let default_dir = auto_backup_dir(&engine.config_snapshot());
+    let custom = tmp.path().join("snapshots");
+    engine.update_config(|cfg| {
+        cfg.backup_dir = Some(custom.clone());
+        cfg.auto_backup.retention_count = 1;
+    });
+    assert!(engine.auto_backup_status().files.is_empty());
+    assert!(!custom.exists());
+    let report = engine.run_auto_backup_now().unwrap();
+    let original = custom.join(report.state_db_backup.unwrap().filename);
+    assert!(original.is_file());
+    assert!(!default_dir.exists());
+    let latest = engine
+        .run_auto_backup_now()
+        .unwrap()
+        .state_db_backup
+        .unwrap()
+        .filename;
+    assert!(!original.exists());
+    assert_eq!(engine.auto_backup_status().files.len(), 2);
+    assert!(engine.read_auto_backup_file(&latest).is_ok());
+    assert!(engine.preview_auto_backup_db(&latest).is_ok());
+    assert!(engine.restore_auto_backup_db(&latest).is_ok());
+    engine.update_config(|cfg| cfg.backup_dir = None);
+    assert!(engine.auto_backup_status().files.is_empty());
+    assert!(custom.join(latest).is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_directory_never_tightens_shared_permissions_or_follows_links() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = TempDir::new().unwrap();
+    let (engine, _) = test_engine_with_secrets(&tmp);
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+    engine.update_config(|cfg| cfg.backup_dir = Some(shared.clone()));
+    assert!(engine.run_auto_backup_now().is_err());
+    assert_eq!(
+        std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+        0o775
+    );
+    let link = tmp.path().join("link");
+    symlink(&shared, &link).unwrap();
+    engine.update_config(|cfg| cfg.backup_dir = Some(link.join("")));
+    assert!(engine.run_auto_backup_now().is_err());
+    assert_eq!(std::fs::read_dir(shared).unwrap().count(), 0);
 }
