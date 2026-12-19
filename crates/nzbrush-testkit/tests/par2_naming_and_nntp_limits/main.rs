@@ -201,6 +201,57 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enable_all_par_fetches_every_recovery_article_even_for_intact_payloads() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("payload.bin");
+    let payload = deterministic_bytes(8 * 16_384, 17);
+    std::fs::write(&file, &payload).unwrap();
+    let par = create_par2_set(
+        std::slice::from_ref(&file),
+        tmp.path(),
+        "proof",
+        16_384,
+        &[(0, 1), (1, 2)],
+    )
+    .unwrap();
+    let paths = std::iter::once(&file).chain(&par);
+    let (xml, articles) = build_nzb_from_paths("intact", paths, 8192);
+    assert_eq!(par.len(), 3);
+
+    for fetch_all in [false, true] {
+        let h = EngineTestHarness::builder()
+            .articles(articles.clone())
+            .configure(move |cfg| {
+                if fetch_all {
+                    cfg.enable_all_par = true;
+                }
+            })
+            .build()
+            .await;
+        let id = h
+            .add_named_nzb("intact.nzb", &xml, "intact", PostProcessLevel::Delete)
+            .await;
+        if tokio::time::timeout(Duration::from_secs(8), h.run_until_idle())
+            .await
+            .is_err()
+        {
+            panic!("fetch_all={fetch_all}: {:?}", h.job(&id).status);
+        }
+        let job = h.job(&id);
+        assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
+        assert_eq!(read_published_payload(&job.final_dir.unwrap()), payload);
+        for volume in &par[1..] {
+            let ids = file_segment_message_ids(&xml, volume.file_name().unwrap().to_str().unwrap());
+            assert!(ids.len() > 1);
+            for id in ids {
+                assert_eq!(h.state.requests_for(&id) > 0, fetch_all, "{id}");
+            }
+        }
+        h.shutdown();
+    }
+}
+
 #[tokio::test]
 async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repairs() {
     let tmp = TempDir::new().unwrap();
