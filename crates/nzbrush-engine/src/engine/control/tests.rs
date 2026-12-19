@@ -238,3 +238,27 @@ async fn graceful_shutdown_flush_completes_cleanly() {
     assert!(engine.is_shutdown_requested());
     assert_eq!(crate::postproc::pending_async_gc_count(), 0);
 }
+
+#[tokio::test]
+async fn remember_manual_and_timed_pause_across_restarts_only_when_enabled() {
+    let (dir, engine) = build_test_engine();
+    engine.pause_global(None).await;
+    engine.update_config(|cfg| cfg.preserve_paused_state = true);
+    let cfg = engine.config_snapshot();
+    drop(engine);
+    let engine = NzbEngine::new(cfg.clone()).unwrap();
+    assert!(engine.is_global_paused());
+    engine.resume_global().await;
+    drop(engine);
+    let engine = NzbEngine::new(cfg.clone()).unwrap();
+    assert!(!engine.is_global_paused());
+    engine.pause_global_for(300, None).await;
+    drop(engine);
+    let engine = NzbEngine::new(cfg.clone()).unwrap();
+    assert!(engine.is_global_paused());
+    assert!(engine.pause_until.lock().is_some());
+    engine.update_config(|cfg| cfg.preserve_paused_state = false);
+    drop(engine);
+    assert!(!NzbEngine::new(cfg).unwrap().is_global_paused());
+    drop(dir);
+}

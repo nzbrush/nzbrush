@@ -10,6 +10,34 @@ impl NzbEngine {
     // Queue & Control Operations
     // =========================================================================
 
+    // Serialize these rare writes with timer changes. Never persist provider or quota holds.
+    fn save_user_pause(&self, until: i64) {
+        if self.preserve_paused_state.load(Ordering::Acquire) {
+            if let Err(err) = self.store.set_state_meta_i64("queue_pause_until", until) {
+                tracing::warn!(%err, "Could not persist queue pause");
+            }
+        }
+    }
+
+    pub(super) fn sync_pause_setting(&self, enabled: bool) {
+        if enabled == self.preserve_paused_state.load(Ordering::Acquire) {
+            return;
+        }
+        let timer = self.pause_until.lock();
+        if enabled {
+            self.preserve_paused_state.store(true, Ordering::Release);
+            if self.global_paused.load(Ordering::SeqCst)
+                && !self.quota_or_auth_paused()
+                && !self.provider_backoff_active()
+            {
+                self.save_user_pause(timer.map_or(-1, |t| t.as_second()));
+            }
+        } else {
+            self.save_user_pause(0);
+            self.preserve_paused_state.store(false, Ordering::Release);
+        }
+    }
+
     fn stop_active_streams_global(&self) {
         let streams = self.active_streams.lock();
         for entry in streams.iter() {
@@ -131,6 +159,9 @@ impl NzbEngine {
             let mut timer = self.pause_until.lock();
             *timer = None;
             self.global_paused.store(true, Ordering::SeqCst);
+            if !self.provider_auth_paused.load(Ordering::SeqCst) {
+                self.save_user_pause(-1);
+            }
             *self.last_pause_reason.lock() = reason.clone();
         }
         self.notify_queue();
@@ -198,6 +229,9 @@ impl NzbEngine {
                 && timer.is_none_or(|existing| existing >= until);
             if !preserve {
                 *timer = Some(until);
+                if !respect_existing_longer {
+                    self.save_user_pause(until.as_second());
+                }
                 self.global_paused.store(true, Ordering::SeqCst);
                 if respect_existing_longer
                     || (!self.quota_or_auth_paused() && !self.provider_backoff_active())
@@ -255,6 +289,7 @@ impl NzbEngine {
     pub async fn clear_queue_pause(&self) {
         let resumed = {
             let mut timer = self.pause_until.lock();
+            self.save_user_pause(0);
             self.release_user_pause(&mut timer, *self.provider_limit_backoff_until.lock())
         };
         if resumed {
@@ -296,7 +331,11 @@ impl NzbEngine {
 
     /// Cancel any active timed-pause expiry timer while leaving the queue paused (or resumed if not paused).
     pub fn cancel_timed_pause(&self) {
-        *self.pause_until.lock() = None;
+        let mut timer = self.pause_until.lock();
+        if timer.take().is_some() && !self.provider_backoff_active() {
+            self.save_user_pause(-1);
+        }
+        drop(timer);
         if self.global_paused.load(Ordering::SeqCst) {
             *self.last_pause_reason.lock() = Some("Manual pause (timer cancelled)".into());
             tracing::info!(
@@ -415,6 +454,7 @@ impl NzbEngine {
         let cleared_auth = {
             let mut timer = self.pause_until.lock();
             *timer = None;
+            self.save_user_pause(0);
             self.global_paused.store(false, Ordering::SeqCst);
             let a = self.provider_auth_paused.swap(false, Ordering::SeqCst);
             *self.provider_limit_backoff_until.lock() = None;

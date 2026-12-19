@@ -579,6 +579,7 @@ pub struct NzbEngine {
     /// (see [`PostProcCancel`]).
     postproc_cancel: Mutex<HashMap<String, (u64, PostProcCancel)>>,
 
+    preserve_paused_state: AtomicBool,
     global_paused: AtomicBool,
     pp_paused: AtomicBool,
     quota_paused: AtomicBool,
@@ -999,6 +1000,7 @@ impl NzbEngine {
         let prev_auth = AuthExposureSnapshot::from_config(&candidate);
 
         let result = f(&mut candidate)?;
+        let preserve = candidate.preserve_paused_state;
         self.persist_config_snapshot(&candidate).map_err(E::from)?;
 
         let (proxy_changed, refresh) = {
@@ -1011,6 +1013,7 @@ impl NzbEngine {
             (changed, refresh.then(|| live.clone()))
         };
         self.config_revision.fetch_add(1, Ordering::SeqCst);
+        self.sync_pause_setting(preserve);
         // Serialize refreshes with writers, but never hold the reader lock across filesystem I/O.
         if let Some(snapshot) = refresh {
             crate::unpack_io::Gate::refresh(&snapshot);
@@ -1038,6 +1041,7 @@ impl NzbEngine {
                 self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut cfg);
             (changed, cfg.clone(), refresh)
         };
+        self.sync_pause_setting(snapshot.preserve_paused_state);
         let _ = self.persist_config_snapshot(&snapshot);
         self.config_revision.fetch_add(1, Ordering::SeqCst);
         if refresh {

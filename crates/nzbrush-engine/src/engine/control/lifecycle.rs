@@ -282,6 +282,7 @@ impl NzbEngine {
         let open_handles_sem = Arc::new(Semaphore::new(initial_open_handles));
         let initial_log_level = cfg.logging.clamped_log_level();
         let start_paused = cfg.start_paused;
+        let preserve = cfg.preserve_paused_state;
         let startup_host = cfg.host.trim().to_string();
         let startup_port = cfg.port;
         let startup_https = cfg.https.clone();
@@ -334,6 +335,7 @@ impl NzbEngine {
             next_postproc_claim_token: AtomicU64::new(1),
             publish_lock: Arc::new(Mutex::new(())),
             postproc_cancel: Mutex::new(HashMap::new()),
+            preserve_paused_state: AtomicBool::new(preserve),
             global_paused: AtomicBool::new(false),
             pp_paused: AtomicBool::new(false),
             quota_paused: AtomicBool::new(false),
@@ -423,6 +425,18 @@ impl NzbEngine {
             engine.prune_orphaned_secrets_on_startup();
         }
 
+        // Replay manual state first so a scheduled resume while offline still takes effect.
+        if let Some(saved) = engine.store.get_state_meta_i64("queue_pause_until")? {
+            if preserve && (saved == -1 || saved > Timestamp::now().as_second()) {
+                if saved != -1 {
+                    *engine.pause_until.lock() = Timestamp::from_second(saved).ok();
+                }
+                engine.global_paused.store(true, Ordering::SeqCst);
+            } else if saved != 0 {
+                engine.store.set_state_meta_i64("queue_pause_until", 0)?;
+            }
+        }
+
         // Apply startup schedule recomputation
         let startup_actions = {
             let c = engine.config.lock();
@@ -434,6 +448,7 @@ impl NzbEngine {
 
         // Explicit startup pause takes precedence over a past scheduled resume.
         if start_paused {
+            *engine.pause_until.lock() = None;
             engine.global_paused.store(true, Ordering::SeqCst);
         }
         Ok(engine)
@@ -486,10 +501,12 @@ impl NzbEngine {
     pub(in crate::engine) fn apply_sync_schedule_action(&self, action: &ScheduleAction) {
         match action {
             ScheduleAction::PauseDownload => {
+                *self.pause_until.lock() = None;
                 self.global_paused.store(true, Ordering::SeqCst);
                 self.drain_interrupt_notify.notify_waiters();
             }
             ScheduleAction::ResumeDownload => {
+                *self.pause_until.lock() = None;
                 self.global_paused.store(false, Ordering::SeqCst);
                 self.notify_queue();
             }
