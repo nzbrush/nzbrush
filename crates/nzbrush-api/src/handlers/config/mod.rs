@@ -554,6 +554,7 @@ fn apply_misc_setting(
             c.req_completion_rate = v;
             return misc_ok("req_completion_rate", v);
         }
+        "direct_decode" => misc_bool!(direct_decode),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),
@@ -620,7 +621,7 @@ fn apply_misc_setting(
         "config_lock" => misc_bool!(config_lock),
         "search_enabled" => misc_bool!(search_enabled),
         "new_nzb_on_failure" => misc_bool!(new_nzb_on_failure),
-        "par2_streaming_verify" => misc_bool!(par2_streaming_verify),
+        "par2_quick_verify" | "par2_streaming_verify" => misc_bool!(par2_streaming_verify),
         "par2_full_md5_verify" => misc_bool!(par2_full_md5_verify),
         "par2_inplace" => misc_bool!(par2_inplace),
         "only_process_verified" => misc_bool!(only_process_verified),

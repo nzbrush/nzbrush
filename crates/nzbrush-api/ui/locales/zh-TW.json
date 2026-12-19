@@ -1507,5 +1507,6 @@
   "Allow IPv6 for automatic NNTP connections": "NNTP 自動選擇位址時允許 IPv6",
   "Local IP for NNTP connections (blank for automatic)": "NNTP 連線的本機 IP（留空自動選擇）",
   "Stop early if most files are missing their first segment": "多數檔案缺少首段時提早終止",
-  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "含 PAR2 的預檢達標率（100–200%，0 僅抽查）"
+  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "含 PAR2 的預檢達標率（100–200%，0 僅抽查）",
+  "Write each segment immediately with Direct Write": "啟用直接寫入時逐段立即寫入磁碟"
 }

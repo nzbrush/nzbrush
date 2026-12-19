@@ -305,6 +305,9 @@ fn build_switch_plan(
     include_switch!(outgoing_nntp_ip);
     include_switch!(fast_fail);
     include_switch!(req_completion_rate);
+    include_switch!(direct_decode);
+    include_switch!(par2_streaming_verify);
+    include_switch!(quota_resume);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -450,6 +453,11 @@ fn apply_switch_plan(
             "outgoing_nntp_ip" => candidate.outgoing_nntp_ip = parsed_cfg.outgoing_nntp_ip.clone(),
             "fast_fail" => candidate.fast_fail = parsed_cfg.fast_fail,
             "req_completion_rate" => candidate.req_completion_rate = parsed_cfg.req_completion_rate,
+            "direct_decode" => candidate.direct_decode = parsed_cfg.direct_decode,
+            "par2_streaming_verify" => {
+                candidate.par2_streaming_verify = parsed_cfg.par2_streaming_verify
+            }
+            "quota_resume" => candidate.quota_resume = parsed_cfg.quota_resume,
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

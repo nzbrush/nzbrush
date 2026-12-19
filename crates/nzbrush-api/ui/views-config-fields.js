@@ -261,6 +261,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["sw-qresume", "quota_resume", "Auto-resume queue when quota period resets"],
       ["sw-hret", "history_retention", "History Retention Policy"],
       ["sw-directwrite", "direct_write", "Direct Write (write decoded segments straight to disk)"],
+      ["sw-direct_decode", "direct_decode", "Write each segment immediately with Direct Write"],
       ["sw-directunpack", "direct_unpack", "Direct Unpack (extract RAR volumes while downloading)"],
       ["sw-preserve_paused_state", "preserve_paused_state", "Remember pause state across restarts"],
       ["sw-pause_on_post_processing", "pause_on_post_processing", "Pause downloads during post-processing (except Force)"],

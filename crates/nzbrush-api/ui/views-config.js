@@ -922,6 +922,7 @@
     const scripts = APP.state.scripts || ["None"];
     const queueChecks = [
       ["sw-directwrite", "direct_write", I18N.t("Direct Write (write decoded segments straight to disk)")],
+      ["sw-direct_decode", "direct_decode", I18N.t("Write each segment immediately with Direct Write")],
       ["sw-directunpack", "direct_unpack", I18N.t("Direct Unpack (extract RAR volumes while downloading)")],
       ["sw-preserve_paused_state", "preserve_paused_state", I18N.t("Remember pause state across restarts")],
       ["sw-pause_on_post_processing", "pause_on_post_processing", I18N.t("Pause downloads during post-processing (except Force)")],

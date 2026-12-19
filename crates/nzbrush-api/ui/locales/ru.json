@@ -1507,5 +1507,6 @@
   "Allow IPv6 for automatic NNTP connections": "Разрешить IPv6 для автоматических подключений NNTP",
   "Local IP for NNTP connections (blank for automatic)": "Локальный IP для NNTP (пусто — автоматически)",
   "Stop early if most files are missing their first segment": "Прерывать, если у большинства файлов нет первого сегмента",
-  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Порог проверки с PAR2 (100–200 %, 0 — выборочно)"
+  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Порог проверки с PAR2 (100–200 %, 0 — выборочно)",
+  "Write each segment immediately with Direct Write": "При прямой записи сохранять каждый сегмент сразу"
 }

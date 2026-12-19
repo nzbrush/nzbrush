@@ -1507,5 +1507,6 @@
   "Allow IPv6 for automatic NNTP connections": "Permitir IPv6 para conexiones NNTP automáticas",
   "Local IP for NNTP connections (blank for automatic)": "IP local de NNTP (vacío para automático)",
   "Stop early if most files are missing their first segment": "Detener si falta el primer segmento de la mayoría de archivos",
-  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Umbral de comprobación con PAR2 (100–200 %, 0 = muestreo)"
+  "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Umbral de comprobación con PAR2 (100–200 %, 0 = muestreo)",
+  "Write each segment immediately with Direct Write": "Escribir cada segmento de inmediato con escritura directa"
 }
