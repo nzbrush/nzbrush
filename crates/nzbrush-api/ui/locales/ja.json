@@ -1511,5 +1511,9 @@
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "PAR2 込みの事前確認しきい値（100～200%、0 は抽出確認）",
   "Write each segment immediately with Direct Write": "直接書き込み時に各セグメントを即時保存",
   "Temporary media scanner marker (blank to disable)": "メディアスキャン抑止ファイル（空欄で無効）",
-  "RSS download hosts that should use NZB filenames": "NZB ファイル名を使う RSS ダウンロード先ホスト"
+  "RSS download hosts that should use NZB filenames": "NZB ファイル名を使う RSS ダウンロード先ホスト",
+  "Open the Web UI on interactive startup": "対話起動時に Web UI を開く",
+  "Listen on IPv4 and IPv6 for localhost (restart required)": "localhost で IPv4 と IPv6 を使用（再起動が必要）",
+  "Warn about unauthorized API access": "未認証の API アクセスを警告",
+  "Check password files and folder conflicts at startup": "起動時にパスワードファイルとフォルダーの競合を確認"
 }

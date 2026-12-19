@@ -389,6 +389,10 @@ pub fn import_legacy_ini_with_context(
             c.rss_odd_titles = hosts;
             MiscOutcome::Applied
         }),
+        bool_setting!("auto_browser", auto_browser),
+        bool_setting!("ipv6_hosting", ipv6_hosting),
+        bool_setting!("api_warnings", api_warnings),
+        bool_setting!("helpful_warnings", helpful_warnings),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

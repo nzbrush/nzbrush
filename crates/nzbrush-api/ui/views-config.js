@@ -244,6 +244,10 @@
             </div>
             ${uiField({ id: "g-refresh", param: "ui_refresh_secs", type: "number", min: 0, max: 3600, label: I18N.t("Default UI Refresh (secs, 0=off)"), value: m.ui_refresh_secs ?? 2 })}
           </div>
+          ${uiCheck({ id: "g-auto_browser", param: "auto_browser", checked: !!m.auto_browser, label: I18N.t("Open the Web UI on interactive startup") })}
+          ${uiCheck({ id: "g-ipv6_hosting", param: "ipv6_hosting", checked: !!m.ipv6_hosting, label: I18N.t("Listen on IPv4 and IPv6 for localhost (restart required)") })}
+          ${uiCheck({ id: "g-api_warnings", param: "api_warnings", checked: !!m.api_warnings, label: I18N.t("Warn about unauthorized API access") })}
+          ${uiCheck({ id: "g-helpful_warnings", param: "helpful_warnings", checked: !!m.helpful_warnings, label: I18N.t("Check password files and folder conflicts at startup") })}
           ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}
           ${cliOverridden.size > 0 ? `<div class="muted" id="g-cli-override-note">${esc(I18N.t("CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.", { fields: Array.from(cliOverridden).join(", ") }))}</div>` : ""}
           <div class="muted">${esc(I18N.t("Effective reconnect URL after network change:"))} <code class="mono" id="g-reconnect-preview">${esc(reconnectUrl)}</code></div>

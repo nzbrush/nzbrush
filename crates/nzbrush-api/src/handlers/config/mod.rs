@@ -271,6 +271,7 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
             candidate.host.clone(),
             candidate.port,
             candidate.url_base.clone(),
+            candidate.ipv6_hosting,
         );
         let mut reply = json!({"status": true});
         for (key, raw) in &settings {
@@ -318,7 +319,11 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
         let port_changed =
             !cli_overridden.contains(&"port") && original_listener.1 != candidate.port;
         let url_base_changed = original_listener.2 != candidate.url_base;
-        if host_changed || port_changed || url_base_changed {
+        if host_changed
+            || port_changed
+            || url_base_changed
+            || original_listener.3 != candidate.ipv6_hosting
+        {
             reply["restart_required"] = json!(true);
         }
         Ok(reply)
@@ -570,6 +575,10 @@ fn apply_misc_setting(
             c.rss_odd_titles = hosts;
             return misc_ok("rss_odd_titles", &c.rss_odd_titles);
         }
+        "auto_browser" => misc_bool!(auto_browser),
+        "ipv6_hosting" => misc_bool!(ipv6_hosting),
+        "api_warnings" => misc_bool!(api_warnings),
+        "helpful_warnings" => misc_bool!(helpful_warnings),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

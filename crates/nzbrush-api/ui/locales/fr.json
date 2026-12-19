@@ -1511,5 +1511,9 @@
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Seuil de vérification avec PAR2 (100–200 %, 0 = échantillon)",
   "Write each segment immediately with Direct Write": "Écrire chaque segment immédiatement en écriture directe",
   "Temporary media scanner marker (blank to disable)": "Marqueur temporaire pour l’analyse multimédia (vide pour désactiver)",
-  "RSS download hosts that should use NZB filenames": "Hôtes de téléchargement RSS utilisant les noms NZB"
+  "RSS download hosts that should use NZB filenames": "Hôtes de téléchargement RSS utilisant les noms NZB",
+  "Open the Web UI on interactive startup": "Ouvrir l’interface web au démarrage interactif",
+  "Listen on IPv4 and IPv6 for localhost (restart required)": "Écouter sur IPv4 et IPv6 pour localhost (redémarrage requis)",
+  "Warn about unauthorized API access": "Signaler les accès non autorisés à l’API",
+  "Check password files and folder conflicts at startup": "Vérifier les fichiers de mots de passe et les conflits de dossiers au démarrage"
 }

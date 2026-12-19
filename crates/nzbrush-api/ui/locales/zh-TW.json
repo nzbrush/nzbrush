@@ -1511,5 +1511,9 @@
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "含 PAR2 的預檢達標率（100–200%，0 僅抽查）",
   "Write each segment immediately with Direct Write": "啟用直接寫入時逐段立即寫入磁碟",
   "Temporary media scanner marker (blank to disable)": "暫停媒體掃描的臨時標記檔（留空停用）",
-  "RSS download hosts that should use NZB filenames": "優先使用 NZB 檔名的 RSS 下載主機"
+  "RSS download hosts that should use NZB filenames": "優先使用 NZB 檔名的 RSS 下載主機",
+  "Open the Web UI on interactive startup": "在終端機互動啟動時開啟網頁介面",
+  "Listen on IPv4 and IPv6 for localhost (restart required)": "localhost 同時監聽 IPv4 和 IPv6（需重新啟動）",
+  "Warn about unauthorized API access": "API 存取未獲授權時發出警告",
+  "Check password files and folder conflicts at startup": "啟動時檢查密碼檔與目錄衝突"
 }
