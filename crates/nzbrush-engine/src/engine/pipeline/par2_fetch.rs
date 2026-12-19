@@ -1121,10 +1121,15 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             let setup = if self.pool.is_downstream_backpressured() {
                 256 * 1024
             } else {
-                (self.pool.current_bytes_per_sec() * 0.002).clamp(0., 128. * 1024.) as u64
+                (self.pool.current_bytes_per_sec() * 0.002).clamp(16. * 1024., 128. * 1024.) as u64
             };
             let batch_vols = select_costed_batch(active_pool, want_slices, setup, &seen_exponents);
             if batch_vols.is_empty() {
+                // The entire tier may already be covered. Proceed to the
+                // other tier rather than fetching duplicates or giving up.
+                if active_pool.is_empty() {
+                    continue;
+                }
                 break;
             }
             batch_round += 1;

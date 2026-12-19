@@ -8,12 +8,15 @@ pub(in crate::engine) fn parse_par2_volume_slice_count(filename: &str) -> Option
 /// Bounded 0/1 covering knapsack. Saturate at the requested count, not at
 /// the (untrusted) volume size. A bit mask keeps the reconstruction immutable.
 fn cheapest_cover(known: &[(usize, usize, u64)], want: usize, setup: u64) -> Option<Vec<usize>> {
-    if want == 0 || want > 8192 || known.len() > 64 || known.iter().any(|v| v.2 == 0) {
+    if want == 0 || want > 8192 || known.len() > 64 {
         return None;
     }
     let mut dp = vec![(u128::MAX, 0u64); want + 1];
     dp[0] = (0, 0);
     for (bit, &(_, count, bytes)) in known.iter().enumerate() {
+        if bytes == 0 {
+            continue;
+        }
         for i in (0..want).rev() {
             let (cost, mask) = dp[i];
             if cost == u128::MAX {
@@ -43,6 +46,38 @@ fn non_binary_volumes_choose_lower_wire_cost() {
     assert_eq!(cheapest_cover(&vols, 10, 30).unwrap(), [3]);
     assert!(cheapest_cover(&vols, usize::MAX, 1).is_none());
     assert!(cheapest_cover(&vols, 27, 0).is_none());
+    assert_eq!(
+        cheapest_cover(&[(0, 10, 0), (1, 10, 500)], 10, 1).unwrap(),
+        [1]
+    );
+}
+
+#[test]
+fn fully_covered_volumes_cannot_enter_unknown_fallback() {
+    let make = |name: &str| JobFileRecord {
+        nzo_id: "j1".into(),
+        file_index: 0,
+        subject: name.into(),
+        filename: name.into(),
+        poster: String::new(),
+        post_date: 0,
+        groups: vec![],
+        declared_bytes: 1,
+        actual_total_size: None,
+        declared_crc32: None,
+        is_par2: true,
+        is_par2_recovery: true,
+        completed: false,
+        deleted: false,
+    };
+    let mut vols = vec![make("set.vol00+02.par2"), make("mixed.par2")];
+    let seen = HashSet::from([0, 1]);
+    let selected = select_costed_batch(&mut vols, 2, 500, &seen);
+    assert_eq!(selected[0].filename, "mixed.par2");
+    assert!(vols.is_empty());
+    vols.push(make("set.vol00+02.par2"));
+    assert!(select_costed_batch(&mut vols, 2, 500, &seen).is_empty());
+    assert!(vols.is_empty());
 }
 
 #[cfg(test)]
@@ -71,18 +106,22 @@ pub(super) fn select_costed_batch(
     let mut known: Vec<(usize, usize, u64)> = Vec::new();
     let mut exponents: Vec<_> = seen.iter().map(|&v| v as usize).collect();
     exponents.sort_unstable();
-    for (idx, vol) in remaining_vols.iter().enumerate() {
+    let mut retained = 0;
+    remaining_vols.retain(|vol| {
         if let Some(count) = parse_par2_volume_slice_count(&vol.filename) {
             let overlap =
                 nzbrush_core::par2::parse_par2_volume_spec(&vol.filename).map_or(0, |spec| {
                     exponents.partition_point(|&v| v < spec.start_slice.saturating_add(count))
                         - exponents.partition_point(|&v| v < spec.start_slice)
                 });
-            if count > overlap {
-                known.push((idx, count - overlap, vol.declared_bytes));
+            if count <= overlap {
+                return false;
             }
+            known.push((retained, count - overlap, vol.declared_bytes));
         }
-    }
+        retained += 1;
+        true
+    });
 
     let mut chosen_indices: Vec<usize> = Vec::new();
     if let Some(best) = cheapest_cover(&known, want, setup_bytes) {
