@@ -1246,6 +1246,7 @@ pub struct Config {
     pub servers: Vec<ServerConfig>,
 
     // Download & performance settings
+    pub tray_icon: bool,
     pub start_paused: bool,
     pub preserve_paused_state: bool,
     pub pause_on_post_processing: bool,
@@ -1448,6 +1449,7 @@ impl Default for Config {
             https: HttpsConfig::default(),
             auto_backup: AutoBackupConfig::default(),
             servers: Vec::new(),
+            tray_icon: false,
             start_paused: false,
             preserve_paused_state: false,
             pause_on_post_processing: false,

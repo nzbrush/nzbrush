@@ -537,6 +537,7 @@ pub struct NzbEngine {
     /// restart can be detected dynamically.
     startup_host: String,
     startup_port: u16,
+    startup_tray_icon: bool,
     startup_ipv6_hosting: bool,
     startup_https: nzbrush_core::config::HttpsConfig,
     startup_url_base: String,
@@ -996,6 +997,9 @@ impl NzbEngine {
         }
         if !port_overridden && cfg.port != self.startup_port {
             fields.push("port");
+        }
+        if cfg.tray_icon != self.startup_tray_icon {
+            fields.push("tray_icon");
         }
         if cfg.ipv6_hosting != self.startup_ipv6_hosting {
             fields.push("ipv6_hosting");

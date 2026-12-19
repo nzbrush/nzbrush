@@ -3,6 +3,7 @@
 //! (native clients that run the engine inside their own process).
 
 mod discovery;
+mod tray;
 
 use anyhow::Result;
 use nzbrush_api::{spawn_http_server_with_state, ApiState};
@@ -157,6 +158,7 @@ pub async fn serve(
         let log_to_file = cfg.logging.log_to_file;
         let log_level_label =
             nzbrush_core::logging::log_level_name(cfg.logging.clamped_log_level());
+        let tray = tray::Tray::from_config(&cfg);
         let engine = NzbEngine::with_config_path_and_listener_overrides(
             cfg,
             opts.config_path.clone(),
@@ -214,6 +216,7 @@ pub async fn serve(
         // withdraws its announcement before shutdown or a listener restart.
         let should_restart = tokio::select! {
             _ = discovery::run(&engine, http_addr) => unreachable!(),
+            _ = tray::run(tray, http_addr) => unreachable!(),
             _ = &mut stop => {
                 tracing::info!("Shutting down NZBrush gracefully...");
                 false
