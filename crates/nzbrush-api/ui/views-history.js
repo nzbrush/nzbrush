@@ -61,6 +61,39 @@
     return item.has_timeline ? `<button type="button" class="secondary sm" data-h-act="timeline" data-id="${esc(item.nzo_id)}">${esc(I18N.t("Download timeline"))}</button>` : "";
   }
 
+  function historyOverview(item, isActive) {
+    const duration = value => value == null ? "—" : I18N.formatDuration(value);
+    const fields = [
+      [I18N.t("Download"), duration(item.download_time)],
+      [I18N.t("Post-processing"), duration(item.postproc_time)],
+      [I18N.t("Added (estimated):"), item.time_added ? I18N.formatTimestamp(item.time_added) : "—"],
+      [I18N.t("Completed:"), !isActive && item.completed ? I18N.formatTimestamp(item.completed) : "—"],
+    ];
+    return `<dl class="history-overview">${fields.map(([label, value]) =>
+      `<div><dt>${esc(label.replace(/\s*[:：]$/, ""))}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>`;
+  }
+
+  function historyStages(item) {
+    const t = item.stage_timings;
+    if (!t) return "";
+    const stages = [
+      [I18N.t("Download"), t.download_secs || item.download_time],
+      [I18N.t("Verify"), t.verify_secs],
+      [I18N.t("Repair"), t.repair_secs],
+      [I18N.t("Unpack"), t.unpack_secs],
+      [I18N.t("Publish"), t.move_secs],
+      [I18N.t("Script"), t.script_secs],
+    ].filter(([, secs]) => Number.isFinite(secs) && secs > 0);
+    if (!stages.length) return "";
+    const longest = Math.max(...stages.map(([, secs]) => secs));
+    return `<dl class="history-stages" aria-label="${esc(I18N.t("Stage Breakdown:"))}">
+      ${stages.map(([label, secs]) => `<div>
+        <dt>${esc(label)}</dt><dd>${esc(I18N.formatDuration(secs))}
+          <svg aria-hidden="true" width="100%" height="4"><rect width="${100 * secs / longest}%" height="4"/></svg></dd>
+      </div>`).join("")}
+    </dl>`;
+  }
+
   // Use the same measurements for one job and for cross-page comparisons.
   // Only keep non-sensitive fields needed by the selection bar.
   function historyPerformance(items) {
@@ -123,10 +156,9 @@
     if (!rows.length) return "";
     const head = compare ? `<div><dt>${esc(I18N.t("Completed"))}</dt>${items.map(item =>
       `<dd><strong>${esc(item.name)}</strong><br>${esc(I18N.formatTimestamp(item.completed))}</dd>`).join("")}</div>` : "";
-    return `<details class="history-perf${compare ? " paired" : ""}" data-perf="${esc(items[0].nzo_id)}">
+    return `<details class="history-perf${compare ? " paired" : ""}" data-history-section="perf:${esc(items[0].nzo_id)}">
       <summary>${esc(I18N.t(compare ? "perfCompare" : "perfTitle"))}</summary>
       <p class="muted">${esc(I18N.t("perfNote"))} ${esc(I18N.t("P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first."))}</p>
-      ${compare ? "" : timelineButton(items[0])}
       <dl>${head}${rows.join("")}</dl>
     </details>`;
   }
@@ -263,25 +295,8 @@
               let detailRow = "";
               if (expanded) {
                 const stages = (item.stage_log || [])
-                  .map((sl) => `<li><strong>${esc(sl.name)}:</strong> ${esc((sl.actions || []).join(" | "))}</li>`)
+                  .map(sl => `<li><strong>${esc(sl.name)}</strong><div>${(sl.actions || []).map(action => `<div>${esc(action)}</div>`).join("")}</div></li>`)
                   .join("");
-                let stageTimingsHtml = "";
-                if (item.stage_timings && typeof item.stage_timings === "object") {
-                  const stg = item.stage_timings;
-                  const parts = [];
-                  if (Number(stg.download_secs) > 0 || Number(item.download_time) > 0) {
-                    parts.push(`${I18N.t("Download")} ${I18N.formatDuration(stg.download_secs || 0)}`);
-                  }
-                  if (Number(stg.verify_secs) > 0) parts.push(`${I18N.t("Verify")} ${I18N.formatDuration(stg.verify_secs)}`);
-                  if (Number(stg.repair_secs) > 0) parts.push(`${I18N.t("Repair")} ${I18N.formatDuration(stg.repair_secs)}`);
-                  if (Number(stg.unpack_secs) > 0) parts.push(`${I18N.t("Unpack")} ${I18N.formatDuration(stg.unpack_secs)}`);
-                  if (Number(stg.move_secs) > 0) parts.push(`${I18N.t("Publish")} ${I18N.formatDuration(stg.move_secs)}`);
-                  if (Number(stg.script_secs) > 0) parts.push(`${I18N.t("Script")} ${I18N.formatDuration(stg.script_secs)}`);
-                  if (!parts.length) {
-                    parts.push(`${I18N.t("Download")} ${I18N.formatDuration(stg.download_secs || 0)}`);
-                  }
-                  stageTimingsHtml = `<div><strong>${esc(I18N.t("Stage Breakdown:"))}</strong> <span class="mono">${esc(parts.join(" · "))}</span></div>`;
-                }
                 const slCache = st.scriptLogCache.get(item.nzo_id);
                 let scriptHtml = `<div class="muted">${esc(I18N.t("Loading script log..."))}</div>`;
                 if (slCache) {
@@ -294,11 +309,13 @@
                       .map((e) => `[${e.stage}] ${e.script_name} (exit=${e.exit_code})\n${e.output || "(empty output)"}`)
                       .join("\n---\n");
                     scriptHtml = `
-                      <div class="row-between">
-                        <strong>${esc(I18N.t("Script Output"))} (${slCache.entries.map((e) => `${esc(e.script_name)} exit=${e.exit_code}`).join(", ")})</strong>
-                        <button type="button" class="secondary sm" data-copy-scriptlog="${esc(item.nzo_id)}">${esc(I18N.t("Copy Log"))}</button>
-                      </div>
-                      <pre class="log-box" data-scriptlog-pre="${esc(item.nzo_id)}">${esc(entriesText)}</pre>
+                      <details data-history-section="script:${esc(item.nzo_id)}">
+                        <summary>${esc(I18N.t("Script Output"))} <span class="muted">${slCache.entries.map(e => `${esc(e.script_name)} exit=${esc(e.exit_code)}`).join(", ")}</span></summary>
+                        <div class="history-tools">
+                          <button type="button" class="secondary sm" data-copy-scriptlog="${esc(item.nzo_id)}">${esc(I18N.t("Copy Log"))}</button>
+                        </div>
+                        <pre class="log-box" data-scriptlog-pre="${esc(item.nzo_id)}">${esc(entriesText)}</pre>
+                      </details>
                     `;
                   }
                 }
@@ -307,17 +324,25 @@
                     <td colspan="7">
                       <div class="detail-box stack">
                         ${isFailed && !item.fail_message ? `<div class="banner danger"><span><strong>${esc(I18N.t("Failure Reason:"))}</strong> ${esc(I18N.t("Unknown failure"))}</span></div>` : ""}
-                        <div class="grid-3">
-                          <div><strong>${esc(I18N.t("Completed:"))}</strong> ${esc(I18N.formatTimestamp(item.completed))}</div>
-                          <div><strong>${esc(I18N.t("Download / PP Time:"))}</strong> ${esc(I18N.formatDuration(item.download_time))} / ${esc(I18N.formatDuration(item.postproc_time))}</div>
-                          <div><strong>${esc(I18N.t("Added (estimated):"))}</strong> ${esc(I18N.formatTimestamp(item.time_added))}</div>
+                        <div class="history-output">
+                          <div><strong>${esc(I18N.t("Output Storage:"))}</strong>
+                            <code class="mono" dir="auto">${esc(item.storage || item.path || "—")}</code>
+                          </div>
+                          <div class="history-tools">
+                            ${!isActive ? `<button type="button" class="secondary sm" data-h-act="inspect" data-id="${esc(item.nzo_id)}">${esc(isFailed ? I18N.t("Diagnose failure") : I18N.t("Files at publication"))}</button>` : ""}
+                            ${timelineButton(item)}
+                          </div>
                         </div>
-                        ${stageTimingsHtml}
-                        ${item.perf_telemetry ? historyPerformance([item]) : timelineButton(item)}
-                        <div><strong>${esc(I18N.t("Output Storage:"))}</strong> <code class="mono">${esc(item.storage || item.path || "(none)")}</code></div>
-                        ${isFailed || item.status === "Completed" ? `<div><button type="button" class="secondary sm" data-h-act="inspect" data-id="${esc(item.nzo_id)}">${esc(isFailed ? I18N.t("Diagnose failure") : I18N.t("Files at publication"))}</button></div>` : ""}
-                        <div><strong>${esc(I18N.t("Stage Log:"))}</strong> ${stages ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.25rem;">${stages}</ul>` : `<span class="muted">${esc(I18N.t("None recorded"))}</span>`}</div>
-                        <div>${scriptHtml}</div>
+                        ${historyOverview(item, isActive)}
+                        ${historyStages(item)}
+                        <div class="history-reports">
+                          ${item.perf_telemetry ? historyPerformance([item]) : ""}
+                          ${stages ? `<details data-history-section="stages:${esc(item.nzo_id)}">
+                            <summary>${esc(I18N.t("Stage Log:").replace(/\s*[:：]$/, ""))} (${item.stage_log.length})</summary>
+                            <ol class="history-stage-log">${stages}</ol>
+                          </details>` : `<div class="muted">${esc(I18N.t("Stage Log:"))} ${esc(I18N.t("None recorded"))}</div>`}
+                          ${scriptHtml}
+                        </div>
                       </div>
                     </td>
                   </tr>
@@ -370,11 +395,11 @@
         tbody.querySelectorAll("pre[data-scriptlog-pre]").forEach((pre) => {
           savedScroll.set(pre.dataset.scriptlogPre, { top: pre.scrollTop, left: pre.scrollLeft });
         });
-        const openReports = new Set(Array.from(tbody.querySelectorAll("details[data-perf][open]"), el => el.dataset.perf));
+        const openReports = new Set(Array.from(tbody.querySelectorAll("details[data-history-section][open]"), el => el.dataset.historySection));
         lastHistoryBodyHtml = nextHistoryHtml;
         tbody.innerHTML = nextHistoryHtml;
-        tbody.querySelectorAll("details[data-perf]").forEach(el => {
-          if (openReports.has(el.dataset.perf)) el.open = true;
+        tbody.querySelectorAll("details[data-history-section]").forEach(el => {
+          if (openReports.has(el.dataset.historySection)) el.open = true;
         });
         tbody.querySelectorAll("pre[data-scriptlog-pre]").forEach((pre) => {
           const pos = savedScroll.get(pre.dataset.scriptlogPre);

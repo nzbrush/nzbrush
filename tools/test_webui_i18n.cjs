@@ -1980,6 +1980,28 @@ test("timeline loads on demand, opens the pressure interval, and supports keyboa
   assert.doesNotMatch(getEl("trace-dl").innerHTML, /Waiting for disk writes/);
 });
 
+test("history keeps actions visible outside independent reports and escapes detail text", () => {
+  const { window, getEl } = createWebUiHarness();
+  const st = window.NZB_APP.state;
+  st.authStatus = "authenticated";
+  getEl("panel-history").hidden = false;
+  st.history = { slots: [{ nzo_id: "a", status: "Completed", has_timeline: true,
+    storage: "/tv/<series>", stage_timings: { download_secs: 30, verify_secs: 15, repair_secs: 0 },
+    stage_log: [{ name: "Verify", actions: ["<test>"] }], perf_telemetry: { unpack_ms: 250 } }] };
+  st.scriptLogCache.set("a", { entries: [{ script_name: "test", exit_code: 0, output: "<output>" }] });
+  st.expandedHistoryIds.add("a");
+  window.NZB_VIEWS_MAIN.renderHistory();
+  const html = getEl("history-body").innerHTML;
+  const beforeReports = html.split("<details")[0];
+  assert.match(beforeReports, /data-h-act="inspect"/);
+  assert.match(beforeReports, /data-h-act="timeline"/);
+  assert.equal(html.match(/data-h-act="timeline"/g).length, 1);
+  assert.match(html, /<rect width="50%"/);
+  assert.doesNotMatch(html, /<rect width="0%"/);
+  for (const key of ["perf", "stages", "script"]) assert.ok(html.includes(`data-history-section="${key}:a"`));
+  for (const text of ["series", "test", "output"]) assert.ok(html.includes(`&lt;${text}&gt;`));
+});
+
 test("failed history with only a trace has an independent timeline button and cannot be compared", () => {
   const { window, getEl } = createWebUiHarness();
   const st = window.NZB_APP.state;
