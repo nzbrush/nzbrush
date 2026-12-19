@@ -773,6 +773,25 @@ impl NzbEngine {
             }
         }
 
+        let extensions = nzbrush_core::policy::extensions::ExtensionPolicy::new(&cfg)?;
+        let blocked = fail_immediately.is_none()
+            && nzb.files.iter().any(|file| {
+                std::path::Path::new(&file.filename)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| extensions.blocks(ext))
+            });
+        if blocked {
+            use nzbrush_core::config::UnwantedExtAction;
+            match cfg.unwanted_extensions_mode {
+                UnwantedExtAction::Off => {}
+                UnwantedExtAction::Pause => paused = true,
+                UnwantedExtAction::Fail => {
+                    fail_immediately = Some("Unwanted extension in NZB".into())
+                }
+            }
+        }
+
         // Resolve initial password (manual > filename > nzb meta > indexer header)
         let (effective_pw, mut password_source) = if let Some(pw) = opts.password.clone() {
             (Some(pw), "manual")
@@ -853,7 +872,13 @@ impl NzbEngine {
             password: effective_pw,
             status: initial_status,
             paused,
-            fail_message: safe_fail_immediately.unwrap_or_default(),
+            fail_message: safe_fail_immediately.unwrap_or_else(|| {
+                if blocked {
+                    "Unwanted extension in NZB".into()
+                } else {
+                    String::new()
+                }
+            }),
             recovered_incomplete: report.recovered_incomplete,
             recovered_files: report.recovered_files,
             recovered_segments: report.recovered_segments,
@@ -1262,6 +1287,23 @@ mod tests {
     <segments><segment bytes="128" number="1">seg1@example.com</segment></segments>
   </file>
 </nzb>"#
+    }
+
+    #[tokio::test]
+    async fn extension_allowlist_pauses_before_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.extension_allowlist = true;
+        cfg.unwanted_extensions_mode = nzbrush_core::config::UnwantedExtAction::Pause;
+        cfg.unwanted_extensions = vec!["mkv".into()];
+        let engine = NzbEngine::new(cfg).unwrap();
+        let add = engine
+            .add_nzb_bytes("test.nzb", minimal_nzb_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Paused);
+        assert!(job.fail_message.contains("Unwanted extension"));
     }
 
     #[tokio::test]

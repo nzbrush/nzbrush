@@ -1,4 +1,4 @@
-use crate::config::{Config, UnwantedExtAction};
+use crate::config::Config;
 #[cfg(test)]
 use crate::config::{SortType, SortingRule};
 use crate::error::{NzbError, Result};
@@ -1036,6 +1036,7 @@ pub fn run_cleanup_and_checks(root_dir: &Path, cfg: &Config) -> Result<CleanupRe
     let allowed = cfg.effective_root_dirs();
     assert_within_allowed_roots(root_dir, &allowed)?;
 
+    let extensions = crate::policy::extensions::ExtensionPolicy::new(cfg)?;
     let mut report = CleanupReport::default();
     let files = collect_files_recursive(root_dir)?;
 
@@ -1071,13 +1072,7 @@ pub fn run_cleanup_and_checks(root_dir: &Path, cfg: &Config) -> Result<CleanupRe
             .unwrap_or_default();
 
         // Check unwanted extensions (applies to final completed files too)
-        if cfg.unwanted_extensions_mode != UnwantedExtAction::Off
-            && !ext.is_empty()
-            && cfg
-                .unwanted_extensions
-                .iter()
-                .any(|u| u.trim_start_matches('.').eq_ignore_ascii_case(&ext))
-        {
+        if extensions.blocks(&ext) {
             report.unwanted_matches.push(file.clone());
         }
 

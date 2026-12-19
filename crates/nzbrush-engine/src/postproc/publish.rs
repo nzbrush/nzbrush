@@ -293,6 +293,7 @@ pub(super) fn evaluate_cleanup_plan_non_mutating(
         .iter()
         .filter(|(_, _, vpath)| !is_sample_like_path(vpath))
         .count();
+    let extensions = nzbrush_core::policy::extensions::ExtensionPolicy::new(cfg)?;
     let compiled_patterns = CompiledCleanupPattern::compile_list(&cfg.cleanup_list);
 
     let mut report = CleanupReport::default();
@@ -320,13 +321,7 @@ pub(super) fn evaluate_cleanup_plan_non_mutating(
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
 
-        if cfg.unwanted_extensions_mode != UnwantedExtAction::Off
-            && !ext_l.is_empty()
-            && cfg
-                .unwanted_extensions
-                .iter()
-                .any(|u| u.trim_start_matches('.').eq_ignore_ascii_case(&ext_l))
-        {
+        if extensions.blocks(&ext_l) {
             report.unwanted_matches.push(vpath.clone());
         }
 
@@ -829,9 +824,7 @@ pub(super) async fn stage_and_publish_output(
         && partial_broken_reasons.is_empty()
         && broken_output_files.is_empty()
     {
-        let joined =
-            join::assemble(&job.work_dir, &candidate_files, cfg, cancel.clone())
-                .await?;
+        let joined = join::assemble(&job.work_dir, &candidate_files, cfg, cancel.clone()).await?;
         if !joined.outputs.is_empty() {
             if job.pp_level == PostProcessLevel::Delete {
                 candidate_files.retain(|(_, path)| !joined.sources.contains(path));
