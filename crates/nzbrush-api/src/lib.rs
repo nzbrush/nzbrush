@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tower_http::compression::CompressionLayer;
@@ -53,6 +53,7 @@ pub struct WebSession {
 
 /// Shared auxiliary runtime stores grouped behind one `Arc` to keep [`ApiState`] compact.
 pub struct ApiAuxState {
+    started_at: Instant,
     pub(crate) https: https::Runtime,
     pub indexer_caps_cache: Mutex<crate::search_cache::IndexerCapsCache>,
     /// Per-client-IP login failure tracking `(consecutive_failures, last_failure_unix_ts)`.
@@ -85,6 +86,11 @@ pub struct ApiState {
 
 impl ApiState {
     pub fn new(engine: Arc<NzbEngine>) -> Self {
+        Self::with_start_time(engine, Instant::now())
+    }
+
+    /// Use the host's monotonic start time, including startup before binding the API.
+    pub fn with_start_time(engine: Arc<NzbEngine>, started_at: Instant) -> Self {
         let https = https::Runtime::new(engine.listener_https().clone());
         Self {
             engine,
@@ -103,6 +109,7 @@ impl ApiState {
             search_tokens: Arc::new(Mutex::new(crate::search_tokens::SearchTokenStore::new())),
             search_cache: Arc::new(Mutex::new(crate::search_cache::SearchResultCache::new())),
             aux: Arc::new(ApiAuxState {
+                started_at,
                 https,
                 indexer_caps_cache: Mutex::new(crate::search_cache::IndexerCapsCache::new()),
                 login_failures: Mutex::new(HashMap::new()),
@@ -110,6 +117,10 @@ impl ApiState {
             sse_subscribers: Arc::new(AtomicUsize::new(0)),
             max_sse_subscribers: MAX_CONCURRENT_SSE_SUBSCRIBERS,
         }
+    }
+
+    pub(crate) fn uptime(&self) -> Duration {
+        self.aux.started_at.elapsed()
     }
 
     /// Return the bounded TTL cache for per-indexer Newznab `t=caps` capabilities.

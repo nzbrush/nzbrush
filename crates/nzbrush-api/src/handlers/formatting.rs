@@ -1,17 +1,11 @@
 use nzbrush_core::config::Config;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::OnceLock;
-use std::time::Instant;
 
 pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(super) const MAX_PAUSE_SECS: u64 = 365 * 24 * 3600;
 
-static PROCESS_START: OnceLock<Instant> = OnceLock::new();
-
-pub(super) fn process_uptime() -> String {
-    let start = PROCESS_START.get_or_init(Instant::now);
-    let secs = start.elapsed().as_secs();
+pub(super) fn process_uptime(secs: u64) -> String {
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3600;
     let mins = (secs % 3600) / 60;
@@ -19,8 +13,10 @@ pub(super) fn process_uptime() -> String {
         format!("{days}d {hours}h {mins}m")
     } else if hours > 0 {
         format!("{hours}h {mins}m")
-    } else {
+    } else if mins > 0 {
         format!("{mins}m")
+    } else {
+        format!("{secs}s")
     }
 }
 

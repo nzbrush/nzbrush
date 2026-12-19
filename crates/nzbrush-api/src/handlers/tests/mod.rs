@@ -598,3 +598,29 @@ async fn login_web_session(
     let csrf = body["csrf_token"].as_str().unwrap().to_string();
     (cookie, csrf)
 }
+
+#[test]
+fn uptime_formats_the_first_minute_in_seconds() {
+    for (secs, expected) in [
+        (0, "0s"),
+        (59, "59s"),
+        (60, "1m"),
+        (3600, "1h 0m"),
+        (90061, "1d 1h 1m"),
+    ] {
+        assert_eq!(super::process_uptime(secs), expected);
+    }
+}
+
+#[tokio::test]
+async fn uptime_includes_time_before_first_status_request() {
+    let api = TestApiHarness::with_custom_state(|state| {
+        let started_at = std::time::Instant::now() - std::time::Duration::from_secs(305);
+        *state = ApiState::with_start_time(state.engine.clone(), started_at);
+    })
+    .await;
+    for mode in ["status", "fullstatus", "status"] {
+        let response = api.get_json(&format!("mode={mode}")).await;
+        assert_eq!(response["status"]["uptime"], "5m");
+    }
+}

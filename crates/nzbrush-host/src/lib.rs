@@ -137,6 +137,8 @@ pub async fn serve(
     stop: impl Future<Output = ()>,
     mut on_lifecycle: impl FnMut(Lifecycle),
 ) -> Result<()> {
+    // Listener restarts keep the same host process and uptime.
+    let started_at = std::time::Instant::now();
     tokio::pin!(stop);
     loop {
         let cfg = load_or_default_config(Some(&opts.config_path), &opts.data_dir)?;
@@ -170,7 +172,7 @@ pub async fn serve(
         );
         let _ = engine.queue_repair();
 
-        let api = ApiState::new(engine.clone());
+        let api = ApiState::with_start_time(engine.clone(), started_at);
         let (http_addr, server_handle, listener_guard) = if opts.http {
             let (addr, handle) = spawn_http_server_with_state(api.clone(), &bind_addr).await?;
             engine.record_bound_listener(addr);

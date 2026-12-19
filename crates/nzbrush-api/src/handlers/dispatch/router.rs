@@ -537,7 +537,9 @@ async fn route_api_mode_inner(
             .await
         }
         "scriptlog" => handle_scriptlog(engine, params).await,
-        "status" | "fullstatus" => handle_status(engine, mode == "fullstatus").await,
+        "status" | "fullstatus" => {
+            handle_status(engine, mode == "fullstatus", state.uptime().as_secs()).await
+        }
         "server_stats" => handle_server_stats(engine).await,
         "telemetry_history" => handle_telemetry_history(&engine),
         "disconnect" => {

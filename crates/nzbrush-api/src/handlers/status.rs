@@ -32,12 +32,16 @@ fn pct_rate(part: u64, total: u64) -> Option<f64> {
     }
 }
 
-pub(super) async fn handle_status(engine: Arc<NzbEngine>, full: bool) -> (StatusCode, Value) {
+pub(super) async fn handle_status(
+    engine: Arc<NzbEngine>,
+    full: bool,
+    uptime_secs: u64,
+) -> (StatusCode, Value) {
     let op = if full { "fullstatus" } else { "status" };
-    run_blocking_api(op, move || handle_status_sync(&engine, full)).await
+    run_blocking_api(op, move || handle_status_sync(&engine, full, uptime_secs)).await
 }
 
-fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
+fn handle_status_sync(engine: &NzbEngine, full: bool, uptime_secs: u64) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
     let secrets = collect_config_secrets(&cfg);
     let diag = engine.diagnostics();
@@ -145,7 +149,7 @@ fn handle_status_sync(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
         .map(|m| sqlite_storage_to_json(&m));
 
     obj.extend(json_map! {
-        "uptime": process_uptime(),
+        "uptime": process_uptime(uptime_secs),
         "commit_id": option_env!("NZBRUSH_GIT_COMMIT"),
         "color_scheme": cfg.ui_color_scheme,
         "ui_theme": cfg.ui_theme,
