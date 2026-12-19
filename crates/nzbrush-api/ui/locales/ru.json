@@ -1452,5 +1452,6 @@
   "Possible CAPTCHA": "Возможна CAPTCHA",
   "Access denied by the server": "Сервер отказал в доступе",
   "Redirects: {n}": "Перенаправлений: {n}",
-  "Path changed": "Путь изменён"
+  "Path changed": "Путь изменён",
+  "Testing…": "Проверка…"
 }

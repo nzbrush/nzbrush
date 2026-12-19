@@ -815,17 +815,32 @@ test("views-config.js renders responsive cards with data-labels across config se
   app.apiRequest = async () => { testCalls++; return { stale: true }; };
   const testClick = selector => buttons.find(b => b.selector === selector).onClick(
     { dataset: selector.startsWith("[") ? { idxTest: "idx-1" } : {} });
+  const savedQuery = doc.querySelectorAll;
+  const listTest = makeEl("list-test");
+  listTest.dataset.idxTest = "idx-1";
+  const draftTest = getEl("btn-idx-test-draft");
+  getEl("idx-name").value = " IDX-1 ";
+  doc.querySelectorAll = selector => selector.includes("[data-idx-test]") ? [listTest, draftTest] : savedQuery(selector);
   const pending = testClick("[data-idx-test]");
+  for (const btn of [listTest, draftTest]) {
+    assert.equal(btn.textContent, win.NZB_I18N.t("Testing…"));
+    assert.equal(btn.disabled, true);
+  }
   win.NZB_VIEWS_CONFIG.renderConfig();
   getEl("idx-name").value = " IDX-1 ";
   await testClick("#btn-idx-test-draft");
   await pending;
+  assert.equal(listTest.textContent, win.NZB_I18N.t("Test"));
+  assert.equal(draftTest.textContent, win.NZB_I18N.t("Test Indexer (No Save)"));
+  assert.equal(listTest.disabled, true);
   await testClick("[data-idx-test]");
   assert.equal(testCalls, 1);
   cooldowns.shift()();
   await testClick("[data-idx-test]");
   assert.equal(testCalls, 2);
   cooldowns.shift()();
+  assert.equal(draftTest.disabled, false);
+  doc.querySelectorAll = savedQuery;
   app.apiRequest = savedTestRequest;
   ctx.setTimeout = () => {};
   app.state.route = { tab: "config", configSection: "server" };

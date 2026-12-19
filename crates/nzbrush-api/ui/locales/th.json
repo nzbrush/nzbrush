@@ -1452,5 +1452,6 @@
   "Possible CAPTCHA": "อาจมี CAPTCHA",
   "Access denied by the server": "เซิร์ฟเวอร์ปฏิเสธการเข้าถึง",
   "Redirects: {n}": "เปลี่ยนเส้นทาง {n} ครั้ง",
-  "Path changed": "เส้นทางเปลี่ยนไป"
+  "Path changed": "เส้นทางเปลี่ยนไป",
+  "Testing…": "กำลังทดสอบ…"
 }

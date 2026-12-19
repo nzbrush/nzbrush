@@ -32,18 +32,25 @@
   }
   function syncIndexerTests() {
     for (const btn of document.querySelectorAll("[data-idx-test], #btn-idx-test-draft")) {
-      btn.disabled = indexerTests.has(indexerTestKey(btn));
+      const test = indexerTests.get(indexerTestKey(btn));
+      const busy = Boolean(test?.pending);
+      btn.disabled = Boolean(test);
+      btn.setAttribute("aria-busy", String(busy));
+      btn.textContent = busy ? I18N.t("Testing…")
+        : btn.dataset.idxTest != null ? I18N.t("Test") : I18N.t("Test Indexer (No Save)");
     }
   }
   async function runIndexerTest(btn, action) {
     const key = indexerTestKey(btn);
     if (indexerTests.has(key)) return;
-    const token = Symbol();
+    const token = { pending: true };
     indexerTests.set(key, token);
     syncIndexerTests();
     try {
       await action();
     } finally {
+      token.pending = false;
+      syncIndexerTests();
       setTimeout(() => {
         if (indexerTests.get(key) !== token) return;
         indexerTests.delete(key);

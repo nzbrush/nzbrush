@@ -1452,5 +1452,6 @@
   "Possible CAPTCHA": "CAPTCHA の可能性あり",
   "Access denied by the server": "サーバーがアクセスを拒否しました",
   "Redirects: {n}": "リダイレクト {n} 回",
-  "Path changed": "パス変更あり"
+  "Path changed": "パス変更あり",
+  "Testing…": "テスト中…"
 }

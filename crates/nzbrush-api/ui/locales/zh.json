@@ -1452,5 +1452,6 @@
   "Possible CAPTCHA": "疑似验证码页面",
   "Access denied by the server": "服务器拒绝访问",
   "Redirects: {n}": "重定向 {n} 次",
-  "Path changed": "路径已变化"
+  "Path changed": "路径已变化",
+  "Testing…": "测试中…"
 }

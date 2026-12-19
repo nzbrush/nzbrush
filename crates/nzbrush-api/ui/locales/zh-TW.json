@@ -1452,5 +1452,6 @@
   "Possible CAPTCHA": "可能是驗證碼頁面",
   "Access denied by the server": "伺服器拒絕存取",
   "Redirects: {n}": "重新導向 {n} 次",
-  "Path changed": "路徑已變更"
+  "Path changed": "路徑已變更",
+  "Testing…": "測試中…"
 }

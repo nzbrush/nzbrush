@@ -1452,5 +1452,6 @@
   "Possible CAPTCHA": "Mogelijk een CAPTCHA",
   "Access denied by the server": "Toegang geweigerd door de server",
   "Redirects: {n}": "Omleidingen: {n}",
-  "Path changed": "Pad gewijzigd"
+  "Path changed": "Pad gewijzigd",
+  "Testing…": "Bezig met testen…"
 }

@@ -1452,5 +1452,6 @@
   "Possible CAPTCHA": "CAPTCHA possible",
   "Access denied by the server": "Accès refusé par le serveur",
   "Redirects: {n}": "Redirections : {n}",
-  "Path changed": "Chemin modifié"
+  "Path changed": "Chemin modifié",
+  "Testing…": "Test en cours…"
 }
