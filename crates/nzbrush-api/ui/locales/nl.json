@@ -1474,5 +1474,10 @@
   "Manual reset": "Handmatig resetten",
   "Remember pause state across restarts": "Pauzestatus na herstart behouden",
   "Pause downloads during post-processing (except Force)": "Downloads pauzeren tijdens nabewerking (behalve geforceerde)",
-  "Keep the queue completion script for future runs": "Script voor volgende wachtrijen behouden"
+  "Keep the queue completion script for future runs": "Script voor volgende wachtrijen behouden",
+  "Remove PAR2 files after repair (off downloads all volumes)": "PAR2 na herstel verwijderen (uit: alle volumes downloaden)",
+  "Process PAR2 files found inside archives": "Uitgepakte PAR2-bestanden verwerken",
+  "Extract RAR archives": "RAR-archieven uitpakken",
+  "Extract 7z archives": "7z-archieven uitpakken",
+  "Extract TAR archives": "TAR-archieven uitpakken"
 }

@@ -1474,5 +1474,10 @@
   "Manual reset": "Reinicio manual",
   "Remember pause state across restarts": "Mantener la pausa al reiniciar",
   "Pause downloads during post-processing (except Force)": "Pausar descargas durante el posprocesamiento (excepto forzadas)",
-  "Keep the queue completion script for future runs": "Conservar el script para las próximas veces que se vacíe la cola"
+  "Keep the queue completion script for future runs": "Conservar el script para las próximas veces que se vacíe la cola",
+  "Remove PAR2 files after repair (off downloads all volumes)": "Borrar PAR2 tras reparar (desactivado: descargar todos los volúmenes)",
+  "Process PAR2 files found inside archives": "Procesar PAR2 extraídos",
+  "Extract RAR archives": "Extraer archivos RAR",
+  "Extract 7z archives": "Extraer archivos 7z",
+  "Extract TAR archives": "Extraer archivos TAR"
 }

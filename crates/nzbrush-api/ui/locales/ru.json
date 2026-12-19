@@ -1474,5 +1474,10 @@
   "Manual reset": "Сброс вручную",
   "Remember pause state across restarts": "Запоминать паузу при перезапуске",
   "Pause downloads during post-processing (except Force)": "Приостанавливать загрузки при обработке, кроме принудительных",
-  "Keep the queue completion script for future runs": "Сохранить скрипт завершения очереди для следующих запусков"
+  "Keep the queue completion script for future runs": "Сохранить скрипт завершения очереди для следующих запусков",
+  "Remove PAR2 files after repair (off downloads all volumes)": "Удалять PAR2 после ремонта (иначе загружаются все тома)",
+  "Process PAR2 files found inside archives": "Обрабатывать распакованные файлы PAR2",
+  "Extract RAR archives": "Распаковывать архивы RAR",
+  "Extract 7z archives": "Распаковывать архивы 7z",
+  "Extract TAR archives": "Распаковывать архивы TAR"
 }

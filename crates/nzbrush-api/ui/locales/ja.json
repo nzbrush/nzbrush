@@ -1474,5 +1474,10 @@
   "Manual reset": "手動リセット",
   "Remember pause state across restarts": "再起動後も一時停止状態を保持",
   "Pause downloads during post-processing (except Force)": "後処理中はダウンロードを一時停止（強制を除く）",
-  "Keep the queue completion script for future runs": "次回以降もキュー完了スクリプトを使用"
+  "Keep the queue completion script for future runs": "次回以降もキュー完了スクリプトを使用",
+  "Remove PAR2 files after repair (off downloads all volumes)": "修復後に PAR2 を削除（オフで全巻取得）",
+  "Process PAR2 files found inside archives": "展開した PAR2 ファイルを処理",
+  "Extract RAR archives": "RAR を展開",
+  "Extract 7z archives": "7z を展開",
+  "Extract TAR archives": "TAR を展開"
 }

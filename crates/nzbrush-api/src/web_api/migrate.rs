@@ -276,6 +276,11 @@ fn build_switch_plan(
     include_switch!(preserve_paused_state);
     include_switch!(pause_on_post_processing);
     include_switch!(queue_complete_pers);
+    include_switch!(enable_par_cleanup);
+    include_switch!(process_unpacked_par2);
+    include_switch!(enable_unrar);
+    include_switch!(enable_7zip);
+    include_switch!(enable_tar);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -376,6 +381,13 @@ fn apply_switch_plan(
                 candidate.pause_on_post_processing = parsed_cfg.pause_on_post_processing
             }
             "queue_complete_pers" => candidate.queue_complete_pers = parsed_cfg.queue_complete_pers,
+            "enable_par_cleanup" => candidate.enable_par_cleanup = parsed_cfg.enable_par_cleanup,
+            "process_unpacked_par2" => {
+                candidate.process_unpacked_par2 = parsed_cfg.process_unpacked_par2
+            }
+            "enable_unrar" => candidate.enable_unrar = parsed_cfg.enable_unrar,
+            "enable_7zip" => candidate.enable_7zip = parsed_cfg.enable_7zip,
+            "enable_tar" => candidate.enable_tar = parsed_cfg.enable_tar,
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

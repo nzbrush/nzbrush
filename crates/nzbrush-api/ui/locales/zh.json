@@ -1474,5 +1474,10 @@
   "Manual reset": "手动重置",
   "Remember pause state across restarts": "重启后保留暂停状态",
   "Pause downloads during post-processing (except Force)": "后处理时暂停下载（强制下载除外）",
-  "Keep the queue completion script for future runs": "后续队列清空时继续使用此脚本"
+  "Keep the queue completion script for future runs": "后续队列清空时继续使用此脚本",
+  "Remove PAR2 files after repair (off downloads all volumes)": "修复后清理 PAR2 文件（关闭时下载全部恢复卷）",
+  "Process PAR2 files found inside archives": "处理解压得到的 PAR2 文件",
+  "Extract RAR archives": "解压 RAR 归档",
+  "Extract 7z archives": "解压 7z 归档",
+  "Extract TAR archives": "解压 TAR 归档"
 }

@@ -1474,5 +1474,10 @@
   "Manual reset": "수동 초기화",
   "Remember pause state across restarts": "재시작 후 일시 정지 상태 유지",
   "Pause downloads during post-processing (except Force)": "후처리 중 다운로드 일시 정지 (강제 제외)",
-  "Keep the queue completion script for future runs": "다음 대기열 완료 시에도 스크립트 사용"
+  "Keep the queue completion script for future runs": "다음 대기열 완료 시에도 스크립트 사용",
+  "Remove PAR2 files after repair (off downloads all volumes)": "복구 후 PAR2 삭제 (끄면 모든 볼륨 다운로드)",
+  "Process PAR2 files found inside archives": "압축 해제한 PAR2 파일 처리",
+  "Extract RAR archives": "RAR 압축 해제",
+  "Extract 7z archives": "7z 압축 해제",
+  "Extract TAR archives": "TAR 압축 해제"
 }

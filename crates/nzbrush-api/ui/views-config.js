@@ -931,9 +931,14 @@
     ];
     const ppChecks = [
       ["sw-flat", "flat_unpack", I18N.t("Ignore subfolders when unpacking")],
+      ["sw-enable_unrar", "enable_unrar", I18N.t("Extract RAR archives")],
+      ["sw-enable_7zip", "enable_7zip", I18N.t("Extract 7z archives")],
+      ["sw-enable_tar", "enable_tar", I18N.t("Extract TAR archives")],
       ["sw-rec", "enable_recursive", I18N.t("Process nested archives and PAR2 files")],
       ["sw-keepbroken", "keep_broken_archives", I18N.t("Keep Broken Archives (retain intact/partial files with .broken marker)")],
       ["sw-sfv", "sfv_check", I18N.t("SFV Verification")],
+      ["sw-enable_par_cleanup", "enable_par_cleanup", I18N.t("Remove PAR2 files after repair (off downloads all volumes)")],
+      ["sw-process_unpacked_par2", "process_unpacked_par2", I18N.t("Process PAR2 files found inside archives")],
       ["sw-enable_all_par", "enable_all_par", I18N.t("Download all PAR2 recovery volumes")],
       ["sw-onlyver", "only_process_verified", I18N.t("Only unpack verified jobs during post-processing")],
       ["sw-deobf", "deobfuscate_final_filenames", I18N.t("Deobfuscate final filenames")],

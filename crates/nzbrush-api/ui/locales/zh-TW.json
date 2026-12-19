@@ -1474,5 +1474,10 @@
   "Manual reset": "手動重設",
   "Remember pause state across restarts": "重新啟動後保留暫停狀態",
   "Pause downloads during post-processing (except Force)": "後處理時暫停下載（強制下載除外）",
-  "Keep the queue completion script for future runs": "佇列再次清空時繼續使用此指令碼"
+  "Keep the queue completion script for future runs": "佇列再次清空時繼續使用此指令碼",
+  "Remove PAR2 files after repair (off downloads all volumes)": "修復後清理 PAR2 檔案（關閉時下載所有復原卷）",
+  "Process PAR2 files found inside archives": "處理解壓後的 PAR2 檔案",
+  "Extract RAR archives": "解壓縮 RAR 封存檔",
+  "Extract 7z archives": "解壓縮 7z 封存檔",
+  "Extract TAR archives": "解壓縮 TAR 封存檔"
 }

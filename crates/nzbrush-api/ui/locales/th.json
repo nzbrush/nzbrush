@@ -1474,5 +1474,10 @@
   "Manual reset": "รีเซ็ตเอง",
   "Remember pause state across restarts": "จำสถานะหยุดชั่วคราวเมื่อเริ่มใหม่",
   "Pause downloads during post-processing (except Force)": "หยุดดาวน์โหลดระหว่างประมวลผลหลังดาวน์โหลด ยกเว้นงานบังคับ",
-  "Keep the queue completion script for future runs": "เก็บสคริปต์เมื่อคิวเสร็จไว้ใช้ครั้งถัดไป"
+  "Keep the queue completion script for future runs": "เก็บสคริปต์เมื่อคิวเสร็จไว้ใช้ครั้งถัดไป",
+  "Remove PAR2 files after repair (off downloads all volumes)": "ลบ PAR2 หลังซ่อม (ปิดเพื่อดาวน์โหลดทุกโวลุ่ม)",
+  "Process PAR2 files found inside archives": "ประมวลผลไฟล์ PAR2 ที่แตกออกมา",
+  "Extract RAR archives": "แตกไฟล์ RAR",
+  "Extract 7z archives": "แตกไฟล์ 7z",
+  "Extract TAR archives": "แตกไฟล์ TAR"
 }
