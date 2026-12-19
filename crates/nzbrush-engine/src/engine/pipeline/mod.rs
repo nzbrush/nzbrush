@@ -338,7 +338,11 @@ impl NzbEngine {
         job.fail_message.clear();
         self.store.update_job_progress(&job)?;
 
-        let dl_res = self.download_job_files(&mut job).instrument(dl_span).await;
+        let mut trace = Vec::new();
+        let dl_res = self
+            .download_with_trace(&mut job, &mut trace)
+            .instrument(dl_span)
+            .await;
         let dl_elapsed = dl_start.elapsed();
         let download_time = dl_elapsed.as_secs();
         let download_duration_ms =
@@ -611,7 +615,11 @@ impl NzbEngine {
                         Some(&job.nzo_id),
                     )
                     .await;
-                self.finalize_failed_job(&mut job, reason, download_time, 0)
+                let perf = (!trace.is_empty()).then_some(nzbrush_core::state::JobPerfTelemetry {
+                    timeline: trace,
+                    ..Default::default()
+                });
+                self.finalize_failed_job_with(&mut job, reason, download_time, 0, true, perf)
                     .await?;
                 drop(_guard);
                 self.check_idle_and_end_of_queue().await?;

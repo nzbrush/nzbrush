@@ -365,6 +365,19 @@ async fn supplemental_retry_handles_obfuscated_case_changed_and_missing_trailing
             &orig_xml,
         )
         .await;
+        if label == "missing_trailing_vol" {
+            let trace = h.eng.history_timeline(&h.orig_id).unwrap().unwrap();
+            assert_eq!(
+                trace.timeline.iter().map(|bin| bin.bytes).sum::<u64>(),
+                a_vols[0].len() as u64
+            );
+            let perf = h
+                .eng
+                .assert_history_failed(&h.orig_id)
+                .perf_telemetry
+                .unwrap();
+            assert!(perf.time_to_complete_ms.is_none());
+        }
         let new_id = h.begin_retry(&sup_xml);
 
         let retry_files = h.eng.store.get_job_files(&new_id).unwrap();

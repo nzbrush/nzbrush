@@ -92,7 +92,6 @@ impl NzbEngine {
         state: DownloadTeardownState,
     ) -> Result<DownloadPhaseOutcome> {
         let DownloadTeardownState {
-            timeline,
             cfg,
             dl_start,
             bytes_downloaded_at_start,
@@ -1100,7 +1099,6 @@ impl NzbEngine {
         telemetry.record(TelemetryEvent::DbFlush(db_t.elapsed()));
         let dl_done = Instant::now();
         let mut dl_perf = telemetry.build_perf_snapshot(dl_start, dl_done, &du_final);
-        dl_perf.timeline = timeline;
         telemetry.populate_tail_session(dl_start, dl_done, &mut dl_perf.tail);
 
         Ok(DownloadPhaseOutcome::ReadyForPostProc {

@@ -17,16 +17,33 @@ use super::{
 use nzbrush_nntp::pool::StarvationPhase;
 
 impl NzbEngine {
+    #[cfg(test)]
     pub(in crate::engine) async fn download_job_files(
         &self,
         job: &mut JobRecord,
     ) -> Result<DownloadPhaseOutcome> {
-        let res = self.download_job_files_inner(job).await;
+        self.download_with_trace(job, &mut Vec::new()).await
+    }
+
+    pub(in crate::engine) async fn download_with_trace(
+        &self,
+        job: &mut JobRecord,
+        trace: &mut Vec<nzbrush_core::state::DownloadInterval>,
+    ) -> Result<DownloadPhaseOutcome> {
+        let mut res = self.download_job_files_inner(job, trace).await;
+        // Only successful handoff moves the trace into the post-processing checkpoint.
+        if let Ok(DownloadPhaseOutcome::ReadyForPostProc { dl_perf, .. }) = &mut res {
+            dl_perf.timeline = std::mem::take(trace);
+        }
         self.await_direct_unpack_worker_exit(&job.nzo_id).await;
         res
     }
 
-    async fn download_job_files_inner(&self, job: &mut JobRecord) -> Result<DownloadPhaseOutcome> {
+    async fn download_job_files_inner(
+        &self,
+        job: &mut JobRecord,
+        trace: &mut Vec<nzbrush_core::state::DownloadInterval>,
+    ) -> Result<DownloadPhaseOutcome> {
         const DB_BATCH_SIZE: usize = 512;
         const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -1793,10 +1810,10 @@ impl NzbEngine {
 
         corrupt_warns.emit_suppressed_summary();
 
+        *trace = timeline.finish(exit_now, telemetry.accepted_bytes);
         self.complete_download_phase(
             job,
             DownloadTeardownState {
-                timeline: timeline.finish(exit_now, telemetry.accepted_bytes),
                 cfg,
                 dl_start,
                 bytes_downloaded_at_start,

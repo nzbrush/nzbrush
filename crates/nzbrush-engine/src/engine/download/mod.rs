@@ -621,7 +621,6 @@ struct PreparedDownload<'a> {
 }
 
 struct DownloadTeardownState {
-    timeline: Vec<nzbrush_core::state::DownloadInterval>,
     cfg: Config,
     dl_start: Instant,
     bytes_downloaded_at_start: u64,

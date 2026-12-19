@@ -481,7 +481,20 @@ impl NzbEngine {
                     "Post-processing failed"
                 );
                 job.stage_log.extend(stages);
-                self.finalize_failed_job(&mut job, reason, download_time, pp_time)
+                let perf = dl_perf
+                    .as_ref()
+                    .filter(|d| !d.timeline.is_empty())
+                    .map(|dl| {
+                        perf_telemetry::build_job_perf_telemetry(
+                            Some(dl),
+                            &Default::default(),
+                            supp_par2_us,
+                            pp_start,
+                            0,
+                            false,
+                        )
+                    });
+                self.finalize_failed_job_with(&mut job, reason, download_time, pp_time, true, perf)
                     .await?;
             }
             Ok(PostProcResult::DeferToStandardLane {
