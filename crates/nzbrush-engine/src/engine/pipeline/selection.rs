@@ -16,6 +16,33 @@ pub(in crate::engine) enum PreCheckOutcome {
     Interrupted,
 }
 
+#[derive(Default)]
+struct Availability {
+    required: u128,
+    found: u128,
+    missing_data: usize,
+}
+
+impl Availability {
+    fn count(&mut self, recovery: bool, bytes: u64, found: bool) {
+        let weight = u128::from(bytes.max(1));
+        if !recovery {
+            self.required += weight;
+            self.missing_data += usize::from(!found);
+        }
+        if found {
+            self.found += weight;
+        }
+    }
+
+    fn below(&self, percent: f64) -> bool {
+        // An intact release never needs spare repair capacity.
+        self.missing_data != 0
+            && self.required != 0
+            && (self.found as f64) * 100.0 < percent * self.required as f64
+    }
+}
+
 impl NzbEngine {
     fn load_propagation_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
         #[cfg(test)]
@@ -234,6 +261,7 @@ impl NzbEngine {
     pub(in crate::engine) async fn run_pre_check(
         &self,
         job: &mut JobRecord,
+        cfg: &Config,
     ) -> Result<PreCheckOutcome> {
         let is_removed = || {
             self.is_job_cancelled(&job.nzo_id)
@@ -252,7 +280,15 @@ impl NzbEngine {
         let files = self.store.get_job_files(&job.nzo_id)?;
         let mut checked = 0usize;
         let mut missing = 0usize;
-        for f in files.iter().filter(|f| !f.deleted && !f.is_par2_recovery) {
+        let mut availability = Availability::default();
+        let data = files
+            .iter()
+            .filter(|f| !f.deleted && !f.is_par2 && !f.is_par2_recovery);
+        let recovery = files.iter().filter(|f| !f.deleted && f.is_par2_recovery);
+        for f in data.chain(recovery) {
+            if f.is_par2_recovery && !availability.below(cfg.req_completion_rate) {
+                break;
+            }
             if is_removed() {
                 return Ok(PreCheckOutcome::AbortedRemoved);
             }
@@ -261,11 +297,14 @@ impl NzbEngine {
             }
             let segs = self.store.get_file_segments(&job.nzo_id, f.file_index)?;
             let group = f.groups.first().map(|s| s.as_str());
-            if let Some(first) = segs.first() {
+            for segment in segs {
+                if f.is_par2_recovery && !availability.below(cfg.req_completion_rate) {
+                    break;
+                }
                 checked += 1;
                 let bid = format!(
                     "<{}>",
-                    first.message_id.trim_matches(|c| c == '<' || c == '>')
+                    segment.message_id.trim_matches(|c| c == '<' || c == '>')
                 );
                 let stat_res = {
                     let shutdown = self.shutdown_notify.notified();
@@ -286,8 +325,11 @@ impl NzbEngine {
                     return Ok(PreCheckOutcome::Interrupted);
                 }
                 match stat_res {
-                    StatCheckResult::Found => {}
+                    StatCheckResult::Found => {
+                        availability.count(f.is_par2_recovery, segment.declared_bytes, true)
+                    }
                     StatCheckResult::NotFound => {
+                        availability.count(f.is_par2_recovery, segment.declared_bytes, false);
                         missing += 1;
                     }
                     StatCheckResult::RequiredFailure(rf) => {
@@ -352,7 +394,7 @@ impl NzbEngine {
         } else {
             (missing as f64) * 100.0 / (checked as f64)
         };
-        let fail_early = checked > 0 && missing == checked && !has_par2;
+        let fail_early = availability.below(cfg.req_completion_rate);
         let decision = if fail_early { "fail" } else { "pass" };
         if fail_early || missing > 0 {
             tracing::warn!(
@@ -377,7 +419,6 @@ impl NzbEngine {
                 "Pre-check completed"
             );
         }
-        // Fail early if all sampled non-recovery files are missing and no recovery can save them
         if fail_early {
             Ok(PreCheckOutcome::FailedEarly)
         } else {
@@ -403,5 +444,27 @@ impl NzbEngine {
             nzo_id: job.nzo_id.clone(),
         };
         Ok(Some((job, guard)))
+    }
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::Availability;
+    #[test]
+    fn completion_threshold_counts_available_repair_bytes_but_never_requires_spares_for_intact_files(
+    ) {
+        let mut a = Availability::default();
+        a.count(false, 900, true);
+        assert!(!a.below(100.2));
+        a.count(false, 100, false);
+        assert!(!a.below(90.));
+        assert!(a.below(90.1));
+        a.count(true, 500, false);
+        assert!(a.below(100.2));
+        a.count(true, 100, true);
+        assert!(!a.below(100.));
+        assert!(a.below(100.2));
+        a.count(true, 2, true);
+        assert!(!a.below(100.2));
     }
 }
