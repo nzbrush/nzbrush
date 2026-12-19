@@ -304,6 +304,14 @@ impl ProviderRuntime {
         self.adaptive_pipeline.is_adaptive()
     }
 
+    pub(super) fn adaptive_decisions(&self) -> Vec<super::AdaptiveDecision> {
+        let mut events = self.adaptive_pipeline.decisions();
+        events.extend(self.connection_window.lock().decisions());
+        events.sort_unstable_by_key(|e| e.order);
+        events.drain(..events.len().saturating_sub(super::DECISION_LIMIT));
+        events
+    }
+
     pub(super) fn pipeline_status(&self) -> super::ProviderPipelineStatus {
         let first_byte_ewma_us = self.adaptive_pipeline.first_byte_rtt_ewma_us();
         let first_byte_rtt_ms =

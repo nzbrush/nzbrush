@@ -435,6 +435,7 @@ pub(super) struct StreamPipelineTelemetry {
     max_observed_effective_depth: AtomicUsize,
     worker_starved_wait_us: AtomicU64,
     active_worker_conns: ActiveWorkerConnTelemetry,
+    live: Arc<AtomicUsize>,
     effective_depth_sum: AtomicU64,
     effective_depth_samples: AtomicU64,
     backpressure_start_us: u64,
@@ -449,8 +450,9 @@ impl StreamPipelineTelemetry {
     pub(super) fn add_hedge_wire_bytes(&self, n: u64) {
         self.hedge_extra_wire_bytes.fetch_add(n, Ordering::Relaxed);
     }
-    pub(super) fn new(backpressure_start_us: u64) -> Self {
+    pub(super) fn new(backpressure_start_us: u64, control: &super::StreamControl) -> Self {
         Self {
+            live: control.active_connections.clone(),
             max_observed_effective_depth: AtomicUsize::new(0),
             worker_starved_wait_us: AtomicU64::new(0),
             active_worker_conns: ActiveWorkerConnTelemetry::new(),
@@ -468,11 +470,13 @@ impl StreamPipelineTelemetry {
     #[inline]
     pub(super) fn on_worker_conn_active(&self) {
         self.active_worker_conns.on_active();
+        self.live.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub(super) fn on_worker_conn_inactive(&self) {
         self.active_worker_conns.on_inactive();
+        self.live.fetch_sub(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -545,6 +549,7 @@ impl StreamPipelineTelemetry {
 }
 
 struct RollingWindow {
+    log: super::DecisionLog,
     last_completion_at: Option<Instant>,
     window_started_at: Option<Instant>,
     window_carried: bool,
@@ -576,6 +581,7 @@ struct RollingWindow {
 impl RollingWindow {
     fn new() -> Self {
         Self {
+            log: Default::default(),
             last_completion_at: None,
             window_started_at: None,
             window_carried: false,
@@ -606,6 +612,9 @@ impl RollingWindow {
     }
 
     fn reset_scaling_window(&mut self, carry_from: Option<Instant>) {
+        if carry_from.is_none() {
+            self.log.pending = false;
+        }
         self.window_started_at = carry_from;
         self.window_carried = carry_from.is_some();
         self.window_articles = 0;
@@ -682,6 +691,10 @@ impl AdaptivePipelineController {
         }
     }
 
+    pub(super) fn decisions(&self) -> Vec<super::AdaptiveDecision> {
+        self.window.lock().log.events.iter().cloned().collect()
+    }
+
     /// Refresh configuration parameters live (e.g. via `upsert_server` / `update_config`).
     pub fn update_config(
         &self,
@@ -691,6 +704,7 @@ impl AdaptivePipelineController {
     ) {
         let (new_base, new_max) = resolve_bounds(base_depth, configured_max_pipeline_depth);
         let mut win = self.window.lock();
+        let before = self.current_depth.load(Ordering::Relaxed);
         self.max_depth.store(new_max, Ordering::Relaxed);
         let old_base = self.base_depth.swap(new_base, Ordering::Relaxed);
         self.adaptive_enabled
@@ -702,6 +716,11 @@ impl AdaptivePipelineController {
             let cur = self.current_depth.load(Ordering::Relaxed);
             self.current_depth
                 .store(cur.clamp(1, new_max), Ordering::Relaxed);
+        }
+        let after = self.current_depth.load(Ordering::Relaxed);
+        if before != after {
+            win.log
+                .record("pipeline", "config", before, after, 0, false);
         }
         win.last_completion_at = None;
         win.cooldown_until = None;
@@ -950,6 +969,7 @@ impl AdaptivePipelineController {
             Duration::from_micros(CONGESTED_TURNAROUND_US)
         };
 
+        let mut win = self.window.lock();
         let adaptive = self.is_adaptive();
         let max = self.max_depth();
         let cur = if adaptive {
@@ -958,8 +978,6 @@ impl AdaptivePipelineController {
             self.base_depth()
         };
         let eval_threshold = (cur * sample.active_workers.clamp(1, 16)).clamp(4, 128);
-        let mut win = self.window.lock();
-
         if win.last_completion_at.is_some_and(|last| {
             est_transfer_start.saturating_duration_since(last) >= idle_threshold
         }) {
@@ -1122,8 +1140,13 @@ impl AdaptivePipelineController {
         let mut allow_normal_ramp = false;
         let mut update_prev_metrics = true;
 
+        win.log.settle(window_bps);
+        let previous = win.prev_window_bps;
         if congested && cur > base {
             let next = (cur / 2).max(base);
+            win.log
+                .record("pipeline", "congestion", cur, next, previous, true);
+            win.log.settle(window_bps);
             self.current_depth.store(next, Ordering::Relaxed);
             win.clear_plateau();
         } else if win.plateau_active {
@@ -1143,11 +1166,16 @@ impl AdaptivePipelineController {
                 {
                     let next = (cur + 1).min(max);
                     self.current_depth.store(next, Ordering::Relaxed);
+                    win.log
+                        .record("pipeline", "plateau_probe", cur, next, window_bps, false);
                     win.plateau_hold_windows = 0;
                 }
                 update_prev_metrics = false;
             }
         } else if diminishing_returns {
+            win.log
+                .record("pipeline", "plateau_hold", cur, cur, previous, false);
+            win.log.settle(window_bps);
             win.plateau_active = true;
             win.plateau_baseline_bps = win.prev_window_bps;
             win.plateau_baseline_sojourn_us = win.prev_window_avg_sojourn_us;
@@ -1178,6 +1206,15 @@ impl AdaptivePipelineController {
                 base_step
             };
             let next = (cur + step).min(max);
+            let reason = if step > base_step {
+                "bdp_ramp"
+            } else if base_step > 1 {
+                "rtt_ramp"
+            } else {
+                "ramp"
+            };
+            win.log
+                .record("pipeline", reason, cur, next, window_bps, false);
             self.current_depth.store(next, Ordering::Relaxed);
         }
 
@@ -1221,6 +1258,10 @@ impl AdaptivePipelineController {
         } else {
             (cur / 2).max(1)
         };
+        if backed_off != cur {
+            win.log
+                .record("pipeline", "error_backoff", cur, backed_off, 0, true);
+        }
         self.current_depth.store(backed_off, Ordering::Relaxed);
         win.last_error_at = Some(now);
         win.cooldown_until = Some(now + win.cooldown_duration);

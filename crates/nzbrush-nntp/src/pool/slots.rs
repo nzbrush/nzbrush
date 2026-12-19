@@ -433,6 +433,7 @@ fn only_excess_workers_suspend_refill() {
 use std::time::{Duration, Instant};
 
 pub(super) struct ConnectionWindow {
+    log: super::DecisionLog,
     ceiling: usize,
     cap: usize,
     since: Option<Instant>,
@@ -447,6 +448,7 @@ pub(super) struct ConnectionWindow {
 impl ConnectionWindow {
     pub(super) fn new(ceiling: usize) -> Self {
         Self {
+            log: Default::default(),
             ceiling,
             cap: ceiling,
             since: None,
@@ -460,7 +462,19 @@ impl ConnectionWindow {
         }
     }
     pub(super) fn reset(&mut self) -> usize {
+        self.reset_with("budget_reset")
+    }
+    pub(super) fn decisions(&self) -> Vec<super::AdaptiveDecision> {
+        self.log.events.iter().cloned().collect()
+    }
+    fn reset_with(&mut self, reason: &'static str) -> usize {
+        if self.cap != self.ceiling {
+            self.log
+                .record("connections", reason, self.cap, self.ceiling, 0, false);
+        }
+        let log = std::mem::take(&mut self.log);
         *self = Self::new(self.ceiling);
+        self.log = log;
         self.ceiling
     }
     pub(super) fn sample(
@@ -479,7 +493,7 @@ impl ConnectionWindow {
                 .last
                 .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
         {
-            *self = Self::new(self.ceiling);
+            self.reset_with(if enabled { "idle" } else { "suspended" });
             return (old != self.cap).then_some(self.cap);
         }
         if busy {
@@ -494,7 +508,7 @@ impl ConnectionWindow {
         let rate = self.bytes as f64 / elapsed.as_secs_f64();
         self.since = Some(now);
         if self.busy_bytes < self.bytes - self.bytes / 5 || self.bytes == 0 {
-            *self = Self::new(self.ceiling);
+            self.reset_with("unsaturated");
             return (old != self.cap).then_some(self.cap);
         }
         self.busy_bytes = 0;
@@ -504,7 +518,17 @@ impl ConnectionWindow {
     }
     fn observe(&mut self, rate: f64) {
         if let Some((prior, base)) = self.probe.take() {
+            self.log.settle(rate as u64);
             if rate < base * 0.97 {
+                self.log.record(
+                    "connections",
+                    "probe_loss",
+                    self.cap,
+                    prior,
+                    base as u64,
+                    true,
+                );
+                self.log.settle(rate as u64);
                 self.cap = prior;
                 self.cooldown = 10;
             } else {
@@ -515,6 +539,15 @@ impl ConnectionWindow {
             return;
         }
         if self.cap < self.ceiling && rate < self.baseline * 0.88 {
+            self.log.record(
+                "connections",
+                "throughput_drop",
+                self.cap,
+                self.ceiling,
+                self.baseline as u64,
+                true,
+            );
+            self.log.settle(rate as u64);
             self.cap = self.ceiling;
             self.cooldown = 4;
             self.windows = 0;
@@ -526,7 +559,16 @@ impl ConnectionWindow {
             let floor = self.ceiling - self.ceiling / 4;
             if self.windows >= 3 && self.cap > floor {
                 self.probe = Some((self.cap, rate));
-                self.cap = self.cap.saturating_sub(self.ceiling / 8).max(floor);
+                let next = self.cap.saturating_sub(self.ceiling / 8).max(floor);
+                self.log.record(
+                    "connections",
+                    "shrink_probe",
+                    self.cap,
+                    next,
+                    rate as u64,
+                    false,
+                );
+                self.cap = next;
             }
         } else {
             self.windows = 0;
@@ -543,6 +585,13 @@ fn probe_reverts_on_loss_and_respects_limits() {
     }
     assert_eq!(w.cap, 28);
     w.observe(92.);
+    let decisions = w.decisions();
+    assert_eq!(decisions.len(), 2);
+    assert_eq!(decisions[0].reason, "shrink_probe");
+    assert_eq!(decisions[0].observed_bps, Some(92));
+    assert!((decisions[0].gain_pct.unwrap() + 8.).abs() < 0.001);
+    assert!(decisions[1].rollback);
+    assert_eq!((decisions[1].before, decisions[1].after), (28, 32));
     assert_eq!(w.cap, 32);
     for _ in 0..26 {
         w.observe(100.);

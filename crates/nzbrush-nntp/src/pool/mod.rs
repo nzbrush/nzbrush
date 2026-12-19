@@ -58,6 +58,76 @@ const DEFAULT_BACKUP_AUTH_BACKOFF_BASE: Duration = Duration::from_secs(300);
 /// Upper cap for exponential cooldown on backup/optional provider authentication failures (1 hour).
 pub(super) const BACKUP_AUTH_BACKOFF_MAX: Duration = Duration::from_secs(3600);
 
+/// One decision on aggregate NNTP wire bytes/sec. A probe or ramp's
+/// observation is the next comparable busy window, never an idle interval.
+/// When available a rollback reports the measured loss which triggered it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AdaptiveDecision {
+    pub at_ms: i64,
+    pub kind: &'static str,
+    pub reason: &'static str,
+    pub before: usize,
+    pub after: usize,
+    pub baseline_bps: Option<u64>,
+    pub observed_bps: Option<u64>,
+    pub gain_pct: Option<f64>,
+    pub rollback: bool,
+    #[serde(skip)]
+    order: u64,
+}
+
+const DECISION_LIMIT: usize = 32;
+
+// Kept inside each controller's existing lock. No logging mutex or string
+// allocation per article. The sequence establishes order even within 1 ms.
+#[derive(Default)]
+struct DecisionLog {
+    events: std::collections::VecDeque<AdaptiveDecision>,
+    pending: bool,
+}
+
+impl DecisionLog {
+    fn record(
+        &mut self,
+        kind: &'static str,
+        reason: &'static str,
+        before: usize,
+        after: usize,
+        baseline: u64,
+        rollback: bool,
+    ) {
+        static ORDER: AtomicU64 = AtomicU64::new(0);
+        if self.events.len() == DECISION_LIMIT {
+            self.events.pop_front();
+        }
+        self.events.push_back(AdaptiveDecision {
+            at_ms: Timestamp::now().as_millisecond(),
+            order: ORDER.fetch_add(1, Ordering::Relaxed),
+            kind,
+            reason,
+            before,
+            after,
+            baseline_bps: (baseline != 0).then_some(baseline),
+            observed_bps: None,
+            gain_pct: None,
+            rollback,
+        });
+        self.pending = baseline != 0;
+    }
+
+    fn settle(&mut self, rate: u64) {
+        if !std::mem::take(&mut self.pending) {
+            return;
+        }
+        if let Some(event) = self.events.back_mut() {
+            event.observed_bps = Some(rate);
+            event.gain_pct = event
+                .baseline_bps
+                .map(|base| (rate as f64 / base as f64 - 1.) * 100.);
+        }
+    }
+}
+
 /// Current controller targets, before per-socket and per-stream caps.
 #[derive(Debug, serde::Serialize)]
 pub struct ProviderPipelineStatus {
@@ -132,6 +202,7 @@ pub struct StreamControl {
     tail_stop: Arc<AtomicBool>,
     hedge_enabled: bool,
     remaining_articles: Arc<AtomicU64>,
+    active_connections: Arc<AtomicUsize>,
 }
 
 impl Default for StreamControl {
@@ -152,7 +223,14 @@ impl StreamControl {
             tail_stop: Arc::new(AtomicBool::new(false)),
             hedge_enabled: false,
             remaining_articles: Arc::new(AtomicU64::new(u64::MAX)),
+            active_connections: Arc::default(),
         }
+    }
+
+    /// Worker-held connections on streams sharing this control. Idle pool
+    /// sockets are excluded. Read at sampling time without taking a lock.
+    pub fn active_connection_count(&self) -> usize {
+        self.active_connections.load(Ordering::Relaxed)
     }
 
     /// Outstanding logical articles across all files, including undispatched work.
@@ -923,6 +1001,15 @@ impl ProviderPool {
             .iter()
             .map(|p| p.active_conn_count())
             .sum()
+    }
+
+    /// Latest 32 decisions per configured server, oldest first, for this runtime.
+    pub fn adaptive_decisions(&self) -> HashMap<String, Vec<AdaptiveDecision>> {
+        let providers = self.providers.lock().clone();
+        providers
+            .iter()
+            .map(|p| (p.name(), p.adaptive_decisions()))
+            .collect()
     }
 
     pub fn provider_pipeline_status(&self) -> HashMap<String, ProviderPipelineStatus> {

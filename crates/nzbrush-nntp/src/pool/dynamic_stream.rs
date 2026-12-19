@@ -879,6 +879,7 @@ impl ProviderPool {
 
         let stream_telemetry = Arc::new(StreamPipelineTelemetry::new(
             self.backpressure_monotonic_active_us(),
+            &control,
         ));
         let mut group_handles = Vec::with_capacity(num_groups);
         let group_done_flags: Vec<Arc<AtomicBool>> = (0..num_groups)

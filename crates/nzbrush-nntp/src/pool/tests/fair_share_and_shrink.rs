@@ -659,7 +659,6 @@ async fn pop_or_wait_starved_wait_recorded_on_cancellation() {
     use crate::pool::slots::DynamicGroupNotify;
 
     let provider = ProviderRuntime::new(make_server_cfg("starve_cancel_srv", 119, 0, 1, 2), None);
-    let stream_tel = StreamPipelineTelemetry::new(0);
     let shared = Arc::new(Mutex::new(make_test_group_state(
         &["starve_cancel_srv"],
         &[true],
@@ -667,6 +666,7 @@ async fn pop_or_wait_starved_wait_recorded_on_cancellation() {
     )));
     let work_notify = Arc::new(DynamicGroupNotify::new());
     let control = StreamControl::new();
+    let stream_tel = StreamPipelineTelemetry::new(0, &control);
     let feeder_done = AtomicBool::new(false);
 
     let cancelled = tokio::select! {

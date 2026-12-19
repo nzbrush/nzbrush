@@ -2,6 +2,54 @@ use super::*;
 use crate::pool::AdaptivePipelineController;
 
 #[test]
+fn stream_connection_gauge_is_shared_only_with_its_control() {
+    use crate::pool::adaptive_depth::StreamPipelineTelemetry;
+    let a = StreamControl::new();
+    let b = StreamControl::new();
+    let tel = StreamPipelineTelemetry::new(0, &a.clone());
+    tel.on_worker_conn_active();
+    tel.on_worker_conn_active();
+    assert_eq!(a.active_connection_count(), 2);
+    assert_eq!(b.active_connection_count(), 0);
+    tel.on_worker_conn_inactive();
+    tel.on_worker_conn_inactive();
+    assert_eq!(a.active_connection_count(), 0);
+}
+
+#[test]
+fn recent_decisions_are_bounded_and_never_measure_across_idle() {
+    let mut cfg = make_server_cfg("peer", 119, 0, 8, 2);
+    cfg.adaptive_pipeline = true;
+    let pool = ProviderPool::new(vec![cfg], ProxyConfig::default(), 2, 3, 0, &[]);
+    let p = Arc::clone(&pool.providers.lock()[0]);
+    let ctrl = p.adaptive_pipeline_controller();
+    let busy = || ctrl.record_batch_success(4, 512 * 1024, Duration::from_millis(30), true);
+    busy();
+    assert_eq!(pool.adaptive_decisions()["peer"][0].observed_bps, None);
+    busy();
+    let events = pool.adaptive_decisions();
+    assert!(events["peer"][0].gain_pct.is_some());
+    ctrl.record_batch_success(1, 1, Duration::from_millis(10), false);
+    busy();
+    let events = pool.adaptive_decisions();
+    assert_eq!(events["peer"][1].observed_bps, None);
+    for _ in 0..40 {
+        ctrl.update_config(2, false, 12);
+        ctrl.update_config(2, true, 12);
+        ctrl.record_error_or_timeout();
+    }
+    let events = pool.adaptive_decisions();
+    let events = &events["peer"];
+    assert_eq!(events.len(), 32);
+    let last = events.last().unwrap();
+    assert_eq!(
+        (last.kind, last.reason, last.before, last.after),
+        ("pipeline", "error_backoff", 2, 1)
+    );
+    assert!(last.rollback && last.gain_pct.is_none());
+}
+
+#[test]
 fn adaptive_pipeline_controller_scales_up_backs_off_clamps_and_respects_opt_out() {
     // 1. `adaptive_pipeline = false` stays pinned to `base_depth` under all signals.
     let pinned = AdaptivePipelineController::new(3, false, 16);
