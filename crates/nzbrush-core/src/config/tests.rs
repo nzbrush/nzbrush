@@ -127,3 +127,15 @@ fn auto_backup_config_defaults_and_backward_compat() {
     assert_eq!(AutoBackupInterval::Daily.interval_secs(), 86_400);
     assert_eq!(AutoBackupInterval::Weekly.interval_secs(), 604_800);
 }
+
+#[test]
+fn publish_conflict_legacy_defaults_and_explicit_policy() {
+    let old: Config = toml::from_str("").unwrap();
+    assert!(old.folder_rename);
+    assert_eq!(old.publish_conflict, PublishConflict::Rename);
+    let cfg: Config =
+        toml::from_str("folder_rename = false\npublish_conflict = 'overwrite'").unwrap();
+    assert!(!cfg.folder_rename);
+    assert_eq!(cfg.publish_conflict, PublishConflict::Overwrite);
+    assert!(toml::from_str::<Config>("publish_conflict = 'unknown'").is_err());
+}

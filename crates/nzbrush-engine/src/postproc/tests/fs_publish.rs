@@ -1286,3 +1286,251 @@ fn evaluate_cleanup_plan_non_mutating_matches_core_cleanup_and_checks() {
         );
     }
 }
+
+#[tokio::test]
+async fn publish_conflict_matrix_keeps_unrelated_files_and_tracks_only_new_outputs() {
+    use nzbrush_core::config::{CategoryConfig, PublishConflict::*};
+    for flat in [false, true] {
+        for cross in [false, true] {
+            for policy in [Rename, Skip, Overwrite, Fail] {
+                let tmp = tempfile::tempdir().unwrap();
+                let names = ["a.bin", "video.mkv"];
+                let mut h = PostProcTestHarness::new(tmp.path(), "release", &names);
+                h.no_deobfuscate();
+                h.cfg.publish_conflict = policy;
+                h.faults
+                    .force_cross_device_copy
+                    .store(cross, Ordering::SeqCst);
+                let dest = if flat {
+                    h.cfg.categories = vec![CategoryConfig {
+                        dir: "movies*".into(),
+                        ..Default::default()
+                    }];
+                    h.cfg.complete_dir.join("movies")
+                } else {
+                    h.cfg.complete_dir.join("release")
+                };
+                std::fs::create_dir_all(&dest).unwrap();
+                std::fs::write(dest.join("video.mkv"), b"previous").unwrap();
+                std::fs::write(dest.join("unrelated.nfo"), b"unrelated").unwrap();
+                for name in names {
+                    h.write_work_file(name, b"new");
+                }
+                h.mark_all_completed(&names);
+                let outcome = h.run().await;
+                assert_eq!(
+                    std::fs::read(dest.join("unrelated.nfo")).unwrap(),
+                    b"unrelated"
+                );
+                let expected = if policy == Overwrite {
+                    b"new".as_slice()
+                } else {
+                    b"previous".as_slice()
+                };
+                assert_eq!(std::fs::read(dest.join("video.mkv")).unwrap(), expected);
+                let saved = h.store.get_job(h.nzo_id()).unwrap().unwrap();
+                let tracked = h.store.published_outputs(h.nzo_id(), 0).unwrap();
+                if policy == Fail {
+                    assert!(outcome.is_err());
+                    assert!(!saved.published && tracked.is_empty());
+                    assert!(!dest.join("a.bin").exists());
+                    assert_eq!(
+                        std::fs::read(h.work_dir().join("video.mkv")).unwrap(),
+                        b"new"
+                    );
+                    continue;
+                }
+                let PostProcResult::Completed {
+                    final_dir,
+                    final_files,
+                    ..
+                } = outcome.unwrap()
+                else {
+                    panic!("expected success")
+                };
+                let folder = if !flat && policy == Rename {
+                    h.cfg.complete_dir.join("release.1")
+                } else {
+                    dest.clone()
+                };
+                assert_eq!(final_dir, folder);
+                assert!(saved.published);
+                assert_eq!(saved.final_dir.as_ref(), Some(&folder));
+                let mut expected = vec![folder.join("a.bin")];
+                if policy != Skip {
+                    expected.push(folder.join(if flat && policy == Rename {
+                        "video.1.mkv"
+                    } else {
+                        "video.mkv"
+                    }));
+                }
+                assert_eq!(final_files, expected);
+                assert_eq!(
+                    tracked.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                    expected
+                );
+                for f in expected {
+                    assert_eq!(std::fs::read(f).unwrap(), b"new");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn publish_conflict_disabling_folder_rename_merges_without_clobbering_and_guards_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = PostProcTestHarness::new(tmp.path(), "shared", &["book.txt"]);
+    h.cfg.folder_rename = false;
+    let dest = h.cfg.complete_dir.join("shared");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("book.txt"), b"prior").unwrap();
+    h.write_work_file("book.txt", b"new");
+    h.mark_all_completed(&["book.txt"]);
+    let PostProcResult::Completed {
+        final_dir,
+        final_files,
+        ..
+    } = h.run_ok().await
+    else {
+        panic!()
+    };
+    assert_eq!(final_dir, dest);
+    assert_eq!(final_files, vec![dest.join("book.1.txt")]);
+    h.job.status = JobStatus::Completed;
+    h.sync_job();
+    h.store
+        .upsert_history(&HistoryRecord {
+            nzo_id: "older".into(),
+            name: "shared".into(),
+            nzb_name: "shared.nzb".into(),
+            category: "Default".into(),
+            pp: "".into(),
+            script: "".into(),
+            status: "Completed".into(),
+            fail_message: "".into(),
+            bytes: 1,
+            storage: dest.to_string_lossy().into_owned(),
+            path: "".into(),
+            completed: 1,
+            download_time: 1,
+            postproc_time: 0,
+            archived: false,
+            stage_log: vec![],
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: "old".into(),
+            perf_telemetry: None,
+            stage_timings: None,
+        })
+        .unwrap();
+    assert!(h.store.get_history_item("older").unwrap().is_some());
+    h.store.passive_wal_checkpoint().unwrap();
+    let cfg = h.cfg.clone();
+    drop(h);
+    std::fs::rename(
+        cfg.admin_dir.join("state.sqlite"),
+        cfg.admin_dir.join("nzbrush_state.db"),
+    )
+    .unwrap();
+    let engine = crate::engine::NzbEngine::new(cfg).unwrap();
+    let report = engine.delete_history_item_detailed("older", true).unwrap();
+    assert!(
+        report.record_removed && !report.files_deleted && report.file_error.is_some(),
+        "{report:?}"
+    );
+    assert_eq!(std::fs::read(dest.join("book.txt")).unwrap(), b"prior");
+    assert_eq!(std::fs::read(dest.join("book.1.txt")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn publish_conflict_rollback_after_replacement_preserves_previous_file() {
+    for cross in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = PostProcTestHarness::new(tmp.path(), "rollback", &["book.txt"]);
+        h.cfg.publish_conflict = nzbrush_core::config::PublishConflict::Overwrite;
+        h.faults
+            .force_cross_device_copy
+            .store(cross, Ordering::SeqCst);
+        h.faults
+            .fail_after_publish_before_commit
+            .store(true, Ordering::SeqCst);
+        let dest = h.cfg.complete_dir.join("rollback");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("book.txt"), b"old").unwrap();
+        h.write_work_file("book.txt", b"new");
+        h.mark_all_completed(&["book.txt"]);
+        assert!(h.run().await.is_err());
+        assert_eq!(std::fs::read(dest.join("book.txt")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(h.work_dir().join("book.txt")).unwrap(),
+            b"new"
+        );
+        assert!(!h.store.get_job(h.nzo_id()).unwrap().unwrap().published);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_conflict_does_not_follow_symlinks_or_replace_directories() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src = root.join("in");
+    let dst = root.join("out");
+    let protected = root.join("protected");
+    std::fs::create_dir_all(src.join("folder")).unwrap();
+    std::fs::create_dir_all(dst.join("dir")).unwrap();
+    std::fs::create_dir_all(&protected).unwrap();
+    std::fs::write(protected.join("item"), b"safe").unwrap();
+    symlink(&protected, dst.join("folder")).unwrap();
+    symlink(protected.join("item"), dst.join("file")).unwrap();
+    symlink(protected.join("missing"), dst.join("dangling")).unwrap();
+    let cancel = AtomicBool::new(false);
+    for name in ["folder/item", "file", "dangling", "dir"] {
+        std::fs::write(src.join(name), b"new").unwrap();
+        let res = fs_ops::conflict::Publication::begin(
+            &src,
+            &[name.into()],
+            &dst,
+            true,
+            nzbrush_core::config::PublishConflict::Overwrite,
+            false,
+            false,
+            false,
+            &cancel,
+            None,
+            None,
+        );
+        assert!(res.is_err(), "{name}");
+    }
+    assert_eq!(std::fs::read(protected.join("item")).unwrap(), b"safe");
+    assert!(!protected.join("missing").exists());
+    assert!(dst.join("dir").is_dir());
+}
+
+#[tokio::test]
+async fn publish_conflict_skip_all_does_not_claim_old_files_or_run_script() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = PostProcTestHarness::new(tmp.path(), "skip", &["movie.mkv"]);
+    h.cfg.publish_conflict = nzbrush_core::config::PublishConflict::Skip;
+    h.job.script = "missing-script".into();
+    h.sync_job();
+    let dest = h.cfg.complete_dir.join("skip");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("movie.mkv"), b"old").unwrap();
+    h.write_work_file("movie.mkv", b"new");
+    h.mark_all_completed(&["movie.mkv"]);
+    let PostProcResult::Completed {
+        final_files,
+        script_log,
+        ..
+    } = h.run_ok().await
+    else {
+        panic!()
+    };
+    assert!(script_log.is_none() && final_files.is_empty());
+    assert!(h.store.published_outputs(h.nzo_id(), 0).unwrap().is_empty());
+    assert_eq!(std::fs::read(dest.join("movie.mkv")).unwrap(), b"old");
+}

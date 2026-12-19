@@ -335,6 +335,17 @@ pub enum EncryptedArchivePolicy {
     Abort = 2,
 }
 
+/// Name collision policy for files published to a shared output directory.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublishConflict {
+    #[default]
+    Rename,
+    Skip,
+    Overwrite,
+    Fail,
+}
+
 /// Unwanted extensions action.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnwantedExtAction {
@@ -1352,6 +1363,9 @@ pub struct Config {
     pub ignore_unrar_dates: bool,
     pub direct_unpack: bool,
     pub flat_unpack: bool,
+    /// Prefer an atomic directory rename when publishing to a new job folder.
+    pub folder_rename: bool,
+    pub publish_conflict: PublishConflict,
     pub recursive_unpack: bool,
     /// When true, retain intact and partially-extracted files from corrupt or incomplete archives
     /// during post-processing (marking only damaged/truncated files with `.broken` and recording
@@ -1540,6 +1554,8 @@ impl Default for Config {
             ignore_unrar_dates: true,
             direct_unpack: true,
             flat_unpack: false,
+            folder_rename: true,
+            publish_conflict: PublishConflict::Rename,
             recursive_unpack: true,
             keep_broken_archives: false,
             pause_on_pwrar: EncryptedArchivePolicy::Ignore,

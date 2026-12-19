@@ -406,6 +406,9 @@ impl NzbEngine {
             let _ = self.sweep_target_fs_staging_for_job(cfg, nzo_id);
             return (true, None);
         };
+        // Serialize deletion against in-progress merges. A history row no
+        // longer owns an entire folder once another publication shares it.
+        let _publish_guard = history_record_name.map(|_| self.publish_lock.lock());
         let deletable_roots = deletable_roots_for_config(cfg);
         let canon_admin = canonical_or_normalized(&cfg.admin_dir);
         let canon_p = canonical_or_normalized(p);
@@ -435,7 +438,12 @@ impl NzbEngine {
             if p.is_dir() {
                 let shared_with_other = self.is_dir_shared_with_other_records(&canon_p, nzo_id);
                 let job_owned_name = is_job_owned_directory(&canon_p, rec_name, nzo_id, cfg);
-                if shared_with_other || !job_owned_name {
+                let merged = !matches!(
+                    self.store
+                        .get_state_meta_i64(&crate::postproc::shared_destination_key(&canon_p)),
+                    Ok(None)
+                );
+                if merged || shared_with_other || !job_owned_name {
                     Err(format!(
                         "Refused to recursively delete shared or non-job-specific directory '{}'",
                         p.display()

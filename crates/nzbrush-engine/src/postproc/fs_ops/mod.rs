@@ -1,3 +1,4 @@
+pub(super) mod conflict;
 mod fast_copy;
 pub(super) mod marker;
 mod par2_scan;
@@ -31,7 +32,9 @@ use nzbrush_core::config::Config;
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::Par2VerifyReport;
-use nzbrush_core::sorting::{assert_within_allowed_roots, collect_files_recursive};
+use nzbrush_core::sorting::assert_within_allowed_roots;
+#[cfg(test)]
+use nzbrush_core::sorting::collect_files_recursive;
 use nzbrush_core::state::strip_dedup_filename_suffix;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -433,7 +436,7 @@ fn collect_empty_subdirs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Res
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn move_dir_contents(
     src_dir: &Path,
     dest_dir: &Path,
@@ -444,6 +447,7 @@ pub(super) fn move_dir_contents(
     move_dir_contents_locked(src_dir, dest_dir, nzo_id, force_cross_fs, cancel, None)
 }
 
+#[cfg(test)]
 pub(crate) fn move_dir_contents_locked(
     src_dir: &Path,
     dest_dir: &Path,
@@ -465,109 +469,28 @@ pub(crate) fn move_dir_contents_locked(
     }
 
     let files = collect_files_recursive(src_dir)?;
-    let mut empty_dirs = Vec::new();
-    collect_empty_subdirs(src_dir, src_dir, &mut empty_dirs)?;
-
-    let mut published: Vec<PathBuf> = Vec::with_capacity(files.len());
-    let mut cross_fs_files: Vec<(PathBuf, PathBuf)> = Vec::new();
-
-    if force_cross_fs {
-        for src in files {
-            if cancel.load(Ordering::Acquire) {
-                return Err(NzbError::Cancelled);
-            }
-            let rel = src.strip_prefix(src_dir).unwrap_or(&src).to_path_buf();
-            cross_fs_files.push((src, rel));
-        }
-    } else {
-        // Hold `publish_lock` across the entire same-FS rename batch so companion files
-        // belonging to the same job (e.g. `episode01.mkv` + `episode01.srt` + `.nfo`) get
-        // consistent collision suffixes and cannot interleave with a concurrent flat publish.
-        let _guard = publish_lock.map(|m| m.lock());
-        for src in files {
-            if cancel.load(Ordering::Acquire) {
-                return Err(NzbError::Cancelled);
-            }
-            let rel = src.strip_prefix(src_dir).unwrap_or(&src).to_path_buf();
-            let target = unique_file_path(&dest_dir.join(&rel));
-            if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            if std::fs::rename(&src, &target).is_ok() {
-                published.push(target);
-            } else {
-                cross_fs_files.push((src, rel));
-            }
-        }
+    let rels = files
+        .iter()
+        .map(|src| src.strip_prefix(src_dir).unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let batch = conflict::Publication::begin(
+        src_dir,
+        &rels,
+        dest_dir,
+        true,
+        nzbrush_core::config::PublishConflict::Rename,
+        true,
+        force_cross_fs,
+        true,
+        cancel,
+        publish_lock,
+        None,
+    )?;
+    let published = batch.published_files();
+    batch.commit();
+    for src in files {
+        let _ = std::fs::remove_file(src);
     }
-
-    if !cross_fs_files.is_empty() {
-        // Stage all cross-volume files into a deterministic job-scoped hidden temp directory
-        // inside `dest_dir` first so a mid-copy shutdown cleans up completely with zero partial
-        // files in `dest_dir`, and any leftover temp dir from a hard crash is purged on retry.
-        if tmp_root.exists() {
-            let _ = std::fs::remove_dir_all(&tmp_root);
-        }
-        std::fs::create_dir_all(&tmp_root)?;
-        let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(cross_fs_files.len());
-        for (src, rel) in cross_fs_files {
-            if cancel.load(Ordering::Acquire) {
-                let _ = std::fs::remove_dir_all(&tmp_root);
-                return Err(NzbError::Cancelled);
-            }
-            let tmp_path = tmp_root.join(&rel);
-            if let Some(p) = tmp_path.parent() {
-                if let Err(e) = std::fs::create_dir_all(p) {
-                    let _ = std::fs::remove_dir_all(&tmp_root);
-                    return Err(e.into());
-                }
-            }
-            if let Err(err) = copy_file_cancellable(&src, &tmp_path, cancel) {
-                let _ = std::fs::remove_dir_all(&tmp_root);
-                return Err(err);
-            }
-            staged.push((src, tmp_path, rel));
-        }
-        {
-            let _guard = publish_lock.map(|m| m.lock());
-            if cancel.load(Ordering::Acquire) {
-                let _ = std::fs::remove_dir_all(&tmp_root);
-                return Err(NzbError::Cancelled);
-            }
-            for (src, tmp_path, rel) in staged {
-                if cancel.load(Ordering::Acquire) {
-                    let _ = std::fs::remove_dir_all(&tmp_root);
-                    return Err(NzbError::Cancelled);
-                }
-                let target = unique_file_path(&dest_dir.join(&rel));
-                if let Some(p) = target.parent() {
-                    if let Err(err) = std::fs::create_dir_all(p) {
-                        let _ = std::fs::remove_dir_all(&tmp_root);
-                        return Err(err.into());
-                    }
-                }
-                if let Err(err) = std::fs::rename(&tmp_path, &target) {
-                    let _ = std::fs::remove_dir_all(&tmp_root);
-                    return Err(err.into());
-                }
-                let _ = std::fs::remove_file(&src);
-                published.push(target);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&tmp_root);
-    }
-
-    if cancel.load(Ordering::Acquire) {
-        return Err(NzbError::Cancelled);
-    }
-    for rel_dir in empty_dirs {
-        let target_dir = dest_dir.join(&rel_dir);
-        if !target_dir.exists() {
-            std::fs::create_dir_all(&target_dir)?;
-        }
-    }
-
-    published.sort();
     Ok(published)
 }
 
@@ -593,7 +516,7 @@ fn copy_dir_recursive_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -
 }
 
 pub(super) fn unique_dir_path(base: &Path) -> PathBuf {
-    if !base.exists() {
+    if base.symlink_metadata().is_err() {
         return base.to_path_buf();
     }
     let parent = base.parent().unwrap_or_else(|| Path::new("."));
@@ -603,7 +526,7 @@ pub(super) fn unique_dir_path(base: &Path) -> PathBuf {
         .unwrap_or_else(|| "job".into());
     for i in 1..10_000 {
         let cand = parent.join(format!("{name}.{i}"));
-        if !cand.exists() {
+        if cand.symlink_metadata().is_err() {
             return cand;
         }
     }
@@ -611,7 +534,7 @@ pub(super) fn unique_dir_path(base: &Path) -> PathBuf {
 }
 
 pub(super) fn unique_file_path(base: &Path) -> PathBuf {
-    if !base.exists() {
+    if base.symlink_metadata().is_err() {
         return base.to_path_buf();
     }
     let parent = base.parent().unwrap_or_else(|| Path::new("."));
@@ -625,11 +548,11 @@ pub(super) fn unique_file_path(base: &Path) -> PathBuf {
         .unwrap_or_default();
     for i in 1..10_000 {
         let cand = parent.join(format!("{stem}.{i}{ext}"));
-        if !cand.exists() {
+        if cand.symlink_metadata().is_err() {
             return cand;
         }
     }
-    base.to_path_buf()
+    parent.join(format!("{stem}.{}{ext}", uuid::Uuid::new_v4().simple()))
 }
 
 pub(crate) fn insert_normalized_path(set: &mut HashSet<PathBuf>, path: PathBuf) {

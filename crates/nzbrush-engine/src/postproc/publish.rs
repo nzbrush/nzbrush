@@ -2,19 +2,19 @@ mod join;
 mod multipart;
 use super::archive_ops::{has_explicit_archive_or_volume_ext, infer_preserved_package_extension};
 use super::fs_ops::{
-    self, append_broken_suffix, list_non_meta_files, move_dir_contents_locked,
-    normalize_lexical_path, paths_on_different_filesystems, paths_overlap,
-    prepare_direct_unpack_dir_for_rename, publish_directory_unique, resolve_job_target_dir,
-    restore_work_dir_stash, sanitize_error_paths_for_config, stage_ephemeral_unpack_file,
-    stage_file_hardlink_or_copy, stash_unretained_work_dir_entries, unique_dir_path,
-    unique_file_path, PathMatchIndex, StagingDirGuard,
+    self, append_broken_suffix, list_non_meta_files, normalize_lexical_path,
+    paths_on_different_filesystems, paths_overlap, prepare_direct_unpack_dir_for_rename,
+    publish_directory_unique, resolve_job_target_dir, restore_work_dir_stash,
+    sanitize_error_paths_for_config, stage_ephemeral_unpack_file, stage_file_hardlink_or_copy,
+    stash_unretained_work_dir_entries, unique_dir_path, unique_file_path, PathMatchIndex,
+    StagingDirGuard,
 };
 use super::par2_helpers::format_capped_list;
 use super::snapshot::JobFileSnapshot;
 use super::{PostProcPerfSnapshot, PostProcResult};
 use crate::fault::FaultInjector;
 use crate::scripts::{run_post_proc_script, PostProcScriptContext};
-use nzbrush_core::config::{Config, PostProcessLevel, UnwantedExtAction};
+use nzbrush_core::config::{Config, PostProcessLevel, PublishConflict, UnwantedExtAction};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::{compute_file_prefix_16k_md5, Par2RepairReport, Par2VerifyReport};
 use nzbrush_core::rar_recovery::is_rar_rev_file;
@@ -350,7 +350,6 @@ fn stage_retained_from_work_dir_and_publish(
     staging_dir: &Path,
     desired_dest_dir: &Path,
     nzo_id: &str,
-    omit_subdir: bool,
     retained_rel_paths: &[PathBuf],
     force_cross_fs: bool,
     cancel: &AtomicBool,
@@ -390,31 +389,18 @@ fn stage_retained_from_work_dir_and_publish(
         }
     }
 
-    if omit_subdir {
-        let res = move_dir_contents_locked(
-            staging_dir,
-            desired_dest_dir,
-            nzo_id,
-            force_cross_fs,
-            cancel,
-            publish_lock,
-        );
+    let res = publish_directory_unique(
+        staging_dir,
+        desired_dest_dir,
+        nzo_id,
+        force_cross_fs,
+        cancel,
+        publish_lock,
+    );
+    if res.is_err() {
         let _ = std::fs::remove_dir_all(staging_dir);
-        res.map(|files| (desired_dest_dir.to_path_buf(), Some(files)))
-    } else {
-        let res = publish_directory_unique(
-            staging_dir,
-            desired_dest_dir,
-            nzo_id,
-            force_cross_fs,
-            cancel,
-            publish_lock,
-        );
-        if res.is_err() {
-            let _ = std::fs::remove_dir_all(staging_dir);
-        }
-        res.map(|dest| (dest, None))
     }
+    res.map(|dest| (dest, None))
 }
 
 fn normalize_preserved_package_plan(
@@ -1334,6 +1320,9 @@ pub(super) async fn stage_and_publish_output(
     let publish_mode: Option<u32> = None;
     let marker_name = cfg.nomedia_marker.trim().to_owned();
     let target_base_c = target_base.clone();
+    let policy = cfg.publish_conflict;
+    let folder_rename = cfg.folder_rename;
+    let partial_output = partial_reason.is_some();
     let span = tracing::Span::current();
 
     let publish_res = crate::postproc::priority::spawn_blocking(move || {
@@ -1355,8 +1344,37 @@ pub(super) async fn stage_and_publish_output(
         let mut stashed_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
         let rename_start = Instant::now();
 
+        let mut publication = None;
         let published_outcome: Result<(PathBuf, Option<Vec<PathBuf>>)> =
-            if use_non_mutating_work_dir_plan {
+            if omit_subdir || !folder_rename || policy != PublishConflict::Rename {
+                if !has_exact_retained_rels || retained_rel_paths.len() != expected_publish_count {
+                    return Err(NzbError::Storage("Incomplete publish plan".into()));
+                }
+                let src = if use_non_mutating_work_dir_plan {
+                    &work_dir_c
+                } else {
+                    &staging_c
+                };
+                if desired_dest_c.starts_with(&work_dir_c)
+                    || (!omit_subdir && paths_overlap(&work_dir_c, &desired_dest_c))
+                {
+                    return Err(NzbError::Storage("Output overlaps working directory".into()));
+                }
+                // A broken release can be kept, but must not replace a good one.
+                let policy = if partial_output && policy == PublishConflict::Overwrite {
+                    PublishConflict::Fail
+                } else {
+                    policy
+                };
+                let batch = fs_ops::conflict::Publication::begin(
+                    src, &retained_rel_paths, &desired_dest_c, omit_subdir, policy,
+                    folder_rename, force_cross, !use_non_mutating_work_dir_plan,
+                    &cancel_pub, publish_lock_ref, Some(&store_pub),
+                )?;
+                let files = batch.published_files();
+                publication = Some(batch);
+                Ok((desired_dest_c.clone(), Some(files)))
+            } else if use_non_mutating_work_dir_plan {
                 if try_direct_work_dir_rename {
                     if cancel_pub.load(Ordering::Acquire) {
                         Err(NzbError::Cancelled)
@@ -1409,7 +1427,6 @@ pub(super) async fn stage_and_publish_output(
                                             &staging_c,
                                             &desired_dest_c,
                                             &job_snap.nzo_id,
-                                            omit_subdir,
                                             &retained_rel_paths,
                                             force_cross,
                                             &cancel_pub,
@@ -1426,7 +1443,6 @@ pub(super) async fn stage_and_publish_output(
                                 &staging_c,
                                 &desired_dest_c,
                                 &job_snap.nzo_id,
-                                omit_subdir,
                                 &retained_rel_paths,
                                 force_cross,
                                 &cancel_pub,
@@ -1440,27 +1456,12 @@ pub(super) async fn stage_and_publish_output(
                         &staging_c,
                         &desired_dest_c,
                         &job_snap.nzo_id,
-                        omit_subdir,
                         &retained_rel_paths,
                         force_cross,
                         &cancel_pub,
                         publish_lock_ref,
                     )
                 }
-            } else if omit_subdir {
-                let r = move_dir_contents_locked(
-                    &staging_c,
-                    &desired_dest_c,
-                    &job_snap.nzo_id,
-                    force_cross,
-                    &cancel_pub,
-                    publish_lock_ref,
-                );
-                if r.is_ok() {
-                    let _ = std::fs::remove_dir_all(&staging_c);
-                    remote_staging_guard.disarm(&staging_c);
-                }
-                r.map(|files| (desired_dest_c.clone(), Some(files)))
             } else {
                 let r = publish_directory_unique(
                     &staging_c,
@@ -1487,6 +1488,10 @@ pub(super) async fn stage_and_publish_output(
         };
 
         if fail_after_publish {
+            if publication.is_some() {
+                // This path has an undo log. Drop it without setting job.published.
+                return Err(NzbError::Storage("Injected fault: crash after publish before DB commit".into()));
+            }
             if used_direct_work_dir_rename && stash_dir.exists() {
                 let _ = std::fs::remove_dir_all(&stash_dir);
             }
@@ -1527,14 +1532,16 @@ pub(super) async fn stage_and_publish_output(
                 }
             }
         };
-        if final_files.len() < expected_publish_count {
+        let skipped = publication.as_ref().map_or(0, |batch| batch.skipped);
+        #[cfg(unix)]
+        let shared = publication.as_ref().is_some_and(|batch| batch.shared);
+        if final_files.len() + skipped < expected_publish_count {
+            if publication.is_some() {
+                return Err(NzbError::Storage("Incomplete publication".into()));
+            }
             if used_direct_work_dir_rename {
                 if std::fs::rename(&dest_c, &work_dir_c).is_ok() {
                     restore_work_dir_stash(&stashed_moves, &stash_dir);
-                }
-            } else if omit_subdir {
-                for f in &final_files {
-                    let _ = std::fs::remove_file(f);
                 }
             } else {
                 let _ = std::fs::remove_dir_all(&dest_c);
@@ -1557,10 +1564,16 @@ pub(super) async fn stage_and_publish_output(
             )],
         });
 
+        if skipped > 0 {
+            all_stages.push(StageLogEntry {
+                name: "Move".into(),
+                actions: vec![format!("Skipped {skipped} existing file(s)")],
+            });
+        }
         job_snap.final_dir = Some(dest_c.clone());
         job_snap.published = true;
         job_snap.stage_log.extend(all_stages);
-        if has_script {
+        if has_script && (skipped == 0 || !final_files.is_empty()) {
             job_snap.status = JobStatus::RunningScript;
         }
         let db_commit_start = Instant::now();
@@ -1573,6 +1586,13 @@ pub(super) async fn stage_and_publish_output(
         let publish_db_us = u64::try_from(db_commit_start.elapsed().as_micros())
             .unwrap_or(u64::MAX)
             .max(1);
+        if let Some(batch) = publication {
+            batch.commit();
+            if !use_non_mutating_work_dir_plan {
+                let _ = std::fs::remove_dir_all(&staging_c);
+                remote_staging_guard.disarm(&staging_c);
+            }
+        }
 
         let publish_method = if used_direct_work_dir_rename {
             "direct_work_dir_rename"
@@ -1609,7 +1629,7 @@ pub(super) async fn stage_and_publish_output(
             if !used_direct_work_dir_rename {
                 let _ = std::fs::remove_dir_all(&work_dir_c);
             }
-            super::fs_ops::permissions::apply(&dest_c, &final_files, omit_subdir, mode);
+            super::fs_ops::permissions::apply(&dest_c, &final_files, omit_subdir || shared, mode);
         }
         if publish_mode.is_none() {
             super::async_gc::retire_work_dir_after_publish(&work_dir_c, Some(&target_base_c));
@@ -1693,18 +1713,25 @@ pub(super) async fn stage_and_publish_output(
         0
     };
     let script_wall_start = Instant::now();
-    let script_log = maybe_run_pp_script(
-        cfg,
-        job,
-        &final_dir,
-        script_pp_status,
-        !is_partial,
-        &final_files,
-        primary_group,
-        &script_ctx,
-        faults,
-    )
-    .await;
+    let script_log = if final_files.is_empty()
+        && cfg.publish_conflict == PublishConflict::Skip
+        && expected_publish_count > 0
+    {
+        None
+    } else {
+        maybe_run_pp_script(
+            cfg,
+            job,
+            &final_dir,
+            script_pp_status,
+            !is_partial,
+            &final_files,
+            primary_group,
+            &script_ctx,
+            faults,
+        )
+        .await
+    };
     if script_log.is_some() {
         pp_perf.script_ms = (script_wall_start.elapsed().as_millis() as u64).max(1);
     }

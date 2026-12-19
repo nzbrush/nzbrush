@@ -17,6 +17,7 @@ mod verify;
 #[allow(unused_imports)]
 pub(crate) use async_gc::{flush_async_gc, pending_async_gc_count, retire_work_dir_after_publish};
 pub(crate) use du_reuse::is_archive_or_volume_path;
+pub(crate) use fs_ops::conflict::shared_destination_key;
 #[cfg(test)]
 pub(crate) use fs_ops::{
     cleanup_target_fs_staging_dirs_for_job, move_dir_contents_locked, publish_directory_unique,
