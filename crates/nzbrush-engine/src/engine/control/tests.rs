@@ -15,11 +15,10 @@ fn wait_for_dfolder_does_not_create_a_missing_mount() {
     cfg.wait_for_dfolder = true;
     let dir = cfg.download_dir.clone();
     assert!(cfg.ensure_dirs().is_err());
-    let worker = std::thread::spawn(move || NzbEngine::new(cfg));
-    std::thread::sleep(Duration::from_millis(100));
+    assert!(NzbEngine::new(cfg.clone()).is_err());
     assert!(!dir.exists());
     std::fs::create_dir_all(dir).unwrap();
-    worker.join().unwrap().unwrap();
+    NzbEngine::new(cfg).unwrap();
 }
 
 fn build_test_engine() -> (tempfile::TempDir, Arc<NzbEngine>) {

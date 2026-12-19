@@ -133,6 +133,23 @@ pub enum Lifecycle {
     Stopping,
 }
 
+async fn wait_for_download_dir(path: &Path) -> std::io::Result<()> {
+    let mut warned = false;
+    loop {
+        match tokio::fs::metadata(path).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !warned {
+                    tracing::warn!("Waiting for the configured download folder");
+                    warned = true;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Run the engine until `stop` completes or the engine is shut down through the API.
 /// A restart requested through the API reloads the configuration and starts a new engine.
 pub async fn serve(
@@ -158,6 +175,15 @@ pub async fn serve(
         let log_to_file = cfg.logging.log_to_file;
         let log_level_label =
             nzbrush_core::logging::log_level_name(cfg.logging.clamped_log_level());
+        if cfg.wait_for_dfolder {
+            tokio::select! {
+                _ = &mut stop => {
+                    on_lifecycle(Lifecycle::Stopping);
+                    return Ok(());
+                }
+                result = wait_for_download_dir(&cfg.download_dir) => result?,
+            }
+        }
         let tray = tray::Tray::from_config(&cfg);
         let engine = NzbEngine::with_config_path_and_listener_overrides(
             cfg,
@@ -309,6 +335,31 @@ mod tests {
             .await
             .expect("lifecycle step timed out")
             .expect("serve ended early")
+    }
+
+    #[tokio::test]
+    async fn folder_wait_honors_stop_before_engine_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ServeOptions {
+            config_path: tmp.path().join("settings.toml"),
+            data_dir: tmp.path().join("data"),
+            host: None,
+            port: None,
+            http: false,
+        };
+        let mut cfg = Config::with_base_dir(&opts.data_dir);
+        cfg.wait_for_dfolder = true;
+        cfg.save_toml(&opts.config_path).unwrap();
+        let mut stopped = false;
+        let run = serve(&opts, tokio::time::sleep(Duration::from_millis(30)), |ev| {
+            assert!(matches!(ev, Lifecycle::Stopping));
+            stopped = true;
+        });
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stopped && !cfg.download_dir.exists());
     }
 
     /// A restart requested through the API brings up a new engine and HTTP server; the

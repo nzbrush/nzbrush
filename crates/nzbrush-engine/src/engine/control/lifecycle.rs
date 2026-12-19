@@ -248,23 +248,6 @@ impl NzbEngine {
                 "Configured rss_rate_mins is below the recommended minimum interval; preserving legacy setting"
             );
         }
-        if cfg.wait_for_dfolder {
-            // Only startup may wait. Never create an absent mount point on the system drive.
-            let mut warned = false;
-            loop {
-                match std::fs::metadata(&cfg.download_dir) {
-                    Ok(_) => break,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        if !warned {
-                            tracing::warn!("Waiting for the configured download folder");
-                            warned = true;
-                        }
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            }
-        }
         cfg.ensure_dirs()?;
         let secret_store = Arc::new(SecretStore::open(&cfg.admin_dir)?);
         let resolved_secrets = resolve_config_secret_refs(&mut cfg, &secret_store)?;
