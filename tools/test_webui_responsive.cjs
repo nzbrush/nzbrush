@@ -579,6 +579,11 @@ test("views-config.js renders responsive cards with data-labels across config se
     { timestamp: 1700000000, channel: "hook-1", event: "complete", success: true, title: "Done" },
   ];
   app.state.specialMeta = [
+    { key: "storage_io_profile", type: "profile", description: "Storage type", current: "auto", default: "auto", effective: "SSD", is_default: true },
+    { key: "tail_hedge_delay_ms", type: "integer", description: "Wait before duplicate requests (ms)", current: 2000, default: 2000, range: [500,30000], is_default: true },
+    { key: "max_concurrent_unpack", type: "integer", description: "Concurrent extractions per storage path (0 = automatic)", current: 0, default: 0, effective: 2, range: [0,4], is_default: true },
+    { key: "adaptive_pipeline", type: "boolean", description: "Adaptive pipeline", current: true, default: true, is_default: true },
+    { key: "download_timeline", type: "boolean", description: "Save download timelines for troubleshooting", current: true, default: true, is_default: true },
     { key: "par2_inplace", description: "PAR2", type: "boolean", effect: "next_use", current: false, default: true },
     { key: "allowed_root_dirs", description: "Roots", type: "csv", effect: "hot", current: "", default: "" },
     { key: "article_timeout_secs", description: "Timeout", type: "integer", effect: "live", current: 30, default: 30, is_default: true },
@@ -618,6 +623,11 @@ test("views-config.js renders responsive cards with data-labels across config se
         assert.equal(policy.match(/<div>/g).length, 3, lang);
       }
       if (section === "special") {
+        assert.equal(html.match(/<section data-spec-group>/g).length, 7);
+        assert.ok(html.includes(translated("Performance monitoring")), lang);
+        assert.ok(html.includes(translated("Effective limit") + " · 2"), lang);
+        assert.match(html, /min="500" max="30000"/);
+        assert.match(html, /data-spec-input="storage_io_profile"[^>]*><option value="auto" selected/);
         assert.ok(html.includes(translated("Restore default")), lang);
         assert.ok(html.includes(translated("Show only non-default settings")), lang);
         assert.match(html, /data-nondefault="true" data-spec-row="par2_inplace/);
@@ -804,6 +814,10 @@ test("views-config.js renders responsive cards with data-labels across config se
     assert.ok(actions.indexOf(cancelId) < actions.indexOf('type="submit"'));
   };
   assertCancelRow("cfg-server-form", "btn-srv-cancel-edit");
+  for (const key of ["adaptive_pipeline", "adaptive_connections"]) {
+    assert.ok(getEl("config-content").innerHTML.includes(`data-param="${key}"><option value="inherit" selected`));
+  }
+  assert.match(getEl("config-content").innerHTML, /id="srv-depth"[^>]+data-param="max_pipeline_depth"/);
   const serverHtml = getEl("config-content").innerHTML;
   assert.doesNotMatch(serverHtml, /id="srv-name"|class="pill (danger|warn)"/);
   assert.ok(serverHtml.includes(win.NZB_I18N.t("Required server")));

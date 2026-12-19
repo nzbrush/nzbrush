@@ -1456,6 +1456,19 @@ button.job-toggle {
   background: var(--accent-soft);
 }
 #special-body [hidden] { display: none; }
+#special-body [data-spec-group] { margin-block-start: 1.4rem; }
+#special-body h3 { margin-block-end: .5rem; }
+#special-body [data-spec-input] { width: 100%; min-width: 0; }
+#special-body [data-spec-effective]:empty { display: none; }
+#special-body [data-spec-effective] { color: var(--accent); }
+@media (min-width: 1050px) {
+  #special-body table { table-layout: fixed; }
+  #special-body table th:first-child { width: 30%; }
+  #special-body table th:nth-child(2) { width: 17%; }
+  #special-body table th:nth-child(3) { width: 19%; }
+  #special-body table th:nth-child(4) { width: 13%; }
+  #special-body table td { overflow-wrap: anywhere; }
+}
 
 .pill.setting-timing {
   white-space: normal;

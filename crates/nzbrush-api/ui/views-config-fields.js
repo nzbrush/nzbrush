@@ -206,6 +206,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
       ["srv-expire", "expire_date", "Expiry Date (YYYY-MM-DD)"],
       ["srv-quota", "quota", "Quota (e.g. 500G or blank)"],
       ["srv-pipe", "articles_per_request", "Pipelining Override (blank=default)"],
+      ["srv-adapt", "adaptive_pipeline", "Adaptive pipeline"],
+      ["srv-depth", "max_pipeline_depth", "Maximum pipeline depth"],
+      ["srv-conns-auto", "adaptive_connections", "Adaptive connections"],
       ["srv-notes", "notes", "Notes"],
       ["srv-enabled", "enabled", "Enabled"],
       ["srv-required", "required", "Pause the queue if this server fails"],
@@ -664,5 +667,5 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
     if (preview && s.mode !== "off") preview.textContent = "https://" + s.domain + (s.port === 443 ? "" : ":" + s.port) + (m.url_base ? "/" + m.url_base.replace(/^\/+|\/+$/g, "") : "") + "/";
   }
 
-  return { bindConfigValidation, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+  return { bindConfigValidation, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
 };

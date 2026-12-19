@@ -75,7 +75,7 @@
   const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
 
   const {
-    handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
+    constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
   } = window.NZB_CONFIG_FIELDS(section => {
     creatingSection = section;
     invalidateAndRender();
@@ -1055,7 +1055,32 @@
       ["optional_path", I18N.t("Optional path")], ["csv", I18N.t("Comma-separated")],
     ]);
     const boolOptions = [[1, I18N.t("Enabled")], [0, I18N.t("Disabled")]];
-    const defaultLabel = (value) => {
+    const groups = [
+      [I18N.t("Network and connections"), ["articles_per_request", "adaptive_pipeline", "max_pipeline_depth", "adaptive_connections"]],
+      [I18N.t("Download scheduling"), ["max_inflight_articles", "tail_hedging", "tail_hedge_delay_ms"]],
+      [I18N.t("Disk and cache"), ["storage_io_profile", "article_cache_limit_bytes", "max_open_file_handles"]],
+      [I18N.t("Verification and repair"), ["par2_streaming_verify", "par2_full_md5_verify", "par2_inplace", "par2_threads", "par2_memory_mb", "quick_check_ext_ignore"]],
+      [I18N.t("Extraction and post-processing"), ["max_concurrent_unpack", "script_timeout_secs", "script_env_prefixes", "unrar_bin", "sevenz_bin"]],
+      [I18N.t("Performance monitoring"), ["download_timeline", "api_logging"]],
+    ];
+    const grouped = new Set(groups.flatMap(([, keys]) => keys));
+    groups.push([I18N.t("Other settings"), items.map(it => it.key).filter(key => !grouped.has(key))]);
+    const byKey = new Map(items.map(it => [it.key, it]));
+    const profiles = [["auto", I18N.t("Automatic")], ["ssd", "SSD"], ["hdd", "HDD"]];
+    types.set("profile", I18N.t("Storage type"));
+    const effective = it => {
+      if (it.effective == null || ![0, "auto"].includes(it.current)) return "";
+      return (it.type === "profile" ? I18N.t("Storage type") : I18N.t("Effective limit")) + " · " + it.effective;
+    };
+    function inputFor(it) {
+      const attrs = `aria-label="${esc(I18N.message(it.description))}" data-spec-input="${esc(it.key)}" ${locked ? "disabled" : ""}`;
+      if (it.type === "boolean") return `<select ${attrs}>${uiOptions(boolOptions, Number(it.current))}</select>`;
+      if (it.type === "profile") return `<select ${attrs}>${uiOptions(profiles, it.current)}</select>`;
+      const bounds = it.range ? `type="number" required min="${it.range[0]}" max="${it.range[1]}"` : 'type="text"';
+      return `<input ${bounds} ${attrs} value="${esc(it.current ?? "")}" />`;
+    }
+    const defaultLabel = (value, it) => {
+      if (it.type === "profile" || (value === 0 && it.effective != null)) return I18N.t("Automatic");
       if (value == null || value === "") return I18N.t("Not set");
       return typeof value === "boolean" ? optionLabel(boolOptions, Number(value)) : value;
     };
@@ -1068,22 +1093,23 @@
         </div>
         <label class="check"><input type="checkbox" id="special-changed" /><span>${esc(I18N.t("Show only non-default settings"))}</span></label>
         <p class="muted">${esc(I18N.t("Compare each setting with its default and check when changes take effect."))}</p>
-        ${uiTable({
-          bodyId: "special-body",
+        <div id="special-body">
+        ${groups.map(([title, keys]) => {
+          const settings = keys.map(key => byKey.get(key)).filter(Boolean);
+          if (!settings.length) return "";
+          return `<section data-spec-group><h3>${esc(title)}</h3>${uiTable({
           headers: [I18N.t("Setting"), I18N.t("Type / Timing"), I18N.t("Current Value"), I18N.t("Default"), I18N.t("Actions")],
-          rows: items.map(
+          rows: settings.map(
             (it) => `
-            <tr data-nondefault="${!it.is_default}" data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))}">
+            <tr data-nondefault="${!it.is_default}" data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))} ${esc(title)}">
               <td data-label="${esc(I18N.t("Setting"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> <span class="pill info" data-spec-badge ${it.is_default ? "hidden" : ""}>${esc(I18N.t("Non-default"))}</span></div><div class="muted">${esc(I18N.message(it.description))}</div></td>
               <td data-label="${esc(I18N.t("Type / Timing"))}"><span class="pill">${esc(types.get(it.type) ?? it.type)}</span> <span class="pill setting-timing ${it.effect?.startsWith("restart") ? "info" : ""}">${esc(settingTiming(it.effect))}</span></td>
               <td data-label="${esc(I18N.t("Current Value"))}">
-                ${
-                  it.type === "boolean"
-                    ? `<select data-spec-input="${esc(it.key)}" ${locked ? "disabled" : ""}>${uiOptions(boolOptions, it.current ? 1 : 0)}</select>`
-                    : `<input type="text" data-spec-input="${esc(it.key)}" ${locked ? "disabled" : ""} value="${esc(it.current == null ? "" : it.current)}" style="min-width:130px;" />`
-                }
+                ${inputFor(it)}
+                ${it.range ? `<div class="muted">${it.range[0]}–${it.range[1]}</div>` : ""}
+                <div class="muted" data-spec-effective>${esc(effective(it))}</div>
               </td>
-              <td data-label="${esc(I18N.t("Default"))}" class="mono">${esc(defaultLabel(it.default))}</td>
+              <td data-label="${esc(I18N.t("Default"))}" class="mono">${esc(defaultLabel(it.default, it))}</td>
               <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
                   <button type="button" class="primary sm" data-spec-save="${esc(it.key)}" ${locked ? "disabled" : ""}>${esc(I18N.t("save"))}</button>
@@ -1092,7 +1118,9 @@
               </td>
             </tr>`
           ),
-        })}
+        })}</section>`;
+        }).join("")}
+        </div>
         <p id="special-empty" class="muted" role="status" hidden>${esc(I18N.t("No matching settings."))}</p>
       </div>
     `;
@@ -1109,6 +1137,9 @@
         tr.hidden = (changed.checked && tr.dataset.nondefault !== "true") || !tr.dataset.specRow.toLowerCase().includes(q);
         if (!tr.hidden) any = true;
       });
+      host.querySelectorAll("[data-spec-group]").forEach(group => {
+        if (group.dataset.specGroup != null) group.hidden = !group.querySelector("[data-spec-row]:not([hidden])");
+      });
       empty.hidden = any;
     }
     filter.addEventListener("input", applyFilters);
@@ -1122,6 +1153,10 @@
       const input = row.querySelector("[data-spec-input]");
       const apply = async () => {
         clearFieldError(input);
+        if (!reset && input.type === "number" && !input.validity.valid) {
+          revealError(markFieldError(input, constraintMessage(input)));
+          return;
+        }
         const result = reset
           ? await APP.apiRequest("reset_special", { key }, { method: "POST" })
           : await saveMiscPair(key, input.value);
@@ -1143,6 +1178,11 @@
         const current = APP.state.specialMeta?.find(item => item.key === key);
         if (!current || (reset && !current.is_default)) return;
         input.value = current.type === "boolean" ? String(Number(current.current)) : current.current ?? "";
+        // Storage and pipeline defaults also determine the limits shown on sibling rows.
+        for (const item of APP.state.specialMeta) {
+          const hint = host.querySelector(`[data-spec-input="${item.key}"]`)?.closest?.("td")?.querySelector("[data-spec-effective]");
+          if (hint) hint.textContent = effective(item);
+        }
         row.dataset.nondefault = String(!current.is_default);
         row.querySelector("[data-spec-badge]").hidden = current.is_default;
         row.querySelector("[data-spec-reset]").disabled = current.is_default;

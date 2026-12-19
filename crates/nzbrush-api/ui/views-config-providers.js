@@ -27,6 +27,9 @@
 
   /* ==================== 3. SERVERS ==================== */
   function renderServers(host, cfg, lockBanner) {
+    const inherit = I18N.t("Inherit global default");
+    const policyOptions = [[ "inherit", inherit ], ["1", I18N.t("Enabled")], ["0", I18N.t("Disabled")]];
+    const policy = v => v == null ? "inherit" : String(Number(v));
     // Listed in the order the downloader tries them: priority 0 first; equal
     // priorities keep their configured order (Array.prototype.sort is stable).
     const servers = APP.byServerPriority(cfg.servers || [], (sv) => sv.priority, (sv) => sv.enabled);
@@ -125,7 +128,10 @@
             ${uiField({ id: "srv-retention", param: "retention_days", type: "number", min: 0, label: I18N.t("Retention (days, 0=unlimited)"), value: editing ? editing.retention || 0 : 0 })}
             ${uiField({ id: "srv-expire", param: "expire_date", trim: true, label: I18N.t("Expiry Date (YYYY-MM-DD)"), value: editing ? editing.expire_date || "" : "", placeholder: "YYYY-MM-DD" })}
             ${uiField({ id: "srv-quota", param: "quota", trim: true, label: I18N.t("Quota (e.g. 500G or blank)"), value: editing ? editing.quota || "" : "" })}
-            ${uiField({ id: "srv-pipe", param: "articles_per_request", trim: true, type: "number", min: 1, label: I18N.t("Pipelining Override (blank=default)"), value: editing && editing.articles_per_request != null ? editing.articles_per_request : "" })}
+            ${uiField({ id: "srv-pipe", param: "articles_per_request", trim: true, type: "number", min: 1, max: 64, placeholder: inherit, label: I18N.t("Pipelining Override (blank=default)"), value: editing && editing.articles_per_request != null ? editing.articles_per_request : "" })}
+            ${uiSelect({ id: "srv-adapt", param: "adaptive_pipeline", label: I18N.t("Adaptive pipeline"), options: policyOptions, selected: policy(editing?.adaptive_pipeline) })}
+            ${uiField({ id: "srv-depth", param: "max_pipeline_depth", type: "number", min: 1, max: 64, placeholder: inherit, label: I18N.t("Maximum pipeline depth"), value: editing?.max_pipeline_depth || "" })}
+            ${uiSelect({ id: "srv-conns-auto", param: "adaptive_connections", label: I18N.t("Adaptive connections"), options: policyOptions, selected: policy(editing?.adaptive_connections) })}
             ${uiField({ id: "srv-notes", param: "notes", label: I18N.t("Notes"), value: editing ? editing.notes || "" : "" })}
           </div>
           <div class="row">
