@@ -4,10 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Automatic upper ceiling when `ServerConfig::max_pipeline_depth == 0`.
-pub const DEFAULT_AUTO_MAX_PIPELINE_DEPTH: usize = 12;
-/// Hard safety cap for NNTP command pipeline depth (`1..=64`).
-pub const HARD_MAX_PIPELINE_DEPTH: usize = 64;
+use nzbrush_core::config::{pipeline_depth_bounds, HARD_MAX_PIPELINE_DEPTH};
+
 /// RTT threshold (5 ms) above which deeper pipelining hides non-trivial network BDP latency.
 const NON_TRIVIAL_RTT_US: u64 = 5_000;
 /// High-RTT threshold (20 ms) allowing `+2` ramp steps per evaluation window.
@@ -670,7 +668,7 @@ impl AdaptivePipelineController {
         adaptive_pipeline: bool,
         configured_max_pipeline_depth: usize,
     ) -> Self {
-        let (base, max) = resolve_bounds(base_depth, configured_max_pipeline_depth);
+        let (base, max) = pipeline_depth_bounds(base_depth, configured_max_pipeline_depth);
         Self {
             base_depth: AtomicUsize::new(base),
             adaptive_enabled: AtomicBool::new(adaptive_pipeline),
@@ -702,7 +700,7 @@ impl AdaptivePipelineController {
         adaptive_pipeline: bool,
         configured_max_pipeline_depth: usize,
     ) {
-        let (new_base, new_max) = resolve_bounds(base_depth, configured_max_pipeline_depth);
+        let (new_base, new_max) = pipeline_depth_bounds(base_depth, configured_max_pipeline_depth);
         let mut win = self.window.lock();
         let before = self.current_depth.load(Ordering::Relaxed);
         self.max_depth.store(new_max, Ordering::Relaxed);
@@ -1294,20 +1292,6 @@ fn body_service_time_us(
         (true, _) => service_us,
         (false, Some(fb_us)) if sojourn_us >= fb_us => (sojourn_us - fb_us).max(1_000),
         (false, _) => service_us,
-    }
-}
-
-#[inline]
-fn resolve_bounds(raw_base: usize, configured_max: usize) -> (usize, usize) {
-    if configured_max > 0 {
-        let max_depth = configured_max.clamp(1, HARD_MAX_PIPELINE_DEPTH);
-        let effective_base = raw_base.clamp(1, HARD_MAX_PIPELINE_DEPTH).min(max_depth);
-        (effective_base, max_depth)
-    } else {
-        let effective_base = raw_base.clamp(1, HARD_MAX_PIPELINE_DEPTH);
-        let max_depth =
-            effective_base.clamp(DEFAULT_AUTO_MAX_PIPELINE_DEPTH, HARD_MAX_PIPELINE_DEPTH);
-        (effective_base, max_depth)
     }
 }
 

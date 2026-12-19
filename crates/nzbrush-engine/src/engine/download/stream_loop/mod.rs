@@ -293,10 +293,12 @@ impl NzbEngine {
         let control_for_stream = stream_control.clone();
         use crate::engine::live_download::{Reading, Signal};
         let mut probe = self.live_downloads.register(&job.nzo_id);
-        let mut timeline = super::timeline::Timeline::new(dl_start);
+        let mut timeline = cfg
+            .download_timeline
+            .then(|| super::timeline::Timeline::new(dl_start));
         let mut flight_started = Instant::now();
         let mut tail_metrics = super::tail_metrics::TailMetrics::new();
-        let mut hedges = super::tail_hedges::TailHedges::default();
+        let mut hedges = super::tail_hedges::TailHedges::with_delay(cfg.tail_hedge_delay_ms);
         let stream_handle = tokio::spawn(async move {
             pool_clone
                 .fetch_stream_ordered(work_rx, stream_opts, res_tx, control_for_stream)
@@ -592,9 +594,13 @@ impl NzbEngine {
                                     ..Default::default()
                                 },
                             );
-                            timeline.handles(Instant::now(), telemetry.accepted_bytes, true);
+                            if let Some(timeline) = &mut timeline {
+                                timeline.handles(Instant::now(), telemetry.accepted_bytes, true);
+                            }
                             let permit_res = self.acquire_handle_permit_interruptible(job).await;
-                            timeline.handles(Instant::now(), telemetry.accepted_bytes, false);
+                            if let Some(timeline) = &mut timeline {
+                                timeline.handles(Instant::now(), telemetry.accepted_bytes, false);
+                            }
                             probe.clear_handle_wait();
                             if let Some(since) = file_admission_blocked_since.take() {
                                 telemetry
@@ -836,7 +842,8 @@ impl NzbEngine {
                     hedges.dispatch(
                         &mut dispatch_meta,
                         &control,
-                        effective_depth >= 2
+                        cfg.tail_hedging
+                            && effective_depth >= 2
                             && pending_files.is_empty()
                             && ready_to_send.is_empty()
                             && disk_budget_ok
@@ -1039,22 +1046,24 @@ impl NzbEngine {
                 } else {
                     Signal::Unknown
                 };
-                timeline.observe(
-                    select_started,
-                    telemetry.accepted_bytes,
-                    super::timeline::Reading {
-                        connections: control.active_connection_count(),
-                        inflight,
-                        queued: queued_bytes,
-                        memory: resident_for_wait,
-                        signal: super::timeline::pressure(
-                            signal,
-                            decode_tasks.len() >= decode_limit,
-                            control.has_retrying_work(),
-                            self.pool.speed_limit_bps() > 0,
-                        ),
-                    },
-                );
+                if let Some(timeline) = &mut timeline {
+                    timeline.observe(
+                        select_started,
+                        telemetry.accepted_bytes,
+                        super::timeline::Reading {
+                            connections: control.active_connection_count(),
+                            inflight,
+                            queued: queued_bytes,
+                            memory: resident_for_wait,
+                            signal: super::timeline::pressure(
+                                signal,
+                                decode_tasks.len() >= decode_limit,
+                                control.has_retrying_work(),
+                                self.pool.speed_limit_bps() > 0,
+                            ),
+                        },
+                    );
+                }
                 probe.record(
                     select_started,
                     Reading {
@@ -1810,7 +1819,9 @@ impl NzbEngine {
 
         corrupt_warns.emit_suppressed_summary();
 
-        *trace = timeline.finish(exit_now, telemetry.accepted_bytes);
+        if let Some(timeline) = timeline {
+            *trace = timeline.finish(exit_now, telemetry.accepted_bytes);
+        }
         self.complete_download_phase(
             job,
             DownloadTeardownState {

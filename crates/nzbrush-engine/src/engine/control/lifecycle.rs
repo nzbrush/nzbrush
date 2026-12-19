@@ -261,7 +261,11 @@ impl NzbEngine {
         }
         let persisted_stats = store.list_server_stats().unwrap_or_default();
         let pool = Arc::new(ProviderPool::new(
-            cfg.servers.clone(),
+            cfg.servers
+                .iter()
+                .cloned()
+                .map(|s| cfg.runtime_server(s))
+                .collect(),
             cfg.proxy.clone(),
             cfg.articles_per_request,
             cfg.max_art_tries,

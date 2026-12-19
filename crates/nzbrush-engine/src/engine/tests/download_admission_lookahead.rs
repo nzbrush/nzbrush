@@ -385,6 +385,15 @@ async fn configured_max_inflight_articles_strictly_caps_concurrent_nntp_requests
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hedged_tail_completes_without_waiting_for_stalled_original() {
+    run_tail_policy(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabled_hedging_and_timeline_skip_duplicate_requests_and_trace_storage() {
+    run_tail_policy(false).await;
+}
+
+async fn run_tail_policy(enabled: bool) {
     let data = deterministic_payload(418, 128 * 16384);
     let (xml, bodies, mids) = build_yenc_nzb("hedge", &[("hedge.bin", &data, 16384)]);
     let last = mids[0].last().unwrap();
@@ -404,17 +413,40 @@ async fn hedged_tail_completes_without_waiting_for_stalled_original() {
             cfg.servers[0].articles_per_request = Some(2);
         })
         .build();
-    let run = tokio::time::timeout(
-        Duration::from_secs(8),
-        engine.add_and_run_idle("hedge.nzb", &xml, AddJobOptions::default()),
-    )
-    .await;
+    engine.update_config(|cfg| {
+        cfg.tail_hedging = enabled;
+        cfg.tail_hedge_delay_ms = 500;
+        cfg.download_timeline = enabled;
+    });
+    let attempt = engine.add_and_run_idle("hedge.nzb", &xml, AddJobOptions::default());
+    let run=tokio::time::timeout(Duration::from_secs(8),async {
+        tokio::pin!(attempt);
+        if !enabled {
+            tokio::select! {
+                _=&mut attempt => panic!("unexpected duplicate bypassed stalled original"),
+                _=async {
+                    while srv.request_count_for(last)==0 {tokio::time::sleep(Duration::from_millis(20)).await;}
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                } => srv.release_all(),
+            }
+        }
+        attempt.await
+    }).await;
     srv.release_all();
     let id = run.expect("losing socket blocked stream completion");
     let hist = engine.assert_history_completed(&id);
     assert_eq!(std::fs::read(&hist.storage).unwrap(), data);
-    assert_eq!(srv.body_calls(), 129);
-    assert_eq!(srv.request_count_for(last), 2);
+    assert_eq!(srv.body_calls(), 128 + usize::from(enabled));
+    assert_eq!(srv.request_count_for(last), 1 + usize::from(enabled));
+    assert_eq!(
+        !engine
+            .history_timeline(&id)
+            .unwrap()
+            .unwrap()
+            .timeline
+            .is_empty(),
+        enabled
+    );
     assert!(srv.peak_concurrent_bodies() <= 4);
 }
 

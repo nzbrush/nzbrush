@@ -102,7 +102,10 @@ impl NzbEngine {
     /// Sync an already-persisted server configuration into the live `ProviderPool` and clear
     /// transient provider pause/backoff state without re-writing config.
     pub fn upsert_server_live(&self, server: ServerConfig) {
-        self.pool.upsert_server(server);
+        {
+            let cfg = self.config.lock();
+            self.pool.upsert_server(cfg.runtime_server(server));
+        }
         self.provider_auth_paused.store(false, Ordering::SeqCst);
         *self.provider_limit_backoff_until.lock() = None;
         *self.last_provider_pause_key.lock() = None;

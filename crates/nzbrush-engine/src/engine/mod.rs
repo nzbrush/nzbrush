@@ -884,6 +884,7 @@ impl NzbEngine {
         }
         self.pool
             .apply_article_defaults(cfg.articles_per_request, cfg.max_art_tries);
+        self.pool.sync_tuning(cfg);
         self.pool
             .apply_network_config(cfg.proxy.clone(), cfg.bandwidth_limit_bps);
         cfg.proxy.socks5_url != prev_proxy.socks5_url
@@ -1003,7 +1004,9 @@ impl NzbEngine {
 
         let proxy_changed = {
             let mut live = self.config.lock();
-            if live.storage_io_profile != candidate.storage_io_profile {
+            if live.storage_io_profile != candidate.storage_io_profile
+                || live.max_concurrent_unpack != candidate.max_concurrent_unpack
+            {
                 crate::unpack_io::Gate::refresh(&candidate);
             }
             *live = candidate;
@@ -1026,9 +1029,9 @@ impl NzbEngine {
             let prev_max = cfg.bandwidth_max_bps;
             let prev_proxy = cfg.proxy.clone();
             let prev_auth = AuthExposureSnapshot::from_config(&cfg);
-            let old_profile = cfg.storage_io_profile;
+            let old_profile = (cfg.storage_io_profile, cfg.max_concurrent_unpack);
             f(&mut cfg);
-            if old_profile != cfg.storage_io_profile {
+            if old_profile != (cfg.storage_io_profile, cfg.max_concurrent_unpack) {
                 crate::unpack_io::Gate::refresh(&cfg);
             }
             let changed =

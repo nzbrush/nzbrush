@@ -56,7 +56,7 @@ impl Gate {
         if let Some(g) = gates.get(&roots).and_then(Weak::upgrade) {
             return g;
         }
-        let g = Arc::new(Self::new(if hdd { 1 } else { 2 }));
+        let g = Arc::new(Self::new(cfg.unpack_limit(hdd)));
         gates.insert(roots, Arc::downgrade(&g));
         g
     }
@@ -70,11 +70,7 @@ impl Gate {
         for (path, g) in active {
             let profile = detect_storage_io_profile(&path, cfg.storage_io_profile);
             g.limit.store(
-                if profile.profile == ResolvedStorageProfile::Hdd {
-                    1
-                } else {
-                    2
-                },
+                cfg.unpack_limit(profile.profile == ResolvedStorageProfile::Hdd),
                 Ordering::Release,
             );
             g.changed.notify_all();
@@ -193,6 +189,10 @@ mod tests {
         assert!(a.0.iter().zip(&b.0).all(|(x, y)| Arc::ptr_eq(x, y)));
         let g = Gate::for_config(&cfg);
         assert_eq!(g.limit.load(Ordering::Acquire), 2);
+        cfg.max_concurrent_unpack = 3;
+        Gate::refresh(&cfg);
+        assert_eq!(Gate::for_config(&cfg).limit.load(Ordering::Acquire), 3);
+        cfg.max_concurrent_unpack = 0;
         cfg.storage_io_profile = StorageIoProfile::Hdd;
         Gate::refresh(&cfg);
         assert!(a

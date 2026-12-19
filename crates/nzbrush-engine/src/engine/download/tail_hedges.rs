@@ -6,10 +6,10 @@ use super::*;
 const MAX_TAIL: usize = 16;
 const MAX_ACTIVE: usize = 8;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-const GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct TailHedges {
+    delay: Option<Duration>,
     since: Option<Instant>,
     pairs: HashMap<usize, Pair>,
     has_winner: bool,
@@ -30,6 +30,12 @@ enum Race {
 }
 
 impl TailHedges {
+    pub fn with_delay(ms: u64) -> Self {
+        Self {
+            delay: Some(Duration::from_millis(ms.clamp(500, 30000))),
+            ..Self::default()
+        }
+    }
     // Measure a gap in network progress, not time spent in the last 16 articles.
     // Local MD5 completions and disk events must not restart the clock.
     pub fn reset_grace(&mut self) {
@@ -54,7 +60,8 @@ impl TailHedges {
         }
         let quota = (total / 100).clamp(1, MAX_TAIL as u64) as usize;
         if telemetry.hedges_sent >= quota
-            || self.since.get_or_insert_with(Instant::now).elapsed() < GRACE
+            || self.since.get_or_insert_with(Instant::now).elapsed()
+                < self.delay.unwrap_or(Duration::from_secs(2))
             || control.has_retrying_work()
         {
             return;

@@ -792,6 +792,12 @@ impl ProviderPool {
         }
     }
 
+    pub fn sync_tuning(&self, settings: &nzbrush_core::config::Config) {
+        for provider in self.providers.lock().iter() {
+            provider.sync_tuning(settings);
+        }
+    }
+
     /// Apply updated network settings (proxy and download bandwidth cap) live to the pool.
     pub fn apply_network_config(&self, proxy: ProxyConfig, bandwidth_limit_bps: u64) {
         let proxy_changed = {

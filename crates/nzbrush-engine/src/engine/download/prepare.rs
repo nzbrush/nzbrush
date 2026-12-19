@@ -753,6 +753,7 @@ impl NzbEngine {
                 .iter()
                 .filter(|s| s.enabled)
                 .map(|s| {
+                    let s = cfg.runtime_server(s.clone());
                     let server_base = s.articles_per_request.unwrap_or(effective_depth).max(1);
                     if s.adaptive_pipeline {
                         nzbrush_nntp::pool::AdaptivePipelineController::new(

@@ -180,6 +180,11 @@ pub struct ServerConfig {
     /// backlog, and transient error / backpressure signals.
     #[serde(default = "default_true")]
     pub adaptive_pipeline: bool,
+    /// Explicit enable overrides a disabled global default. Legacy false stays fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_pipeline_override: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_connections: Option<bool>,
     /// Upper ceiling for adaptive NNTP pipeline depth (`0` = automatic ceiling `12`;
     /// when `> 0`, clamped to `1..=64`).
     #[serde(default)]
@@ -213,6 +218,8 @@ impl Default for ServerConfig {
             expire_date: None,
             articles_per_request: None,
             adaptive_pipeline: true,
+            adaptive_pipeline_override: None,
+            adaptive_connections: None,
             max_pipeline_depth: 0,
         }
     }
@@ -1298,6 +1305,13 @@ pub struct Config {
     pub allow_incomplete_nzb: bool,
     pub new_nzb_on_failure: bool,
     pub articles_per_request: usize,
+    pub adaptive_pipeline: bool,
+    pub max_pipeline_depth: usize,
+    pub adaptive_connections: bool,
+    pub tail_hedging: bool,
+    pub tail_hedge_delay_ms: u64,
+    pub max_concurrent_unpack: usize,
+    pub download_timeline: bool,
     pub article_cache_limit_bytes: usize,
     pub max_inflight_articles: usize,
     pub max_open_file_handles: usize,
@@ -1428,6 +1442,13 @@ impl Default for Config {
             allow_incomplete_nzb: false,
             new_nzb_on_failure: false,
             articles_per_request: 2,
+            adaptive_pipeline: true,
+            max_pipeline_depth: 0,
+            adaptive_connections: true,
+            tail_hedging: true,
+            tail_hedge_delay_ms: 2000,
+            max_concurrent_unpack: 0,
+            download_timeline: true,
             article_cache_limit_bytes: 64 * 1024 * 1024, // 64 MiB
             max_inflight_articles: 256,
             max_open_file_handles: 64,
@@ -1495,7 +1516,50 @@ impl Default for Config {
     }
 }
 
+/// Automatic upper ceiling when `ServerConfig::max_pipeline_depth == 0`.
+pub const DEFAULT_AUTO_MAX_PIPELINE_DEPTH: usize = 12;
+/// Hard safety cap for NNTP command pipeline depth (`1..=64`).
+pub const HARD_MAX_PIPELINE_DEPTH: usize = 64;
+
+pub fn pipeline_depth_bounds(raw_base: usize, configured_max: usize) -> (usize, usize) {
+    if configured_max > 0 {
+        let max_depth = configured_max.clamp(1, HARD_MAX_PIPELINE_DEPTH);
+        let effective_base = raw_base.clamp(1, HARD_MAX_PIPELINE_DEPTH).min(max_depth);
+        (effective_base, max_depth)
+    } else {
+        let effective_base = raw_base.clamp(1, HARD_MAX_PIPELINE_DEPTH);
+        let max_depth =
+            effective_base.clamp(DEFAULT_AUTO_MAX_PIPELINE_DEPTH, HARD_MAX_PIPELINE_DEPTH);
+        (effective_base, max_depth)
+    }
+}
+
 impl Config {
+    /// Resolve a runtime copy only. Never persist inherited settings as overrides.
+    pub fn runtime_server(&self, mut server: ServerConfig) -> ServerConfig {
+        let legacy_fixed = !server.adaptive_pipeline && server.adaptive_pipeline_override.is_none();
+        server.adaptive_pipeline = server
+            .adaptive_pipeline_override
+            .unwrap_or(server.adaptive_pipeline && self.adaptive_pipeline);
+        server.adaptive_connections = Some(
+            server
+                .adaptive_connections
+                .unwrap_or(!legacy_fixed && self.adaptive_connections),
+        );
+        if server.max_pipeline_depth == 0 {
+            server.max_pipeline_depth = self.max_pipeline_depth;
+        }
+        server
+    }
+
+    pub fn unpack_limit(&self, hdd: bool) -> usize {
+        match self.max_concurrent_unpack {
+            0 if hdd => 1,
+            0 => 2,
+            n => n.min(4),
+        }
+    }
+
     pub fn download_quota_limit(&self) -> u64 {
         if self.quota_period == QuotaPeriod::None {
             0

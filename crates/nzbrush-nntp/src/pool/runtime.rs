@@ -83,6 +83,7 @@ pub struct ProviderRuntime {
     worker_starved_wait_us: AtomicU64,
     active_worker_conns: ActiveWorkerConnTelemetry,
     tls_config_cache: Mutex<Option<(u64, Arc<rustls::ClientConfig>)>>,
+    adaptive_connections: AtomicBool,
     adaptive_pipeline: AdaptivePipelineController,
     health: ProviderHealth,
     stats: ProviderStats,
@@ -120,6 +121,9 @@ impl ProviderRuntime {
         let enabled = cfg.enabled;
         let required = cfg.required;
         Self {
+            adaptive_connections: AtomicBool::new(
+                cfg.adaptive_connections.unwrap_or(cfg.adaptive_pipeline),
+            ),
             config: Mutex::new(cfg),
             enabled_flag: AtomicBool::new(enabled),
             required_flag: AtomicBool::new(required),
@@ -186,6 +190,29 @@ impl ProviderRuntime {
         self.config.lock().name == name
     }
 
+    pub(super) fn sync_tuning(&self, settings: &nzbrush_core::config::Config) {
+        let mut current = self.config.lock();
+        let Some(raw) = settings.servers.iter().find(|s| s.name == current.name) else {
+            return;
+        };
+        let resolved = settings.runtime_server(raw.clone());
+        if (
+            current.adaptive_pipeline,
+            current.max_pipeline_depth,
+            current.adaptive_connections,
+        ) != (
+            resolved.adaptive_pipeline,
+            resolved.max_pipeline_depth,
+            resolved.adaptive_connections,
+        ) {
+            current.adaptive_pipeline = resolved.adaptive_pipeline;
+            current.max_pipeline_depth = resolved.max_pipeline_depth;
+            current.adaptive_connections = resolved.adaptive_connections;
+            drop(current);
+            self.update_config(&resolved, settings.articles_per_request);
+        }
+    }
+
     pub(super) fn update_config(&self, cfg: &ServerConfig, default_pipeline_depth: usize) {
         let base_depth = cfg
             .articles_per_request
@@ -196,7 +223,9 @@ impl ProviderRuntime {
             cfg.adaptive_pipeline,
             cfg.max_pipeline_depth,
         );
-        if !cfg.adaptive_pipeline {
+        let adaptive = cfg.adaptive_connections.unwrap_or(cfg.adaptive_pipeline);
+        self.adaptive_connections.store(adaptive, Ordering::Release);
+        if !adaptive {
             self.reset_connection_budget();
         }
     }
@@ -246,7 +275,9 @@ impl ProviderRuntime {
 
     pub(super) fn observe_connections(&self, bytes: u64, busy: bool, unlimited: bool) {
         let mut window = self.connection_window.lock();
-        let enabled = unlimited && self.is_adaptive_pipeline() && !self.has_high_priority_waiters();
+        let enabled = unlimited
+            && self.adaptive_connections.load(Ordering::Acquire)
+            && !self.has_high_priority_waiters();
         if let Some(cap) = window.sample(
             Instant::now(),
             bytes,
@@ -892,6 +923,27 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, Notify};
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn tuning_defaults_do_not_override_fixed_servers_or_couple_connection_scaling() {
+        let mut cfg = nzbrush_core::config::Config::default();
+        let server = ServerConfig::default();
+        let runtime = ProviderRuntime::new(server.clone(), None);
+        cfg.servers.push(server);
+        cfg.adaptive_pipeline = false;
+        cfg.max_pipeline_depth = 5;
+        runtime.sync_tuning(&cfg);
+        assert!(!runtime.is_adaptive_pipeline());
+        assert!(runtime.adaptive_connections.load(Ordering::Acquire));
+        assert_eq!(runtime.adaptive_pipeline.max_depth(), 5);
+        cfg.servers[0].adaptive_pipeline_override = Some(true);
+        cfg.servers[0].adaptive_connections = Some(false);
+        cfg.servers[0].max_pipeline_depth = 19;
+        runtime.sync_tuning(&cfg);
+        assert!(runtime.is_adaptive_pipeline());
+        assert!(!runtime.adaptive_connections.load(Ordering::Acquire));
+        assert_eq!(runtime.adaptive_pipeline.max_depth(), 19);
+    }
 
     fn generate_test_certs() -> (String, CertificateDer<'static>, PrivateKeyDer<'static>) {
         let ca_key = KeyPair::generate().unwrap();
