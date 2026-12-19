@@ -252,7 +252,8 @@ pub(super) fn inspect_discovered_par2_coverage(
             .and_then(|n| n.to_str())
             .and_then(par2_base_stem)
         {
-            if required_stems.is_some_and(|wanted| wanted.contains(&stem)) {
+            if !named.contains(&stem) && required_stems.is_some_and(|wanted| wanted.contains(&stem))
+            {
                 let mut hdr = [0u8; 48];
                 if std::fs::File::open(&p)
                     .and_then(|mut f| f.read_exact(&mut hdr))
