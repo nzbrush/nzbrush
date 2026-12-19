@@ -280,6 +280,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         .flatten()
         .filter(|b| b.status == JobStatus::Verifying);
     sync_live_user_edits_with_baseline(store, job, verifying_baseline.as_ref());
+    check_destination_space(cfg, job).await?;
 
     if fast_lane {
         let s = job.script.trim();
@@ -486,4 +487,15 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         pp_perf,
     )
     .await
+}
+
+async fn check_destination_space(cfg: &Config, job: &JobRecord) -> Result<()> {
+    if cfg.complete_free != 0 {
+        let (dir, _) = fs_ops::resolve_job_target_dir(cfg, &job.category);
+        nzbrush_core::sorting::assert_within_allowed_roots(&dir, &cfg.effective_root_dirs())?;
+        if let Some(msg) = crate::space_warning(&dir, cfg.complete_free, "Completed folder").await {
+            return Err(nzbrush_core::error::NzbError::DiskFull(msg));
+        }
+    }
+    Ok(())
 }

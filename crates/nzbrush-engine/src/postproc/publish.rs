@@ -742,6 +742,7 @@ pub(super) async fn stage_and_publish_output(
 ) -> Result<PostProcResult> {
     let full_publish_start = Instant::now();
     super::sync_live_user_edits_with_baseline(store, job, verifying_baseline);
+    super::check_destination_space(cfg, job).await?;
 
     // Step 3: Gather candidate files & evaluate sorting/deobfuscation plans BEFORE creating
     // staging links so same-FS directory-level fast paths can avoid O(N) hardlink+unlink loops.

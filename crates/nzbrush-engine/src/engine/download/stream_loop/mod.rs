@@ -51,6 +51,11 @@ impl NzbEngine {
         let bytes_downloaded_at_start = job.bytes_downloaded;
         let cfg = self.config_snapshot();
 
+        let floor = cfg.min_free_space_bytes;
+        if let Some(msg) = crate::space_warning(&job.work_dir, floor, "Download folder").await {
+            return Ok(DownloadPhaseOutcome::PausedByDiskFull(msg));
+        }
+
         let PreparedDownload {
             cooldown_warnings_at_start,
             all_files,
@@ -355,7 +360,27 @@ impl NzbEngine {
         let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let mut last_space_check = Instant::now();
         loop {
+            if floor != 0
+                && last_space_check.elapsed() >= Duration::from_secs(2)
+                && !control.is_stop_sending()
+            {
+                if let Some(msg) =
+                    crate::space_warning(&job.work_dir, floor, "Download folder").await
+                {
+                    control.request_abort();
+                    work_tx.take();
+                    admission::clear_ready_to_send(
+                        &mut ready_to_send,
+                        &mut dispatch_meta,
+                        &mut active_files,
+                    );
+                    early_outcome = Some(DownloadPhaseOutcome::PausedByDiskFull(msg));
+                    break;
+                }
+                last_space_check = Instant::now();
+            }
             let open_handles_cap = self.open_handles_capacity.load(Ordering::Acquire);
             let DiskPollStep {
                 ready_to_finalize,

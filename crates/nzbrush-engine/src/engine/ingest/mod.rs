@@ -1277,6 +1277,23 @@ mod tests {
         assert_eq!(job.status, JobStatus::Paused);
     }
 
+    #[tokio::test]
+    async fn download_space_floor_pauses_before_network_io() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.min_free_space_bytes = u64::MAX;
+        let engine = NzbEngine::new(cfg).unwrap();
+        let add = engine
+            .add_nzb_bytes("test.nzb", minimal_nzb_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let mut job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
+        assert!(matches!(
+            engine.download_job_files(&mut job).await.unwrap(),
+            super::super::checkpoint::DownloadPhaseOutcome::PausedByDiskFull(_)
+        ));
+    }
+
     #[test]
     fn sanitize_log_filename_redacts_braced_passwords_and_urls() {
         assert_eq!(

@@ -1,5 +1,20 @@
 use super::*;
 
+#[tokio::test]
+async fn complete_space_floor_pauses_before_publish_and_preserves_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = PostProcTestHarness::new(tmp.path(), "space_floor", &["example.mkv"]);
+    h.cfg.complete_free = u64::MAX;
+    let src = h.write_work_file("example.mkv", b"original");
+    h.mark_all_completed(&["example.mkv"]);
+    assert!(matches!(
+        h.run().await,
+        Err(nzbrush_core::error::NzbError::DiskFull(_))
+    ));
+    assert_eq!(std::fs::read(src).unwrap(), b"original");
+    assert!(!h.cfg.complete_dir.join("space_floor").exists());
+}
+
 #[test]
 fn sanitize_error_paths_strips_local_paths_and_preserves_messages() {
     for (raw, expected) in [

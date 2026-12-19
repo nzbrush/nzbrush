@@ -69,8 +69,40 @@ pub fn disk_space_exact(path: &Path) -> Option<DiskSpace> {
     }
 }
 
-/// Non-unix targets do not report disk space.
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn disk_space_exact(path: &Path) -> Option<DiskSpace> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    let mut space = DiskSpace {
+        available: 0,
+        total: 0,
+    };
+    // SAFETY: the path is NUL-terminated and both output pointers remain writable.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut space.available,
+            &mut space.total,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(space)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn disk_space_exact(_path: &Path) -> Option<DiskSpace> {
     None
 }
