@@ -1402,6 +1402,7 @@ pub struct Config {
     pub enable_filejoin: bool,
     pub enable_tsjoin: bool,
     pub ext_rename_ignore: Vec<String>,
+    pub max_foldername_length: usize,
     pub enable_season_sorting: bool,
     pub direct_unpack: bool,
     pub flat_unpack: bool,
@@ -1561,6 +1562,7 @@ impl Default for Config {
             enable_filejoin: false,
             enable_tsjoin: false,
             ext_rename_ignore: Vec::new(),
+            max_foldername_length: 245,
             enable_season_sorting: true,
             direct_unpack: true,
             flat_unpack: false,
@@ -1671,6 +1673,22 @@ impl Config {
             self.par2_threads
         } else {
             self.par2_file_threads.min(64)
+        }
+    }
+
+    /// Character limit in addition to the filesystem-safe UTF-8 byte caps.
+    pub fn folder_component<'a>(&self, component: &'a str) -> &'a str {
+        let Some((at, _)) = component
+            .char_indices()
+            .nth(self.max_foldername_length.clamp(1, 245))
+        else {
+            return component;
+        };
+        let shortened = component[..at].trim_end_matches([' ', '.']);
+        if shortened.is_empty() {
+            "_"
+        } else {
+            shortened
         }
     }
 

@@ -928,7 +928,12 @@ pub fn plan_file_sort_in_root(
             let safe_path = if norm_path.as_os_str().is_empty() {
                 PathBuf::from(normalize_name(&effective_filename, cfg))
             } else {
-                norm_path
+                let mut bounded = PathBuf::new();
+                for folder in norm_path.parent().into_iter().flat_map(Path::iter) {
+                    bounded.push(cfg.folder_component(&folder.to_string_lossy()));
+                }
+                bounded.push(norm_path.file_name().unwrap());
+                bounded
             };
             return SortPlan {
                 relative_output_path: safe_path,
@@ -962,9 +967,10 @@ pub fn plan_file_sort_in_root(
                 let norm_parent: PathBuf = parent_rel
                     .components()
                     .filter_map(|c| match c {
-                        std::path::Component::Normal(s) => {
-                            Some(normalize_name(&s.to_string_lossy(), cfg))
-                        }
+                        std::path::Component::Normal(s) => Some(
+                            cfg.folder_component(&normalize_name(&s.to_string_lossy(), cfg))
+                                .to_owned(),
+                        ),
                         _ => None,
                     })
                     .filter(|seg| !seg.is_empty() && seg != "." && seg != "..")
@@ -1196,6 +1202,28 @@ pub fn collect_files_recursive(dir: &Path) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn folder_length_caps_nested_components_by_character_and_preserves_filename() {
+        let mut cfg = Config::with_base_dir(Path::new("."));
+        cfg.max_foldername_length = 4;
+        assert_eq!(cfg.folder_component("....title"), "_");
+        assert_eq!(cfg.folder_component("ab. cd"), "ab");
+        cfg.sorting.push(crate::config::SortingRule {
+            name: "sort".into(),
+            enabled: true,
+            sort_type: crate::config::SortType::Generic,
+            categories: vec![],
+            template: "第一二三四/Season/%fn".into(),
+            min_size_bytes: 0,
+            multipart_label: String::new(),
+        });
+        let plan = plan_file_sort("job", "", Path::new("Episode.mkv"), 50, &cfg);
+        assert_eq!(
+            plan.relative_output_path,
+            Path::new("第一二三/Seas/Episode.mkv")
+        );
+    }
 
     #[test]
     fn extension_ignore_blocks_automatic_deobfuscation_but_not_explicit_sorting() {

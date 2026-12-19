@@ -1284,7 +1284,7 @@ pub(super) async fn stage_and_publish_output(
     let desired_dest = if omit_subdir {
         target_base.clone()
     } else {
-        target_base.join(nzbrush_core::nzb::sanitize_dir_name(&job.name))
+        target_base.join(cfg.folder_component(&nzbrush_core::nzb::sanitize_dir_name(&job.name)))
     };
     let try_direct_work_dir_rename = use_non_mutating_work_dir_plan
         && !omit_subdir

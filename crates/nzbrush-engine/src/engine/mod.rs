@@ -1779,6 +1779,7 @@ fn is_job_owned_directory(canon_dir: &Path, job_name: &str, nzo_id: &str, cfg: &
         return true;
     }
     let sanitized = nzbrush_core::nzb::sanitize_dir_name(job_name);
+    let sanitized = cfg.folder_component(&sanitized);
     if sanitized.is_empty() {
         return false;
     }
@@ -1786,7 +1787,7 @@ fn is_job_owned_directory(canon_dir: &Path, job_name: &str, nzo_id: &str, cfg: &
         return true;
     }
     // `unique_dir_path` appends `.1`, `.2`, ... when colliding with an existing job directory
-    if let Some(rest) = base.strip_prefix(&sanitized) {
+    if let Some(rest) = base.strip_prefix(sanitized) {
         if let Some(num) = rest.strip_prefix('.') {
             if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
                 return true;
