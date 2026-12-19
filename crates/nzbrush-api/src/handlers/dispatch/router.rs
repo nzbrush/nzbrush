@@ -231,6 +231,7 @@ pub(super) async fn dispatch_api(
             | "restore_auto_backup"
             | "restore_uploaded_backup"
             | "preview_backup_restore"
+            | "network_selftest"
             | "sqlite_maintenance"
     ) {
         if !is_post {
@@ -240,7 +241,9 @@ pub(super) async fn dispatch_api(
                 StatusCode::METHOD_NOT_ALLOWED,
                 req_start,
             );
-            let err_msg = if mode == "sqlite_maintenance" {
+            let err_msg = if mode == "network_selftest" {
+                "Network diagnostics require HTTP POST"
+            } else if mode == "sqlite_maintenance" {
                 "SQLite maintenance actions require HTTP POST"
             } else {
                 "Auto-backup actions require HTTP POST"

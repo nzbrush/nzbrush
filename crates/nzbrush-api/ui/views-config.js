@@ -238,6 +238,10 @@
             ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: `${I18N.t("Max Line Speed (bandwidth_max, e.g. 100M)")} · ${settingTiming("hot")}`, value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
             ${m.local_ranges ? uiField({ id: "g-local_ranges", param: "local_ranges", trim: true, label: listLabel(I18N.t("Local IPs or CIDRs (replaces private network defaults)"), "hot"), value: m.local_ranges.join(", ") }) : ""}
             ${m.host_whitelist ? uiField({ id: "g-host_whitelist", param: "host_whitelist", trim: true, label: listLabel(I18N.t("Allowed hosts (include your current host, omit ports)"), "hot"), value: m.host_whitelist.join(", ") }) : ""}
+            ${m.selftest_host != null ? `<div class="stack">
+              ${uiField({id:"g-selftest",param:"selftest_host",trim:true,label:I18N.t("HTTPS test host (save first, bypasses proxies)"),value:m.selftest_host,placeholder:"ip.example.org"})}
+              <div class="row"><button type="button" class="secondary sm" id="g-test-ip">${esc(I18N.t("Test Connection"))}</button><output id="g-test-address"></output></div>
+            </div>` : ""}
             ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges"), "hot"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
             ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: listLabel(I18N.t("Script environment variable prefixes"), "next_use"), value: (m.script_env_prefixes || []).join(", ") })}
             <div class="stack">
@@ -378,6 +382,36 @@
     };
     document.getElementById("g-follow-language")?.addEventListener("click", followLanguage);
     void loadHttps(m, getBackupWritePerm, invalidateHash);
+    const testHost = m.selftest_host != null && document.getElementById("g-selftest");
+    const checkIp = document.getElementById("g-test-ip");
+    if (testHost && checkIp) {
+      const output = document.getElementById("g-test-address");
+      let pending = false;
+      const syncCheck = () => {
+        checkIp.disabled = pending || !getBackupWritePerm().canWriteConfig ||
+          !m.selftest_host || testHost.value.trim().toLowerCase() !== m.selftest_host;
+        checkIp.textContent = I18N.t(pending ? "Testing…" : "Test Connection");
+      };
+      syncCheck();
+      testHost.addEventListener("input", () => { output.textContent = ""; syncCheck(); });
+      checkIp.addEventListener("click", async () => {
+        if (checkIp.disabled) return;
+        const identity = APP.getIdentitySeq();
+        const target = m.selftest_host;
+        pending = true;
+        syncCheck();
+        output.textContent = "";
+        try {
+          const r = await APP.apiRequest("network_selftest", {}, {method:"POST"});
+          if (identity !== APP.getIdentitySeq() || target !== testHost.value.trim().toLowerCase()) return;
+          const format = p => p ? [p.ip, "HTTP " + p.http, p.elapsed_ms + " ms"].filter(Boolean).join(" · ") : "—";
+          output.textContent = r.ok ? "IPv4 " + format(r.data.ipv4) + " / IPv6 " + format(r.data.ipv6) : I18N.t("Failed");
+        } finally {
+          pending = false;
+          syncCheck();
+        }
+      });
+    }
     bindMiscForm("cfg-general-form", {
       onSaved(key, value) {
         // The form posts every field, including an unchanged server default.

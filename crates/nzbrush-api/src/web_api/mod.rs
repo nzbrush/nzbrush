@@ -2,6 +2,7 @@ mod compat;
 mod helpers;
 mod integrations;
 mod migrate;
+pub(crate) mod network_test;
 
 use helpers::resolve_path_within_roots;
 pub(crate) use helpers::{
@@ -85,6 +86,7 @@ pub(crate) async fn dispatch_web_api(
             })
             .await
         }
+        "network_selftest" => network_test::run(&cfg.selftest_host).await,
         "test_server" => handle_test_server(engine, &params).await,
         "set_sorting" => handle_set_sorting(engine, &params),
         "del_sorting" => handle_del_sorting(engine, &params),

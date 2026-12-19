@@ -1519,5 +1519,6 @@
   "Check GitHub for new NZBrush releases daily": "Buscar novas versões do NZBrush no GitHub diariamente",
   "Local IPs or CIDRs (replaces private network defaults)": "IPs ou CIDRs locais (substituem as redes privadas padrão)",
   "Allowed hosts (include your current host, omit ports)": "Hosts permitidos (inclua o atual, sem portas)",
-  "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "Faz backup automático da configuração TOML e do banco SQLite sem dados sensíveis e remove backups antigos."
+  "Automatically back up sanitized TOML configuration and SQLite state, rotating older backups.": "Faz backup automático da configuração TOML e do banco SQLite sem dados sensíveis e remove backups antigos.",
+  "HTTPS test host (save first, bypasses proxies)": "Host de teste HTTPS (salve antes, sem proxy)"
 }

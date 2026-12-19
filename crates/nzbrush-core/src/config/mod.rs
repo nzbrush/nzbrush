@@ -1311,6 +1311,9 @@ pub struct Config {
     pub local_ranges: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_host_whitelist")]
     pub host_whitelist: Vec<String>,
+    /// Optional public DNS name for an explicit, direct dual-stack HTTPS check.
+    #[serde(default)]
+    pub selftest_host: String,
     /// Trusted reverse-proxy IPs/CIDRs for X-Forwarded-For.
     pub xff_trusted_hosts: Vec<String>,
 
@@ -1512,6 +1515,7 @@ impl Default for Config {
             inet_exposure: InetExposure::FullWeb,
             local_ranges: Vec::new(),
             host_whitelist: Vec::new(),
+            selftest_host: String::new(),
             xff_trusted_hosts: Vec::new(),
             proxy: ProxyConfig::default(),
             logging: LoggingConfig::default(),

@@ -258,9 +258,14 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
     };
     if !local
         && settings.iter().any(|(key, _)| {
-            ["backup_dir", "local_ranges", "host_whitelist"]
-                .iter()
-                .any(|k| key.trim().eq_ignore_ascii_case(k))
+            [
+                "backup_dir",
+                "local_ranges",
+                "host_whitelist",
+                "selftest_host",
+            ]
+            .iter()
+            .any(|k| key.trim().eq_ignore_ascii_case(k))
         })
     {
         return (
@@ -487,6 +492,14 @@ fn apply_misc_setting(
             }
             c.host_whitelist = items;
             return misc_ok("host_whitelist", &c.host_whitelist);
+        }
+        "selftest_host" => {
+            let host = value.trim().to_ascii_lowercase();
+            if !host.is_empty() && !crate::web_api::network_test::valid_host(&host) {
+                return bad_request("Expected a public DNS name without protocol, port or path");
+            }
+            c.selftest_host = host;
+            return misc_ok("selftest_host", &c.selftest_host);
         }
         "backup_dir" => {
             let v = value.trim();

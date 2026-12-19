@@ -361,6 +361,7 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "set_server"
             | "del_server"
             | "test_server"
+            | "network_selftest"
             | "set_category"
             | "del_category"
             | "set_sorting"
@@ -715,6 +716,9 @@ pub(crate) fn authorize_api_action(
         return Err(NO_CREDENTIALS_CONFIGURED_MSG);
     }
 
+    if mode == "network_selftest" && !client.is_local {
+        return Err("Local access required");
+    }
     // External access level gate
     if !client.is_local {
         match cfg.inet_exposure {

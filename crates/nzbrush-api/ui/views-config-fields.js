@@ -192,6 +192,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-bwmax", "bandwidth_max", "Max Line Speed (bandwidth_max, e.g. 100M)"],
       ["g-local_ranges", "local_ranges", "Local IPs or CIDRs (replaces private network defaults)"],
       ["g-host_whitelist", "host_whitelist", "Allowed hosts (include your current host, omit ports)"],
+      ["g-selftest", "selftest_host", "HTTPS test host (save first, bypasses proxies)"],
       ["g-xff", "xff_trusted_hosts", "Trusted proxy hosts and CIDR ranges"],
       ["g-prefixes", "script_env_prefixes", "Script environment variable prefixes"],
       ["g-lang", "language", "Default UI Language"],

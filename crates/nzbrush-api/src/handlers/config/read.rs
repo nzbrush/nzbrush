@@ -623,6 +623,9 @@ pub(in super::super) fn handle_get_config(
             if matches_kw("host_whitelist") {
                 misc.insert("host_whitelist".into(), json!(cfg.host_whitelist));
             }
+            if matches_kw("selftest_host") {
+                misc.insert("selftest_host".into(), json!(cfg.selftest_host));
+            }
             if matches_kw("backup_dir") {
                 misc.insert("backup_dir".into(), json!(opt_path_str(&cfg.backup_dir)));
             }

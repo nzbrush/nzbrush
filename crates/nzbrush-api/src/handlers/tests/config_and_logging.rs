@@ -901,6 +901,8 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
     let engine = NzbEngine::with_config_path(cfg, path.clone()).unwrap();
     let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
     let query = "mode=set_config&section=misc&keyword=batch";
+    assert_eq!(api.get_resp("mode=network_selftest").await.status(), 405);
+    assert_eq!(api.post_resp("mode=network_selftest").await.status(), 400);
     let flags = [
         "fulldisk_autoresume",
         "wait_for_dfolder",
@@ -941,6 +943,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
         .collect::<Vec<_>>();
     entries.extend([
         ("auto_sort", "remaining asc"),
+        ("selftest_host", "ip.example.org"),
         ("local_ranges", "127.0.0.1, 10.2.0.0/16"),
         ("quota_day", "7 19:30"),
         ("quota_period", "week"),
@@ -979,6 +982,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
     assert_eq!(saved.permissions, "0775");
     let bytes = std::fs::read(&path).unwrap();
     for (k, v) in [
+        ("selftest_host", "untrusted.invalid/?q=test"),
         ("local_ranges", "10.0.0.0/99"),
         ("host_whitelist", "example.com:555"),
         ("quota_day", "8 12:30"),
