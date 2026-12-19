@@ -1,6 +1,25 @@
 use super::*;
 
 #[tokio::test]
+async fn wait_ext_drive_retries_a_temporarily_inaccessible_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    let parent = cfg.complete_dir.clone();
+    let dest = parent.join("movies");
+    std::fs::write(&parent, b"unavailable").unwrap();
+    let cancel = AtomicBool::new(false);
+    cfg.wait_ext_drive = 1;
+    assert!(ensure_publish_target(&cfg, &dest, &cancel).await.is_err());
+    cfg.wait_ext_drive = 2;
+    let (result, ()) = tokio::join!(ensure_publish_target(&cfg, &dest, &cancel), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::remove_file(&parent).unwrap();
+    });
+    result.unwrap();
+    assert!(dest.is_dir());
+}
+
+#[tokio::test]
 async fn complete_space_floor_pauses_before_publish_and_preserves_source() {
     let tmp = tempfile::tempdir().unwrap();
     let mut h = PostProcTestHarness::new(tmp.path(), "space_floor", &["example.mkv"]);

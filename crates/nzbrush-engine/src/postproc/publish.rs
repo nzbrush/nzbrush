@@ -1233,7 +1233,7 @@ pub(super) async fn stage_and_publish_output(
         ));
     }
 
-    std::fs::create_dir_all(&target_base)?;
+    super::ensure_publish_target(cfg, &target_base, &cancel).await?;
 
     let force_cross = faults.force_cross_device_copy.load(Ordering::SeqCst);
     let fail_after_publish = faults

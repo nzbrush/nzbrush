@@ -489,6 +489,42 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     .await
 }
 
+/// A sleeping destination can fail the first directory operation. Retry before
+/// the commit boundary, checking the path again after each wake-up.
+async fn ensure_publish_target(
+    cfg: &Config,
+    target: &std::path::Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut attempts = cfg.wait_ext_drive.clamp(1, 60);
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(nzbrush_core::error::NzbError::Cancelled);
+        }
+        let dir = target.to_owned();
+        let roots = cfg.effective_root_dirs();
+        let result = tokio::task::spawn_blocking(move || {
+            nzbrush_core::sorting::assert_within_allowed_roots(&dir, &roots)?;
+            Ok(std::fs::create_dir_all(&dir)?)
+        })
+        .await
+        .map_err(|e| nzbrush_core::error::NzbError::Storage(e.to_string()))?;
+        match result {
+            Err(nzbrush_core::error::NzbError::Io(ref e))
+                if attempts > 1
+                    && !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    ) =>
+            {
+                attempts -= 1;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 async fn check_destination_space(cfg: &Config, job: &JobRecord) -> Result<()> {
     if cfg.complete_free != 0 {
         let (dir, _) = fs_ops::resolve_job_target_dir(cfg, &job.category);
