@@ -90,9 +90,9 @@ impl Service {
     }
 
     /// Accept a bounded number of native mDNS questions. Ignore responses,
-    /// probes, and queries that already include known answers.
+    /// probes and malformed packets. Other services may already be known.
     fn query(&self, p: &[u8]) -> Option<bool> {
-        if p.get(2..4)? != [0, 0] || p.get(6..10)? != [0; 4] {
+        if p.get(2..4)? != [0, 0] || p.get(8..10)? != [0; 2] {
             return None;
         }
         let count = u16::from_be_bytes([p[4], p[5]]);
@@ -119,6 +119,13 @@ impl Service {
             {
                 answer = Some(false);
             }
+        }
+        // Skip known-answer RRs from browsers sharing this service type.
+        for _ in 0..u16::from_be_bytes([p[6], p[7]]) {
+            question_name(p, &mut at)?;
+            let len = u16::from_be_bytes([*p.get(at + 8)?, *p.get(at + 9)?]);
+            at += 10 + usize::from(len);
+            p.get(..at)?;
         }
         answer
     }
@@ -231,6 +238,20 @@ mod tests {
         let web = Service::new(&ad, Uuid::nil()).unwrap();
         let mut q = request("_http._tcp.local");
         assert_eq!(web.query(&q), Some(false));
+        let mut known = q.clone();
+        known[7] = 1;
+        assert_eq!(web.query(&known), None);
+        known[7] = 0; // record() increments ANCOUNT.
+        record(
+            &mut known,
+            "_http._tcp.local",
+            PTR,
+            120,
+            &name("NAS._http._tcp.local"),
+        );
+        assert_eq!(web.query(&known), Some(false));
+        known[9] = 1;
+        assert_eq!(web.query(&known), None);
         assert_eq!(web.query(&request(BROWSE)), Some(true));
         assert_eq!(web.query(&request("_ssh._tcp.local")), None);
         for len in 0..q.len() {
