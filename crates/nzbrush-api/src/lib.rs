@@ -281,21 +281,48 @@ pub async fn spawn_http_server_with_state(
     state: ApiState,
     bind_addr: &str,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    let listener = TcpListener::bind(bind_addr).await?;
-    let local_addr = listener.local_addr()?;
+    // Only the symbolic localhost host opts into a second address. Explicit IPs,
+    // wildcards and custom DNS names always keep their original bind semantics.
+    let dual = bind_addr.rsplit_once(':').filter(|(host, _)| {
+        host.eq_ignore_ascii_case("localhost") && state.engine.config_snapshot().ipv6_hosting
+    });
+    let listeners = if let Some((_, port)) = dual {
+        bind_loopbacks(
+            port.parse()
+                .map_err(|_| std::io::Error::other("Invalid port"))?,
+        )
+        .await?
+    } else {
+        vec![TcpListener::bind(bind_addr).await?]
+    };
+    let local_addr = listeners[0].local_addr()?;
     https::retire_tokens(&state);
     if state.aux.https.listener.mode != nzbrush_core::config::HttpsMode::Off {
-        return https::start(state, listener).await;
+        return https::start(state, listeners).await;
     }
     let engine = state.engine.clone();
     let router = build_router_with_state(state);
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { engine.wait_for_shutdown().await })
-        .await;
+        let services = listeners.into_iter().map(|listener| {
+            let shutdown = engine.clone();
+            let service = router
+                .clone()
+                .into_make_service_with_connect_info::<SocketAddr>();
+            async move {
+                let _ = axum::serve(listener, service)
+                    .with_graceful_shutdown(async move { shutdown.wait_for_shutdown().await })
+                    .await;
+            }
+        });
+        futures::future::join_all(services).await;
     });
     Ok((local_addr, handle))
+}
+
+/// Bind both addresses before serving, using the same ephemeral port when requested.
+/// The primary IPv4 endpoint remains the health-check and listener metadata address.
+async fn bind_loopbacks(port: u16) -> std::io::Result<Vec<TcpListener>> {
+    let v4 = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let v6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, v4.local_addr()?.port())).await?;
+    Ok(vec![v4, v6])
 }

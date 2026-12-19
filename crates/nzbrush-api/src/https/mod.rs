@@ -221,13 +221,19 @@ async fn secure_cookie(mut response: Response) -> Response {
 }
 pub(super) async fn start(
     state: ApiState,
-    http: TcpListener,
+    http: Vec<TcpListener>,
 ) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     nzbrush_engine::http_client::ensure_rustls_crypto_provider();
-    let addr = http.local_addr()?;
+    let addr = http[0].local_addr()?;
     let c = &state.aux.https.listener;
     c.validate(addr.port()).map_err(io::Error::other)?;
-    let tls = TcpListener::bind(SocketAddr::new(addr.ip(), c.port)).await?;
+    let mut tls = if http.len() == 2 {
+        crate::bind_loopbacks(c.port).await?
+    } else {
+        vec![TcpListener::bind(SocketAddr::new(addr.ip(), c.port)).await?]
+    };
+    let primary = tls.remove(0);
+    let secondary = tls.pop();
     let cert = if c.mode == HttpsMode::Manual {
         Some(read_manual(c).await.map_err(io::Error::other)?)
     } else {
@@ -243,11 +249,14 @@ pub(super) async fn start(
     let handle = tokio::spawn(async move {
         let mut services = JoinSet::new();
         let router = plain_router(state.clone());
-        services.spawn(async move {
-            if let Err(e) = axum::serve(http, router).await {
-                tracing::error!(error=%e,"HTTP redirect listener stopped")
-            }
-        });
+        for listener in http {
+            let router = router.clone();
+            services.spawn(async move {
+                if let Err(e) = axum::serve(listener, router).await {
+                    tracing::error!(error=%e,"HTTP redirect listener stopped")
+                }
+            });
+        }
         services.spawn(maintain(state.clone()));
         let app = build_router_with_state(state.clone())
             .layer(axum::middleware::map_response(secure_cookie));
@@ -259,7 +268,16 @@ pub(super) async fn start(
                     tracing::error!(?out, "HTTPS background task exited");
                 }
                 Some(_) = connections.join_next() => {}
-                incoming = tls.accept(), if connections.len() < 1024 => {
+                incoming = async {
+                    if let Some(other) = &secondary {
+                        tokio::select! {
+                            result = primary.accept() => result,
+                            result = other.accept() => result,
+                        }
+                    } else {
+                        primary.accept().await
+                    }
+                }, if connections.len() < 1024 => {
                     let Ok((socket, peer)) = incoming else {
                         sleep(Duration::from_millis(100)).await;
                         continue;

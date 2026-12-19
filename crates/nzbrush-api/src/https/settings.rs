@@ -81,9 +81,14 @@ pub(crate) async fn handle(
     }
     if next.mode != HttpsMode::Off
         && (rt.listener.mode == HttpsMode::Off || next.port != rt.listener.port)
-        && TcpListener::bind((engine.effective_host().as_str(), next.port))
-            .await
-            .is_err()
+        && {
+            let host = engine.effective_host();
+            if cfg.ipv6_hosting && host.eq_ignore_ascii_case("localhost") {
+                crate::bind_loopbacks(next.port).await.is_err()
+            } else {
+                TcpListener::bind((host.as_str(), next.port)).await.is_err()
+            }
+        }
     {
         return bad("HTTPS port unavailable");
     }

@@ -402,3 +402,84 @@ async fn manual_tls_serves_separate_intermediate_chain() {
     state.engine.request_shutdown();
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn dual_localhost_stays_on_loopback_for_http_and_https() {
+    let Ok(probe) = crate::bind_loopbacks(0).await else {
+        return;
+    };
+    let tls_port = probe[0].local_addr().unwrap().port();
+    drop(probe);
+    for manual in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = config(&tmp);
+        cfg.ipv6_hosting = true;
+        cfg.host = "localhost".into();
+        if manual {
+            cfg.https.mode = HttpsMode::Manual;
+            cfg.https.port = tls_port;
+            cfg.https.cert_path = tmp.path().join("cert.pem").display().to_string();
+            cfg.https.key_path = tmp.path().join("key.pem").display().to_string();
+            let _client = cert(&cfg.https);
+        }
+        let state = api(&tmp, cfg.clone());
+        let (addr, handle) = crate::spawn_http_server_with_state(state.clone(), "localhost:0")
+            .await
+            .unwrap();
+        assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+        for host in ["127.0.0.1", "[::1]"] {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            assert_eq!(
+                client
+                    .get(format!("http://{host}:{}/healthz", addr.port()))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            if manual {
+                let cert =
+                    reqwest::Certificate::from_pem(&std::fs::read(&cfg.https.cert_path).unwrap())
+                        .unwrap();
+                let tls_client = reqwest::Client::builder()
+                    .no_proxy()
+                    .resolve("localhost", format!("{host}:{tls_port}").parse().unwrap())
+                    .add_root_certificate(cert)
+                    .build()
+                    .unwrap();
+                assert_eq!(
+                    tls_client
+                        .get(format!("https://localhost:{tls_port}/healthz"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    200
+                );
+            }
+        }
+        state.engine.update_config(|cfg| cfg.ipv6_hosting = false);
+        assert!(state
+            .engine
+            .pending_restart_fields()
+            .contains(&"ipv6_hosting"));
+        state.engine.request_shutdown();
+        handle.await.unwrap();
+        let rebound = crate::bind_loopbacks(addr.port()).await.unwrap();
+        drop(rebound);
+    }
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = config(&tmp);
+    cfg.ipv6_hosting = true;
+    let state = api(&tmp, cfg);
+    let (addr, handle) = crate::spawn_http_server_with_state(state.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let v6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, addr.port()))
+        .await
+        .unwrap();
+    drop(v6);
+    state.engine.request_shutdown();
+    handle.await.unwrap();
+}

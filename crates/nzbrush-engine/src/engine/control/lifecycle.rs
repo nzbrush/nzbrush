@@ -309,6 +309,7 @@ impl NzbEngine {
         let pause_on_post_processing = cfg.pause_on_post_processing;
         let startup_host = cfg.host.trim().to_string();
         let startup_port = cfg.port;
+        let startup_ipv6_hosting = cfg.ipv6_hosting;
         let startup_https = cfg.https.clone();
         let startup_url_base = normalize_url_base_str(&cfg.url_base);
 
@@ -335,6 +336,7 @@ impl NzbEngine {
             open_handles_capacity: AtomicUsize::new(initial_open_handles),
             startup_host,
             startup_port,
+            startup_ipv6_hosting,
             startup_https,
             startup_url_base,
             listener_overrides: Mutex::new(ListenerOverrides {
