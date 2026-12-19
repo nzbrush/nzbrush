@@ -125,6 +125,7 @@ pub(super) enum DownloadPhaseOutcome {
     PausedByTemporaryProviderLimit(TemporaryProviderUnavailable),
     PausedByProviderAuth(ProviderAuthFailure),
     PausedByQuota(String),
+    PausedBySpaceFloor(String),
     PausedByDiskFull(String),
     InterruptedForRecovery(String),
     Failed(String),

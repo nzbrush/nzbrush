@@ -198,6 +198,37 @@ impl NzbEngine {
         }
     }
 
+    async fn hold_download_floor(
+        &self,
+        job: &JobRecord,
+        reason: &str,
+        dir: &std::path::Path,
+        limit: u64,
+    ) {
+        if limit == 0 {
+            return;
+        }
+        let cfg = self.config_snapshot();
+        if cfg.min_free_space_bytes == limit
+            && cfg.download_dir == dir
+            && !self.download_floor_paused.swap(true, Ordering::AcqRel)
+        {
+            self.drain_interrupt_notify.notify_waiters();
+            self.notify_queue();
+            tracing::warn!(component="queue",%reason,"Download queue held for free space");
+            self.notifier
+                .dispatch(
+                    &cfg,
+                    NotifyEvent::DiskFull,
+                    "Disk Full",
+                    reason,
+                    Some(&job.category),
+                    Some(&job.nzo_id),
+                )
+                .await;
+        }
+    }
+
     /// Execute the download phase for the next downloadable job and hand it off to
     /// the concurrent post-processing queue (`JobStatus::Verifying`).
     /// Returns `Ok(true)` if a job was downloaded/handled, `Ok(false)` if none was runnable.
@@ -219,25 +250,7 @@ impl NzbEngine {
         };
         if let Some((dir, limit)) = floor {
             if let Some(reason) = crate::space_warning(&dir, limit, "Download folder").await {
-                let cfg = self.config_snapshot();
-                if cfg.min_free_space_bytes == limit
-                    && cfg.download_dir == dir
-                    && !self.download_floor_paused.swap(true, Ordering::AcqRel)
-                {
-                    self.drain_interrupt_notify.notify_waiters();
-                    self.notify_queue();
-                    tracing::warn!(component="queue",%reason,"Download queue held for free space");
-                    self.notifier
-                        .dispatch(
-                            &cfg,
-                            NotifyEvent::DiskFull,
-                            "Disk Full",
-                            &reason,
-                            Some(&job.category),
-                            Some(&job.nzo_id),
-                        )
-                        .await;
-                }
+                Box::pin(self.hold_download_floor(&job, &reason, &dir, limit)).await;
                 return Ok(false);
             }
             if self.should_pause_download(&job)
@@ -507,7 +520,18 @@ impl NzbEngine {
                 self.check_idle_and_end_of_queue().await?;
                 Ok(true)
             }
-            DownloadPhaseOutcome::PausedByUser | DownloadPhaseOutcome::PausedByShutdown => {
+            DownloadPhaseOutcome::PausedByUser
+            | DownloadPhaseOutcome::PausedByShutdown
+            | DownloadPhaseOutcome::PausedBySpaceFloor(_) => {
+                if let DownloadPhaseOutcome::PausedBySpaceFloor(reason) = &dl_outcome {
+                    Box::pin(self.hold_download_floor(
+                        &job,
+                        reason,
+                        &cfg.download_dir,
+                        cfg.min_free_space_bytes,
+                    ))
+                    .await;
+                }
                 let is_shutdown = matches!(dl_outcome, DownloadPhaseOutcome::PausedByShutdown);
                 let job_explicitly_paused = self.is_job_paused(&job.nzo_id);
                 if job_explicitly_paused {
@@ -521,6 +545,8 @@ impl NzbEngine {
                     "shutdown"
                 } else if job_explicitly_paused {
                     "user_job_pause"
+                } else if matches!(dl_outcome, DownloadPhaseOutcome::PausedBySpaceFloor(_)) {
+                    "download_space_floor"
                 } else {
                     "user_queue_or_category_pause"
                 };

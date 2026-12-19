@@ -505,6 +505,43 @@ impl NzbEngine {
 
 #[cfg(test)]
 mod availability_tests {
+    #[tokio::test]
+    async fn download_floor_after_admission_needs_only_queue_resume() {
+        use super::{Config, JobStatus, NzbEngine};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.pre_check = false;
+        cfg.fast_fail = false;
+        let engine = NzbEngine::new(cfg).unwrap();
+        let xml = br#"<nzb><file poster="user" date="1700000000" subject="sample.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="128" number="1">a@test</segment></segments></file></nzb>"#;
+        engine
+            .add_nzb_bytes("sample.nzb", xml, Default::default())
+            .await
+            .unwrap();
+        let (job, guard) = engine.claim_next_downloadable_job().unwrap().unwrap();
+        let id = job.nzo_id.clone();
+        // Simulate a volume crossing the threshold after the admission check.
+        engine.update_config(|cfg| cfg.min_free_space_bytes = u64::MAX);
+        assert!(Box::pin(engine.download_selected_job(job, guard))
+            .await
+            .unwrap());
+        let saved = engine.get_job(&id).unwrap().unwrap();
+        assert_eq!(saved.status, JobStatus::Queued);
+        assert!(!saved.paused);
+        assert!(engine.is_global_paused());
+        assert!(!engine.download_next_job().await.unwrap());
+        engine.update_config(|cfg| cfg.min_free_space_bytes = 0);
+        engine.resume_global().await;
+        assert_eq!(
+            engine
+                .select_next_downloadable_job()
+                .unwrap()
+                .unwrap()
+                .nzo_id,
+            id
+        );
+    }
+
     use super::Availability;
     #[test]
     fn fast_failure_requires_ten_files_and_eighty_percent_confirmed_misses() {

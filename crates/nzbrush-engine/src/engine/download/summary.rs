@@ -162,6 +162,7 @@ impl NzbEngine {
             early_outcome,
             Some(
                 DownloadPhaseOutcome::PausedByDiskFull(_)
+                    | DownloadPhaseOutcome::PausedBySpaceFloor(_)
                     | DownloadPhaseOutcome::InterruptedForRecovery(_)
             )
         );
@@ -259,6 +260,7 @@ impl NzbEngine {
                     early_outcome,
                     Some(
                         DownloadPhaseOutcome::PausedByDiskFull(_)
+                            | DownloadPhaseOutcome::PausedBySpaceFloor(_)
                             | DownloadPhaseOutcome::InterruptedForRecovery(_)
                     )
                 ) {
@@ -637,7 +639,8 @@ impl NzbEngine {
                     close_all_assemblers(&mut active_files, &mut deferred_tentative);
                     self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 }
-                DownloadPhaseOutcome::PausedByDiskFull(msg) => {
+                DownloadPhaseOutcome::PausedByDiskFull(msg)
+                | DownloadPhaseOutcome::PausedBySpaceFloor(msg) => {
                     tracing::warn!(
                         component = "download",
                         nzo_id = %job.nzo_id,
@@ -759,6 +762,7 @@ impl NzbEngine {
                     let abort_disk = matches!(
                         fail_out,
                         DownloadPhaseOutcome::PausedByDiskFull(_)
+                            | DownloadPhaseOutcome::PausedBySpaceFloor(_)
                             | DownloadPhaseOutcome::InterruptedForRecovery(_)
                     );
                     let _ = disk_coord

@@ -1391,7 +1391,7 @@ mod tests {
         let mut job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
         assert!(matches!(
             engine.download_job_files(&mut job).await.unwrap(),
-            super::super::checkpoint::DownloadPhaseOutcome::PausedByDiskFull(_)
+            super::super::checkpoint::DownloadPhaseOutcome::PausedBySpaceFloor(_)
         ));
     }
 

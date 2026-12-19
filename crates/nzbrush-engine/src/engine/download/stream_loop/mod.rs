@@ -53,7 +53,7 @@ impl NzbEngine {
 
         let floor = cfg.min_free_space_bytes;
         if let Some(msg) = crate::space_warning(&job.work_dir, floor, "Download folder").await {
-            return Ok(DownloadPhaseOutcome::PausedByDiskFull(msg));
+            return Ok(DownloadPhaseOutcome::PausedBySpaceFloor(msg));
         }
 
         let PreparedDownload {
@@ -376,7 +376,7 @@ impl NzbEngine {
                         &mut dispatch_meta,
                         &mut active_files,
                     );
-                    early_outcome = Some(DownloadPhaseOutcome::PausedByDiskFull(msg));
+                    early_outcome = Some(DownloadPhaseOutcome::PausedBySpaceFloor(msg));
                     break;
                 }
                 last_space_check = Instant::now();
