@@ -456,10 +456,17 @@ impl ProviderPool {
                     && !provider.has_shrink_debt()
                     && !control.is_stream_stop_sending()
                 {
-                    let live = shared.lock().live_workers_by_provider[p_idx];
+                    let (live, slower) = {
+                        let st = shared.lock();
+                        (st.live_workers_by_provider[p_idx], st.peer_advantage(p_idx))
+                    };
                     let fair_cap =
                         fair_share_depth_cap(max_inflight_hint, live, provider.max_connections());
-                    let target_depth = conn_adapt.cap(refill_depth(fair_cap));
+                    let target_depth = conn_adapt.cap(refill_depth(fair_cap)).min(if slower {
+                        2
+                    } else {
+                        usize::MAX
+                    });
                     if let Some(ref tel) = stream_telemetry {
                         tel.record_effective_depth(target_depth);
                     }
@@ -1094,6 +1101,12 @@ impl ProviderPool {
                                 post_wake = FairShareWake::All;
                             }
                         }
+                        if st.quality.len() > 1
+                            && !local_memory_waited
+                            && !self.is_downstream_backpressured()
+                        {
+                            st.quality[p_idx].observe(blen, service_elapsed);
+                        }
                         let queue_has_backlog = !self.is_downstream_backpressured()
                             && !local_memory_waited
                             && st.queue.iter().any(|q| !q.done_providers[p_idx]);
@@ -1139,7 +1152,13 @@ impl ProviderPool {
                                 st.live_workers_by_provider[p_idx],
                                 provider.max_connections(),
                             );
-                            let post_target_depth = conn_adapt.cap(refill_depth(fair_cap));
+                            let post_target_depth = conn_adapt.cap(refill_depth(fair_cap)).min(
+                                if st.peer_advantage(p_idx) {
+                                    2
+                                } else {
+                                    usize::MAX
+                                },
+                            );
                             if let Some(ref tel) = stream_telemetry {
                                 tel.record_effective_depth(post_target_depth);
                             }
@@ -1283,6 +1302,7 @@ impl ProviderPool {
                 Err(NntpError::ArticleNotFound) => {
                     drop(body_permit);
                     provider.on_article_not_found();
+                    shared.lock().quality[p_idx].observe(0, service_elapsed);
                     tracing::trace!(
                         component = "nntp",
                         server = %env.srv_name(),

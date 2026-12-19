@@ -63,7 +63,39 @@ impl DynamicQueuedItem {
     }
 }
 
+/// Per-tier, per-stream EWMA. Missing articles reduce useful throughput without
+/// treating 430 as a transport failure or changing retry eligibility.
+#[derive(Clone, Default)]
+pub(super) struct LinkQuality {
+    samples: u32,
+    goodput: f64,
+    last: Option<Instant>,
+}
+impl LinkQuality {
+    pub(super) fn observe(&mut self, bytes: u64, elapsed: std::time::Duration) {
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t).as_secs() >= 5)
+        {
+            self.samples = 0;
+        }
+        let rate = (bytes as f64 / elapsed.as_secs_f64().max(0.001)).min(1e9);
+        self.goodput = if self.samples == 0 {
+            rate
+        } else {
+            self.goodput * 0.875 + rate * 0.125
+        };
+        self.samples = self.samples.saturating_add(1);
+        self.last = Some(now);
+    }
+    fn ready(&self) -> bool {
+        self.samples >= 12 && self.last.is_some_and(|t| t.elapsed().as_secs() < 5)
+    }
+}
+
 pub(super) struct DynamicGroupState {
+    pub(super) quality: Vec<LinkQuality>,
     pub(super) queue: VecDeque<DynamicQueuedItem>,
     pub(super) in_flight_total: usize,
     pub(super) idle_waiters: usize,
@@ -124,6 +156,27 @@ impl DynamicGroupState {
             .is_some_and(|tu| tu.scope != ProviderWaitScope::JobOnly)
     }
 
+    // A slower link can still make progress. Limit speculative pipeline filling
+    // only while the FIFO head is also eligible on a substantially faster peer.
+    pub(super) fn peer_advantage(&self, i: usize) -> bool {
+        if self.quality.len() < 2 || !self.quality[i].ready() {
+            return false;
+        }
+        let Some(head) = self.queue.front() else {
+            return false;
+        };
+        if head.retry_guard.is_some() || head.done_providers[i] {
+            return false;
+        }
+        self.quality.iter().enumerate().any(|(j, q)| {
+            j != i
+                && self.alive_providers[j]
+                && !head.done_providers[j]
+                && q.ready()
+                && q.goodput > self.quality[i].goodput * 2.0
+        })
+    }
+
     fn pop_for_provider(
         &mut self,
         p_idx: usize,
@@ -142,7 +195,29 @@ impl DynamicGroupState {
                     .map(|rg| q.group.as_deref() == Some(rg))
                     .unwrap_or(true)
         }) {
-            let item = self.queue.remove(pos)?;
+            // Reserve large bodies for faster peers. Bound reordering and keep
+            // retry, GROUP and DirectUnpack cursor barriers intact.
+            let mut pick = pos;
+            if pos == 0
+                && self.peer_advantage(p_idx)
+                && self.queue[0].order_hint.is_none()
+                && self.quality[p_idx].samples & 3 != 0
+            {
+                let head = &self.queue[0];
+                for (idx, q) in self.queue.iter().take(8).enumerate().skip(1) {
+                    if q.retry_guard.is_some() || q.order_hint.is_some() || q.group != head.group {
+                        break;
+                    }
+                    if !q.done_providers[p_idx]
+                        && q.item.expected_bytes > 0
+                        && q.item.expected_bytes <= head.item.expected_bytes / 2
+                    {
+                        pick = idx;
+                        break;
+                    }
+                }
+            }
+            let item = self.queue.remove(pick)?;
             self.in_flight_total += 1;
             Some(item)
         } else {
@@ -798,4 +873,24 @@ fn ordered_retry_follows_live_cursor_without_displacing_fifo_head() {
         group.queue.iter().map(|q| q.item.id).collect::<Vec<_>>(),
         [6, 4, 7, 3, 1]
     );
+}
+
+#[test]
+fn slow_link_prefers_short_work_but_respects_failover_and_cursor_order() {
+    use super::tests::{make_test_group_state, make_test_queued_item};
+    let mut st = make_test_group_state(&["slow", "fast"], &[true, true], &[1, 1]);
+    for _ in 0..13 {
+        st.quality[0].observe(1000, std::time::Duration::from_millis(8));
+        st.quality[1].observe(1000, std::time::Duration::from_millis(2));
+    }
+    for i in 0..3 {
+        let mut item = make_test_queued_item(i, "<id>", 2);
+        item.item.expected_bytes = if i == 0 { 1000 } else { 250 };
+        st.queue.push_back(item);
+    }
+    assert!(st.peer_advantage(0));
+    assert_eq!(st.pop_for_provider(0, None).unwrap().item.id, 1);
+    st.queue[0].done_providers[1] = true;
+    assert!(!st.peer_advantage(0));
+    assert_eq!(st.pop_for_provider(0, None).unwrap().item.id, 0);
 }

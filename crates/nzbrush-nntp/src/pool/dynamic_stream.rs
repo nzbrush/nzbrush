@@ -357,6 +357,7 @@ impl ProviderPool {
                     ramp_permit_tokens: vec![0; n_prov],
                     ramp_success_counter: vec![0; n_prov],
                     ramp_success_threshold: vec![32; n_prov],
+                    quality: vec![Default::default(); n_prov],
                     cancelled_out: Vec::new(),
                     required_failure: None,
                     temporary_unavailable: None,

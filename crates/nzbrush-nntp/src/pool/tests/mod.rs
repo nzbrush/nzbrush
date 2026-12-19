@@ -918,6 +918,7 @@ pub(super) fn make_test_group_state(
         ramp_permit_tokens: vec![0; n],
         ramp_success_counter: vec![0; n],
         ramp_success_threshold: vec![16; n],
+        quality: vec![Default::default(); n],
         cancelled_out: Vec::new(),
         required_failure: None,
         temporary_unavailable: None,
