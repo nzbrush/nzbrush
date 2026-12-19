@@ -1,4 +1,12 @@
 //! Release benchmark and lightweight regression probes. See docs/BENCHMARKS.md.
+//!
+//! Local only (excluded from the default CI matrix):
+//! NZB_BENCH_CASES=high-bdp,disk-pressure,missing-articles NZB_BENCH_ROUNDS=3
+//! NZB_BENCH_OUT=/tmp/new-file.json cargo test --locked --release -p nzbrush-testkit
+//! --test network_bench -- --ignored --nocapture --exact network_matrix
+//! Elapsed time covers engine claim through publication. Fixture setup and SHA-256
+//! verification are outside the timer. Disk delay is queue time before each batch,
+//! not a synthetic increase in the measured write syscall duration.
 mod common;
 
 use common::{assert_job_completed_file_sha, EngineTestHarness};
@@ -36,6 +44,8 @@ struct Origin {
     delayed_hits: AtomicUsize,
     peak_depth: AtomicUsize,
     backup_hits: AtomicUsize,
+    missing_hits: AtomicUsize,
+    link: Option<parking_lot::Mutex<Instant>>,
     connections: AtomicUsize,
     rtt: u64,
     slow: bool,
@@ -95,11 +105,24 @@ async fn serve(socket: TcpStream, src: Arc<Origin>, backup: bool) -> std::io::Re
                     src.backup_hits.fetch_add(1, Relaxed);
                 }
                 if !backup && src.missing.contains(mid) {
+                    src.missing_hits.fetch_add(1, Relaxed);
                     write.write_all(b"430 missing\r\n").await?;
                 } else if let Some(body) = src.bodies.get(mid) {
                     write
                         .write_all(format!("222 0 <{mid}>\r\n").as_bytes())
                         .await?;
+                    if let Some(link) = &src.link {
+                        // All sockets share one serialization clock. Reserve wire
+                        // time for the yEnc body only after its RTT deadline.
+                        // Never hold the clock lock over an await or a socket write.
+                        let due = {
+                            let mut next = link.lock();
+                            *next = Instant::now().max(*next)
+                                + Duration::from_secs_f64(body.len() as f64 / LINK_BPS as f64);
+                            *next
+                        };
+                        sleep_until(due).await;
+                    }
                     write.write_all(body).await?;
                 } else {
                     write.write_all(b"430 unknown\r\n").await?;
@@ -137,6 +160,9 @@ async fn listen(tasks: &mut JoinSet<()>, src: Arc<Origin>, backup: bool) -> u16 
 }
 
 const MIB: usize = 1 << 20;
+const LINK_BPS: usize = 40 * MIB;
+const LOCAL_CASES: &[&str] = &["high-bdp", "disk-pressure", "missing-articles"];
+
 struct Workload {
     xml: String,
     expected: Vec<(String, String)>,
@@ -145,7 +171,9 @@ struct Workload {
 fn fixture(case: &str, full: bool, index: usize, src: &mut Origin) -> (Workload, usize) {
     let title = format!("job{index}");
     let small = case == "small-files";
-    let count = if small {
+    let count = if case == "disk-pressure" {
+        24
+    } else if small {
         if full {
             5000
         } else {
@@ -155,12 +183,21 @@ fn fixture(case: &str, full: bool, index: usize, src: &mut Origin) -> (Workload,
         1
     };
     let size = match case {
+        "high-bdp" => 64 * MIB,
+        "disk-pressure" => MIB,
+        "missing-articles" => 16 * MIB,
         "small-files" => 4096,
         "repair" | "rar" | "slow-disk" | "concurrent" if full => 64 * MIB,
         _ if full => 1024 * MIB,
         _ => 2 * MIB,
     };
-    let part = if full { 768 * 1024 } else { 32 * 1024 };
+    let part = if LOCAL_CASES.contains(&case) {
+        256 * 1024
+    } else if full {
+        768 * 1024
+    } else {
+        32 * 1024
+    };
     let data: Vec<_> = (0..count)
         .map(|i| {
             (
@@ -212,7 +249,7 @@ fn fixture(case: &str, full: bool, index: usize, src: &mut Origin) -> (Workload,
             1_700_000_000,
         )
     };
-    if matches!(case, "tail" | "repair" | "backup") {
+    if matches!(case, "tail" | "repair" | "backup" | "missing-articles") {
         let ids = file_segment_message_ids(&xml, files[0].0);
         assert!(!ids.is_empty());
         match case {
@@ -220,6 +257,7 @@ fn fixture(case: &str, full: bool, index: usize, src: &mut Origin) -> (Workload,
             "repair" => {
                 src.missing.insert(ids[0].clone());
             }
+            "missing-articles" => src.missing.extend(ids.into_iter().skip(3).step_by(8)),
             _ => src.missing.extend(ids.into_iter().step_by(100)),
         }
     }
@@ -251,7 +289,14 @@ const CASES: &[&str] = &[
 
 async fn run(case: &str, full: bool) -> Value {
     let single = matches!(case, "serial" | "pipeline");
-    let rtt = if single {
+    let local = LOCAL_CASES.contains(&case);
+    let disk = case == "disk-pressure";
+    let high_bdp = case == "high-bdp";
+    let rtt = if high_bdp {
+        200
+    } else if case == "missing-articles" {
+        50
+    } else if single {
         10
     } else if full {
         280
@@ -260,6 +305,7 @@ async fn run(case: &str, full: bool) -> Value {
     };
     let mut src = Origin {
         rtt,
+        link: high_bdp.then(|| parking_lot::Mutex::new(Instant::now())),
         slow: case == "slow-sockets",
         jitter: case == "jitter",
         ..Default::default()
@@ -284,7 +330,7 @@ async fn run(case: &str, full: bool) -> Value {
     let src = Arc::new(src);
     let mut tasks = JoinSet::new();
     let primary = listen(&mut tasks, src.clone(), false).await;
-    let backup = if case == "backup" {
+    let backup = if matches!(case, "backup" | "missing-articles") {
         Some(listen(&mut tasks, src.clone(), true).await)
     } else {
         None
@@ -316,13 +362,43 @@ async fn run(case: &str, full: bool) -> Value {
                 cfg.servers.push(named_server_cfg("backup", port, 2, 1));
             }
             cfg.direct_unpack = true;
-            cfg.max_inflight_articles = if full { 256 } else { 16 };
-            cfg.article_cache_limit_bytes = if full { 32 * MIB } else { MIB };
+            cfg.max_inflight_articles = if local {
+                128
+            } else if full {
+                256
+            } else {
+                16
+            };
+            if local {
+                use nzbrush_core::config::StorageIoProfile;
+                cfg.storage_io_profile = if disk {
+                    StorageIoProfile::Hdd
+                } else {
+                    StorageIoProfile::Ssd
+                };
+            }
+            cfg.article_cache_limit_bytes = if local {
+                if disk {
+                    4 * MIB
+                } else {
+                    32 * MIB
+                }
+            } else if full {
+                32 * MIB
+            } else {
+                MIB
+            };
         })
         .build()
         .await;
-    let _slow = (case == "slow-disk")
-        .then(|| register_path_write_delay(h.base_path().into(), Duration::from_millis(220)));
+    let write_delay_ms = match case {
+        "disk-pressure" => 90,
+        "slow-disk" => 220,
+        _ => 0,
+    };
+    let _slow = (write_delay_ms != 0).then(|| {
+        register_path_write_delay(h.base_path().into(), Duration::from_millis(write_delay_ms))
+    });
     let mut ids = Vec::new();
     for (i, w) in jobs.iter().enumerate() {
         ids.push(h.add_nzb(&format!("job{i}.nzb"), &w.xml).await.nzo_ids[0].clone());
@@ -360,7 +436,22 @@ async fn run(case: &str, full: bool) -> Value {
     tasks.shutdown().await;
     let peak = src.peak_depth.load(Relaxed);
     let hits = src.backup_hits.load(Relaxed);
-    if case == "pipeline" {
+    let misses = src.missing_hits.load(Relaxed);
+    if high_bdp {
+        assert!(elapsed >= bytes as f64 / LINK_BPS as f64);
+    }
+    if disk {
+        assert!(diag.disk_write_ops > 0);
+        assert!(elapsed >= (write_delay_ms * 24) as f64 / 1000.);
+    }
+    if case == "missing-articles" {
+        assert_eq!(src.missing.len(), 8);
+        assert!(
+            misses >= 8 && hits >= 8,
+            "missing primary or backup activity"
+        );
+    }
+    if high_bdp || case == "pipeline" {
         assert!(peak > 1, "RTTs did not overlap");
     }
     if case == "backup" {
@@ -373,6 +464,8 @@ async fn run(case: &str, full: bool) -> Value {
         "peak_cache_bytes":diag.peak_cache_bytes,"disk_bytes_read":diag.disk_bytes_read,
         "disk_bytes_written":diag.disk_bytes_written,"disk_write_ops":diag.disk_write_ops,
         "rtt_ms":rtt,"connections":connections,"peak_socket_depth":peak,"backup_requests":hits,
+        "link_bytes_per_sec":if high_bdp { LINK_BPS } else { 0 },
+        "write_delay_ms":write_delay_ms,"primary_430":misses,
         "tail_requests":src.delayed_hits.load(Relaxed),"jobs":perf})
 }
 
@@ -417,7 +510,14 @@ async fn network_matrix() {
         "NZB_BENCH_CASES has no case names"
     );
     for case in selected {
-        assert!(CASES.contains(&case), "unknown case {case}");
+        if LOCAL_CASES.contains(&case) {
+            assert!(
+                !full,
+                "local comparison scenarios have fixed sizes, unset NZB_BENCH_FULL"
+            );
+        } else {
+            assert!(CASES.contains(&case), "unknown case {case}");
+        }
         let mut runs = Vec::new();
         for _ in 0..rounds {
             runs.push(timed(case, full).await);
