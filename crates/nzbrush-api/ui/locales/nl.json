@@ -1479,5 +1479,8 @@
   "Process PAR2 files found inside archives": "Uitgepakte PAR2-bestanden verwerken",
   "Extract RAR archives": "RAR-archieven uitpakken",
   "Extract 7z archives": "7z-archieven uitpakken",
-  "Extract TAR archives": "TAR-archieven uitpakken"
+  "Extract TAR archives": "TAR-archieven uitpakken",
+  "Resume disk-paused jobs when space is available": "Bij voldoende ruimte taken hervatten die door ruimtegebrek zijn gepauzeerd",
+  "Wait for the download folder at startup instead of creating it": "Bij opstarten op downloadmap wachten zonder deze aan te maken",
+  "Destination drive attempts (once per second)": "Pogingen voor doelschijf (één per seconde)"
 }

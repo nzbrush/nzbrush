@@ -180,6 +180,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     folders: [
       ["f-minfree", "min_free_space_bytes", "Download folder minimum free space (e.g. 2G)"],
       ["f-complete_free", "complete_free", "Completed folder minimum free space (e.g. 2G)"],
+      ["f-fulldisk_autoresume", "fulldisk_autoresume", "Resume disk-paused jobs when space is available"],
+      ["f-wait_for_dfolder", "wait_for_dfolder", "Wait for the download folder at startup instead of creating it"],
+      ["f-wait_ext_drive", "wait_ext_drive", "Destination drive attempts (once per second)"],
       ["f-watchsecs", "watch_dir_scan_secs", "Watch Scan Interval (seconds)"],
       ["f-roots", "allowed_root_dirs", "Allowed root directories"],
       ["f-download", "download_dir", "Temporary Download Folder (download_dir)"],

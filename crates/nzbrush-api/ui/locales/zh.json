@@ -1479,5 +1479,8 @@
   "Process PAR2 files found inside archives": "处理解压得到的 PAR2 文件",
   "Extract RAR archives": "解压 RAR 归档",
   "Extract 7z archives": "解压 7z 归档",
-  "Extract TAR archives": "解压 TAR 归档"
+  "Extract TAR archives": "解压 TAR 归档",
+  "Resume disk-paused jobs when space is available": "空间充足后自动恢复因磁盘空间不足而暂停的任务",
+  "Wait for the download folder at startup instead of creating it": "启动时等待下载目录就绪，不自动创建",
+  "Destination drive attempts (once per second)": "目标磁盘访问尝试次数（每秒一次）"
 }

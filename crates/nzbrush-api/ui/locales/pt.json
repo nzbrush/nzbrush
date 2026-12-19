@@ -1479,5 +1479,8 @@
   "Process PAR2 files found inside archives": "Processar arquivos PAR2 extraídos",
   "Extract RAR archives": "Extrair arquivos RAR",
   "Extract 7z archives": "Extrair arquivos 7z",
-  "Extract TAR archives": "Extrair arquivos TAR"
+  "Extract TAR archives": "Extrair arquivos TAR",
+  "Resume disk-paused jobs when space is available": "Retomar tarefas pausadas por falta de espaço quando houver espaço disponível",
+  "Wait for the download folder at startup instead of creating it": "Aguardar a pasta de downloads ao iniciar sem criá-la",
+  "Destination drive attempts (once per second)": "Tentativas de acesso ao disco de destino (uma por segundo)"
 }

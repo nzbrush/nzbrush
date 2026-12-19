@@ -1479,5 +1479,8 @@
   "Process PAR2 files found inside archives": "展開した PAR2 ファイルを処理",
   "Extract RAR archives": "RAR を展開",
   "Extract 7z archives": "7z を展開",
-  "Extract TAR archives": "TAR を展開"
+  "Extract TAR archives": "TAR を展開",
+  "Resume disk-paused jobs when space is available": "空き容量が戻ったら容量不足で停止したジョブを再開",
+  "Wait for the download folder at startup instead of creating it": "起動時にダウンロード先を作成せず利用可能になるまで待つ",
+  "Destination drive attempts (once per second)": "保存先への試行回数（毎秒1回）"
 }

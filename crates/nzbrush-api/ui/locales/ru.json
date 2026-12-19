@@ -1479,5 +1479,8 @@
   "Process PAR2 files found inside archives": "Обрабатывать распакованные файлы PAR2",
   "Extract RAR archives": "Распаковывать архивы RAR",
   "Extract 7z archives": "Распаковывать архивы 7z",
-  "Extract TAR archives": "Распаковывать архивы TAR"
+  "Extract TAR archives": "Распаковывать архивы TAR",
+  "Resume disk-paused jobs when space is available": "Возобновлять задания после освобождения места на диске",
+  "Wait for the download folder at startup instead of creating it": "При запуске ждать папку загрузки, не создавая её",
+  "Destination drive attempts (once per second)": "Попытки доступа к целевому диску (раз в секунду)"
 }

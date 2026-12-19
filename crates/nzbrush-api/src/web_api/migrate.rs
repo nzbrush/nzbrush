@@ -281,6 +281,9 @@ fn build_switch_plan(
     include_switch!(enable_unrar);
     include_switch!(enable_7zip);
     include_switch!(enable_tar);
+    include_switch!(fulldisk_autoresume);
+    include_switch!(wait_for_dfolder);
+    include_switch!(wait_ext_drive);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -388,6 +391,9 @@ fn apply_switch_plan(
             "enable_unrar" => candidate.enable_unrar = parsed_cfg.enable_unrar,
             "enable_7zip" => candidate.enable_7zip = parsed_cfg.enable_7zip,
             "enable_tar" => candidate.enable_tar = parsed_cfg.enable_tar,
+            "fulldisk_autoresume" => candidate.fulldisk_autoresume = parsed_cfg.fulldisk_autoresume,
+            "wait_for_dfolder" => candidate.wait_for_dfolder = parsed_cfg.wait_for_dfolder,
+            "wait_ext_drive" => candidate.wait_ext_drive = parsed_cfg.wait_ext_drive,
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

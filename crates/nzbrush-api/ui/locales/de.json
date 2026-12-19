@@ -1479,5 +1479,8 @@
   "Process PAR2 files found inside archives": "Entpackte PAR2-Dateien verarbeiten",
   "Extract RAR archives": "RAR-Archive entpacken",
   "Extract 7z archives": "7z-Archive entpacken",
-  "Extract TAR archives": "TAR-Archive entpacken"
+  "Extract TAR archives": "TAR-Archive entpacken",
+  "Resume disk-paused jobs when space is available": "Bei genügend Speicherplatz wegen Platzmangels pausierte Aufträge fortsetzen",
+  "Wait for the download folder at startup instead of creating it": "Beim Start auf Downloadordner warten, statt ihn anzulegen",
+  "Destination drive attempts (once per second)": "Zugriffsversuche auf Ziellaufwerk (einmal pro Sekunde)"
 }

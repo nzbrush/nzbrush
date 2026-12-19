@@ -1479,5 +1479,8 @@
   "Process PAR2 files found inside archives": "ประมวลผลไฟล์ PAR2 ที่แตกออกมา",
   "Extract RAR archives": "แตกไฟล์ RAR",
   "Extract 7z archives": "แตกไฟล์ 7z",
-  "Extract TAR archives": "แตกไฟล์ TAR"
+  "Extract TAR archives": "แตกไฟล์ TAR",
+  "Resume disk-paused jobs when space is available": "ทำงานที่หยุดเพราะพื้นที่ไม่พอต่อเมื่อมีพื้นที่เพียงพอ",
+  "Wait for the download folder at startup instead of creating it": "รอโฟลเดอร์ดาวน์โหลดเมื่อเริ่มระบบโดยไม่สร้างใหม่",
+  "Destination drive attempts (once per second)": "จำนวนครั้งที่ลองเข้าถึงดิสก์ปลายทาง (ทุกวินาที)"
 }

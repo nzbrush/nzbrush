@@ -432,6 +432,18 @@ fn apply_misc_setting(
         "enable_unrar" => misc_bool!(enable_unrar),
         "enable_7zip" => misc_bool!(enable_7zip),
         "enable_tar" => misc_bool!(enable_tar),
+        "fulldisk_autoresume" => misc_bool!(fulldisk_autoresume),
+        "wait_for_dfolder" => misc_bool!(wait_for_dfolder),
+        "wait_ext_drive" => {
+            let Ok(v) = value.trim().parse::<u32>() else {
+                return bad_request("Invalid wait_ext_drive");
+            };
+            if !(1..=60).contains(&v) {
+                return bad_request("Invalid wait_ext_drive");
+            }
+            c.wait_ext_drive = v;
+            return misc_ok("wait_ext_drive", v);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

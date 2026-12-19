@@ -232,6 +232,21 @@ pub fn import_legacy_ini_with_context(
         bool_setting!("enable_unrar", enable_unrar),
         bool_setting!("enable_7zip", enable_7zip),
         bool_setting!("enable_tar", enable_tar),
+        bool_setting!("fulldisk_autoresume", fulldisk_autoresume),
+        bool_setting!("wait_for_dfolder", wait_for_dfolder),
+        ("wait_ext_drive", "wait_ext_drive", true, |v, c| {
+            if let Some(x) = v
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=60).contains(n))
+            {
+                c.wait_ext_drive = x;
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Warning("Invalid wait_ext_drive".into())
+            }
+        }),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

@@ -899,6 +899,9 @@
           <div class="grid-2">
             ${uiField({ id: "f-minfree", param: "min_free_space_bytes", trim: true, label: I18N.t("Download folder minimum free space (e.g. 2G)"), value: m.min_free_space_bytes || 0 })}
             ${uiField({ id: "f-complete_free", param: "complete_free", trim: true, label: I18N.t("Completed folder minimum free space (e.g. 2G)"), value: m.complete_free ?? 0 })}
+            ${uiCheck({ id: "f-fulldisk_autoresume", param: "fulldisk_autoresume", checked: !!m.fulldisk_autoresume, label: I18N.t("Resume disk-paused jobs when space is available") })}
+            ${uiCheck({ id: "f-wait_for_dfolder", param: "wait_for_dfolder", checked: !!m.wait_for_dfolder, label: I18N.t("Wait for the download folder at startup instead of creating it") })}
+            ${uiField({ id: "f-wait_ext_drive", param: "wait_ext_drive", trim: true, type: "number", min: 1, max: 60, label: I18N.t("Destination drive attempts (once per second)"), value: m.wait_ext_drive ?? 5 })}
             ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, label: `${I18N.t("Watch Scan Interval (seconds)")} · ${settingTiming("next_cycle")}`, value: m.watch_dir_scan_secs || 5 })}
             ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: listLabel(I18N.t("Allowed root directories"), "hot"), value: (m.allowed_root_dirs || []).join(", ") })}
           </div>
