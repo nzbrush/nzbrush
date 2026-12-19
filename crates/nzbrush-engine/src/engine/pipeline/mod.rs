@@ -249,7 +249,7 @@ impl NzbEngine {
         }
 
         let mut checkpoint = quota::Checkpoint::arm(&self.download_quota, &self.store);
-        let outcome = self.download_selected_job(job, guard).await;
+        let outcome = Box::pin(self.download_selected_job(job, guard)).await;
         self.flush_quota_async().await;
         checkpoint.disarm();
         outcome
@@ -731,7 +731,8 @@ impl NzbEngine {
     /// Process all runnable jobs until the queue has no more runnable download or PP work.
     pub async fn run_until_idle(&self) -> Result<usize> {
         let mut processed = 0usize;
-        while self.process_next_job().await? {
+        // Keep the full pipeline state machine off the caller’s stack.
+        while Box::pin(self.process_next_job()).await? {
             processed += 1;
         }
         Ok(processed)
