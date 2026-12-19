@@ -143,12 +143,12 @@
       let etaText = "—";
       if (estimate && estimate.bytes_total && downloading && etaBps != null) {
         if (etaBps < 1) etaText = I18N.t("etaUnknown");
-        else if (!q.rate && q.eta_known && estimate.bytes_left === q.bytes_left) etaText = q.timeleft;
-        else etaText = I18N.formatDuration(Math.ceil(estimate.bytes_left / etaBps));
+        else if (!q.rate && q.eta_known && estimate.bytes_left === q.bytes_left) etaText = I18N.formatEta(q.timeleft, q.etaSampleMs);
+        else etaText = I18N.formatEta(Math.ceil(estimate.bytes_left / etaBps), q.etaSampleMs);
       }
       setMetric(etaEl, etaText, downloading && !!estimate?.bytes_total);
       if (etaEl) etaEl.title = downloading && estimate && etaBps >= 1
-        ? I18N.formatTimestamp(Math.floor(Date.now() / 1000) + Math.ceil(estimate.bytes_left / etaBps)) : "";
+        ? I18N.formatTimestamp(Math.floor((q.etaSampleMs ?? Date.now()) / 1000) + Math.ceil(estimate.bytes_left / etaBps)) : "";
 
       const hasWork = estimate?.bytes_total > 0;
       // Keep "1.60 GiB" on one line so a narrow tile wraps at the slash, never inside a size.

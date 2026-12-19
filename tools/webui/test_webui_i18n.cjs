@@ -696,7 +696,12 @@ test("interface preferences live in Config and reflect local edits, shared defau
   let actions;
   app.bindActionButtons = (_, bindings) => { actions = Object.fromEntries(bindings.map(b => [b.selector, b])); };
   app.onPrefsChanged();
-  assert.equal((host.innerHTML.match(/id="pref-/g) || []).length, 16);
+  assert.equal((host.innerHTML.match(/id="pref-/g) || []).length, 17);
+  assert.match(host.innerHTML, /Download ETA display<\/span><select id="pref-eta"><option value="duration" selected/);
+  const eta = getEl("pref-eta");
+  eta.value = "clock24";
+  eta.dispatch("change");
+  assert.equal(prefs.get().etaFormat, "clock24");
   const page = getEl("pref-hpage");
   page.value = "50";
   page.dispatch("change");
@@ -704,6 +709,7 @@ test("interface preferences live in Config and reflect local edits, shared defau
   const save = actions["#pref-save-global"];
   assert.equal(save.mode, "set_ui_prefs");
   assert.equal(JSON.parse(save.params().prefs).historyPageSize, 50);
+  assert.equal(JSON.parse(save.params().prefs).etaFormat, "clock24");
   app.apiRequest = async (mode) => {
     assert.equal(mode, "get_ui_prefs");
     return { ok: true, data: { prefs: { historyPageSize: 100 } } };
@@ -712,6 +718,7 @@ test("interface preferences live in Config and reflect local edits, shared defau
   assert.match(host.innerHTML, /id="pref-hpage">[^]*?value="100" selected/);
   actions["#pref-reset"].onClick();
   assert.equal(prefs.get().historyPageSize, prefs.defaults.historyPageSize);
+  assert.equal(prefs.get().etaFormat, "duration");
   app.state.config.misc.config_lock = true;
   app.onPrefsChanged();
   assert.match(host.innerHTML, /id="pref-save-global" disabled/);
@@ -2561,4 +2568,57 @@ test("live indexer search handles split UTF-8, read-only previews, cancellation 
   assert.equal(app.state.searchLoading, false);
   assert.equal(getEl("search-progress").hidden, true);
   assert.equal(body.innerHTML, "");
+});
+
+test("ETA preferences use the local clock and keep cross-day estimates unambiguous in every locale", () => {
+  const { window, document } = createWebUiHarness();
+  window.NZB_APP.onPrefsChanged = () => {};
+  const i18n = window.NZB_I18N;
+  const prefs = window.NZB_PREFS;
+  const label = {};
+  document.querySelectorAll = selector => selector === '[data-i18n="downloadEta"]' ? [label] : [];
+  const start = new Date(2026, 11, 31, 11, 58).getTime();
+  assert.equal(i18n.languages.length, 13);
+  for (const [lang] of i18n.languages) {
+    prefs.set({ lang, etaFormat: "duration" });
+    assert.equal(label.textContent, i18n.t("downloadEta"));
+    assert.equal(i18n.formatEta(120, start), "2m 00s");
+    assert.equal(i18n.formatEta("0:02:00", start), "0:02:00");
+    for (const [etaFormat, hourCycle] of [["clock12", "h12"], ["clock24", "h23"]]) {
+      prefs.set({ etaFormat });
+      assert.equal(label.textContent, i18n.t("Estimated finish"));
+      const time = { hourCycle, hour: hourCycle === "h12" ? "numeric" : "2-digit", minute: "2-digit" };
+      const noon = new Intl.DateTimeFormat(i18n.locale(), time).format(start + 120000);
+      assert.equal(i18n.formatEta(120, start), noon, lang);
+      assert.equal(i18n.formatEta("0:02:00", start), noon, lang);
+      assert.equal(i18n.formatEta("?", start), "?");
+      const tomorrow = new Intl.DateTimeFormat(i18n.locale(), {
+        ...time, year: "numeric", month: "numeric", day: "numeric",
+      }).format(start + 45120000);
+      assert.equal(i18n.formatEta("12:32:00", start), tomorrow, lang);
+    }
+  }
+});
+
+test("queue rows and header share the sampled clock estimate across repaints and server fallback", () => {
+  const { window, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+  app.onPrefsChanged = () => {};
+  app.state.authStatus = "authenticated";
+  window.NZB_PREFS.set({ etaFormat: "clock24" });
+  getEl("panel-queue").hidden = false;
+  getEl("topbar-alerts").children = [];
+  for (const key of ["disk", "quota", "pp", "eta"]) {
+    getEl("stat-" + key).closest = () => getEl("tile-" + key);
+  }
+  for (const rate of [{ bps: 1, etaBps: 1 }, undefined]) {
+    const transfer = { rate, status: "Downloading", bytes_total: 130, bytes_left: 120, bytes_downloaded: 10, timeleft: "0:02:00" };
+    app.state.queue = { ...transfer, etaSampleMs: new Date(2026, 11, 31, 13, 10).getTime(), eta_known: true, bytespersec: 1,
+      sampledAtMs: 1, slots: [{ ...transfer, filename: "test", nzo_id: "a" }] };
+    views.renderHeaderAndAuth();
+    views.renderQueue();
+    assert.equal(getEl("stat-eta").textContent, "13:12");
+    assert.ok(getEl("queue-body").innerHTML.includes('data-label="Estimated finish">13:12</td>'));
+  }
 });

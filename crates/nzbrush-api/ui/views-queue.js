@@ -267,9 +267,9 @@
                 progressText = unknownTotal ? I18N.t("unknownSize") : I18N.t("downloadProgress", {
                   pct, done: I18N.formatBytes(done), total: I18N.formatBytes(total),
                 });
-                if (!unknownTotal && left <= 0) etaText = "0:00:00";
-                else if (!unknownTotal && s.rate?.etaBps >= 1) etaText = I18N.formatDuration(Math.ceil(left / s.rate.etaBps));
-                else if (!unknownTotal && !s.rate && !q.paused && !q.quota_paused && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = s.timeleft;
+                if (!unknownTotal && left <= 0) etaText = I18N.formatEta("0:00:00", q.etaSampleMs);
+                else if (!unknownTotal && s.rate?.etaBps >= 1) etaText = I18N.formatEta(Math.ceil(left / s.rate.etaBps), q.etaSampleMs);
+                else if (!unknownTotal && !s.rate && !q.paused && !q.quota_paused && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = I18N.formatEta(s.timeleft, q.etaSampleMs);
                 else if (activity === "Downloading" && (!s.rate || s.rate.etaBps != null)) etaText = I18N.t("etaUnknown");
               }
               const prio = String(s.priority || "Normal");
@@ -321,7 +321,7 @@
                     ${activity === "Downloading" && speed !== "—" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
                     ${s.direct_unpack ? `<div class="muted">${esc(I18N.t("directUnpackProgress", { progress: s.direct_unpack }))}</div>` : ""}
                   </td>
-                  <td data-label="${esc(I18N.t("downloadEta"))}"${etaText ? "" : ` class="cell-empty"`}>${esc(etaText)}</td>
+                  <td data-label="${esc(I18N.etaLabel())}"${etaText ? "" : ` class="cell-empty"`}>${esc(etaText)}</td>
                   <td data-label="${esc(I18N.t("Age / Script"))}" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">
                     <div>${esc(s.avg_age || "")}</div>
                     ${script ? `<div class="muted">${esc(script)}</div>` : ""}

@@ -222,6 +222,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["pref-qpage", "queuePageSize", "Queue jobs per page"],
       ["pref-hpage", "historyPageSize", "History entries per page"],
       ["pref-date", "dateFormat", "Date Format"],
+      ["pref-eta", "etaFormat", "Download ETA display"],
       ["pref-speed", "speedUnit", "Transfer Rate Unit"],
       ["pref-size", "sizeUnit", "Size Unit"],
       ["pref-density", "density", "Layout Density"],

@@ -109,6 +109,7 @@
     queuePageSize: 20,
     historyPageSize: 20,
     dateFormat: "locale",
+    etaFormat: "duration",
     speedUnit: "bytes",
     sizeUnit: "binary",
     density: "default",
@@ -233,6 +234,9 @@
       translateShell();
       renderedLanguage = language;
     }
+    document.querySelectorAll('[data-i18n="downloadEta"]').forEach((el) => {
+      el.textContent = window.NZB_I18N.etaLabel();
+    });
     syncModeToggle(mode);
   }
 
@@ -2172,6 +2176,8 @@
   function sampleJobRates(queue, previous, refreshSecs) {
     const now = performance.now();
     queue.sampledAtMs = now;
+    // Repainting the same queue snapshot must not push its completion time forward.
+    queue.etaSampleMs = Date.now();
     if ((queue.activity ?? queue.status) !== "Downloading" || queue.paused || queue.quota_paused) return;
     if (previous?.sampledAtMs == null) previous = null;
     const sameJobs = queue.transfer_key === previous?.transfer_key;

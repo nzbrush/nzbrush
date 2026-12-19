@@ -224,6 +224,12 @@
   const loaderScript = document.currentScript;
   const nonce = (loaderScript && loaderScript.nonce) || "";
   const pending = {};
+  const etaFormats = new Map();
+
+  function etaCycle() {
+    const format = window.NZB_PREFS?.get().etaFormat;
+    return format === "clock12" ? "h12" : format === "clock24" ? "h23" : null;
+  }
   const isLoaded = (lang) => lang === "en" || Boolean(window.NZB_LOCALES[lang]);
 
   // Resolves true once the catalog for `lang` is available (loads it on demand).
@@ -362,6 +368,36 @@
       if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(rem).padStart(2, "0")}s`;
       if (m > 0) return `${m}m ${String(rem).padStart(2, "0")}s`;
       return `${rem}s`;
+    },
+    etaLabel() {
+      return etaCycle() ? this.t("Estimated finish") : this.t("downloadEta");
+    },
+    formatEta(value, sampledMs = Date.now()) {
+      // Server estimates use H:MM:SS. Browser samples are already in seconds.
+      const cycle = etaCycle();
+      const fallback = () => typeof value === "string" ? value : this.formatDuration(value);
+      if (!cycle) return fallback();
+      let seconds = value;
+      if (typeof value === "string") {
+        const match = /^(\d+):([0-5]\d):([0-5]\d)$/.exec(value);
+        if (!match) return value;
+        seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+      }
+      const start = new Date(sampledMs);
+      const finish = new Date(sampledMs + seconds * 1000);
+      if (!Number.isFinite(finish.getTime())) return fallback();
+      const includeYear = finish.getFullYear() !== start.getFullYear();
+      const includeDate = includeYear || finish.getMonth() !== start.getMonth() || finish.getDate() !== start.getDate();
+      const locale = this.locale();
+      const key = [locale, cycle, includeDate, includeYear].join("/");
+      if (!etaFormats.has(key)) {
+        etaFormats.set(key, new Intl.DateTimeFormat(locale, {
+          hourCycle: cycle, hour: cycle === "h12" ? "numeric" : "2-digit", minute: "2-digit",
+          ...(includeDate ? { month: "numeric", day: "numeric" } : {}),
+          ...(includeYear ? { year: "numeric" } : {}),
+        }));
+      }
+      return etaFormats.get(key).format(finish);
     },
     formatTimestamp(ts) {
       const n = Number(ts || 0);

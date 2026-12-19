@@ -1211,6 +1211,16 @@
       { id: "pref-qpage", key: "queuePageSize", num: true, label: I18N.t("Queue jobs per page"), options: PAGE_SIZE_OPTIONS },
       { id: "pref-hpage", key: "historyPageSize", num: true, label: I18N.t("History entries per page"), options: PAGE_SIZE_OPTIONS },
       { id: "pref-date", key: "dateFormat", label: I18N.t("Date Format"), options: [["locale", I18N.t("Local Date & Time")], ["iso", "ISO 8601 (UTC)"], ["relative", I18N.t("Relative (e.g. 5m ago)")]] },
+      {
+        id: "pref-eta",
+        key: "etaFormat",
+        label: I18N.t("Download ETA display"),
+        options: [
+          ["duration", I18N.t("Time remaining")],
+          ["clock12", I18N.t("Local time (12-hour, AM/PM)")],
+          ["clock24", I18N.t("Local time (24-hour)")],
+        ],
+      },
       { id: "pref-speed", key: "speedUnit", label: I18N.t("Transfer Rate Unit"), options: [["bytes", I18N.t("Bytes/sec (KiB/s, MiB/s)")], ["bits", I18N.t("Bits/sec (Kbit/s, Mbit/s)")]] },
       { id: "pref-size", key: "sizeUnit", label: I18N.t("Size Unit"), options: [["binary", I18N.t("Binary (KiB / MiB / GiB)")], ["decimal", I18N.t("Decimal (KB / MB / GB)")]] },
       { id: "pref-density", key: "density", label: I18N.t("Layout Density"), options: [["default", I18N.t("Standard")], ["compact", I18N.t("Compact")], ["wide", I18N.t("Full-Width (Wide)")]] },
