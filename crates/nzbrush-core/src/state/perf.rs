@@ -108,8 +108,8 @@ pub struct StageTimings {
 }
 
 impl JobPerfTelemetry {
-    /// Find recurring pressure during slow intervals. A full pipeline is not
-    /// evidence of a bottleneck. Never infer an upstream fault from speed alone.
+    /// Sustained local contention can set the steady-state rate itself.
+    /// Network waits still need evidence of a slowdown or a complete stall.
     pub fn likely_pressure(&self) -> Option<(&str, u64)> {
         let mut rates: Vec<_> = self
             .timeline
@@ -117,24 +117,42 @@ impl JobPerfTelemetry {
             .filter(|p| p.ms >= 500)
             .map(|p| p.bytes.saturating_mul(1000) / p.ms)
             .collect();
-        if rates.is_empty() {
-            return None;
-        }
         rates.sort_unstable();
-        let reference = rates[rates.len() * 3 / 4];
-        let mut times = std::collections::BTreeMap::<&str, u64>::new();
+        let reference = rates.get(rates.len() * 3 / 4).copied().unwrap_or(0);
+        let duration = self
+            .timeline
+            .iter()
+            .fold(0u64, |t, p| t.saturating_add(p.ms));
+        let mut times = std::collections::BTreeMap::<&str, (u64, u64)>::new();
         for p in &self.timeline {
             if p.signal.is_empty() || p.ms == 0 {
                 continue;
             }
             let rate = p.bytes.saturating_mul(1000) / p.ms;
-            if rate == 0 || rate < reference.saturating_mul(3) / 4 {
-                let total = times.entry(&p.signal).or_default();
-                *total = total.saturating_add(p.pressure_ms.min(p.ms));
+            let (local, slow) = times.entry(&p.signal).or_default();
+            let wait = p.pressure_ms.min(p.ms);
+            if matches!(
+                p.signal.as_str(),
+                "disk" | "memory" | "handles" | "admission" | "decode"
+            ) {
+                *local = local.saturating_add(wait);
+            }
+            if p.bytes == 0 || rate < reference.saturating_mul(3) / 4 {
+                *slow = slow.saturating_add(wait);
             }
         }
         times
             .into_iter()
+            .map(|(signal, (local, slow))| {
+                (
+                    signal,
+                    if local >= duration.div_ceil(5) {
+                        local
+                    } else {
+                        slow
+                    },
+                )
+            })
             .filter(|(_, ms)| *ms >= 2000)
             .max_by_key(|(_, ms)| *ms)
     }
@@ -146,7 +164,7 @@ fn pressure_needs_sustained_slow_samples() {
     let point = DownloadInterval {
         ms: 1000,
         bytes: 1000,
-        signal: "disk".into(),
+        signal: "awaiting_response".into(),
         pressure_ms: 1000,
         ..Default::default()
     };
@@ -155,5 +173,29 @@ fn pressure_needs_sustained_slow_samples() {
     perf.timeline[0].bytes = 0;
     assert_eq!(perf.likely_pressure(), None);
     perf.timeline[1].bytes = 100;
-    assert_eq!(perf.likely_pressure(), Some(("disk", 2000)));
+    assert_eq!(perf.likely_pressure(), Some(("awaiting_response", 2000)));
+}
+
+#[test]
+fn steady_local_pressure_needs_two_seconds_and_twenty_percent() {
+    let mut perf = JobPerfTelemetry::default();
+    for signal in ["disk", "memory", "handles", "admission", "decode"] {
+        let p = DownloadInterval {
+            ms: 1000,
+            bytes: 20 << 20,
+            signal: signal.into(),
+            pressure_ms: 1000,
+            ..Default::default()
+        };
+        perf.timeline = vec![p; 11];
+        assert_eq!(perf.likely_pressure(), Some((signal, 11000)));
+        for p in &mut perf.timeline[2..] {
+            p.signal.clear();
+        }
+        assert_eq!(perf.likely_pressure(), None);
+        perf.timeline.pop();
+        assert_eq!(perf.likely_pressure(), Some((signal, 2000)));
+        perf.timeline.truncate(1);
+        assert_eq!(perf.likely_pressure(), None);
+    }
 }
