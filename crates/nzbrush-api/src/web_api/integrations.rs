@@ -1387,7 +1387,7 @@ pub(super) async fn handle_test_indexer(
         Err(msg) => {
             return (
                 StatusCode::BAD_REQUEST,
-                json!({ "status": false, "error": msg }),
+                json!({ "status": false, "error": msg, "diagnostics": {"stage":"config"} }),
             );
         }
     };
@@ -1401,13 +1401,13 @@ pub(super) async fn handle_test_indexer(
         Err(IndexerPolicyError::Validation(msg)) => {
             return (
                 StatusCode::BAD_REQUEST,
-                json!({ "status": false, "error": msg }),
+                json!({ "status": false, "error": msg, "diagnostics": {"stage":"config"} }),
             );
         }
         Err(IndexerPolicyError::Conflict(msg)) => {
             return (
                 StatusCode::CONFLICT,
-                json!({ "status": false, "error": msg }),
+                json!({ "status": false, "error": msg, "diagnostics": {"stage":"config"} }),
             );
         }
     };
@@ -1415,7 +1415,13 @@ pub(super) async fn handle_test_indexer(
     if !idx.api_key.is_empty() && idx.api_key != SECRET_MASK {
         secrets.push(idx.api_key.clone());
     }
-    match engine.test_indexer_config_detailed(&idx).await {
+    let mut diagnostics = nzbrush_engine::indexer::IndexerTestDiagnostics::default();
+    let started = std::time::Instant::now();
+    let result = engine
+        .test_indexer_with_diagnostics(&idx, &mut diagnostics)
+        .await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match result {
         Ok(res) => {
             let post_cfg = engine.config_snapshot();
             secrets.extend(collect_indexer_secrets(&post_cfg.indexers));
@@ -1473,6 +1479,7 @@ pub(super) async fn handle_test_indexer(
             };
             let mut payload = json!({
                 "status": true,
+                "diagnostics": diagnostics,
                 "items_found": res.items_found,
                 "latency_ms": res.latency_ms,
                 "message": scrub_secrets_in_text(&msg, &secrets),
@@ -1486,6 +1493,8 @@ pub(super) async fn handle_test_indexer(
             StatusCode::OK,
             json!({
                 "status": false,
+                "diagnostics": diagnostics,
+                "latency_ms": elapsed_ms,
                 "error": scrub_secrets_in_text(&err, &secrets),
             }),
         ),

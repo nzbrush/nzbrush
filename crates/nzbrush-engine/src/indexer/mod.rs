@@ -78,6 +78,31 @@ pub struct IndexerCaps {
     pub book_supported_params: Vec<String>,
 }
 
+/// Only fixed stages and numeric observations may enter a test trace.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestStage {
+    #[default]
+    Config,
+    Quota,
+    Request,
+    Http,
+    Body,
+    Newznab,
+    Html,
+    Parse,
+    Caps,
+    Feed,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct IndexerTestDiagnostics {
+    pub stage: TestStage,
+    pub http_status: Option<u16>,
+    pub decoded_bytes: Option<usize>,
+    pub api_code: Option<u32>,
+}
+
 /// Outcome of testing an indexer configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexerTestResult {
@@ -1007,6 +1032,26 @@ pub async fn test_indexer_detailed_scheduled_with_check(
     cancel: Option<&Arc<Notify>>,
     pre_send_check: Option<PreSendCheck>,
 ) -> Result<IndexerTestResult, String> {
+    test_indexer_traced(
+        cfg,
+        idx,
+        scheduler,
+        cancel,
+        pre_send_check,
+        &mut IndexerTestDiagnostics::default(),
+    )
+    .await
+}
+
+pub(crate) async fn test_indexer_traced(
+    cfg: &Config,
+    idx: &IndexerConfig,
+    scheduler: Option<&OriginHttpScheduler>,
+    cancel: Option<&Arc<Notify>>,
+    pre_send_check: Option<PreSendCheck>,
+    trace: &mut IndexerTestDiagnostics,
+) -> Result<IndexerTestResult, String> {
+    trace.stage = TestStage::Config;
     let started = std::time::Instant::now();
     let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
     let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
@@ -1029,13 +1074,16 @@ pub async fn test_indexer_detailed_scheduled_with_check(
         None,
         pre_send_check,
         None,
+        Some(trace),
     )
     .await?;
 
+    trace.stage = TestStage::Parse;
     if let Some(caps) = parse_newznab_caps_xml(&body).map_err(|e| redact_urls_in_text(&e))? {
         if let Some(p) = permit {
             p.finish_success();
         }
+        trace.stage = TestStage::Caps;
         return Ok(IndexerTestResult {
             items_found: 0,
             latency_ms: started.elapsed().as_millis() as u64,
@@ -1043,7 +1091,17 @@ pub async fn test_indexer_detailed_scheduled_with_check(
         });
     }
 
-    let parsed = parse_rss_xml(&body).map_err(|e| redact_urls_in_text(&e.to_string()))?;
+    let parsed = parse_rss_xml(&body).map_err(|e| {
+        let head = body.trim_start_matches('\u{feff}').trim_start();
+        if ["<html", "<!doctype html"].iter().any(|prefix| {
+            head.get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        }) {
+            trace.stage = TestStage::Html;
+        }
+        redact_urls_in_text(&e.to_string())
+    })?;
+    trace.stage = TestStage::Feed;
     if let Some(p) = permit {
         p.finish_success();
     }
@@ -1080,6 +1138,7 @@ async fn fetch_indexer_xml_scheduled(
     auth_scope: Option<AuthScopeKey>,
     pre_send_check: Option<PreSendCheck>,
     on_abort: Option<Box<dyn FnOnce() + Send>>,
+    mut trace: Option<&mut IndexerTestDiagnostics>,
 ) -> Result<(String, Option<crate::origin_rate_limit::OriginPermitGuard>), String> {
     let request_dispatched = Arc::new(AtomicBool::new(false));
     let _abort_guard = LocalAbortGuard {
@@ -1120,6 +1179,9 @@ async fn fetch_indexer_xml_scheduled(
         };
         &direct_proxy
     };
+    if let Some(t) = trace.as_deref_mut() {
+        t.stage = TestStage::Request;
+    }
     let mut guarded = send_http_get_scheduled_detailed(
         effective_proxy,
         &url_str,
@@ -1136,6 +1198,10 @@ async fn fetch_indexer_xml_scheduled(
 
     let status = guarded.response.status();
     let code = status.as_u16();
+    if let Some(t) = trace.as_deref_mut() {
+        t.stage = TestStage::Http;
+        t.http_status = Some(code);
+    }
     let headers = guarded.response.headers().clone();
 
     if code == 429 {
@@ -1162,6 +1228,9 @@ async fn fetch_indexer_xml_scheduled(
         return Err(format!("HTTP {status}"));
     }
 
+    if let Some(t) = trace.as_deref_mut() {
+        t.stage = TestStage::Body;
+    }
     // Keep `guarded.permit` alive across the entire bounded streaming XML read and settlement.
     let body = read_bounded_response_text(
         &mut guarded.response,
@@ -1174,7 +1243,14 @@ async fn fetch_indexer_xml_scheduled(
     let permit = guarded.permit.take();
     drop(guarded);
 
+    if let Some(t) = trace.as_deref_mut() {
+        t.decoded_bytes = Some(body.len());
+    }
     if let Some(api_err) = detect_newznab_xml_error(&body) {
+        if let Some(t) = trace {
+            t.stage = TestStage::Newznab;
+            t.api_code = api_err.code;
+        }
         let msg = api_err.safe_message();
         match api_err.kind {
             NewznabErrorKind::Auth => {
@@ -1289,6 +1365,7 @@ async fn query_single_indexer_scheduled(
         auth_scope,
         pre_send_check,
         on_abort,
+        None,
     )
     .await?;
 

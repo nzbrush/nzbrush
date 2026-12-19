@@ -843,6 +843,20 @@ impl NzbEngine {
         &self,
         idx: &IndexerConfig,
     ) -> std::result::Result<IndexerTestResult, String> {
+        self.test_indexer_with_diagnostics(
+            idx,
+            &mut crate::indexer::IndexerTestDiagnostics::default(),
+        )
+        .await
+    }
+
+    pub async fn test_indexer_with_diagnostics(
+        &self,
+        idx: &IndexerConfig,
+        trace: &mut crate::indexer::IndexerTestDiagnostics,
+    ) -> std::result::Result<IndexerTestResult, String> {
+        *trace = crate::indexer::IndexerTestDiagnostics::default();
+        trace.stage = crate::indexer::TestStage::Quota;
         let cfg = self.config_snapshot();
         let saved_match = if !idx.id.is_empty() {
             cfg.indexers.iter().find(|saved| saved.id == idx.id)
@@ -942,12 +956,13 @@ impl NzbEngine {
         } else {
             base_pre_send_check
         };
-        test_indexer_detailed_scheduled_with_check(
+        crate::indexer::test_indexer_traced(
             &cfg,
             idx,
             Some(self.http_scheduler.as_ref()),
             Some(&self.shutdown_notify),
             pre_send_check,
+            trace,
         )
         .await
     }

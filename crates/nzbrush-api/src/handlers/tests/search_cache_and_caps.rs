@@ -558,6 +558,9 @@ async fn test_search_cache_pagination_nocache_invalidation_errors_and_caps_detec
         .post_form_json("mode=test_indexer", &[("name", "cache-idx")])
         .await;
     assert_eq!(test_resp["status"], true, "test_resp={test_resp}");
+    assert_eq!(test_resp["diagnostics"]["stage"], "caps");
+    assert_eq!(test_resp["diagnostics"]["http_status"], 200);
+    assert!(test_resp["diagnostics"]["decoded_bytes"].as_u64().unwrap() > 0);
     assert_eq!(
         caps_hits.load(Ordering::SeqCst),
         caps_before + 1,

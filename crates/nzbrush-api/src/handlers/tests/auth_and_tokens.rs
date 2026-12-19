@@ -536,6 +536,8 @@ async fn test_sentinel_secret_absent_from_all_api_responses_and_public_ui() {
         )
         .await;
     assert_eq!(test_err["status"], false);
+    assert_eq!(test_err["diagnostics"]["stage"], "request");
+    assert!(test_err["diagnostics"]["http_status"].is_null());
     assert_no_sentinel_leak(&test_err.to_string(), "test_indexer error response");
 
     // 5. Public UI shell (GET /) contains zero configured indexer secrets or URLs.
@@ -1365,6 +1367,7 @@ async fn test_search_indexer_quota_enforced_returns_quota_skipped_and_direct_thu
         .post_form_json("mode=test_indexer", &[("name", "idx-quota-a")])
         .await;
     assert_eq!(test_a["status"], false, "test_a={test_a}");
+    assert_eq!(test_a["diagnostics"]["stage"], "quota");
     assert!(
         test_a["error"]
             .as_str()
