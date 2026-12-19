@@ -209,6 +209,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-keep_awake", "keep_awake", "Prevent automatic sleep during downloads and post-processing (macOS and Windows)"],
       ["g-verify_xff_header", "verify_xff_header", "Use client IPs forwarded by trusted proxies"],
       ["g-ipv6_staging", "ipv6_staging", "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"],
+      ["g-tray_icon", "tray_icon", "Show desktop tray icon after restart (Linux requires yad)"],
       ["g-lock", "config_lock", "Prevent configuration changes via the API or Web UI"],
       ["g-webuser", "web_username", "Web Username"],
       ["g-webpass", "web_password", "Web Password"],

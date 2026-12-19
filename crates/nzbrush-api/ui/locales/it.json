@@ -1538,5 +1538,6 @@
   "Archive entries and keep files": "Archivia voci e conserva i file",
   "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "Consenti test diretti (max 16 MiB ciascuno per IPv4 e IPv6)",
   "Public speed test file path (at least 64 KiB)": "Percorso del file pubblico di prova (min. 64 KiB)",
-  "Test speed": "Misura velocità"
+  "Test speed": "Misura velocità",
+  "Show desktop tray icon after restart (Linux requires yad)": "Mostra icona di sistema al riavvio (su Linux serve yad)"
 }

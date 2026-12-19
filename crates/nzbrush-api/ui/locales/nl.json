@@ -1538,5 +1538,6 @@
   "Archive entries and keep files": "Items archiveren en bestanden behouden",
   "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "Directe snelheidstests toestaan (max. 16 MiB per protocol, IPv4 en IPv6)",
   "Public speed test file path (at least 64 KiB)": "Pad naar openbaar testbestand (min. 64 KiB)",
-  "Test speed": "Snelheid meten"
+  "Test speed": "Snelheid meten",
+  "Show desktop tray icon after restart (Linux requires yad)": "Systeemvakpictogram tonen na herstart (Linux vereist yad)"
 }

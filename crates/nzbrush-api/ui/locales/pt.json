@@ -1538,5 +1538,6 @@
   "Archive entries and keep files": "Arquivar registros e manter arquivos",
   "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "Permitir testes diretos (até 16 MiB por protocolo IPv4 e IPv6)",
   "Public speed test file path (at least 64 KiB)": "Caminho do arquivo público de teste (mín. 64 KiB)",
-  "Test speed": "Medir velocidade"
+  "Test speed": "Medir velocidade",
+  "Show desktop tray icon after restart (Linux requires yad)": "Mostrar ícone na bandeja após reiniciar (Linux requer yad)"
 }

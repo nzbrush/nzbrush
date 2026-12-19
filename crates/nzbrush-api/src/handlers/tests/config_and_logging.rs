@@ -927,6 +927,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
         "no_penalties",
         "fast_fail",
         "extension_allowlist",
+        "tray_icon",
         "auto_browser",
         "helpful_warnings",
         "api_warnings",

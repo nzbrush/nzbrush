@@ -1538,5 +1538,6 @@
   "Archive entries and keep files": "封存記錄並保留檔案",
   "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "允許直連測速（IPv4 與 IPv6 各最多 16 MiB）",
   "Public speed test file path (at least 64 KiB)": "公開測速檔案路徑（至少 64 KiB）",
-  "Test speed": "測速"
+  "Test speed": "測速",
+  "Show desktop tray icon after restart (Linux requires yad)": "重新啟動後顯示系統匣圖示（Linux 需安裝 yad）"
 }

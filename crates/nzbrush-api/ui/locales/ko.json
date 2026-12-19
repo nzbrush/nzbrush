@@ -1538,5 +1538,6 @@
   "Archive entries and keep files": "기록을 보관하고 파일 유지",
   "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "직접 속도 측정 허용 (IPv4 및 IPv6 각 최대 16 MiB)",
   "Public speed test file path (at least 64 KiB)": "공개 속도 측정 파일 경로 (최소 64 KiB)",
-  "Test speed": "속도 측정"
+  "Test speed": "속도 측정",
+  "Show desktop tray icon after restart (Linux requires yad)": "재시작 후 트레이 아이콘 표시 (Linux는 yad 필요)"
 }

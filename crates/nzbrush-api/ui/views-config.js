@@ -262,6 +262,7 @@
           ${m.keep_awake_supported ? uiCheck({ id: "g-keep_awake", param: "keep_awake", checked: !!m.keep_awake, label: I18N.t("Prevent automatic sleep during downloads and post-processing (macOS and Windows)") }) : ""}
           ${m.verify_xff_header != null ? uiCheck({ id: "g-verify_xff_header", param: "verify_xff_header", label: I18N.t("Use client IPs forwarded by trusted proxies"), checked: !!m.verify_xff_header }) : ""}
           ${m.ipv6_staging != null ? uiCheck({ id: "g-ipv6_staging", param: "ipv6_staging", label: I18N.t("Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"), checked:!!m.ipv6_staging }) : ""}
+          ${uiCheck({ id: "g-tray_icon", param: "tray_icon", checked: !!m.tray_icon, label: I18N.t("Show desktop tray icon after restart (Linux requires yad)") })}
           ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}
           ${cliOverridden.size > 0 ? `<div class="muted" id="g-cli-override-note">${esc(I18N.t("CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.", { fields: Array.from(cliOverridden).join(", ") }))}</div>` : ""}
           <div class="muted">${esc(I18N.t("Effective reconnect URL after network change:"))} <code class="mono" id="g-reconnect-preview">${esc(reconnectUrl)}</code></div>

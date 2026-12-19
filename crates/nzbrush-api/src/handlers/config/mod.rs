@@ -285,6 +285,7 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
             candidate.port,
             candidate.url_base.clone(),
             candidate.ipv6_hosting,
+            candidate.tray_icon,
         );
         let mut reply = json!({"status": true});
         for (key, raw) in &settings {
@@ -336,6 +337,7 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
             || port_changed
             || url_base_changed
             || original_listener.3 != candidate.ipv6_hosting
+            || original_listener.4 != candidate.tray_icon
         {
             reply["restart_required"] = json!(true);
         }
@@ -693,6 +695,7 @@ fn apply_misc_setting(
             return misc_ok("ionice", &c.ionice);
         }
         "disable_archive" => misc_bool!(disable_archive),
+        "tray_icon" => misc_bool!(tray_icon),
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

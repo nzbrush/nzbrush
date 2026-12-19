@@ -1538,5 +1538,6 @@
   "Archive entries and keep files": "履歴をアーカイブしてファイルを保持",
   "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)": "直接速度テストを許可（IPv4 と IPv6 各最大 16 MiB）",
   "Public speed test file path (at least 64 KiB)": "公開テストファイルのパス（64 KiB 以上）",
-  "Test speed": "速度テスト"
+  "Test speed": "速度テスト",
+  "Show desktop tray icon after restart (Linux requires yad)": "再起動後にトレイアイコンを表示（Linux は yad が必要）"
 }
