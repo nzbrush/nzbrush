@@ -285,3 +285,22 @@ async fn postproc_holds_ordinary_downloads_until_both_lanes_exit() {
     drop(third);
     assert!(engine.should_pause_download(&job));
 }
+
+#[tokio::test]
+async fn one_shot_completion_script_is_disarmed_once_without_erasing_edits() {
+    let (_dir, engine) = build_test_engine();
+    engine.update_config(|c| c.end_queue_script = Some("done.sh".into()));
+    assert!(engine.claim_completion_script(&engine.config_snapshot(), "done.sh"));
+    engine.update_config(|c| c.queue_complete_pers = false);
+    let cfg = engine.config_snapshot();
+    assert_eq!(cfg.end_queue_script.as_deref(), Some("done.sh"));
+    assert!(engine.claim_completion_script(&cfg, "done.sh"));
+    assert!(engine.config_snapshot().end_queue_script.is_none());
+    assert!(!engine.claim_completion_script(&cfg, "done.sh"));
+    engine.update_config(|c| c.end_queue_script = Some("new.sh".into()));
+    assert!(!engine.claim_completion_script(&cfg, "done.sh"));
+    assert_eq!(
+        engine.config_snapshot().end_queue_script.as_deref(),
+        Some("new.sh")
+    );
+}

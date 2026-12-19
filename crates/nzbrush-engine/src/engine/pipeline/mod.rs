@@ -711,7 +711,10 @@ impl NzbEngine {
                 let processed_cnt = self.processed_since_idle.swap(0, Ordering::SeqCst);
                 if processed_cnt > 0 {
                     if let Some(ref eoqs) = cfg.end_queue_script {
-                        if !eoqs.trim().is_empty() && !eoqs.eq_ignore_ascii_case("none") {
+                        if !eoqs.trim().is_empty()
+                            && !eoqs.eq_ignore_ascii_case("none")
+                            && self.claim_completion_script(&cfg, eoqs)
+                        {
                             if let Ok(res) =
                                 run_end_of_queue_script(&cfg, eoqs, completed_cnt).await
                             {

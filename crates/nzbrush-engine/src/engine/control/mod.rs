@@ -38,6 +38,26 @@ impl NzbEngine {
         }
     }
 
+    /// Disarm a one-shot script before launching it, without erasing a concurrent edit.
+    pub(super) fn claim_completion_script(&self, cfg: &Config, script: &str) -> bool {
+        if cfg.queue_complete_pers {
+            return true;
+        }
+        match self.try_update_config_with::<_, NzbError, _>(|live| {
+            if live.end_queue_script.as_deref() != Some(script) || live.queue_complete_pers {
+                return Ok(false);
+            }
+            live.end_queue_script = None;
+            Ok(true)
+        }) {
+            Ok(claimed) => claimed,
+            Err(err) => {
+                tracing::warn!(%err, "Cannot disarm one-shot queue script, skipping execution");
+                false
+            }
+        }
+    }
+
     pub(super) fn postproc_holds_downloads(&self) -> bool {
         self.pause_on_post_processing.load(Ordering::Acquire)
             && self.active_postproc_workers.load(Ordering::SeqCst) != 0
