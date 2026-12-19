@@ -309,6 +309,7 @@ fn build_switch_plan(
     include_switch!(par2_streaming_verify);
     include_switch!(quota_resume);
     include_switch!(nomedia_marker);
+    include_switch!(rss_odd_titles);
     include_switch!(start_paused);
     include_switch!(rss_filenames);
     include_switch!(max_url_retries);
@@ -460,6 +461,7 @@ fn apply_switch_plan(
             }
             "quota_resume" => candidate.quota_resume = parsed_cfg.quota_resume,
             "nomedia_marker" => candidate.nomedia_marker = parsed_cfg.nomedia_marker.clone(),
+            "rss_odd_titles" => candidate.rss_odd_titles = parsed_cfg.rss_odd_titles.clone(),
             "start_paused" => candidate.start_paused = parsed_cfg.start_paused,
             "rss_filenames" => candidate.rss_filenames = parsed_cfg.rss_filenames,
             "max_url_retries" => candidate.max_url_retries = parsed_cfg.max_url_retries,

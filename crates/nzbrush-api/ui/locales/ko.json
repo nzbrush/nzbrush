@@ -1510,5 +1510,6 @@
   "Stop early if most files are missing their first segment": "대부분 파일의 첫 조각이 없으면 조기 종료",
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "PAR2 포함 사전 검사 기준 (100~200%, 0은 표본 검사)",
   "Write each segment immediately with Direct Write": "직접 쓰기 사용 시 각 조각을 즉시 기록",
-  "Temporary media scanner marker (blank to disable)": "미디어 검색 방지용 임시 파일 (비우면 비활성화)"
+  "Temporary media scanner marker (blank to disable)": "미디어 검색 방지용 임시 파일 (비우면 비활성화)",
+  "RSS download hosts that should use NZB filenames": "NZB 파일명을 사용할 RSS 다운로드 호스트"
 }

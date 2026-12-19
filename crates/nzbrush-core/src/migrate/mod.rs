@@ -381,6 +381,14 @@ pub fn import_legacy_ini_with_context(
             c.nomedia_marker = v.into();
             MiscOutcome::Applied
         }),
+        ("rss_odd_titles", "rss_odd_titles", false, |v, c| {
+            let Some(hosts) = crate::config::rss_filename_hosts(&split_ini_list(v).join(","))
+            else {
+                return MiscOutcome::Warning("Expected RSS hostnames only".into());
+            };
+            c.rss_odd_titles = hosts;
+            MiscOutcome::Applied
+        }),
         bool_setting!("start_paused", start_paused),
         bool_setting!("rss_filenames", rss_filenames),
         bool_setting!("replace_underscores", replace_underscores),

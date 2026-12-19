@@ -160,7 +160,18 @@ impl NzbEngine {
             .clone()
             .unwrap_or_else(|| "download.nzb".into());
         if opts.source_kind == "rss"
-            && self.config.lock().rss_filenames
+            && {
+                let cfg = self.config.lock();
+                cfg.rss_filenames
+                    || (!cfg.rss_odd_titles.is_empty()
+                        && url::Url::parse(url).ok().is_some_and(|source| {
+                            source.host_str().is_some_and(|host| {
+                                cfg.rss_odd_titles.iter().any(|entry| {
+                                    entry.trim_end_matches('/').eq_ignore_ascii_case(host)
+                                })
+                            })
+                        }))
+            }
             && fetched
                 .filename
                 .as_deref()
@@ -918,10 +929,11 @@ mod tests {
 
     #[tokio::test]
     async fn rss_filenames_prefers_attachment_and_falls_back_to_feed_title() {
-        for (prefer, attachment, expected) in [
-            (false, true, "Feed Title"),
-            (true, true, "Compact.Release"),
-            (true, false, "Feed Title"),
+        for (prefer, attachment, host, expected) in [
+            (false, true, "example.invalid", "Feed Title"),
+            (false, true, "127.0.0.1/", "Compact.Release"),
+            (true, true, "", "Compact.Release"),
+            (true, false, "", "Feed Title"),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -953,6 +965,7 @@ mod tests {
             let mut cfg = Config::with_base_dir(dir.path());
             cfg.proxy.no_proxy = vec!["*".into()];
             cfg.rss_filenames = prefer;
+            cfg.rss_odd_titles = nzbrush_core::config::rss_filename_hosts(host).unwrap();
             cfg.rss_feeds.push(
                 serde_json::from_value(serde_json::json!({
                     "name": "local", "uri": format!("{base}/rss"), "is_cart": true

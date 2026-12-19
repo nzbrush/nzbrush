@@ -128,6 +128,7 @@ fn build_misc_config_map(
         "req_completion_rate": cfg.req_completion_rate,
         "direct_decode": cfg.direct_decode,
         "nomedia_marker": cfg.nomedia_marker,
+        "rss_odd_titles": cfg.rss_odd_titles,
         "start_paused": cfg.start_paused,
         "rss_filenames": cfg.rss_filenames,
         "max_url_retries": cfg.max_url_retries,

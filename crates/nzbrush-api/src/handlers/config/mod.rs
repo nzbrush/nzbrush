@@ -563,6 +563,13 @@ fn apply_misc_setting(
             c.nomedia_marker = v.into();
             return misc_ok("nomedia_marker", v);
         }
+        "rss_odd_titles" => {
+            let Some(hosts) = nzbrush_core::config::rss_filename_hosts(value) else {
+                return bad_request("Expected RSS hostnames only");
+            };
+            c.rss_odd_titles = hosts;
+            return misc_ok("rss_odd_titles", &c.rss_odd_titles);
+        }
         "start_paused" => misc_bool!(start_paused),
         "rss_filenames" => misc_bool!(rss_filenames),
         "replace_underscores" => misc_bool!(replace_underscores),

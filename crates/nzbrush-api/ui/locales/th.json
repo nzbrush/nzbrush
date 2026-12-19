@@ -1510,5 +1510,6 @@
   "Stop early if most files are missing their first segment": "หยุดก่อนหากไฟล์ส่วนใหญ่ขาดส่วนแรก",
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "เกณฑ์ตรวจล่วงหน้ารวม PAR2 (100–200%, 0 = สุ่มตรวจ)",
   "Write each segment immediately with Direct Write": "เขียนแต่ละส่วนทันทีเมื่อเปิดการเขียนโดยตรง",
-  "Temporary media scanner marker (blank to disable)": "ไฟล์ชั่วคราวป้องกันการสแกนสื่อ (เว้นว่างเพื่อปิด)"
+  "Temporary media scanner marker (blank to disable)": "ไฟล์ชั่วคราวป้องกันการสแกนสื่อ (เว้นว่างเพื่อปิด)",
+  "RSS download hosts that should use NZB filenames": "โฮสต์ดาวน์โหลด RSS ที่ใช้ชื่อไฟล์ NZB"
 }

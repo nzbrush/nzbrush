@@ -243,6 +243,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["sw-direct_unpack_threads", "direct_unpack_threads", "Concurrent Direct Unpack sessions (0 = inherit)"],
       ["sw-outgoing_nntp_ip", "outgoing_nntp_ip", "Local IP for NNTP connections (blank for automatic)"],
       ["sw-req_completion_rate", "req_completion_rate", "Pre-check threshold including PAR2 (100–200%, 0 = sample only)"],
+      ["sw-rss_odd_titles", "rss_odd_titles", "RSS download hosts that should use NZB filenames"],
       ["sw-size_limit", "size_limit", "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"],
       ["sw-prescript", "pre_script", "Pre-Queue Script"],
       ["sw-endscript", "end_queue_script", "End-of-Queue Script"],

@@ -1510,5 +1510,6 @@
   "Stop early if most files are missing their first segment": "大半のファイルで先頭セグメントがない場合に早期終了",
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "PAR2 込みの事前確認しきい値（100～200%、0 は抽出確認）",
   "Write each segment immediately with Direct Write": "直接書き込み時に各セグメントを即時保存",
-  "Temporary media scanner marker (blank to disable)": "メディアスキャン抑止ファイル（空欄で無効）"
+  "Temporary media scanner marker (blank to disable)": "メディアスキャン抑止ファイル（空欄で無効）",
+  "RSS download hosts that should use NZB filenames": "NZB ファイル名を使う RSS ダウンロード先ホスト"
 }

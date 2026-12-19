@@ -1510,5 +1510,6 @@
   "Stop early if most files are missing their first segment": "Vroeg stoppen als het eerste segment bij de meeste bestanden ontbreekt",
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Controledrempel met PAR2 (100–200%, 0 = steekproef)",
   "Write each segment immediately with Direct Write": "Bij direct schrijven elk segment meteen wegschrijven",
-  "Temporary media scanner marker (blank to disable)": "Tijdelijke markering voor mediascanners (leeg om uit te schakelen)"
+  "Temporary media scanner marker (blank to disable)": "Tijdelijke markering voor mediascanners (leeg om uit te schakelen)",
+  "RSS download hosts that should use NZB filenames": "RSS-downloadhosts die NZB-bestandsnamen gebruiken"
 }

@@ -1510,5 +1510,6 @@
   "Stop early if most files are missing their first segment": "Parar se faltar o primeiro segmento na maioria dos arquivos",
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "Limite de verificação com PAR2 (100–200%, 0 = amostra)",
   "Write each segment immediately with Direct Write": "Gravar cada segmento imediatamente com gravação direta",
-  "Temporary media scanner marker (blank to disable)": "Marcador temporário de mídia (em branco para desativar)"
+  "Temporary media scanner marker (blank to disable)": "Marcador temporário de mídia (em branco para desativar)",
+  "RSS download hosts that should use NZB filenames": "Hosts RSS que usam nomes de arquivos NZB"
 }

@@ -1510,5 +1510,6 @@
   "Stop early if most files are missing their first segment": "多數檔案缺少首段時提早終止",
   "Pre-check threshold including PAR2 (100–200%, 0 = sample only)": "含 PAR2 的預檢達標率（100–200%，0 僅抽查）",
   "Write each segment immediately with Direct Write": "啟用直接寫入時逐段立即寫入磁碟",
-  "Temporary media scanner marker (blank to disable)": "暫停媒體掃描的臨時標記檔（留空停用）"
+  "Temporary media scanner marker (blank to disable)": "暫停媒體掃描的臨時標記檔（留空停用）",
+  "RSS download hosts that should use NZB filenames": "優先使用 NZB 檔名的 RSS 下載主機"
 }

@@ -986,6 +986,7 @@
               ${uiField({ id: "sw-direct_unpack_threads", param: "direct_unpack_threads", trim: true, type: "number", min: 0, max: 4, label: I18N.t("Concurrent Direct Unpack sessions (0 = inherit)"), value: m.direct_unpack_threads ?? 0 })}
               ${uiField({ id: "sw-outgoing_nntp_ip", param: "outgoing_nntp_ip", trim: true, label: I18N.t("Local IP for NNTP connections (blank for automatic)"), value: m.outgoing_nntp_ip || "" })}
               ${uiField({ id: "sw-req_completion_rate", param: "req_completion_rate", trim: true, label: I18N.t("Pre-check threshold including PAR2 (100–200%, 0 = sample only)"), value: m.req_completion_rate ?? 0 })}
+              ${uiField({ id: "sw-rss_odd_titles", param: "rss_odd_titles", label: listLabel(I18N.t("RSS download hosts that should use NZB filenames")), value: (m.rss_odd_titles || []).join(", "), placeholder: "example.org" })}
               ${uiField({ id: "sw-size_limit", param: "size_limit", trim: true, label: I18N.t("Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"), value: m.size_limit ?? 0 })}
             </div>
           </div>

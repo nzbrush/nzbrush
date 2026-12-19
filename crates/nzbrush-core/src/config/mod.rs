@@ -1327,6 +1327,7 @@ pub struct Config {
     pub pause_on_post_processing: bool,
     pub queue_complete_pers: bool,
     pub auto_sort: String,
+    pub rss_odd_titles: Vec<String>,
     pub rss_filenames: bool,
     pub max_url_retries: u8,
     pub size_limit: u64,
@@ -1506,6 +1507,7 @@ impl Default for Config {
             pause_on_post_processing: false,
             queue_complete_pers: true,
             auto_sort: String::new(),
+            rss_odd_titles: Vec::new(),
             rss_filenames: false,
             max_url_retries: 2,
             size_limit: 0,
@@ -1634,6 +1636,23 @@ pub fn pipeline_depth_bounds(raw_base: usize, configured_max: usize) -> (usize, 
             effective_base.clamp(DEFAULT_AUTO_MAX_PIPELINE_DEPTH, HARD_MAX_PIPELINE_DEPTH);
         (effective_base, max_depth)
     }
+}
+
+/// Store hostnames only; a feed URL may contain an access token.
+pub fn rss_filename_hosts(input: &str) -> Option<Vec<String>> {
+    input
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.contains(['/', '\\', '@', '?', '#']) {
+                return None;
+            }
+            url::Host::parse(s)
+                .ok()
+                .map(|h| h.to_string().to_ascii_lowercase())
+        })
+        .collect()
 }
 
 pub fn valid_media_marker(name: &str) -> bool {
