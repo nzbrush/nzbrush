@@ -409,6 +409,22 @@ fn apply_misc_setting(
 
     match keyword {
         // --- Boolean settings ---
+        "start_paused" => misc_bool!(start_paused),
+        "rss_filenames" => misc_bool!(rss_filenames),
+        "replace_underscores" => misc_bool!(replace_underscores),
+        "enable_all_par" => misc_bool!(enable_all_par),
+        "max_url_retries" => misc_num!(u8, max_url_retries),
+        "size_limit" | "complete_free" => {
+            let Some(bytes) = parse_byte_size_with_units(value, true) else {
+                return bad_request(format!("Invalid {keyword}"));
+            };
+            if keyword == "size_limit" {
+                c.size_limit = bytes;
+            } else {
+                c.complete_free = bytes;
+            }
+            return misc_ok(keyword, bytes);
+        }
         "allow_incomplete_nzb" => misc_bool!(allow_incomplete_nzb),
         "adaptive_pipeline" => misc_bool!(adaptive_pipeline),
         "adaptive_connections" => misc_bool!(adaptive_connections),
@@ -719,7 +735,7 @@ fn apply_misc_setting(
             c.quota_size_bytes = bytes;
             return misc_ok("quota_size", format_bandwidth_max(bytes));
         }
-        "min_free_space_bytes" => {
+        "min_free_space_bytes" | "download_free" => {
             let trimmed = value.trim();
             let bytes = if trimmed.is_empty() || trimmed == "0" {
                 0

@@ -850,13 +850,24 @@ async fn misc_batch_validates_all_entries_before_publishing_or_saving() {
     let engine = NzbEngine::with_config_path(cfg, path.clone()).unwrap();
     let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
     let query = "mode=set_config&section=misc&keyword=batch";
-    let good = r#"[["direct_write","1"],["par2_threads","7"],["port","9123"]]"#;
+    let good = r#"[["direct_write","1"],["par2_threads","7"],["port","9123"],["start_paused","1"],["size_limit","4.5G"],["rss_filenames","1"],["enable_all_par","1"],["replace_underscores","1"],["complete_free","1G"],["download_free","2G"],["max_url_retries","0"]]"#;
     let reply = api.post_form_json(query, &[("value", good)]).await;
     assert_eq!(reply["restart_required"], true);
     let saved = Config::load_toml(&path).unwrap();
     assert!(saved.direct_write);
     assert_eq!(saved.par2_threads, 7);
     assert_eq!(saved.port, 9123);
+    assert!(
+        saved.start_paused
+            && saved.rss_filenames
+            && saved.enable_all_par
+            && saved.replace_underscores
+    );
+    assert_eq!(saved.size_limit, 4608 << 20);
+    assert_eq!(saved.complete_free, 1 << 30);
+    assert_eq!(saved.min_free_space_bytes, 2 << 30);
+    assert_eq!(saved.max_url_retries, 0);
+    assert!(!api.engine.is_global_paused());
     let bytes = std::fs::read(&path).unwrap();
     for (invalid, value) in [
         ("par2_threads", "invalid"),
@@ -868,6 +879,9 @@ async fn misc_batch_validates_all_entries_before_publishing_or_saving() {
         ("bandwidth_max", "50%"),
         ("cache_limit", "50%"),
         ("min_free_space_bytes", "50%"),
+        ("complete_free", "50%"),
+        ("size_limit", "-1"),
+        ("max_url_retries", "256"),
     ] {
         let patch = json!([["direct_write", "0"], [invalid, value]]).to_string();
         let response = api.post_form_resp(query, &[("value", &patch)]).await;
