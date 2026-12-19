@@ -1216,7 +1216,13 @@ pub struct Config {
     /// Optional public DNS name for an explicit, direct dual-stack HTTPS check.
     #[serde(default)]
     pub selftest_host: String,
-    /// Send one-hop SSDP announcements only on an explicitly bound private IPv4 address.
+    /// Allow explicit, local administrator initiated IPv4/IPv6 bandwidth tests.
+    #[serde(default)]
+    pub ipv6_staging: bool,
+    /// Optional public test file on the configured HTTPS host (empty means root).
+    #[serde(default)]
+    pub selftest_path: String,
+    /// Send discovery announcements only on an explicitly bound private IPv4 address.
     pub enable_broadcast: bool,
     #[serde(deserialize_with = "deserialize_ssdp_interval")]
     pub ssdp_broadcast_interval: u32,
@@ -1432,6 +1438,8 @@ impl Default for Config {
             local_ranges: Vec::new(),
             host_whitelist: Vec::new(),
             selftest_host: String::new(),
+            ipv6_staging: false,
+            selftest_path: String::new(),
             enable_broadcast: false,
             ssdp_broadcast_interval: 15,
             xff_trusted_hosts: Vec::new(),

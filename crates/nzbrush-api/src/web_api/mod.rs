@@ -86,7 +86,9 @@ pub(crate) async fn dispatch_web_api(
             })
             .await
         }
-        "network_selftest" => network_test::run(&cfg.selftest_host).await,
+        "network_selftest" => {
+            network_test::run(&cfg, params.get("bandwidth").map(String::as_str)).await
+        }
         "test_server" => handle_test_server(engine, &params).await,
         "set_sorting" => handle_set_sorting(engine, &params),
         "del_sorting" => handle_del_sorting(engine, &params),
