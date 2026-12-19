@@ -29,6 +29,10 @@ impl Window {
             cooldown: 0,
         }
     }
+    pub(super) fn reset(&mut self) -> usize {
+        *self = Self::new(self.ceiling);
+        self.ceiling
+    }
     pub(super) fn sample(
         &mut self,
         now: Instant,
@@ -80,13 +84,13 @@ impl Window {
             self.windows = 0;
             return;
         }
-        if self.cap < self.ceiling && (rate < self.baseline * 0.88 || self.windows >= 9) {
+        if self.cap < self.ceiling && rate < self.baseline * 0.88 {
             self.cap = self.ceiling;
             self.cooldown = 4;
             self.windows = 0;
         } else if self.cooldown > 0 {
             self.cooldown -= 1;
-            self.windows = self.windows.saturating_add(1);
+            self.windows = 0;
         } else if self.baseline > 0. && (rate / self.baseline - 1.).abs() < 0.05 {
             self.windows = self.windows.saturating_add(1);
             let floor = self.ceiling - self.ceiling / 4;
@@ -114,6 +118,12 @@ fn probe_reverts_on_loss_and_respects_limits() {
         w.observe(100.);
         assert!((24..=32).contains(&w.cap));
     }
+    for _ in 0..100 {
+        w.observe(100.);
+        assert_eq!(w.cap, 24);
+    }
+    assert_eq!(w.reset(), 32);
+    assert_eq!(w.cap, 32);
     let mut w = Window::new(8);
     for _ in 0..5 {
         w.observe(100.);

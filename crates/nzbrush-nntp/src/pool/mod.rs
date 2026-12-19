@@ -908,6 +908,7 @@ impl ProviderPool {
             let guard = self.providers.lock();
             let mut out = Vec::new();
             for p in guard.iter() {
+                p.reset_connection_budget();
                 out.extend(p.drain_idle_conns());
             }
             out

@@ -89,6 +89,7 @@ impl Drop for TrackedWorkerConn<'_> {
 /// permit-availability waiters even on early exit or task cancellation.
 struct WorkerPermit<'a> {
     inner: Option<tokio::sync::OwnedSemaphorePermit>,
+    drain: Option<super::slots::DrainClaim>,
     provider: &'a ProviderRuntime,
 }
 
@@ -96,6 +97,7 @@ impl<'a> WorkerPermit<'a> {
     fn new(provider: &'a ProviderRuntime) -> Self {
         Self {
             inner: None,
+            drain: None,
             provider,
         }
     }
@@ -111,7 +113,17 @@ impl<'a> WorkerPermit<'a> {
     }
 
     #[inline]
+    fn draining(&mut self) -> bool {
+        if self.inner.is_none() || !self.provider.has_shrink_debt() {
+            self.drain = None;
+        } else if self.drain.is_none() {
+            self.drain = self.provider.claim_drain();
+        }
+        self.drain.is_some()
+    }
+
     fn set(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
+        self.drain = None;
         if let Some(old) = self.inner.replace(permit) {
             self.provider.release_permit(old);
         }
@@ -121,6 +133,7 @@ impl<'a> WorkerPermit<'a> {
     fn release(&mut self) {
         if let Some(p) = self.inner.take() {
             self.provider.release_permit(p);
+            self.drain = None;
         }
     }
 
@@ -128,6 +141,7 @@ impl<'a> WorkerPermit<'a> {
     fn retire_if_shrunk(&mut self) -> bool {
         if let Some(p) = self.inner.take() {
             self.inner = self.provider.retire_permit_if_shrunk(p);
+            self.drain = None;
             return self.inner.is_none();
         }
         false
@@ -453,7 +467,7 @@ impl ProviderPool {
                 if (!local_in_flight.is_empty() || !to_send.is_empty())
                     && !hp_preempted
                     && !shrink_triggered
-                    && !provider.has_shrink_debt()
+                    && !permit.draining()
                     && !control.is_stream_stop_sending()
                 {
                     let (live, slower) = {
@@ -471,7 +485,7 @@ impl ProviderPool {
                         tel.record_effective_depth(target_depth);
                     }
                     while local_in_flight.len() + to_send.len() < target_depth {
-                        if control.is_stream_stop_sending() || provider.has_shrink_debt() {
+                        if control.is_stream_stop_sending() || permit.draining() {
                             break;
                         }
                         if !high_priority && provider.has_high_priority_waiters() {
@@ -1142,7 +1156,7 @@ impl ProviderPool {
                         }
                         let can_topup = healthy
                             && conn.is_some()
-                            && !provider.has_shrink_debt()
+                            && !permit.draining()
                             && !control.is_stream_stop_sending()
                             && (high_priority || !provider.has_high_priority_waiters())
                             && (!send_group || active_group.is_some());
@@ -1311,6 +1325,9 @@ impl ProviderPool {
                 Err(NntpError::ArticleNotFound) => {
                     drop(body_permit);
                     provider.on_article_not_found();
+                    if !high_priority {
+                        provider.observe_connections(0, false, self.speed_limit_bps() == 0);
+                    }
                     shared.lock().quality[p_idx].observe(0, service_elapsed);
                     tracing::trace!(
                         component = "nntp",

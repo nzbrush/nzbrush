@@ -987,6 +987,16 @@ impl ProviderPool {
                     }
                 }
 
+                struct BudgetReset(Vec<Arc<ProviderRuntime>>);
+                impl Drop for BudgetReset {
+                    fn drop(&mut self) {
+                        for p in &self.0 { p.reset_connection_budget(); }
+                    }
+                }
+                let _reset = BudgetReset(prio_group.clone());
+                if high_priority {
+                    for p in &prio_group { p.reset_connection_budget(); }
+                }
                 let caps: Vec<usize> = prio_group
                     .iter()
                     .map(|p| p.config_snapshot().connections.max(1))

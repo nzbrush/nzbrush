@@ -83,9 +83,17 @@ impl Drop for HighPriorityGuard {
     }
 }
 
+pub(super) struct DrainClaim(Arc<ConnSlots>);
+impl Drop for DrainClaim {
+    fn drop(&mut self) {
+        self.0.scale.lock().draining -= 1;
+    }
+}
+
 struct PermitScaleState {
     max_conns: usize,
     shrink_debt: usize,
+    draining: usize,
 }
 
 /// Connection permit pool, idle connection queue, active/in-flight counters,
@@ -113,6 +121,7 @@ impl ConnSlots {
             scale: Mutex::new(PermitScaleState {
                 max_conns: cap,
                 shrink_debt: 0,
+                draining: 0,
             }),
             permit_released: Notify::new(),
             shrink_notify: Notify::new(),
@@ -177,6 +186,17 @@ impl ConnSlots {
 
     pub(super) fn max_connections(&self) -> usize {
         self.scale.lock().max_conns
+    }
+
+    // A claim only stops refill. The actual permit stays held until all
+    // outstanding replies have been consumed, even across a resize reversal.
+    pub(super) fn claim_drain(self: &Arc<Self>) -> Option<DrainClaim> {
+        let mut st = self.scale.lock();
+        if st.draining >= st.shrink_debt {
+            return None;
+        }
+        st.draining += 1;
+        Some(DrainClaim(self.clone()))
     }
 
     pub(super) fn has_shrink_debt(&self) -> bool {
@@ -388,4 +408,22 @@ impl ConnSlots {
         let _guard = self.limit_probe_lock.lock().await;
         f().await
     }
+}
+
+#[test]
+fn only_excess_workers_suspend_refill() {
+    let slots = Arc::new(ConnSlots::new(32));
+    let permits: Vec<_> = (0..32)
+        .map(|_| slots.try_acquire_permit().unwrap())
+        .collect();
+    slots.set_max_conns(28);
+    let mut claims: Vec<_> = permits.iter().filter_map(|_| slots.claim_drain()).collect();
+    assert_eq!(claims.len(), 4);
+    claims.pop();
+    assert!(slots.claim_drain().is_some());
+    slots.set_max_conns(32);
+    assert!(slots.claim_drain().is_none());
+    drop(claims);
+    drop(permits);
+    assert_eq!(slots.permits.available_permits(), 32);
 }

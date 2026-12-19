@@ -196,6 +196,9 @@ impl ProviderRuntime {
             cfg.adaptive_pipeline,
             cfg.max_pipeline_depth,
         );
+        if !cfg.adaptive_pipeline {
+            self.reset_connection_budget();
+        }
     }
 
     #[cfg(test)]
@@ -232,9 +235,18 @@ impl ProviderRuntime {
             .refresh_local_quota(new_quota_bytes, self.stats.quota_bytes_used());
     }
 
+    pub(super) fn claim_drain(&self) -> Option<super::slots::DrainClaim> {
+        self.slots.claim_drain()
+    }
+
+    pub(super) fn reset_connection_budget(&self) {
+        let mut w = self.connection_window.lock();
+        self.slots.set_max_conns(w.reset());
+    }
+
     pub(super) fn observe_connections(&self, bytes: u64, busy: bool, unlimited: bool) {
-        let enabled = unlimited && self.is_adaptive_pipeline();
         let mut window = self.connection_window.lock();
+        let enabled = unlimited && self.is_adaptive_pipeline() && !self.has_high_priority_waiters();
         if let Some(cap) = window.sample(
             Instant::now(),
             bytes,
