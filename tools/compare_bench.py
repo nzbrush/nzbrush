@@ -62,7 +62,6 @@ def build(repo, commit, harness, root):
         archive.extractall(root, filter="data")
     (root / HARNESS).parent.mkdir(exist_ok=True, parents=True)
     (root / HARNESS).write_bytes(harness)
-    env = dict(os.environ, CARGO_BUILD_BUILD_DIR=str(root / "build"))
     output = subprocess.check_output(
         [
             "cargo",
@@ -80,7 +79,6 @@ def build(repo, commit, harness, root):
             "network_bench",
         ],
         cwd=root,
-        env=env,
     )
     for line in output.splitlines():
         event = json.loads(line)
@@ -218,19 +216,32 @@ def main():
     cases = [c.strip() for c in args.cases.split(",")]
     if not all(cases) or len(set(cases)) != len(cases) or not 1 <= args.rounds <= 31:
         parser.error("provide distinct nonempty cases and 1 to 31 rounds")
-    if args.json and args.json.exists():
-        parser.error("refusing to overwrite an existing report")
-    report = compare(
-        Path(__file__).resolve().parents[1],
-        args.base,
-        args.candidate,
-        args.harness,
-        cases,
-        args.rounds,
-    )
-    if args.json:
-        with args.json.open("x", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, allow_nan=False)
+    try:
+        output = args.json.open("x", encoding="utf-8") if args.json else None
+    except OSError as exc:
+        parser.error(f"cannot create report: {exc}")
+    try:
+        report = compare(
+            Path(__file__).resolve().parents[1],
+            args.base,
+            args.candidate,
+            args.harness,
+            cases,
+            args.rounds,
+        )
+        if output:
+            output.write(json.dumps(report, indent=2, allow_nan=False))
+    finally:
+        if output:
+            with output:
+                output.flush()
+                reserved = os.fstat(output.fileno())
+                if not reserved.st_size:
+                    try:
+                        if os.path.samestat(reserved, args.json.stat()):
+                            args.json.unlink()
+                    except FileNotFoundError:
+                        pass
 
 
 if __name__ == "__main__":

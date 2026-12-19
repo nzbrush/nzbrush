@@ -19,6 +19,27 @@ def sample(value):
 
 
 class PairTests(unittest.TestCase):
+    def test_report_reserved_before_build_and_cleaned_on_failure(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(bench, "compare") as run:
+            path = Path(root) / "new" / "pair.json"
+            argv = ["compare_bench", "a", "b", "--json", str(path)]
+            with patch.object(bench.sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    bench.main()
+                run.assert_not_called()
+                path.parent.mkdir()
+                run.side_effect = KeyboardInterrupt
+                with self.assertRaises(KeyboardInterrupt):
+                    bench.main()
+                self.assertFalse(path.exists())
+                run.side_effect = None
+                run.return_value = {"ok": True}
+                bench.main()
+                with self.assertRaises(SystemExit):
+                    bench.main()
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(json.loads(path.read_text()), {"ok": True})
+
     def test_independent_medians_and_zero_baseline(self):
         runs = {"base": [sample(0), sample(1), sample(100)], "candidate": [sample(2)]}
         runs["base"][1]["cpu_ms"] = 700
