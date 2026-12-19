@@ -598,6 +598,9 @@ pub fn normalize_name(name: &str, cfg: &Config) -> String {
             })
             .collect();
     }
+    if cfg.replace_underscores && !cfg.replace_spaces {
+        s = s.replace('_', " ");
+    }
     if cfg.replace_dots {
         // Keep last extension dot intact
         if let Some(pos) = s.rfind('.') {
@@ -1487,6 +1490,9 @@ mod tests {
         assert_eq!(normalize_name("AC/DC\\Back\0In", &cfg), "AC_DC_Back_In");
         assert_eq!(normalize_name(".", &cfg), "_");
         assert_eq!(normalize_name("..", &cfg), "__");
+        cfg.replace_underscores = true;
+        assert_eq!(normalize_name("My_Show.mkv", &cfg), "My Show.mkv");
+        cfg.replace_underscores = false;
 
         let hex_file = dir.path().join("deadbeef01234567deadbeef01234567.mkv");
         std::fs::write(&hex_file, vec![0x11u8; 80 * 1024]).unwrap();
