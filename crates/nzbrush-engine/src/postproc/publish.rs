@@ -1,3 +1,4 @@
+mod join;
 use super::archive_ops::{has_explicit_archive_or_volume_ext, infer_preserved_package_extension};
 use super::fs_ops::{
     self, append_broken_suffix, list_non_meta_files, move_dir_contents_locked,
@@ -791,7 +792,7 @@ pub(super) async fn stage_and_publish_output(
             candidate_files.push((unpack_staging.clone(), f.clone()));
         }
     }
-    let unpack_candidate_count = candidate_files.len();
+    let mut unpack_candidate_count = candidate_files.len();
 
     let intact_downloaded_paths = file_snapshot.collect_intact_prefix_paths(&job.work_dir, true);
     let archive_source_index = PathMatchIndex::from_set(&archive_source_files);
@@ -818,6 +819,38 @@ pub(super) async fn stage_and_publish_output(
             }
         }
         candidate_files.push((job.work_dir.clone(), f));
+    }
+    // Join only complete payloads. Keep the originals intact for retries until
+    // publication succeeds, and stage the results through the normal safety checks.
+    let mut _joined_staging = None;
+    if (cfg.enable_filejoin || cfg.enable_tsjoin)
+        && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
+        && (!cfg.only_process_verified || verified_ok)
+        && partial_broken_reasons.is_empty()
+        && broken_output_files.is_empty()
+    {
+        let joined =
+            join::assemble(&job.work_dir, &candidate_files, cfg, cancel.clone())
+                .await?;
+        if !joined.outputs.is_empty() {
+            if job.pp_level == PostProcessLevel::Delete {
+                candidate_files.retain(|(_, path)| !joined.sources.contains(path));
+                unpack_candidate_count = candidate_files
+                    .iter()
+                    .take_while(|(root, _)| root == &unpack_staging)
+                    .count();
+            }
+            stages.push(StageLogEntry {
+                name: "Join".into(),
+                actions: vec![format!(
+                    "Joined {} parts into {} files",
+                    joined.sources.len(),
+                    joined.outputs.len()
+                )],
+            });
+            candidate_files.extend(joined.outputs);
+            _joined_staging = joined.staging;
+        }
     }
     let has_work_dir_candidates = candidate_files.len() > unpack_candidate_count;
 

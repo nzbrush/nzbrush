@@ -1403,3 +1403,72 @@ async fn disabled_formats_are_published_unchanged_alongside_unpacked_zip() {
     }
     assert_eq!(final_files.len(), 5);
 }
+
+#[tokio::test]
+async fn join_switches_are_independent_and_preserve_originals_on_gaps_or_conflicts() {
+    for (files, ts, level) in [
+        (false, false, PostProcessLevel::Delete),
+        (true, false, PostProcessLevel::Delete),
+        (false, true, PostProcessLevel::Delete),
+        (true, true, PostProcessLevel::Unpack),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let names = [
+            "video.mkv.002",
+            "video.mkv.001",
+            "show.001.ts",
+            "show.002.ts",
+            "other.ts.001",
+            "other.ts.002",
+            "gap.001",
+            "gap.003",
+            "exists",
+            "exists.001",
+            "exists.002",
+        ];
+        let mut h = PostProcTestHarness::new(tmp.path(), "joining", &names);
+        h.no_deobfuscate().set_pp(level);
+        h.cfg.enable_filejoin = files;
+        h.cfg.enable_tsjoin = ts;
+        for name in names {
+            h.write_work_file(
+                name,
+                if name.contains(".001") {
+                    b"first"
+                } else {
+                    b"next"
+                },
+            );
+        }
+        h.mark_all_completed(&names);
+        let res = h.run_ok().await;
+        let PostProcResult::Completed { final_files, .. } = res else {
+            panic!("{res:?}")
+        };
+        let read = |name: &str| {
+            final_files
+                .iter()
+                .find(|p| p.ends_with(name))
+                .map(|p| std::fs::read(p).unwrap())
+        };
+        for (enabled, joined, src) in [
+            (files, "video.mkv", "video.mkv.001"),
+            (ts, "show.ts", "show.002.ts"),
+            (ts, "other.ts", "other.ts.002"),
+        ] {
+            assert_eq!(
+                read(joined),
+                enabled.then(|| b"firstnext".to_vec()),
+                "{final_files:?}"
+            );
+            assert_eq!(
+                read(src).is_some(),
+                !enabled || level == PostProcessLevel::Unpack
+            );
+        }
+        assert_eq!(read("exists").unwrap(), b"next");
+        assert!(read("exists.001").is_some());
+        assert!(read("gap.003").is_some());
+        assert!(read("gap").is_none());
+    }
+}
