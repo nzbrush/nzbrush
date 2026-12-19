@@ -470,17 +470,10 @@ impl ProviderPool {
                     && !permit.draining()
                     && !control.is_stream_stop_sending()
                 {
-                    let (live, slower) = {
-                        let st = shared.lock();
-                        (st.live_workers_by_provider[p_idx], st.peer_advantage(p_idx))
-                    };
+                    let live = shared.lock().live_workers_by_provider[p_idx];
                     let fair_cap =
                         fair_share_depth_cap(max_inflight_hint, live, provider.max_connections());
-                    let target_depth = conn_adapt.cap(refill_depth(fair_cap)).min(if slower {
-                        2
-                    } else {
-                        usize::MAX
-                    });
+                    let target_depth = conn_adapt.cap(refill_depth(fair_cap));
                     if let Some(ref tel) = stream_telemetry {
                         tel.record_effective_depth(target_depth);
                     }
@@ -1168,13 +1161,7 @@ impl ProviderPool {
                                 st.live_workers_by_provider[p_idx],
                                 provider.max_connections(),
                             );
-                            let post_target_depth = conn_adapt.cap(refill_depth(fair_cap)).min(
-                                if st.peer_advantage(p_idx) {
-                                    2
-                                } else {
-                                    usize::MAX
-                                },
-                            );
+                            let post_target_depth = conn_adapt.cap(refill_depth(fair_cap));
                             if let Some(ref tel) = stream_telemetry {
                                 tel.record_effective_depth(post_target_depth);
                             }
@@ -1328,7 +1315,12 @@ impl ProviderPool {
                     if !high_priority {
                         provider.observe_connections(0, false, self.speed_limit_bps() == 0);
                     }
-                    shared.lock().quality[p_idx].observe(0, service_elapsed);
+                    if !local_memory_waited && !self.is_downstream_backpressured() {
+                        let mut st = shared.lock();
+                        if st.quality.len() > 1 {
+                            st.quality[p_idx].observe(0, service_elapsed);
+                        }
+                    }
                     tracing::trace!(
                         component = "nntp",
                         server = %env.srv_name(),

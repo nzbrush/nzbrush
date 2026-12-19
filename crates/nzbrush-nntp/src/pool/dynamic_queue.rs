@@ -168,12 +168,19 @@ impl DynamicGroupState {
         if head.retry_guard.is_some() || head.done_providers[i] {
             return false;
         }
+        // Estimate aggregate productive capacity. This only influences
+        // which body to pop, never the BDP-driven pipeline depth.
+        let capacity = |k: usize| {
+            let workers =
+                self.live_workers_by_provider[k].saturating_sub(self.excess_parked_by_provider[k]);
+            self.quality[k].goodput * workers as f64
+        };
         self.quality.iter().enumerate().any(|(j, q)| {
             j != i
                 && self.alive_providers[j]
                 && !head.done_providers[j]
                 && q.ready()
-                && q.goodput > self.quality[i].goodput * 2.0
+                && capacity(j) > capacity(i) * 2.0
         })
     }
 
@@ -888,6 +895,9 @@ fn slow_link_prefers_short_work_but_respects_failover_and_cursor_order() {
         item.item.expected_bytes = if i == 0 { 1000 } else { 250 };
         st.queue.push_back(item);
     }
+    st.live_workers_by_provider = vec![30, 4];
+    assert!(!st.peer_advantage(0));
+    st.live_workers_by_provider = vec![1, 1];
     assert!(st.peer_advantage(0));
     assert_eq!(st.pop_for_provider(0, None).unwrap().item.id, 1);
     st.queue[0].done_providers[1] = true;
