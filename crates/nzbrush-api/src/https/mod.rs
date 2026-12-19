@@ -35,11 +35,20 @@ use tokio_rustls::TlsAcceptor;
 
 #[derive(Default)]
 pub(crate) struct Runtime {
+    pub(crate) listener: HttpsConfig,
     active: Mutex<Option<Certificate>>,
     challenge: Mutex<Option<(String, String)>>,
     error: Mutex<Option<&'static str>>,
     retry_at: Mutex<Option<i64>>,
     storage: Mutex<Option<Arc<SecretStore>>>,
+}
+impl Runtime {
+    pub(crate) fn new(listener: HttpsConfig) -> Self {
+        Self {
+            listener,
+            ..Default::default()
+        }
+    }
 }
 struct Certificate {
     tls: Arc<ServerConfig>,
@@ -132,7 +141,7 @@ pub(super) fn retire_tokens(state: &ApiState) {
         .join("https/secrets/credentials.json")
         .is_file()
         && store(state)
-            .and_then(|s| Ok(s.retire_https_tokens(&state.engine.startup_https.token_id)?))
+            .and_then(|s| Ok(s.retire_https_tokens(&state.aux.https.listener.token_id)?))
             .is_err()
     {
         tracing::warn!("Could not retire superseded HTTPS tokens");
@@ -150,7 +159,7 @@ fn plain_router(state: ApiState) -> Router {
         .route("/healthz", get(healthz_handler))
         .route("/.well-known/acme-challenge/:token", get(challenge))
         .fallback(get(|State(state): State<ApiState>, uri: Uri| async move {
-            let c = &state.engine.startup_https;
+            let c = &state.aux.https.listener;
             if !c.redirect_http {
                 return StatusCode::NOT_FOUND.into_response();
             }
@@ -189,7 +198,7 @@ pub(super) async fn start(
 ) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     nzbrush_engine::http_client::ensure_rustls_crypto_provider();
     let addr = http.local_addr()?;
-    let c = &state.engine.startup_https;
+    let c = &state.aux.https.listener;
     c.validate(addr.port()).map_err(io::Error::other)?;
     let tls = TcpListener::bind(SocketAddr::new(addr.ip(), c.port)).await?;
     let cert = if c.mode == HttpsMode::Manual {
@@ -277,7 +286,7 @@ async fn serve_tls(
 }
 
 async fn maintain(state: ApiState) {
-    let c = &state.engine.startup_https;
+    let c = &state.aux.https.listener;
     let rt = &state.aux.https;
     if c.mode == HttpsMode::Automatic && c.challenge == nzbrush_core::config::Challenge::Dns {
         if let Ok(storage) = store(&state) {

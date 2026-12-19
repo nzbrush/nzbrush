@@ -530,7 +530,7 @@ pub struct NzbEngine {
     /// restart can be detected dynamically.
     startup_host: String,
     startup_port: u16,
-    pub startup_https: nzbrush_core::config::HttpsConfig,
+    startup_https: nzbrush_core::config::HttpsConfig,
     startup_url_base: String,
     /// Runtime-only listener overrides from external CLI flags or environment variables.
     /// Stored separately from `self.config` so persisting config changes never overwrites the
@@ -836,6 +836,11 @@ impl NzbEngine {
         }
         self.rebuild_runtime_state_after_restore();
         Ok(())
+    }
+
+    /// Frozen listener configuration, distinct from pending changes.
+    pub fn listener_https(&self) -> &nzbrush_core::config::HttpsConfig {
+        &self.startup_https
     }
 
     pub fn config_snapshot(&self) -> Config {

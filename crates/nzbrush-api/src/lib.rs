@@ -85,6 +85,7 @@ pub struct ApiState {
 
 impl ApiState {
     pub fn new(engine: Arc<NzbEngine>) -> Self {
+        let https = https::Runtime::new(engine.listener_https().clone());
         Self {
             engine,
             sabconnect_compat: false,
@@ -102,7 +103,7 @@ impl ApiState {
             search_tokens: Arc::new(Mutex::new(crate::search_tokens::SearchTokenStore::new())),
             search_cache: Arc::new(Mutex::new(crate::search_cache::SearchResultCache::new())),
             aux: Arc::new(ApiAuxState {
-                https: Default::default(),
+                https,
                 indexer_caps_cache: Mutex::new(crate::search_cache::IndexerCapsCache::new()),
                 login_failures: Mutex::new(HashMap::new()),
             }),
@@ -272,7 +273,7 @@ pub async fn spawn_http_server_with_state(
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     https::retire_tokens(&state);
-    if state.engine.startup_https.mode != nzbrush_core::config::HttpsMode::Off {
+    if state.aux.https.listener.mode != nzbrush_core::config::HttpsMode::Off {
         return https::start(state, listener).await;
     }
     let engine = state.engine.clone();

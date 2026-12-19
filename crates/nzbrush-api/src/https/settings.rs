@@ -20,16 +20,16 @@ pub(crate) async fn handle(
         return (
             StatusCode::OK,
             json!({"status":true,"settings":c,"dns_profiles":dns::profiles(),"token_set":token_set,
-            "active_mode":engine.startup_https.mode,"pending":engine.pending_restart_fields().contains(&"https"),
+            "active_mode":rt.listener.mode,"pending":engine.pending_restart_fields().contains(&"https"),
             "certificate":active.as_ref().map(|a|json!({"issuer":a.issuer,"expires":a.expires,"renew_at":a.renew_at})),
             "last_error":*rt.error.lock(),"retry_at":*rt.retry_at.lock()}),
         );
     }
     if mode == "reload_https" {
-        if engine.startup_https.mode != HttpsMode::Manual {
+        if rt.listener.mode != HttpsMode::Manual {
             return bad("Manual HTTPS not active");
         }
-        match read_manual(&engine.startup_https).await {
+        match read_manual(&rt.listener).await {
             Ok(cert) => {
                 *rt.active.lock() = Some(cert);
                 *rt.error.lock() = None;
@@ -79,7 +79,7 @@ pub(crate) async fn handle(
         return bad("Invalid certificate, key, domain or validity period");
     }
     if next.mode != HttpsMode::Off
-        && (engine.startup_https.mode == HttpsMode::Off || next.port != engine.startup_https.port)
+        && (rt.listener.mode == HttpsMode::Off || next.port != rt.listener.port)
         && TcpListener::bind((engine.effective_host().as_str(), next.port))
             .await
             .is_err()
@@ -176,7 +176,7 @@ pub(crate) async fn handle(
             }
         }
         result?;
-        if replaced && engine.startup_https.token_id != c.token_id {
+        if replaced && state.aux.https.listener.token_id != c.token_id {
             if let Some(s) = storage {
                 let _ = s.remove_secret(&format!("sec:token-{}", c.token_id));
             }

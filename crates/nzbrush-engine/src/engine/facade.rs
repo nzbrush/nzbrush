@@ -7,6 +7,59 @@ impl NzbEngine {
         self.store.get_job(nzo_id)
     }
 
+    pub fn published_output_page(&self, id: &str, start: u32) -> Result<(Vec<String>, bool)> {
+        let mut files = self.store.published_outputs(id, start)?;
+        let more = files.len() > 100;
+        files.truncate(100);
+        Ok((files, more))
+    }
+
+    /// Verified segments still present, total segments, and whether all files are intact.
+    pub fn retained_download_progress(&self, job: &JobRecord) -> Result<(usize, usize, bool)> {
+        let mut retained = 0;
+        let mut total = 0;
+        let stats = self.store.get_job_file_segment_summaries(&job.nzo_id)?;
+        let mut complete = true;
+        let safe_dir = job.work_dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+        for f in self
+            .get_job_files(&job.nzo_id)?
+            .into_iter()
+            .filter(|f| !f.deleted && !f.is_par2_recovery)
+        {
+            let Some(s) = stats.get(&f.file_index) else {
+                complete = false;
+                continue;
+            };
+            total += s.total_count;
+            let path = std::path::Path::new(&f.filename);
+            let meta = if safe_dir
+                && matches!(
+                    path.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+                && path.components().count() == 1
+            {
+                job.work_dir
+                    .join(path)
+                    .symlink_metadata()
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() > 0)
+            } else {
+                None
+            };
+            if let Some(m) = meta {
+                retained += s.verified_count;
+                complete &= f.completed
+                    && s.total_count > 0
+                    && s.total_count == s.verified_count
+                    && f.actual_total_size.is_none_or(|n| m.len() == n);
+            } else {
+                complete = false;
+            }
+        }
+        Ok((retained, total, complete))
+    }
+
     pub fn update_job_record(&self, job: &JobRecord) -> Result<()> {
         self.store.update_job(job)
     }

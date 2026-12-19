@@ -50,6 +50,15 @@ fn normalize(name: &str) -> Result<String> {
 }
 
 impl Reply {
+    fn next_owner(&self, name: &str) -> Result<Option<String>> {
+        let next = self.alias(name)?;
+        ensure!(
+            next.is_some() || !self.answers.iter().any(|r| r.kind == CNAME),
+            "Unrelated DNS alias"
+        );
+        Ok(next)
+    }
+
     fn alias(&self, owner: &str) -> Result<Option<String>> {
         let mut alias = None;
         for rr in self.answers.iter().filter(|r| r.kind == CNAME) {
@@ -131,13 +140,9 @@ impl<'a> Resolver<'a> {
         for _ in 0..=MAX_ALIASES {
             ensure!(seen.insert(name.clone()), "CNAME loop");
             let reply = self.query(&name, "CNAME").await?;
-            if let Some(next) = reply.alias(&name)? {
+            if let Some(next) = reply.next_owner(&name)? {
                 name = next
             } else {
-                ensure!(
-                    !reply.answers.iter().any(|r| r.kind == CNAME),
-                    "Unrelated DNS alias"
-                );
                 return Ok(name);
             }
         }

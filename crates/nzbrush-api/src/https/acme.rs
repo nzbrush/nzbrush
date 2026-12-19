@@ -18,7 +18,7 @@ pub(super) fn cache_key(c: &HttpsConfig) -> String {
     format!("sec:chain-{}-{}", c.staging, c.domain)
 }
 pub(super) async fn issue(state: &ApiState) -> Result<Certificate> {
-    let c = &state.engine.startup_https;
+    let c = &state.aux.https.listener;
     let storage = store(state)?;
     let directory = if c.staging {
         LetsEncrypt::Staging
@@ -54,7 +54,7 @@ pub(super) async fn provision(
     directory: &str,
     builder: instant_acme::AccountBuilder,
 ) -> Result<Bundle> {
-    let c = &state.engine.startup_https;
+    let c = &state.aux.https.listener;
     let account_key = format!("sec:account-{}-{}", c.staging, c.email);
 
     let account = if let Some(value) = storage.get_secret(&account_key)? {

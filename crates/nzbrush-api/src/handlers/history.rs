@@ -476,10 +476,7 @@ fn failure_kind(message: &str) -> &'static str {
 
 fn inspect_inner(engine: &NzbEngine, id: &str, start: u32) -> Option<Value> {
     let h = engine.get_history_item(id).ok()??;
-    let store = engine.state_store();
-    let mut files = store.published_outputs(id, start).ok()?;
-    let more = files.len() > 100;
-    files.truncate(100);
+    let (files, more) = engine.published_output_page(id, start).ok()?;
     let secrets = collect_config_secrets(&engine.config_snapshot());
     let files: Vec<_> = files
         .iter()
@@ -495,46 +492,8 @@ fn inspect_inner(engine: &NzbEngine, id: &str, start: u32) -> Option<Value> {
     let mut total = 0;
     if let Some(job) = engine.get_job(id).ok()? {
         if !job.published {
-            let stats = store.get_job_file_segment_summaries(id).ok()?;
-            let mut complete = true;
-            let safe_dir = job.work_dir.symlink_metadata().is_ok_and(|m| m.is_dir());
-            for f in store
-                .get_job_files(id)
-                .ok()?
-                .into_iter()
-                .filter(|f| !f.deleted && !f.is_par2_recovery)
-            {
-                let Some(s) = stats.get(&f.file_index) else {
-                    complete = false;
-                    continue;
-                };
-                total += s.total_count;
-                let path = std::path::Path::new(&f.filename);
-                let meta = if safe_dir
-                    && matches!(
-                        path.components().next(),
-                        Some(std::path::Component::Normal(_))
-                    )
-                    && path.components().count() == 1
-                {
-                    job.work_dir
-                        .join(path)
-                        .symlink_metadata()
-                        .ok()
-                        .filter(|m| m.is_file() && m.len() > 0)
-                } else {
-                    None
-                };
-                if let Some(m) = meta {
-                    retained += s.verified_count;
-                    complete &= f.completed
-                        && s.total_count > 0
-                        && s.total_count == s.verified_count
-                        && f.actual_total_size.is_none_or(|n| m.len() == n);
-                } else {
-                    complete = false;
-                }
-            }
+            let complete;
+            (retained, total, complete) = engine.retained_download_progress(&job).ok()?;
             if complete && total > 0 && engine.can_repostprocess_failed_job(id) {
                 plan = if matches!(kind, "verify" | "missing") {
                     "verify"
