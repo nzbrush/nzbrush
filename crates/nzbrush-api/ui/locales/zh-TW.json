@@ -552,7 +552,6 @@
   "Folders & Disk Guardrails": "資料夾與磁碟限制",
   "Use Browse to inspect directories on the NZBrush daemon filesystem.": "點選“瀏覽”檢視 NZBrush 伺服器上的目錄。",
   "Browse": "瀏覽",
-  "Minimum Free Space (bytes or e.g. 2G)": "最小可用空間（位元組或例如 2G）",
   "Watch Scan Interval (seconds)": "監看資料夾掃描間隔（秒）",
   "Folder settings saved.": "資料夾設定已儲存。",
   "Reset All Stats": "重置所有統計",
@@ -1461,5 +1460,14 @@
   "Waiting for indexers: {count}": "正在等待 {count} 個索引器回應…",
   "Results found: {count}": "找到 {count} 筆結果",
   "Cancel search": "取消搜尋",
-  "Search cancelled": "已取消搜尋"
+  "Search cancelled": "已取消搜尋",
+  "Download folder minimum free space (e.g. 2G)": "下載目錄最低剩餘空間（如 2G）",
+  "Completed folder minimum free space (e.g. 2G)": "完成目錄最低剩餘空間（如 2G）",
+  "Pause downloads on startup": "啟動時暫停下載",
+  "Use NZB filenames for RSS downloads": "RSS 下載使用 NZB 檔名",
+  "Request a replacement NZB on failure if available": "下載失敗時嘗試取得替代 NZB",
+  "Download all PAR2 recovery volumes": "下載所有 PAR2 復原分卷",
+  "Replace underscores with spaces": "將底線替換為空格",
+  "NZB URL retries": "NZB 連結重試次數",
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "超過此大小的工作將暫停並設為低優先順序（如 4.7G，0 表示不限）"
 }

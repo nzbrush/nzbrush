@@ -17,29 +17,6 @@
   let lastRenderedSection = null;
   let lastConfigHash = null;
 
-  // Only opening a form should move the viewport, never a stats refresh.
-  function revealEditor(formId, firstField) {
-    invalidateAndRender();
-    const card = document.getElementById(formId)?.closest(".card");
-    const title = card?.querySelector("h2");
-    if (!title) return;
-    // Focus the heading so Tab enters the form without opening a mobile keyboard.
-    title.tabIndex = -1;
-    const field = firstField && !window.matchMedia?.("(pointer: coarse)").matches
-      ? document.getElementById(firstField) : null;
-    (field || title).focus({ preventScroll: true });
-    const nav = document.querySelector(".app-nav")?.getBoundingClientRect();
-    const rect = card.getBoundingClientRect();
-    const inset = nav && nav.right > rect.left && nav.left < rect.right ? nav.bottom : 0;
-    const top = inset + 16;
-    const dock = document.querySelector(".primary-nav");
-    const bottom = dock && getComputedStyle(dock).position === "fixed"
-      ? dock.getBoundingClientRect().top : window.innerHeight;
-    if (rect.top < top || rect.bottom > bottom - 16) {
-      window.scrollBy({ top: rect.top - top, behavior: "instant" });
-    }
-  }
-
   const exposureOptions = () => [
     [0, I18N.t("0 - Local network only")],
     [1, I18N.t("1 - Add NZB only")],
@@ -91,11 +68,11 @@
   const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
 
   const {
-    constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
+    revealEditor, constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
   } = window.NZB_CONFIG_FIELDS(section => {
     creatingSection = section;
     invalidateAndRender();
-  });
+  }, invalidateAndRender);
 
   document.addEventListener("invalid", handleInvalid, true);
 
@@ -919,8 +896,9 @@
             </div>`
             )
             .join("")}
-          <div class="grid-3">
-            ${uiField({ id: "f-minfree", param: "min_free_space_bytes", trim: true, label: I18N.t("Minimum Free Space (bytes or e.g. 2G)"), value: m.min_free_space_bytes || 0 })}
+          <div class="grid-2">
+            ${uiField({ id: "f-minfree", param: "min_free_space_bytes", trim: true, label: I18N.t("Download folder minimum free space (e.g. 2G)"), value: m.min_free_space_bytes || 0 })}
+            ${uiField({ id: "f-complete_free", param: "complete_free", trim: true, label: I18N.t("Completed folder minimum free space (e.g. 2G)"), value: m.complete_free ?? 0 })}
             ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, label: `${I18N.t("Watch Scan Interval (seconds)")} · ${settingTiming("next_cycle")}`, value: m.watch_dir_scan_secs || 5 })}
             ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: listLabel(I18N.t("Allowed root directories"), "hot"), value: (m.allowed_root_dirs || []).join(", ") })}
           </div>
@@ -939,9 +917,12 @@
     const queueChecks = [
       ["sw-directwrite", "direct_write", I18N.t("Direct Write (write decoded segments straight to disk)")],
       ["sw-directunpack", "direct_unpack", I18N.t("Direct Unpack (extract RAR volumes while downloading)")],
+      ["sw-start_paused", "start_paused", I18N.t("Pause downloads on startup")],
       ["sw-precheck", "pre_check", I18N.t("Pre-Check articles before downloading")],
+      ["sw-new_nzb_on_failure", "new_nzb_on_failure", I18N.t("Request a replacement NZB on failure if available")],
       ["sw-failhopeless", "fail_hopeless_jobs", I18N.t("Abort hopeless jobs when missing blocks exceed recovery")],
       ["sw-allowinc", "allow_incomplete_nzb", I18N.t("Try to read incomplete NZB files")],
+      ["sw-rss_filenames", "rss_filenames", I18N.t("Use NZB filenames for RSS downloads")],
       ["sw-toponly", "top_only", I18N.t("Wait for the first job if its category is paused or propagation is pending")],
       ["sw-disconn", "disconnect_on_empty_queue", I18N.t("Close idle NNTP connections when the queue is empty")],
     ];
@@ -950,9 +931,11 @@
       ["sw-rec", "enable_recursive", I18N.t("Process nested archives and PAR2 files")],
       ["sw-keepbroken", "keep_broken_archives", I18N.t("Keep Broken Archives (retain intact/partial files with .broken marker)")],
       ["sw-sfv", "sfv_check", I18N.t("SFV Verification")],
+      ["sw-enable_all_par", "enable_all_par", I18N.t("Download all PAR2 recovery volumes")],
       ["sw-onlyver", "only_process_verified", I18N.t("Only unpack verified jobs during post-processing")],
       ["sw-deobf", "deobfuscate_final_filenames", I18N.t("Deobfuscate final filenames")],
       ["sw-repsp", "replace_spaces", I18N.t("Replace spaces with underscores")],
+      ["sw-replace_underscores", "replace_underscores", I18N.t("Replace underscores with spaces")],
       ["sw-repdot", "replace_dots", I18N.t("Replace dots with spaces")],
       ["sw-repill", "replace_illegal", I18N.t("Replace illegal filesystem characters")],
       ["sw-scriptfail", "script_can_fail", I18N.t("Mark job Failed if post-processing script exits non-zero")],
@@ -969,7 +952,9 @@
             ${queueChecks.map(([id, param, label]) => uiCheck({ id, param, checked: !!m[param], label })).join("")}
             <div class="grid-2">
               ${uiField({ id: "sw-retries", param: "max_art_tries", type: "number", min: 1, label: `${I18N.t("Max Article Retries")} · ${settingTiming("next_use")}`, value: m.max_art_tries ?? 3 })}
+              ${uiField({ id: "sw-max_url_retries", param: "max_url_retries", type: "number", min: 0, max: 255, label: I18N.t("NZB URL retries"), value: m.max_url_retries ?? 2 })}
               ${uiField({ id: "sw-propdelay", param: "propagation_delay", type: "number", min: 0, label: I18N.t("Wait after posting (minutes)"), value: m.propagation_delay ?? 0 })}
+              ${uiField({ id: "sw-size_limit", param: "size_limit", trim: true, label: I18N.t("Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"), value: m.size_limit ?? 0 })}
             </div>
           </div>
 
@@ -1035,6 +1020,12 @@
     };
     updateHretPreview();
     document.getElementById("sw-hret").addEventListener("input", updateHretPreview);
+    for (const [id, opposite] of [["sw-repsp", "sw-replace_underscores"], ["sw-replace_underscores", "sw-repsp"]]) {
+      const input = document.getElementById(id);
+      input.addEventListener("change", () => {
+        if (input.checked) document.getElementById(opposite).checked = false;
+      });
+    }
     bindMiscForm("cfg-switches-form", { okMsg: "Switches saved." });
   }
 

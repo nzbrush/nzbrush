@@ -552,7 +552,6 @@
   "Folders & Disk Guardrails": "โฟลเดอร์และข้อจำกัดพื้นที่ดิสก์",
   "Use Browse to inspect directories on the NZBrush daemon filesystem.": "คลิก เลือกดู เพื่อตรวจสอบไดเรกทอรีบนระบบไฟล์ของเซอร์วิส NZBrush",
   "Browse": "เลือกดู",
-  "Minimum Free Space (bytes or e.g. 2G)": "พื้นที่ว่างขั้นต่ำ (ไบต์ หรือเช่น 2G)",
   "Watch Scan Interval (seconds)": "รอบสแกนโฟลเดอร์เฝ้าดู (วินาที)",
   "Folder settings saved.": "บันทึกการตั้งค่าโฟลเดอร์แล้ว",
   "Reset All Stats": "รีเซ็ตสถิติทั้งหมด",
@@ -1461,5 +1460,14 @@
   "Waiting for indexers: {count}": "กำลังรอการตอบกลับจากตัวจัดทำดัชนี {count} ราย…",
   "Results found: {count}": "พบ {count} รายการ",
   "Cancel search": "ยกเลิกการค้นหา",
-  "Search cancelled": "ยกเลิกการค้นหาแล้ว"
+  "Search cancelled": "ยกเลิกการค้นหาแล้ว",
+  "Download folder minimum free space (e.g. 2G)": "พื้นที่ว่างขั้นต่ำในโฟลเดอร์ดาวน์โหลด (เช่น 2G)",
+  "Completed folder minimum free space (e.g. 2G)": "พื้นที่ว่างขั้นต่ำในโฟลเดอร์ปลายทาง (เช่น 2G)",
+  "Pause downloads on startup": "หยุดดาวน์โหลดชั่วคราวเมื่อเริ่มโปรแกรม",
+  "Use NZB filenames for RSS downloads": "ใช้ชื่อไฟล์ NZB สำหรับ RSS",
+  "Request a replacement NZB on failure if available": "ขอ NZB ทดแทนเมื่อดาวน์โหลดล้มเหลว",
+  "Download all PAR2 recovery volumes": "ดาวน์โหลดไฟล์กู้คืน PAR2 ทั้งหมด",
+  "Replace underscores with spaces": "แทนที่ขีดล่างด้วยช่องว่าง",
+  "NZB URL retries": "จำนวนครั้งที่ลองใหม่สำหรับ URL ของ NZB",
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "หยุดงานที่ใหญ่กว่านี้ชั่วคราวและลดลำดับความสำคัญ (เช่น 4.7G, 0 คือไม่จำกัด)"
 }

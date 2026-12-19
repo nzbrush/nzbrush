@@ -118,7 +118,9 @@ test("switches validate retention and save all fields in one request", async () 
   const input = { value: "all", setCustomValidity(msg) { this.error = msg; }, addEventListener(_, fn) { this.update = fn; } };
   const form = { addEventListener(_, fn) { this.submit = fn; } };
   const preview = {};
-  const elements = { "panel-config": {}, "config-content": { querySelectorAll: () => [] }, "sw-hret": input,
+  const toggle = () => ({ checked: true, addEventListener(_, fn) { this.update = fn; } });
+  const elements = { "sw-repsp": toggle(), "sw-replace_underscores": toggle(),
+    "panel-config": {}, "config-content": { querySelectorAll: () => [] }, "sw-hret": input,
     "sw-hret-preview": preview, "cfg-switches-form": form };
   const field = ({ param, value, selected, checked }) => {
     fields.push([param, String(value ?? selected ?? Number(!!checked))]);
@@ -142,6 +144,11 @@ test("switches validate retention and save all fields in one request", async () 
   vm.runInNewContext(read("views-config-providers.js"), scope);
   vm.runInNewContext(read("views-config-automation.js"), scope);
   scope.window.NZB_VIEWS_CONFIG.renderConfig();
+  elements["sw-replace_underscores"].update();
+  assert.equal(elements["sw-repsp"].checked, false);
+  for (const key of ["start_paused", "enable_all_par", "new_nzb_on_failure", "replace_underscores", "rss_filenames", "size_limit", "max_url_retries"]) {
+    assert.ok(fields.some(([param]) => param === key), key);
+  }
   for (const value of ["keep:0", "days:4294967296", "days:-1", "other"]) {
     input.value = value;
     input.update();

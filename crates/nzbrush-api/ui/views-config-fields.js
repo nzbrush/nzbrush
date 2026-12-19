@@ -1,5 +1,5 @@
 // Field validation and settings search share the rendered controls, never their stored values.
-window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
+window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAndRender) {
   const APP = window.NZB_APP;
   const I18N = window.NZB_I18N;
   const { esc } = APP;
@@ -178,7 +178,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
       ["cfg-appearance-card", "ui_theme", "Theme"],
     ],
     folders: [
-      ["f-minfree", "min_free_space_bytes", "Minimum Free Space (bytes or e.g. 2G)"],
+      ["f-minfree", "min_free_space_bytes", "Download folder minimum free space (e.g. 2G)"],
+      ["f-complete_free", "complete_free", "Completed folder minimum free space (e.g. 2G)"],
       ["f-watchsecs", "watch_dir_scan_secs", "Watch Scan Interval (seconds)"],
       ["f-roots", "allowed_root_dirs", "Allowed root directories"],
       ["f-download", "download_dir", "Temporary Download Folder (download_dir)"],
@@ -227,7 +228,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
     switches: [
       ["sw-defpp", "default_pp", "Default Post-Processing Level"],
       ["sw-retries", "max_art_tries", "Max Article Retries"],
+      ["sw-max_url_retries", "max_url_retries", "NZB URL retries"],
       ["sw-propdelay", "propagation_delay", "Wait after posting (minutes)"],
+      ["sw-size_limit", "size_limit", "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"],
       ["sw-prescript", "pre_script", "Pre-Queue Script"],
       ["sw-endscript", "end_queue_script", "End-of-Queue Script"],
       ["sw-pwrar", "pause_on_pwrar", "Encrypted Archive Policy (pause_on_pwrar)"],
@@ -244,18 +247,23 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
       ["sw-hret", "history_retention", "History Retention Policy"],
       ["sw-directwrite", "direct_write", "Direct Write (write decoded segments straight to disk)"],
       ["sw-directunpack", "direct_unpack", "Direct Unpack (extract RAR volumes while downloading)"],
+      ["sw-start_paused", "start_paused", "Pause downloads on startup"],
       ["sw-precheck", "pre_check", "Pre-Check articles before downloading"],
+      ["sw-new_nzb_on_failure", "new_nzb_on_failure", "Request a replacement NZB on failure if available"],
       ["sw-failhopeless", "fail_hopeless_jobs", "Abort hopeless jobs when missing blocks exceed recovery"],
       ["sw-allowinc", "allow_incomplete_nzb", "Try to read incomplete NZB files"],
+      ["sw-rss_filenames", "rss_filenames", "Use NZB filenames for RSS downloads"],
       ["sw-toponly", "top_only", "Wait for the first job if its category is paused or propagation is pending"],
       ["sw-disconn", "disconnect_on_empty_queue", "Close idle NNTP connections when the queue is empty"],
       ["sw-flat", "flat_unpack", "Ignore subfolders when unpacking"],
       ["sw-rec", "enable_recursive", "Process nested archives and PAR2 files"],
       ["sw-keepbroken", "keep_broken_archives", "Keep Broken Archives (retain intact/partial files with .broken marker)"],
       ["sw-sfv", "sfv_check", "SFV Verification"],
+      ["sw-enable_all_par", "enable_all_par", "Download all PAR2 recovery volumes"],
       ["sw-onlyver", "only_process_verified", "Only unpack verified jobs during post-processing"],
       ["sw-deobf", "deobfuscate_final_filenames", "Deobfuscate final filenames"],
       ["sw-repsp", "replace_spaces", "Replace spaces with underscores"],
+      ["sw-replace_underscores", "replace_underscores", "Replace underscores with spaces"],
       ["sw-repdot", "replace_dots", "Replace dots with spaces"],
       ["sw-repill", "replace_illegal", "Replace illegal filesystem characters"],
       ["sw-scriptfail", "script_can_fail", "Mark job Failed if post-processing script exits non-zero"],
@@ -353,6 +361,29 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
       }
     }
     return results.sort((a, b) => a.rank - b.rank);
+  }
+
+  // Only opening a form should move the viewport, never a stats refresh.
+  function revealEditor(formId, firstField) {
+    invalidateAndRender();
+    const card = document.getElementById(formId)?.closest(".card");
+    const title = card?.querySelector("h2");
+    if (!title) return;
+    // Focus the heading so Tab enters the form without opening a mobile keyboard.
+    title.tabIndex = -1;
+    const field = firstField && !window.matchMedia?.("(pointer: coarse)").matches
+      ? document.getElementById(firstField) : null;
+    (field || title).focus({ preventScroll: true });
+    const nav = document.querySelector(".app-nav")?.getBoundingClientRect();
+    const rect = card.getBoundingClientRect();
+    const inset = nav && nav.right > rect.left && nav.left < rect.right ? nav.bottom : 0;
+    const top = inset + 16;
+    const dock = document.querySelector(".primary-nav");
+    const bottom = dock && getComputedStyle(dock).position === "fixed"
+      ? dock.getBoundingClientRect().top : window.innerHeight;
+    if (rect.top < top || rect.bottom > bottom - 16) {
+      window.scrollBy({ top: rect.top - top, behavior: "instant" });
+    }
   }
 
   const editorForms = {
@@ -667,5 +698,5 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor) {
     if (preview && s.mode !== "off") preview.textContent = "https://" + s.domain + (s.port === 443 ? "" : ":" + s.port) + (m.url_base ? "/" + m.url_base.replace(/^\/+|\/+$/g, "") : "") + "/";
   }
 
-  return { bindConfigValidation, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+  return { bindConfigValidation, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
 };

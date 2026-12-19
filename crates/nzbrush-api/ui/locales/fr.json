@@ -552,7 +552,6 @@
   "Folders & Disk Guardrails": "Dossiers et garde-fous disque",
   "Use Browse to inspect directories on the NZBrush daemon filesystem.": "Utilisez Parcourir pour inspecter les répertoires sur le système de fichiers du démon NZBrush.",
   "Browse": "Parcourir",
-  "Minimum Free Space (bytes or e.g. 2G)": "Espace libre minimum (octets ou ex. 2G)",
   "Watch Scan Interval (seconds)": "Intervalle d'analyse du dossier surveillé (secondes)",
   "Folder settings saved.": "Paramètres de dossiers enregistrés.",
   "Reset All Stats": "Réinitialiser toutes les stats",
@@ -1461,5 +1460,14 @@
   "Waiting for indexers: {count}": "En attente de {count} indexeurs…",
   "Results found: {count}": "Résultats trouvés : {count}",
   "Cancel search": "Annuler la recherche",
-  "Search cancelled": "Recherche annulée"
+  "Search cancelled": "Recherche annulée",
+  "Download folder minimum free space (e.g. 2G)": "Espace libre minimal pour les téléchargements (ex. 2G)",
+  "Completed folder minimum free space (e.g. 2G)": "Espace libre minimal à destination (ex. 2G)",
+  "Pause downloads on startup": "Suspendre les téléchargements au démarrage",
+  "Use NZB filenames for RSS downloads": "Utiliser les noms de fichiers NZB pour le RSS",
+  "Request a replacement NZB on failure if available": "Demander un NZB de remplacement en cas d’échec",
+  "Download all PAR2 recovery volumes": "Télécharger tous les volumes de récupération PAR2",
+  "Replace underscores with spaces": "Remplacer les tirets bas par des espaces",
+  "NZB URL retries": "Nouvelles tentatives par URL NZB",
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Suspendre les tâches plus volumineuses en priorité basse (ex. 4.7G, 0 désactive)"
 }

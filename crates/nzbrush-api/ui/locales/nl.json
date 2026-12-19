@@ -552,7 +552,6 @@
   "Folders & Disk Guardrails": "Mappen en schijfbewaking",
   "Use Browse to inspect directories on the NZBrush daemon filesystem.": "Gebruik Bladeren om mappen op het bestandssysteem van de NZBrush-daemon te bekijken.",
   "Browse": "Bladeren",
-  "Minimum Free Space (bytes or e.g. 2G)": "Minimale vrije ruimte (bytes of bijv. 2G)",
   "Watch Scan Interval (seconds)": "Scaninterval bewaakte map (seconden)",
   "Folder settings saved.": "Mapinstellingen opgeslagen.",
   "Reset All Stats": "Alle statistieken resetten",
@@ -1461,5 +1460,14 @@
   "Waiting for indexers: {count}": "Wachten op {count} indexers…",
   "Results found: {count}": "Resultaten gevonden: {count}",
   "Cancel search": "Zoeken annuleren",
-  "Search cancelled": "Zoeken geannuleerd"
+  "Search cancelled": "Zoeken geannuleerd",
+  "Download folder minimum free space (e.g. 2G)": "Minimale vrije ruimte in de downloadmap (bijv. 2G)",
+  "Completed folder minimum free space (e.g. 2G)": "Minimale vrije ruimte in de doelmap (bijv. 2G)",
+  "Pause downloads on startup": "Downloads pauzeren bij opstarten",
+  "Use NZB filenames for RSS downloads": "NZB-bestandsnamen gebruiken voor RSS",
+  "Request a replacement NZB on failure if available": "Bij fouten een vervangende NZB aanvragen",
+  "Download all PAR2 recovery volumes": "Alle PAR2-herstelvolumes downloaden",
+  "Replace underscores with spaces": "Onderstrepingstekens vervangen door spaties",
+  "NZB URL retries": "Nieuwe pogingen per NZB-URL",
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Grotere taken pauzeren met lage prioriteit (bijv. 4.7G, 0 schakelt uit)"
 }

@@ -552,7 +552,6 @@
   "Folders & Disk Guardrails": "Папки и защита диска",
   "Use Browse to inspect directories on the NZBrush daemon filesystem.": "Используйте функцию «Просмотр» для проверки каталогов на файловой системе дaemon NZBrush.",
   "Browse": "Просмотр",
-  "Minimum Free Space (bytes or e.g. 2G)": "Минимальное свободное пространство (байты или, например, 2G)",
   "Watch Scan Interval (seconds)": "Интервал проверки каталогов (секунды)",
   "Folder settings saved.": "Настройки папки сохранены.",
   "Reset All Stats": "Сброс всех статистик",
@@ -1461,5 +1460,14 @@
   "Waiting for indexers: {count}": "Ожидание ответа от индексаторов: {count}…",
   "Results found: {count}": "Найдено результатов: {count}",
   "Cancel search": "Отменить поиск",
-  "Search cancelled": "Поиск отменён"
+  "Search cancelled": "Поиск отменён",
+  "Download folder minimum free space (e.g. 2G)": "Минимум места в папке загрузок (например, 2G)",
+  "Completed folder minimum free space (e.g. 2G)": "Минимум места в папке готовых файлов (например, 2G)",
+  "Pause downloads on startup": "Приостанавливать загрузки при запуске",
+  "Use NZB filenames for RSS downloads": "Использовать имена NZB-файлов для RSS",
+  "Request a replacement NZB on failure if available": "При ошибке запрашивать замену NZB",
+  "Download all PAR2 recovery volumes": "Загружать все тома восстановления PAR2",
+  "Replace underscores with spaces": "Заменять подчёркивания пробелами",
+  "NZB URL retries": "Повторы загрузки NZB по ссылке",
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "Приостанавливать более крупные задания с низким приоритетом (например, 4.7G, 0 отключает)"
 }

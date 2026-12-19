@@ -552,7 +552,6 @@
   "Folders & Disk Guardrails": "폴더 및 디스크 보호 설정",
   "Use Browse to inspect directories on the NZBrush daemon filesystem.": "브라우징을 사용하여 NZBrush 다이아몬드 파일 시스템 내 디렉터리를 탐색합니다.",
   "Browse": "탐색",
-  "Minimum Free Space (bytes or e.g. 2G)": "최소 자유 공간 (바이트 또는 예: 2G)",
   "Watch Scan Interval (seconds)": "스캔 주기 (초)",
   "Folder settings saved.": "폴더 설정이 저장되었습니다.",
   "Reset All Stats": "모든 통계 초기화",
@@ -1461,5 +1460,14 @@
   "Waiting for indexers: {count}": "인덱서 {count}개의 응답을 기다리는 중…",
   "Results found: {count}": "검색 결과 {count}개",
   "Cancel search": "검색 취소",
-  "Search cancelled": "검색이 취소되었습니다"
+  "Search cancelled": "검색이 취소되었습니다",
+  "Download folder minimum free space (e.g. 2G)": "다운로드 폴더 최소 여유 공간(예 2G)",
+  "Completed folder minimum free space (e.g. 2G)": "완료 폴더 최소 여유 공간(예 2G)",
+  "Pause downloads on startup": "시작 시 다운로드 일시 중지",
+  "Use NZB filenames for RSS downloads": "RSS 다운로드에 NZB 파일 이름 사용",
+  "Request a replacement NZB on failure if available": "실패 시 대체 NZB 요청",
+  "Download all PAR2 recovery volumes": "모든 PAR2 복구 볼륨 다운로드",
+  "Replace underscores with spaces": "밑줄을 공백으로 바꾸기",
+  "NZB URL retries": "NZB URL 재시도 횟수",
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "이 크기를 초과하면 우선순위를 낮추고 일시 중지(예 4.7G, 0은 제한 없음)"
 }

@@ -552,7 +552,6 @@
   "Folders & Disk Guardrails": "フォルダおよびディスクガーデン",
   "Use Browse to inspect directories on the NZBrush daemon filesystem.": "Browseを使用してNZBrush daemonのファイルシステム上のディレクトリを確認します。",
   "Browse": "ブラウズ",
-  "Minimum Free Space (bytes or e.g. 2G)": "最小空き容量（バイトまたは例：2G）",
   "Watch Scan Interval (seconds)": "観察スキャン間隔（秒）",
   "Folder settings saved.": "フォルダ設定が保存されました。",
   "Reset All Stats": "すべての統計をリセット",
@@ -1461,5 +1460,14 @@
   "Waiting for indexers: {count}": "残り {count} 件の応答を待っています…",
   "Results found: {count}": "検索結果 {count} 件",
   "Cancel search": "検索をキャンセル",
-  "Search cancelled": "検索をキャンセルしました"
+  "Search cancelled": "検索をキャンセルしました",
+  "Download folder minimum free space (e.g. 2G)": "ダウンロード先の最小空き容量（例 2G）",
+  "Completed folder minimum free space (e.g. 2G)": "完了先の最小空き容量（例 2G）",
+  "Pause downloads on startup": "起動時にダウンロードを一時停止",
+  "Use NZB filenames for RSS downloads": "RSS で NZB ファイル名を使用",
+  "Request a replacement NZB on failure if available": "失敗時に代替 NZB の取得を試みる",
+  "Download all PAR2 recovery volumes": "すべての PAR2 リカバリボリュームを取得",
+  "Replace underscores with spaces": "アンダースコアを空白に置換",
+  "NZB URL retries": "NZB URL の再試行回数",
+  "Pause larger jobs at low priority (e.g. 4.7G, 0 disables)": "このサイズを超えるジョブは低優先度で一時停止（例 4.7G、0 で無効）"
 }
