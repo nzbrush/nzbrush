@@ -317,10 +317,7 @@ fn handle_history_sync(
     let items = page.rows;
 
     // explicitly omit deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`
-    let winners = engine
-        .state_store()
-        .winning_candidates()
-        .unwrap_or_default();
+    let winners = engine.winning_candidates().unwrap_or_default();
     let slots: Vec<Value> = active_page
         .iter()
         .map(|row| {

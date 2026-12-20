@@ -39,6 +39,11 @@ impl StateStore {
           AND EXISTS (SELECT 1 FROM jobs j JOIN history h USING(nzo_id) WHERE j.nzo_id=?1 AND j.status='Completed')",[id]).map_err(db_err)?==1)
     }
 
+    pub fn ranked_siblings(&self, id: &str) -> Result<Vec<String>> {
+        let db = self.read_conn();
+        query_rows(&db,"SELECT d.nzo_id FROM dupe_candidates c JOIN dupe_candidates d USING(bucket) WHERE c.nzo_id=?1",[id],|r|r.get(0))
+    }
+
     pub fn candidate_in_use(
         &self,
         id: &str,
@@ -47,8 +52,7 @@ impl StateStore {
         if active.is_empty() {
             return Ok(false);
         }
-        let db = self.read_conn();
-        let siblings:Vec<String>=query_rows(&db,"SELECT d.nzo_id FROM dupe_candidates c JOIN dupe_candidates d USING(bucket) WHERE c.nzo_id=?1",[id],|r|r.get(0))?;
+        let siblings = self.ranked_siblings(id)?;
         Ok(siblings.iter().any(|x| active.contains(x)))
     }
 }

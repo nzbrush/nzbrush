@@ -403,10 +403,7 @@ fn handle_queue_sync(
     // Jobs past their transfer belong to History (as `Queued` while they wait for a PP
     // slot); the Queue lists only work the downloader owns, plus jobs fetching PAR2
     // recovery volumes, whose transfer is the selected volumes only.
-    let standby = engine
-        .state_store()
-        .standby_candidates()
-        .unwrap_or_default();
+    let standby = engine.standby_candidates().unwrap_or_default();
     let fetching = engine.par2_fetch_progress();
     let mut pp_jobs: Vec<JobRecord> = Vec::new();
     let mut all_jobs: Vec<JobRecord> = Vec::new();
@@ -579,10 +576,15 @@ fn handle_queue_sync(
     let cfg_snap = engine.config_snapshot();
     let diag = engine.diagnostics();
     let bps = diag.current_bytes_per_sec;
-    let queue_timeleft = engine.format_timeleft(left_bytes);
-    let eta_known = bps >= 1.0 && left_bytes > 0;
+    let eta_bytes: u64 = jobs
+        .iter()
+        .filter(|(_, j)| !standby.contains(&j.nzo_id))
+        .map(|(_, j)| j.bytes_total.saturating_sub(j.bytes_downloaded))
+        .sum();
+    let queue_timeleft = engine.format_timeleft(eta_bytes);
+    let eta_known = bps >= 1.0 && eta_bytes > 0;
     let eta = if eta_known {
-        let secs = ((left_bytes as f64) / bps).ceil() as i64;
+        let secs = ((eta_bytes as f64) / bps).ceil() as i64;
         (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs))
             .strftime("%H:%M %a %d %b")
             .to_string()

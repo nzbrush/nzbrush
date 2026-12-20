@@ -203,12 +203,13 @@ impl NzbEngine {
         let active_pp = self.active_postproc_ids.lock().clone();
         let now = Timestamp::now().as_second();
 
-        let standby = self.store.standby_candidates()?;
+        let mut standby = self.store.standby_candidates()?;
+        for id in &active_dl {
+            standby.extend(self.store.ranked_siblings(id)?);
+        }
         let mut seen_non_pp = 0usize;
         for job in jobs {
-            if standby.contains(&job.nzo_id)
-                || self.store.candidate_in_use(&job.nzo_id, &active_dl)?
-            {
+            if standby.contains(&job.nzo_id) {
                 continue;
             }
             // Skip jobs that are still fetching an NZB URL, already downloading,

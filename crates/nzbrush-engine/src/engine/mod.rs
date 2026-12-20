@@ -1121,6 +1121,12 @@ impl NzbEngine {
         self.notify_queue();
     }
 
+    pub fn standby_candidates(&self) -> Result<HashSet<String>> {
+        self.store.standby_candidates()
+    }
+    pub fn winning_candidates(&self) -> Result<HashSet<String>> {
+        self.store.winning_candidates()
+    }
     pub fn reject_candidate(&self, id: &str) -> Result<bool> {
         let _gate = self.restore_gate.read();
         let changed = self.store.mark_candidate_bad(id)?;
