@@ -612,6 +612,48 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets_ex(
     )
 }
 
+#[derive(Default)]
+struct SourceIdentities {
+    #[cfg(unix)]
+    keys: HashSet<LogicalPathKey>,
+    #[cfg(unix)]
+    files: HashSet<(u64, u64)>,
+}
+
+impl SourceIdentities {
+    // Negative lookup avoids two stat calls per pair. Positive hits retain
+    // the full collision check (including aliases and invalidated sets).
+    fn is_duplicate<'a>(
+        &mut self,
+        path: &Path,
+        key: &LogicalPathKey,
+        original: &LogicalPathKey,
+        previous: impl Iterator<Item = &'a (LogicalPathKey, LogicalPathKey, PathBuf)>,
+    ) -> std::result::Result<bool, &'static str> {
+        let Some(_metadata) = path.metadata().ok().filter(|m| m.is_file()) else {
+            return Err("direct_unpack_source_missing");
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let new_key = self.keys.insert(key.clone());
+            let new_file = self.files.insert((_metadata.dev(), _metadata.ino()));
+            if new_key && new_file {
+                return Ok(false);
+            }
+        }
+        for (prev_orig, prev_key, prev_path) in previous {
+            if key == prev_key || paths_refer_to_same_file(path, prev_path) {
+                if original != prev_orig {
+                    return Err("direct_unpack_source_collision");
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// Keep the real first volume (including its header and package checks) and
 /// every sidecar. Only omit the exact continuations consumed by one intact,
 /// contiguous named set. A second RAR may affect grouping, even when obfuscated.
@@ -620,7 +662,11 @@ pub(super) fn reuse_entrypoint_inputs(
     sources: &[PathBuf],
 ) -> Option<Vec<PathBuf>> {
     use nzbrush_core::archive::{parse_rar_volume_name, RarVolumeScheme};
-    if sources.len() < 2 {
+    // Each sidecar costs an extra probe here. Prefer normal discovery
+    // once that cost outweighs avoiding two magic probes per continuation.
+    if sources.len() < 2
+        || files.len().saturating_sub(sources.len()) >= (sources.len() - 1).saturating_mul(2)
+    {
         return None;
     }
     let first = &sources[0];
@@ -768,10 +814,7 @@ fn evaluate_multiset_direct_unpack_reuse(
 
     let du_cache = du_rep.nested_par2_cache.as_ref();
 
-    // Negative lookup avoids two stat calls per pair. Positive hits retain
-    // the full collision check (including aliases and invalidated sets).
-    #[cfg(unix)]
-    let (mut seen_keys, mut seen_files) = (HashSet::new(), HashSet::new());
+    let mut identities = SourceIdentities::default();
     for set in meta.completed_sets {
         if set.source_volumes.is_empty() {
             if dry_run_on_non_full_reuse {
@@ -836,41 +879,18 @@ fn evaluate_multiset_direct_unpack_reuse(
                 set_invalid = Some("par2_byte_repair_occurred");
                 break;
             }
-            let Some(_metadata) = cur_path.metadata().ok().filter(|m| m.is_file()) else {
-                set_invalid = Some("direct_unpack_source_missing");
-                break;
-            };
-            #[cfg(unix)]
-            let check = {
-                use std::os::unix::fs::MetadataExt;
-                let new_key = seen_keys.insert(cur_key.clone());
-                let new_file = seen_files.insert((_metadata.dev(), _metadata.ino()));
-                !new_key || !new_file
-            };
-            #[cfg(not(unix))]
-            let check = true;
-            let mut duplicate_exact_orig = false;
-            if check {
-                for (prev_orig_key, prev_cur_key, prev_cur_path) in
-                    global_remapped_entries.iter().chain(set_entries.iter())
-                {
-                    let same_remapped = cur_key == *prev_cur_key
-                        || paths_refer_to_same_file(&cur_path, prev_cur_path);
-                    if same_remapped {
-                        if orig_key != *prev_orig_key {
-                            set_invalid = Some("direct_unpack_source_collision");
-                        } else {
-                            duplicate_exact_orig = true;
-                        }
-                        break;
-                    }
+            match identities.is_duplicate(
+                &cur_path,
+                &cur_key,
+                &orig_key,
+                global_remapped_entries.iter().chain(set_entries.iter()),
+            ) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(reason) => {
+                    set_invalid = Some(reason);
+                    break;
                 }
-            }
-            if set_invalid.is_some() {
-                break;
-            }
-            if duplicate_exact_orig {
-                continue;
             }
             if was_renamed {
                 set_renamed_volumes += 1;
@@ -924,6 +944,7 @@ fn evaluate_multiset_direct_unpack_reuse(
     );
 
     tracing::info!(
+        component = "unpack",
         entrypoint_ms = discovery_start.elapsed().as_millis() as u64,
         skipped_volume_probes = reduced
             .as_ref()
@@ -995,6 +1016,7 @@ fn evaluate_multiset_direct_unpack_reuse(
             let discovered =
                 discover_rar_volumes_with_passwords(ep, &post_rename_work_files, passwords, None);
             tracing::info!(
+                component = "unpack",
                 volume_discovery_ms = started.elapsed().as_millis() as u64,
                 volumes = discovered.as_ref().map_or(0, Vec::len),
                 "DirectUnpack RAR volume rediscovery"
@@ -1340,6 +1362,7 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job(
         Vec::with_capacity(du_rep.source_volumes.len());
     let mut renamed_volumes = 0usize;
 
+    let mut identities = SourceIdentities::default();
     for orig_src in &du_rep.source_volumes {
         let orig_key = norm.key(orig_src);
         let (cur_path, cur_key, was_renamed) =
@@ -1348,30 +1371,11 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job(
                 Err(reason) => return Ok(DirectUnpackReuseDecision::Fallback { reason }),
             };
 
-        if !cur_path.is_file() {
-            return Ok(DirectUnpackReuseDecision::Fallback {
-                reason: "direct_unpack_source_missing",
-            });
+        match identities.is_duplicate(&cur_path, &cur_key, &orig_key, remapped_entries.iter()) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(reason) => return Ok(DirectUnpackReuseDecision::Fallback { reason }),
         }
-
-        let mut duplicate_exact_orig = false;
-        for (prev_orig_key, prev_cur_key, prev_cur_path) in &remapped_entries {
-            let same_remapped =
-                cur_key == *prev_cur_key || paths_refer_to_same_file(&cur_path, prev_cur_path);
-            if same_remapped {
-                if orig_key != *prev_orig_key {
-                    return Ok(DirectUnpackReuseDecision::Fallback {
-                        reason: "direct_unpack_source_collision",
-                    });
-                }
-                duplicate_exact_orig = true;
-                break;
-            }
-        }
-        if duplicate_exact_orig {
-            continue;
-        }
-
         if was_renamed {
             renamed_volumes += 1;
         }
@@ -1381,11 +1385,24 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job(
 
     let post_rename_work_files = list_non_meta_files(work_dir)?;
     let started = std::time::Instant::now();
-    let post_rename_entrypoints =
-        find_archive_entrypoints_for_job(&post_rename_work_files, passwords, job_name);
+    let reduced = if par2_repair_reports.is_empty()
+        && matches!(du_rep.format, ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
+    {
+        reuse_entrypoint_inputs(&post_rename_work_files, &remapped_sources)
+    } else {
+        None
+    };
+    let post_rename_entrypoints = find_archive_entrypoints_for_job(
+        reduced.as_deref().unwrap_or(&post_rename_work_files),
+        passwords,
+        job_name,
+    );
     tracing::info!(
+        component = "unpack",
         entrypoint_ms = started.elapsed().as_millis() as u64,
-        skipped_volume_probes = 0,
+        skipped_volume_probes = reduced
+            .as_ref()
+            .map_or(0, |v| post_rename_work_files.len() - v.len()),
         entrypoints = post_rename_entrypoints.len(),
         "DirectUnpack legacy archive entrypoint discovery"
     );

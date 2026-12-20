@@ -761,6 +761,11 @@ fn reuse_entrypoint_inputs_keep_siblings_and_fall_back_on_ambiguous_sets() {
     assert!(reuse_entrypoint_inputs(&files, &vols).is_none());
     let parts = [path("a.part01.rar"), path("a.part02.rar")];
     assert_eq!(reuse_entrypoint_inputs(&parts, &parts).unwrap(), parts[..1]);
+    let mut sidecars = parts.to_vec();
+    sidecars.push(path("info.nfo"));
+    assert!(reuse_entrypoint_inputs(&sidecars, &parts).is_some());
+    sidecars.push(path("poster.jpg"));
+    assert!(reuse_entrypoint_inputs(&sidecars, &parts).is_none());
     let gap = [parts[0].clone(), path("a.part03.rar")];
     assert!(reuse_entrypoint_inputs(&gap, &gap).is_none());
 }
