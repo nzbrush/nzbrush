@@ -13,6 +13,13 @@ impl Drop for DrainGuard<'_> {
 }
 
 impl NzbEngine {
+    /// Pin the live database from numeric-ID resolution to the final write.
+    /// Do not hold a recursive read lock across nested helpers or awaits.
+    pub fn rpc_edit_guard(&self) -> impl Drop + '_ {
+        let _gate = self.restore_gate.read();
+        ActiveWorkerGuard::enter(&self.active_rpc_edits, &self.queue_notify)
+    }
+
     /// Temporary admission barrier, deliberately independent of user pauses.
     /// A timeout, competing edit, or failed validation cannot consume a real
     /// pause or leave a job flagged as paused in SQLite.
@@ -372,6 +379,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config::with_base_dir(tmp.path().join("data"));
         let e = NzbEngine::new(cfg.clone()).unwrap();
+        let edit = e.rpc_edit_guard();
+        assert!(e.run_sqlite_maintenance(true).is_err());
+        drop(edit);
+        assert!(e.run_sqlite_maintenance(true).is_ok());
         let xml=br#"<nzb><file poster="u" date="1700000000" subject="sample.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="128" number="1">a@test</segment></segments></file></nzb>"#;
         let id = e
             .add_nzb_bytes("sample.nzb", xml, Default::default())

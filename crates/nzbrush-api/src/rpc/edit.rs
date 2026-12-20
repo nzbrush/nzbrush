@@ -161,6 +161,7 @@ fn parameter(e: &NzbEngine, key: &str, p: &str) -> bool {
 }
 
 pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
+    let _editing = e.rpc_edit_guard();
     let cmd = edit.cmd.as_str();
     let param = edit.param.as_str();
     if !matches!(

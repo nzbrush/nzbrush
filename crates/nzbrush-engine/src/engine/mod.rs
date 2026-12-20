@@ -673,6 +673,7 @@ pub struct NzbEngine {
     scheduled_programs: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pub(in crate::engine) drain_interrupt_notify: Arc<tokio::sync::Notify>,
     wake: control::awake::Controller,
+    active_rpc_edits: AtomicUsize,
     active_download_workers: AtomicUsize,
     active_postproc_workers: AtomicUsize,
     flush_done_notify: Arc<tokio::sync::Notify>,

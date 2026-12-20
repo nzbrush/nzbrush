@@ -1312,6 +1312,7 @@ impl NzbEngine {
             || !self.active_postproc_ids.lock().is_empty()
             || !self.local_unpack_ids.lock().is_empty()
             || !self.active_url_fetch_ids.lock().is_empty()
+            || self.active_rpc_edits.load(Ordering::SeqCst) > 0
     }
 
     /// Run manual SQLite storage maintenance (`checkpoint` or `vacuum`).
