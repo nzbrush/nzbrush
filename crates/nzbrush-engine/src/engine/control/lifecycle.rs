@@ -346,6 +346,7 @@ impl NzbEngine {
             config_revision: AtomicU64::new(0),
             auth_epoch: AtomicU64::new(0),
             ui_state_seq: AtomicU64::new(0),
+            download_claim_lock: Mutex::new(()),
             active_download_ids: Mutex::new(HashSet::new()),
             local_unpack_ids: Mutex::new(HashSet::new()),
             active_url_fetch_ids: Arc::new(Mutex::new(HashSet::new())),

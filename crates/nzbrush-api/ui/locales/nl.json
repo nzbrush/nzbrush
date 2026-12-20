@@ -1441,6 +1441,7 @@
   "Congestion": "Overbelasting",
   "Storage type for download and extraction scheduling": "Opslagtype voor het plannen van downloads en uitpakken",
   "Adapt NNTP pipeline depth to link speed and latency": "NNTP-pijplijndiepte aanpassen aan snelheid en vertraging",
+  "Maximum simultaneous downloads": "Maximaal aantal gelijktijdige downloads",
   "Maximum pipeline depth (0 = automatic)": "Maximale pijplijndiepte (0 = automatisch)",
   "Reduce connections when fewer deliver the same speed": "Minder verbindingen gebruiken bij dezelfde snelheid",
   "Retry stalled final articles in parallel (uses extra traffic)": "Vastgelopen laatste artikelen parallel opnieuw opvragen (extra dataverkeer)",

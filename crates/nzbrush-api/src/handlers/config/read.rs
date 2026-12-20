@@ -162,6 +162,7 @@ fn build_misc_config_map(
         "adaptive_connections":cfg.adaptive_connections,
         "tail_hedging":cfg.tail_hedging,
         "tail_hedge_delay_ms":cfg.tail_hedge_delay_ms,
+        "max_concurrent_downloads":cfg.max_concurrent_downloads,
         "max_concurrent_unpack":cfg.max_concurrent_unpack,
         "download_timeline":cfg.download_timeline,
         "direct_write": cfg.direct_write,

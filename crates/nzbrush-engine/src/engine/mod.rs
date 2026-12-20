@@ -419,7 +419,7 @@ pub(super) struct ActiveStreamEntry {
     control: StreamControl,
 }
 
-/// Handles to the 6 background daemon loops spawned by `NzbEngine::spawn_background_loops`.
+/// Handles to the background daemon loops spawned by `NzbEngine::spawn_background_loops`.
 pub struct BackgroundLoops {
     handles: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -577,6 +577,8 @@ pub struct NzbEngine {
     ui_state_seq: AtomicU64,
     /// Jobs currently being downloaded or post-processed (prevents double-picking across concurrent workers).
     active_download_ids: Mutex<HashSet<String>>,
+    /// Serialize selection and reservation without holding active IDs across store scans.
+    download_claim_lock: Mutex<()>,
     /// Resumed jobs currently feeding a local RAR volume, before starting their NNTP stream.
     local_unpack_ids: Mutex<HashSet<String>>,
     /// Async URL fetch tasks currently in flight (`Fetching` placeholders).

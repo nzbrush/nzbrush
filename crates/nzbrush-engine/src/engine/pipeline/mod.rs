@@ -897,10 +897,12 @@ impl NzbEngine {
         let mut handles = Vec::new();
 
         // 1. Download, 2. Standard Post-Processing, and 3. Fast-Lane Post-Processing worker loops
-        handles.push(tokio::spawn(
-            self.clone()
-                .run_queue_worker_loop(QueueWorkerKind::Download),
-        ));
+        for slot in 0..Config::MAX_DOWNLOAD_JOBS {
+            handles.push(tokio::spawn(
+                self.clone()
+                    .run_queue_worker_loop(QueueWorkerKind::Download(slot)),
+            ));
+        }
         handles.push(tokio::spawn(
             self.clone()
                 .run_queue_worker_loop(QueueWorkerKind::PostProc),

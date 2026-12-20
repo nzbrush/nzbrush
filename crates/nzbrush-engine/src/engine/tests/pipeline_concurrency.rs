@@ -1,5 +1,60 @@
 use super::*;
 
+#[tokio::test]
+async fn background_download_slots_overlap_and_drain_after_limit_reduction() {
+    let mut jobs = Vec::new();
+    let mut bodies = HashMap::new();
+    for i in 0..3 {
+        let name = format!("parallel{i}");
+        let (xml, parts) = build_single_yenc_nzb(&name, &format!("{name}.bin"), &[i; 512]);
+        bodies.extend(parts);
+        jobs.push((name, xml));
+    }
+    let srv = MockNntpTestServer::builder(bodies)
+        .delay(Duration::from_millis(400))
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .server(&srv, 4)
+        .pre_check(false)
+        .build();
+    let mut ids = Vec::new();
+    for (name, xml) in jobs {
+        ids.push(
+            engine
+                .add_nzb_simple(
+                    &format!("{name}.nzb"),
+                    &xml,
+                    &name,
+                    PostProcessLevel::Download,
+                )
+                .await,
+        );
+    }
+    let (_, guard) = engine.claim_next_downloadable_job().unwrap().unwrap();
+    assert!(engine.claim_next_downloadable_job().unwrap().is_none());
+    drop(guard);
+    engine.update_config(|cfg| cfg.max_concurrent_downloads = 2);
+    let _loops = engine.engine.spawn_background_loops();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while engine.active_download_ids.lock().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.active_download_ids.lock().len(), 2);
+        engine.update_config(|cfg| cfg.max_concurrent_downloads = 1);
+        assert!(engine.claim_next_downloadable_job().unwrap().is_none());
+        for id in ids {
+            while engine.get_history_item(&id).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            engine.assert_history_completed(&id);
+        }
+    })
+    .await
+    .expect("two active downloads followed by a drained queue");
+    assert_eq!(srv.body_calls(), 3);
+}
+
 fn required_sim_server(srv: &MockNntpTestServer, name: &str, connections: usize) -> ServerConfig {
     let mut cfg = srv.sim_server(name, 0, connections);
     cfg.required = true;

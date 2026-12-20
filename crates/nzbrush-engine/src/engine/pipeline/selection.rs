@@ -493,6 +493,11 @@ impl NzbEngine {
         &self,
     ) -> Result<Option<(JobRecord, ActiveJobGuard<'_>)>> {
         let _restore_read = self.restore_gate.read();
+        let _claim = self.download_claim_lock.lock();
+        let limit = self.config.lock().download_job_limit();
+        if self.active_download_ids.lock().len() >= limit {
+            return Ok(None);
+        }
         let Some(job) = self.select_next_downloadable_job()? else {
             return Ok(None);
         };

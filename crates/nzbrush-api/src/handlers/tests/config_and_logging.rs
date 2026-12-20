@@ -1519,6 +1519,7 @@ async fn special_performance_settings_and_provider_overrides() {
         ("storage_io_profile", "hdd"),
         ("adaptive_pipeline", "0"),
         ("adaptive_connections", "0"),
+        ("max_concurrent_downloads", "3"),
         ("max_pipeline_depth", "21"),
         ("tail_hedging", "0"),
         ("tail_hedge_delay_ms", "500"),
@@ -1535,6 +1536,7 @@ async fn special_performance_settings_and_provider_overrides() {
     let meta = api.get_json("mode=special_meta").await;
     for (k, v) in [
         ("storage_io_profile", json!("HDD")),
+        ("max_concurrent_downloads", json!(3)),
         ("max_concurrent_unpack", json!(1)),
         ("max_pipeline_depth", json!(2)),
     ] {
@@ -1554,6 +1556,8 @@ async fn special_performance_settings_and_provider_overrides() {
         ("storage_io_profile", "bad"),
         ("tail_hedge_delay_ms", "499"),
         ("max_pipeline_depth", "65"),
+        ("max_concurrent_downloads", "0"),
+        ("max_concurrent_downloads", "5"),
         ("max_concurrent_unpack", "5"),
         ("tail_hedging", "maybe"),
     ] {
@@ -1602,6 +1606,7 @@ async fn special_performance_settings_and_provider_overrides() {
     }
     assert!(resolved().adaptive_pipeline);
     assert_eq!(resolved().adaptive_connections, Some(true));
+    assert_eq!(api.engine.config_snapshot().download_job_limit(), 1);
     assert_eq!(resolved().max_pipeline_depth, 0);
 }
 

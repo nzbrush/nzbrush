@@ -1243,6 +1243,7 @@ pub struct Config {
     pub tail_hedging: bool,
     pub tail_hedge_delay_ms: u64,
     pub direct_unpack_threads: usize,
+    pub max_concurrent_downloads: usize,
     pub max_concurrent_unpack: usize,
     /// Linux post-processing worker nice increment (0 inherits the service setting).
     pub nice: u8,
@@ -1463,6 +1464,7 @@ impl Default for Config {
             tail_hedging: true,
             tail_hedge_delay_ms: 2000,
             direct_unpack_threads: 0,
+            max_concurrent_downloads: 1,
             max_concurrent_unpack: 0,
             nice: 0,
             ionice: String::new(),
@@ -1660,6 +1662,13 @@ pub fn valid_ionice(value: &str) -> bool {
 }
 
 impl Config {
+    pub const MAX_DOWNLOAD_JOBS: usize = 4;
+
+    pub fn download_job_limit(&self) -> usize {
+        self.max_concurrent_downloads
+            .clamp(1, Self::MAX_DOWNLOAD_JOBS)
+    }
+
     /// Apply global socket defaults only to NNTP connections, never HTTP fetches.
     pub fn nntp_network(&self) -> ProxyConfig {
         ProxyConfig {

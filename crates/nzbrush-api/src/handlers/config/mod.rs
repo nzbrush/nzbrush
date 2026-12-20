@@ -763,6 +763,7 @@ fn apply_misc_setting(
         "article_retry_ms"
         | "article_read_kib"
         | "watch_stable_secs"
+        | "max_concurrent_downloads"
         | "max_pipeline_depth"
         | "max_concurrent_unpack"
         | "tail_hedge_delay_ms" => {
@@ -779,6 +780,7 @@ fn apply_misc_setting(
             };
             match keyword {
                 "max_pipeline_depth" => c.max_pipeline_depth = n,
+                "max_concurrent_downloads" => c.max_concurrent_downloads = n,
                 "max_concurrent_unpack" => c.max_concurrent_unpack = n,
                 "watch_stable_secs" => c.watch_stable_secs = n as u64,
                 "article_retry_ms" => c.article_retry_ms = n as u64,

@@ -1441,6 +1441,7 @@
   "Congestion": "Перегрузка",
   "Storage type for download and extraction scheduling": "Тип накопителя для планирования загрузки и распаковки",
   "Adapt NNTP pipeline depth to link speed and latency": "Подстраивать глубину конвейера NNTP под скорость и задержку сети",
+  "Maximum simultaneous downloads": "Максимум одновременных загрузок",
   "Maximum pipeline depth (0 = automatic)": "Максимальная глубина конвейера (0 — автоматически)",
   "Reduce connections when fewer deliver the same speed": "Сокращать число соединений при сохранении скорости",
   "Retry stalled final articles in parallel (uses extra traffic)": "Параллельно запрашивать зависшие последние статьи повторно (дополнительный трафик)",

@@ -873,6 +873,7 @@ const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
     special_spec!(csv "hard_linking_ignore_ext", "next_use", "Skip preview links for these extensions (comma-separated, # matches a digit)", hard_linking_ignore_ext),
     special_spec!("storage_io_profile", "profile", "next_use", "Storage type for download and extraction scheduling", storage_io_profile),
     special_spec!("adaptive_pipeline", "boolean", "hot", "Adapt NNTP pipeline depth to link speed and latency", adaptive_pipeline),
+    special_spec!("max_concurrent_downloads", "integer", "hot", "Maximum simultaneous downloads", max_concurrent_downloads),
     special_spec!("max_pipeline_depth", "integer", "hot", "Maximum pipeline depth (0 = automatic)", max_pipeline_depth),
     special_spec!("adaptive_connections", "boolean", "hot", "Reduce connections when fewer deliver the same speed", adaptive_connections),
     special_spec!("watch_stable_secs", "integer", "next_cycle", "Wait for an unchanged file before automatic import (seconds)", watch_stable_secs),
@@ -950,6 +951,7 @@ pub(crate) fn setting_effect(key: &str, cfg: &Config, engine: &NzbEngine) -> Opt
 
 pub(crate) fn special_range(key: &str) -> Option<(usize, usize)> {
     match key {
+        "max_concurrent_downloads" => Some((1, Config::MAX_DOWNLOAD_JOBS)),
         "max_pipeline_depth" => Some((0, 64)),
         "watch_stable_secs" => Some((0, 86400)),
         "article_retry_ms" => Some((0, 5000)),
@@ -979,6 +981,7 @@ fn handle_special_meta(cfg: &Config, engine: &NzbEngine) -> (StatusCode, Value) 
             let fixed_depth = spec.key == "max_pipeline_depth" && !cfg.adaptive_pipeline;
             let effective = match spec.key {
                 "storage_io_profile" => json!(if hdd { "HDD" } else { "SSD" }),
+                "max_concurrent_downloads" => json!(cfg.download_job_limit()),
                 "max_concurrent_unpack" => json!(cfg.unpack_limit(hdd)),
                 "max_pipeline_depth" => {
                     let (base, ceiling) = nzbrush_core::config::pipeline_depth_bounds(

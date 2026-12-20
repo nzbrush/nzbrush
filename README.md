@@ -149,6 +149,13 @@ Review the result before using it as a live configuration.
   wrapper there for arguments. The scheduler passes `NZBRUSH_SCHEDULE_ID`,
   applies `script_timeout_secs` and skips overlapping runs of the same schedule.
 
+### Queue concurrency
+
+In **Special → Network and connections**, set `max_concurrent_downloads` to
+1–4 (default 1). Each job runs its own download pipeline and shares the provider
+pool. Higher limits can increase memory and disk use. Lowering the limit lets
+current jobs finish before admitting more. SCORE alternatives remain exclusive.
+
 ### Alternative releases and queue operations
 
 To keep different releases of the same episode in reserve, submit each NZB separately

@@ -1441,6 +1441,7 @@
   "Congestion": "การรับส่งข้อมูลติดขัด",
   "Storage type for download and extraction scheduling": "ประเภทที่จัดเก็บสำหรับจัดลำดับการดาวน์โหลดและแตกไฟล์",
   "Adapt NNTP pipeline depth to link speed and latency": "ปรับความลึกของไปป์ไลน์ NNTP ตามความเร็วและเวลาแฝง",
+  "Maximum simultaneous downloads": "จำนวนการดาวน์โหลดพร้อมกันสูงสุด",
   "Maximum pipeline depth (0 = automatic)": "ความลึกสูงสุดของไปป์ไลน์ (0 = อัตโนมัติ)",
   "Reduce connections when fewer deliver the same speed": "ลดจำนวนการเชื่อมต่อเมื่อยังคงความเร็วได้เท่าเดิม",
   "Retry stalled final articles in parallel (uses extra traffic)": "ส่งคำขอซ้ำแบบขนานสำหรับบทความช่วงท้ายที่ค้าง (ใช้ข้อมูลเพิ่ม)",

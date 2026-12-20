@@ -1441,6 +1441,7 @@
   "Congestion": "Congestión",
   "Storage type for download and extraction scheduling": "Tipo de almacenamiento para programar descargas y extracciones",
   "Adapt NNTP pipeline depth to link speed and latency": "Adaptar la profundidad de la canalización NNTP a la velocidad y latencia",
+  "Maximum simultaneous downloads": "Máximo de descargas simultáneas",
   "Maximum pipeline depth (0 = automatic)": "Profundidad máxima de la canalización (0 = automática)",
   "Reduce connections when fewer deliver the same speed": "Reducir las conexiones si se mantiene la velocidad",
   "Retry stalled final articles in parallel (uses extra traffic)": "Volver a pedir en paralelo los últimos artículos atascados (consume más datos)",

@@ -1441,6 +1441,7 @@
   "Congestion": "혼잡",
   "Storage type for download and extraction scheduling": "다운로드 및 압축 해제 일정에 사용할 저장 장치 유형",
   "Adapt NNTP pipeline depth to link speed and latency": "회선 속도와 지연 시간에 따라 NNTP 파이프라인 깊이 조정",
+  "Maximum simultaneous downloads": "최대 동시 다운로드 수",
   "Maximum pipeline depth (0 = automatic)": "최대 파이프라인 깊이(0은 자동)",
   "Reduce connections when fewer deliver the same speed": "다운로드 속도를 유지할 수 있으면 연결 수 줄이기",
   "Retry stalled final articles in parallel (uses extra traffic)": "다운로드 막바지에 지연된 조각을 병렬로 재요청(추가 트래픽 발생)",

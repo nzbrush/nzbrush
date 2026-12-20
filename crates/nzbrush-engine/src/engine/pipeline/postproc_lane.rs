@@ -8,7 +8,7 @@ use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum QueueWorkerKind {
-    Download,
+    Download(usize),
     PostProc,
     FastPostProc,
 }
@@ -16,7 +16,7 @@ pub(super) enum QueueWorkerKind {
 impl QueueWorkerKind {
     fn log_labels(self) -> (&'static str, &'static str) {
         match self {
-            Self::Download => (
+            Self::Download(_) => (
                 "download",
                 "Download worker loop error; backing off before retry",
             ),
@@ -283,7 +283,14 @@ impl NzbEngine {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let step = match kind {
-                QueueWorkerKind::Download => self.download_next_job().await,
+                QueueWorkerKind::Download(slot) => {
+                    let enabled = slot < self.config.lock().download_job_limit();
+                    if enabled {
+                        self.download_next_job().await
+                    } else {
+                        Ok(false)
+                    }
+                }
                 QueueWorkerKind::PostProc => self.postproc_next_job().await,
                 QueueWorkerKind::FastPostProc => self.postproc_next_fast_job().await,
             };

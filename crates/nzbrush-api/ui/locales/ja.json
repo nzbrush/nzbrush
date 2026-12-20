@@ -1441,6 +1441,7 @@
   "Congestion": "輻輳",
   "Storage type for download and extraction scheduling": "ダウンロードと展開のスケジュールに使うストレージの種類",
   "Adapt NNTP pipeline depth to link speed and latency": "回線速度と遅延に応じて NNTP パイプラインの深さを調整",
+  "Maximum simultaneous downloads": "最大同時ダウンロード数",
   "Maximum pipeline depth (0 = automatic)": "パイプラインの最大深度（0 は自動）",
   "Reduce connections when fewer deliver the same speed": "速度を維持できる場合に接続数を減らす",
   "Retry stalled final articles in parallel (uses extra traffic)": "終盤で応答のない記事を並行して再要求（通信量が増えます）",
