@@ -1749,7 +1749,14 @@ impl Config {
 
     pub fn load_toml(path: &Path) -> crate::error::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let mut cfg: Self = toml::from_str(&content).map_err(|e| {
+        let mut cfg = Self::parse_toml(&content)?;
+        cfg.validate_required_settings()?;
+        normalize_loaded_indexers(&mut cfg);
+        Ok(cfg)
+    }
+
+    fn parse_toml(content: &str) -> crate::error::Result<Self> {
+        toml::from_str(content).map_err(|e| {
             // TOML's Display repeats source lines, including accidentally pasted key material.
             if content.contains("PRIVATE KEY")
                 || content.contains("https_ca_pem") && e.message().contains("HTTPS CA")
@@ -1760,11 +1767,14 @@ impl Config {
             } else {
                 crate::error::NzbError::Config(e.to_string())
             }
-        })?;
+        })
+    }
+
+    fn validate_required_settings(&self) -> crate::error::Result<()> {
         for (name, dir) in [
-            ("download_dir", &cfg.download_dir),
-            ("complete_dir", &cfg.complete_dir),
-            ("admin_dir", &cfg.admin_dir),
+            ("download_dir", &self.download_dir),
+            ("complete_dir", &self.complete_dir),
+            ("admin_dir", &self.admin_dir),
         ] {
             if dir.as_os_str().is_empty() {
                 return Err(crate::error::NzbError::Config(format!(
@@ -1772,13 +1782,12 @@ impl Config {
                 )));
             }
         }
-        if cfg.nice > 19 || !valid_ionice(&cfg.ionice) {
+        if self.nice > 19 || !valid_ionice(&self.ionice) {
             return Err(crate::error::NzbError::Config(
                 "Invalid post-processing nice or ionice setting".into(),
             ));
         }
-        normalize_loaded_indexers(&mut cfg);
-        Ok(cfg)
+        Ok(())
     }
 
     pub fn save_toml(&self, path: &Path) -> crate::error::Result<()> {

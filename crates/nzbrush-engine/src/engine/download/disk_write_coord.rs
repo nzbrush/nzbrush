@@ -110,7 +110,7 @@ pub(super) enum DiskFileOpResult {
 /// OS-thread [`DiskWriter`], enforcing byte-bounded queue backpressure, hysteresis-linked
 /// NNTP `ProviderPool::set_downstream_backpressure`, and adaptive HDD/SSD I/O parameters.
 pub(super) struct DiskWriteCoordinator {
-    previews: Option<super::hard_links::Links>,
+    previews: Option<crate::engine::hard_links::Links>,
     #[cfg(test)]
     nzo_id: String,
     writer: Option<DiskWriter>,
@@ -167,7 +167,7 @@ impl DiskWriteCoordinator {
         let write_latency_monitor =
             AdaptiveWriteLatencyMonitor::new(cfg.storage_io_profile, base_io_profile.profile);
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        let (previews, sink) = super::hard_links::pair(cfg, work_dir);
+        let (previews, sink) = crate::engine::hard_links::pair(cfg, work_dir);
         let writer = DiskWriter::spawn_with_sink(metrics, Some(fault_probe), move |ev| {
             if let (Some(sink), DiskWriteEvent::BatchFlushed { file_index, .. }) = (&sink, &ev) {
                 sink.flushed(*file_index);

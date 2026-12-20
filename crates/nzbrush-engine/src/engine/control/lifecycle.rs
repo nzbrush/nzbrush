@@ -249,7 +249,7 @@ impl NzbEngine {
             );
         }
         cfg.ensure_dirs()?;
-        crate::engine::download::hard_links::recover(&cfg);
+        super::super::hard_links::recover(&cfg);
         let secret_store = Arc::new(SecretStore::open(&cfg.admin_dir)?);
         let resolved_secrets = resolve_config_secret_refs(&mut cfg, &secret_store)?;
         // Clean up any leftover upload temp files from an abrupt previous shutdown.

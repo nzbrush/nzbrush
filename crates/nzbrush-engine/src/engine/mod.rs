@@ -14,6 +14,7 @@ mod control;
 
 mod download;
 mod facade;
+mod hard_links;
 mod health;
 mod ingest;
 mod live_download;
