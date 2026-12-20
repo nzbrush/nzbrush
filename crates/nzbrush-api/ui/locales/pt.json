@@ -1,4 +1,9 @@
 {
+  "Provider traffic": "Tráfego por provedor",
+  "Seconds": "Segundos",
+  "Minutes": "Minutos",
+  "Hours": "Horas",
+  "Days": "Dias",
   "Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI.": "Limitar a incorporação a este site e a origens confiáveis. Se desativada, qualquer site poderá incorporar a interface.",
   "Client API keys": "Chaves de API dos clientes",
   "Create client key": "Criar chave de cliente",

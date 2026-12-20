@@ -1,4 +1,9 @@
 {
+  "Provider traffic": "공급자별 트래픽",
+  "Seconds": "초별",
+  "Minutes": "분별",
+  "Hours": "시간별",
+  "Days": "일별",
   "Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI.": "이 사이트와 신뢰하는 출처에만 화면 삽입 허용. 끄면 모든 사이트에서 삽입할 수 있습니다.",
   "Client API keys": "클라이언트 API 키",
   "Create client key": "클라이언트 키 만들기",

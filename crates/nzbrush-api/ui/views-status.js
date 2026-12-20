@@ -340,6 +340,91 @@
     `;
   }
 
+  // Keep the loaded series and interaction state scoped to this identity's DOM.
+  function refreshVolumes(root, servers) {
+    if (!root) return;
+    if (!root.refreshTraffic) {
+      const server = root.querySelector("#volume-server");
+      const period = root.querySelector("#volume-period");
+      const plot = root.querySelector(".volume-plot");
+      if (!plot || !server || !period) return;
+      const readout = root.querySelector("output");
+      const older = root.querySelector("[data-older]");
+      const newer = root.querySelector("[data-newer]");
+      const summary = root.querySelector(".volume-summary");
+      let data, page = 0, selected = null, last = 0, pending = false, optionsKey;
+      function draw() {
+        if (!data) return;
+        const row = data.series.find(r => r.name === server.value) || data.series[0];
+        const unit = Number(period.value);
+        const daily = unit === 3;
+        const width = [1, 60, 3600, 86400][unit];
+        const values = daily ? row.days : row.rings[unit];
+        page = Math.min(page, Math.floor((values.length - 1) / 30));
+        const end = values.length - page * 30;
+        const start = daily ? Math.max(0, end - 30) : 0;
+        const points = values.slice(start, end).map(v => daily ? v[0] : v);
+        const first = daily ? row.first + start : Math.floor(data.local_second / width) - points.length + 1;
+        const date = i => new Date((first + i) * width * 1000).toISOString().slice(daily ? 0 : 11, daily ? 10 : unit ? 16 : 19);
+        older.hidden = newer.hidden = !daily;
+        older.disabled = !start;
+        newer.disabled = !page;
+        const sum = points.reduce((a,b) => a+b, 0);
+        summary.textContent = date(0) + " – " + date(points.length-1) + " · " + I18N.formatBytes(sum);
+        const max = Math.max(1, ...points);
+        plot.innerHTML = points.map(v => '<span style="height:' + (v ? Math.max(1,100*v/max) : 0) + '%"></span>').join("");
+        plot.setAttribute("aria-valuemax", points.length - 1);
+        function highlight(index) {
+          const i = Math.max(0, Math.min(index, points.length-1));
+          selected = i === points.length-1 ? null : first+i;
+          const d = values[start+i];
+          readout.textContent = date(i) + " · " + I18N.formatBytes(points[i]) + (daily
+            ? " · " + I18N.t("Successful") + " " + d[1] + " · " + I18N.t("Failed") + " " + d[2] : "");
+          plot.setAttribute("aria-valuenow", i);
+          plot.setAttribute("aria-valuetext", readout.textContent);
+          plot.querySelector(".picked")?.classList.remove("picked");
+          plot.children[i].classList.add("picked");
+        }
+        plot.onpointerdown = plot.onpointermove = ev => {
+          const left = plot.firstElementChild.getBoundingClientRect().left;
+          const rect = {left, width:plot.lastElementChild.getBoundingClientRect().right-left};
+          highlight(Math.floor((ev.clientX - rect.left) * points.length / rect.width));
+        };
+        plot.onkeydown = ev => {
+          const i = Number(plot.getAttribute("aria-valuenow"));
+          const next = {Home:0, End:points.length-1, ArrowLeft:i-1, ArrowRight:i+1, ArrowDown:i-1, ArrowUp:i+1}[ev.key];
+          if (typeof next === "number") { ev.preventDefault(); highlight(next); }
+        };
+        highlight(selected == null || selected < first ? points.length-1 : selected-first);
+      }
+      server.onchange = period.onchange = () => { page = 0; selected = null; draw(); };
+      older.onclick = () => { page++; selected = null; draw(); };
+      newer.onclick = () => { page--; selected = null; draw(); };
+      root.refreshTraffic = async current => {
+        if (pending || Date.now()-last < (period.value === "0" ? 1000 : 10000)) return;
+        pending = true;
+        last = Date.now();
+        try {
+          const result = await APP.apiRequest("server_stats", {series:1}, {channel:"provider-volumes"});
+          if (!root.isConnected || result.stale) return;
+          if (!result.ok || !result.data?.series?.length) {
+            summary.textContent = result.error || I18N.t("Connection Error");
+            return;
+          }
+          data = result.data;
+          const options = data.series.map(r => [r.name, r.name ? current.find(s => s.servername === r.name)?.displayname || r.name : I18N.t("All")]);
+          const key = JSON.stringify(options);
+          if (optionsKey !== key) {
+            optionsKey = key;
+            server.innerHTML = uiOptions(options, server.value);
+          }
+          draw();
+        } finally { pending = false; }
+      };
+    }
+    root.refreshTraffic(servers);
+  }
+
   function renderStatus() {
     const st = APP.state;
     const panel = document.getElementById("panel-status");
@@ -393,6 +478,25 @@
             <h2>${esc(I18N.t("Provider Quality & Completion"))}</h2>
           </div>
           <div id="st-quality-host"></div>
+        </div>
+
+        <div class="card stack" id="st-volumes">
+          <div class="row-between">
+            <h2>${esc(I18N.t("Provider traffic"))}</h2>
+            <div class="volume-controls">
+              <select id="volume-server" aria-label="${esc(I18N.t("Server"))}">${uiOptions([["", I18N.t("All")]])}</select>
+              <select id="volume-period" aria-label="${esc(I18N.t("Provider traffic"))}">${uiOptions([[0,I18N.t("Seconds")],[1,I18N.t("Minutes")],[2,I18N.t("Hours")],[3,I18N.t("Days")]],3)}</select>
+            </div>
+          </div>
+          <div class="row-between">
+            <span class="volume-summary mono">${esc(I18N.t("Loading..."))}</span>
+            <div class="btn-grid">
+              <button type="button" class="secondary" data-older disabled>${esc(I18N.t("Prev"))}</button>
+              <button type="button" class="secondary" data-newer disabled>${esc(I18N.t("Next"))}</button>
+            </div>
+          </div>
+          <div class="volume-plot" tabindex="0" role="slider" aria-valuemin="0" aria-valuenow="0" aria-label="${esc(I18N.t("Provider traffic"))}"></div>
+          <output class="mono"></output>
         </div>
 
         <div class="grid-2">
@@ -680,6 +784,7 @@
       }
     }
 
+    refreshVolumes(document.getElementById("st-volumes"), servers);
     const telemetry = st.telemetryHistory;
     const telemetrySamples = telemetry && Array.isArray(telemetry.samples) ? telemetry.samples : [];
     const telemetryMetaEl = document.getElementById("st-telemetry-meta");

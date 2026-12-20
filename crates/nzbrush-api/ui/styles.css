@@ -4083,3 +4083,17 @@ tr.q-drop-invalid td {
 }
 .release-panel dt { color: var(--muted); }
 .release-panel dd { margin: 0; }
+
+.volume-controls { display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 1fr); gap:.5rem; width:min(100%, 26rem); }
+.volume-controls > * { min-width:0; max-width:100%; }
+#st-volumes .row-between { flex-wrap:wrap; gap:.5rem; }
+#st-volumes output, .volume-summary { overflow-wrap:anywhere; }
+.volume-plot {
+  display:flex; align-items:flex-end; cursor:crosshair; height:8rem;
+  border-bottom:1px solid var(--border);
+  background:repeating-linear-gradient(to bottom,var(--accent-soft) 0 1px,transparent 1px 25%);
+}
+.volume-plot:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+.volume-plot span { flex:1; background:var(--accent); opacity:.65; max-width:3rem; }
+.volume-plot { justify-content:center; gap:clamp(1px, .18vw, 3px); }
+.volume-plot .picked { opacity:1; background:var(--accent-text); outline:1px solid var(--accent-text); }

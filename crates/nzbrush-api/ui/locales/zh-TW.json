@@ -1,4 +1,9 @@
 {
+  "Provider traffic": "服務商流量",
+  "Seconds": "每秒",
+  "Minutes": "每分鐘",
+  "Hours": "每小時",
+  "Days": "每日",
   "Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI.": "僅允許本站和信任的來源嵌入介面。關閉後，任何網站都能嵌入。",
   "Client API keys": "用戶端 API 金鑰",
   "Create client key": "建立用戶端金鑰",

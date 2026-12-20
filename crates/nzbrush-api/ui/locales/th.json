@@ -1,4 +1,9 @@
 {
+  "Provider traffic": "ปริมาณข้อมูลแยกตามผู้ให้บริการ",
+  "Seconds": "วินาที",
+  "Minutes": "นาที",
+  "Hours": "ชั่วโมง",
+  "Days": "วัน",
   "Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI.": "จำกัดการฝังไว้เฉพาะไซต์นี้และแหล่งที่เชื่อถือ หากปิด ทุกไซต์จะฝังหน้าจอนี้ได้",
   "Client API keys": "คีย์ API สำหรับไคลเอนต์",
   "Create client key": "สร้างคีย์ไคลเอนต์",
