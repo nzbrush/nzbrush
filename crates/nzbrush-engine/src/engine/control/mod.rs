@@ -1,6 +1,7 @@
 pub(super) mod awake;
 mod lifecycle;
 mod provider_pause;
+mod reshape;
 #[cfg(test)]
 mod tests;
 

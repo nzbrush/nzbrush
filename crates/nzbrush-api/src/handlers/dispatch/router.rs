@@ -203,7 +203,12 @@ pub(super) async fn dispatch_api(
     if !is_post
         && matches!(
             mode.as_str(),
-            "migrate_preview" | "migrate_apply" | "preflight_https" | "set_https" | "reload_https"
+            "reshape_queue"
+                | "migrate_preview"
+                | "migrate_apply"
+                | "preflight_https"
+                | "set_https"
+                | "reload_https"
         )
     {
         emit_api_audit_log(
@@ -524,6 +529,7 @@ async fn route_api_mode_inner(
             handle_queue(engine, params, state.sabconnect_compat).await
         }
         "get_files" => handle_get_files(engine, params).await,
+        "reshape_queue" => crate::handlers::queue::handle_reshape_queue(engine, params).await,
         "move_nzf_bulk" => handle_move_nzf_bulk(engine, params).await,
         "switch" => handle_switch(engine, params).await,
         "pause" => match parse_pause_duration_secs(params.get("value")) {

@@ -1662,3 +1662,43 @@ async fn published_repaired_files_are_finished_after_segment_cleanup() {
     assert_eq!(after["files"][0]["bytes_left"], 0);
     assert_eq!(after["files"][0]["mbleft"], "0.00");
 }
+
+#[tokio::test]
+async fn reshape_queue_is_post_only_and_file_ids_must_match() {
+    let api = TestApiHarness::new(false).await;
+    api.engine.pause_global(None).await;
+    let id = api
+        .engine
+        .add_nzb_bytes(
+            "sample.nzb",
+            sample_nzb().replace(".dat", ".mp4").as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let query = format!("mode=reshape_queue&name=split&value={id}&nzf_ids={id}_1");
+    assert_eq!(api.get_status(&query).await, 405);
+    assert_eq!(api.post_resp(&query).await.status(), 409);
+    api.engine.pause_job(&id).unwrap();
+    assert_eq!(
+        api.post_resp(&format!(
+            "mode=reshape_queue&name=split&value={id}&nzf_ids=other_1"
+        ))
+        .await
+        .status(),
+        400
+    );
+    let pair = api.post_json(&query).await;
+    let ids = pair["nzo_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    let merged = api
+        .post_json(&format!(
+            "mode=reshape_queue&name=merge&value={},{}",
+            ids[0].as_str().unwrap(),
+            ids[1].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(merged["nzo_ids"].as_array().unwrap().len(), 1);
+}

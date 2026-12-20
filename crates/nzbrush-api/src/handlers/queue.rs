@@ -962,3 +962,50 @@ fn handle_switch_sync(engine: &NzbEngine, params: &HashMap<String, String>) -> (
         ),
     }
 }
+
+pub(super) async fn handle_reshape_queue(
+    engine: Arc<NzbEngine>,
+    params: HashMap<String, String>,
+) -> (StatusCode, Value) {
+    run_blocking_api("reshape_queue", move || {
+        let invalid = || {
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"status":false,"error":"Invalid queue selection"}),
+            )
+        };
+        let Some(value) = params.get("value") else {
+            return invalid();
+        };
+        let ids: Vec<_> = value.split(',').map(str::to_owned).collect();
+        let split = match params.get("name").map(String::as_str) {
+            Some("merge") if (2..=32).contains(&ids.len()) && !params.contains_key("nzf_ids") => {
+                None
+            }
+            Some("split") if ids.len() == 1 => {
+                let prefix = format!("{value}_");
+                let Some(raw) = params.get("nzf_ids") else {
+                    return invalid();
+                };
+                let parse = |s: &str| s.strip_prefix(&prefix)?.parse::<usize>().ok();
+                let Some(files) = raw.split(',').map(parse).collect::<Option<Vec<_>>>() else {
+                    return invalid();
+                };
+                Some(files)
+            }
+            _ => return invalid(),
+        };
+        match engine.reshape_queue(&ids, split.as_deref()) {
+            Ok(created) => (StatusCode::OK, json!({"status":true,"nzo_ids":created})),
+            Err(_) => (
+                StatusCode::CONFLICT,
+                json!({
+                    "status":false,
+                    "error":"Queue selection changed or incompatible",
+                    "error_code":"reshape_conflict"
+                }),
+            ),
+        }
+    })
+    .await
+}

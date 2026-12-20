@@ -1434,3 +1434,45 @@ fn rss_media_candidate_scores_respect_zero_and_disabled_grouping() {
     );
     assert_eq!(crate::rss::media_candidate(&feed, "", Some(0)), (None, 0));
 }
+
+#[tokio::test]
+async fn reshape_paused_queue_preserves_all_files_and_rejects_unsafe_edits() {
+    let engine = TestEngine::new_default();
+    let xml = NzbFixtureBuilder::new("Episodes")
+        .file("a.mp4", &[1u8; 512], 512)
+        .file("b.mp4", &[2u8; 512], 512)
+        .build()
+        .into_xml_and_bodies()
+        .0;
+    let id = engine
+        .add_nzb("Episodes.nzb", xml.as_bytes(), AddJobOptions::default())
+        .await;
+    let input = std::slice::from_ref(&id);
+    assert!(engine.reshape_queue(input, Some(&[1])).is_err());
+    engine.pause_job(&id).unwrap();
+    assert!(engine.reshape_queue(input, Some(&[0, 1])).is_err());
+    assert_eq!(engine.get_job_files(&id).unwrap().len(), 2);
+    let pair = engine.reshape_queue(input, Some(&[1])).unwrap();
+    assert_eq!(pair.len(), 2);
+    assert!(engine.store.get_job(&id).unwrap().is_none());
+    assert_eq!(engine.get_job_files(&pair[1]).unwrap()[0].filename, "b.mp4");
+    let merged = engine.reshape_queue(&pair, None).unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(engine.job(&merged[0]).status, JobStatus::Paused);
+    assert_eq!(engine.get_job_files(&merged[0]).unwrap().len(), 2);
+    assert!(engine.queue_repair().unwrap().recovered_orphans.is_empty());
+    let xml = NzbFixtureBuilder::new("Unsafe")
+        .file("a.mkv", &[0u8; 512], 512)
+        .file("a.par2", &[1u8; 512], 512)
+        .build()
+        .into_xml_and_bodies()
+        .0;
+    let id = engine
+        .add_nzb("Unsafe.nzb", xml.as_bytes(), AddJobOptions::default())
+        .await;
+    engine.pause_job(&id).unwrap();
+    assert!(engine
+        .reshape_queue(std::slice::from_ref(&id), Some(&[0]))
+        .is_err());
+    assert!(engine.job(&id).work_dir.join("__nzbrush_job.nzb").exists());
+}
