@@ -137,7 +137,7 @@ pub(super) async fn run(
                     return json!(false);
                 };
                 for server in servers {
-                    engine.upsert_server_live(server);
+                    engine.sync_configured_server(&server.name);
                 }
                 json!(true)
             })

@@ -906,7 +906,7 @@ pub(super) fn handle_migrate_apply(
         engine.apply_logging_config();
     }
     for srv in outcome.synced_servers {
-        engine.upsert_server_live(srv);
+        engine.sync_configured_server(&srv.name);
     }
 
     (

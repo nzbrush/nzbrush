@@ -232,7 +232,7 @@ fn upsert_server_from_params(
         .map_err(|_| {
             "Could not save server. Check the selected proxy and configuration permissions."
         })?;
-    engine.upsert_server_live(srv);
+    engine.sync_configured_server(&srv.name);
     Ok(response)
 }
 

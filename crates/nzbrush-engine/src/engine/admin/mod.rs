@@ -97,20 +97,32 @@ impl NzbEngine {
                 cfg.servers.push(server.clone());
             }
         }
-        self.upsert_server_live(server);
+        self.sync_configured_server(&server.name);
         let _ = self.persist_config();
+    }
+
+    /// Install a runtime-only provider without adding it to persisted configuration.
+    pub fn upsert_server_live(&self, server: ServerConfig) {
+        self.apply_live_provider(|_| Some(server));
     }
 
     /// Sync an already-persisted server configuration into the live `ProviderPool` and clear
     /// transient provider pause/backoff state without re-writing config.
-    pub fn upsert_server_live(&self, server: ServerConfig) {
+    pub fn sync_configured_server(&self, name: &str) {
+        // A newer save or deletion may have completed before this caller reached the pool.
+        self.apply_live_provider(|cfg| cfg.servers.iter().find(|s| s.name == name).cloned());
+    }
+
+    fn apply_live_provider(
+        &self,
+        resolve: impl FnOnce(&nzbrush_core::config::Config) -> Option<ServerConfig>,
+    ) {
         {
             let cfg = self.config.lock();
-            // A newer save may have completed before this caller reached the pool.
-            let Some(current) = cfg.servers.iter().find(|s| s.name == server.name) else {
+            let Some(server) = resolve(&cfg) else {
                 return;
             };
-            self.pool.upsert_server(cfg.runtime_server(current.clone()));
+            self.pool.upsert_server(cfg.runtime_server(server));
         }
         self.provider_auth_paused.store(false, Ordering::SeqCst);
         *self.provider_limit_backoff_until.lock() = None;
