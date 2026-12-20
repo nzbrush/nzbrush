@@ -989,6 +989,32 @@ label.field {
   color: var(--muted);
 }
 
+/* Share label, control, validation and auxiliary rows across each line.
+   Wrapped translations and the IP test button must not shift adjacent fields. */
+@supports (grid-template-rows: subgrid) {
+  #cfg-general-form > .grid-3 {
+    row-gap: 0.3rem;
+  }
+  #cfg-general-form > .grid-3 > *,
+  #cfg-general-form > .grid-3 > .stack > label.field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: subgrid;
+    grid-row: span 4;
+    row-gap: 0.3rem;
+  }
+  #cfg-general-form > .grid-3 > .stack > label.field {
+    grid-row: span 3;
+  }
+  #cfg-general-form > .grid-3 label.field > span:first-child {
+    align-self: end;
+  }
+  #cfg-general-form > .grid-3 label.field > :is(input, .select-trigger) {
+    height: auto;
+    align-self: stretch;
+  }
+}
+
 label.field > span {
   color: var(--field-label-color, var(--text));
   font-weight: var(--field-label-weight, 550);
