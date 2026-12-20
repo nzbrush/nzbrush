@@ -485,6 +485,7 @@ async fn cross_job_handle_contention_records_file_admission_blocked_time() {
         .server(&srv, 12)
         .configure(|cfg| {
             cfg.storage_io_profile = StorageIoProfile::Hdd;
+            cfg.max_concurrent_downloads = 2;
             cfg.max_open_file_handles = 4;
             cfg.articles_per_request = 1;
             cfg.article_cache_limit_bytes = 32 * 1024 * 1024;
