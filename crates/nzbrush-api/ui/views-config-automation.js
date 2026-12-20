@@ -451,7 +451,7 @@
               uiField({ id: "n-smtp-pass", param: "password", type: "password", label: I18N.t("Password (optional)") }),
             ].join("")
           : k === "apprise"
-          ? uiField({ id: "n-apprise-urls", param: "urls", type: "textarea", label: I18N.t("Apprise URLs (one per line)"), placeholder: "json://127.0.0.1:9999/apprise", style: "grid-column:1/-1;" })
+          ? uiField({ id: "n-apprise-urls", param: "urls", type: "textarea", label: I18N.t("Apprise URLs (one per line)") + " · " + I18N.t("Apprise API or direct services"), placeholder: "apprises://notify.example.org/config-id?tag=media", style: "grid-column:1/-1;" })
           : k === "script"
           ? uiSelect({ id: "n-script-name", param: "script_name", label: I18N.t("Script"), options: I18N.scriptOptions(APP.state.scripts) })
           : k === "desktop"

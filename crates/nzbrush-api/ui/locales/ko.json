@@ -1611,5 +1611,6 @@
   "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "검증을 꺼도 피드에만 적용됩니다. NZB 다운로드와 다른 사이트로의 리디렉션에서는 인증서를 계속 확인합니다.",
   "Wait for an unchanged file before automatic import (seconds)": "자동 가져오기 전 파일 변경 대기 시간(초)",
   "NNTP reconnect delay (ms)": "NNTP 재연결 대기 시간(ms)",
-  "Maximum NNTP read size (KiB, 0 = automatic)": "NNTP 최대 읽기 크기(KiB, 0 = 자동)"
+  "Maximum NNTP read size (KiB, 0 = automatic)": "NNTP 최대 읽기 크기(KiB, 0 = 자동)",
+  "Apprise API or direct services": "Apprise API 또는 서비스 직접 연결"
 }

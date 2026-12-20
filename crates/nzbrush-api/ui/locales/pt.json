@@ -1611,5 +1611,6 @@
   "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "A desativação vale apenas para o feed. Downloads de NZB e redirecionamentos para outros sites continuam verificando certificados.",
   "Wait for an unchanged file before automatic import (seconds)": "Tempo sem alterações antes da importação automática (segundos)",
   "NNTP reconnect delay (ms)": "Espera para reconectar ao NNTP (ms)",
-  "Maximum NNTP read size (KiB, 0 = automatic)": "Leitura máxima de NNTP (KiB, 0 = automático)"
+  "Maximum NNTP read size (KiB, 0 = automatic)": "Leitura máxima de NNTP (KiB, 0 = automático)",
+  "Apprise API or direct services": "API Apprise ou serviços diretos"
 }

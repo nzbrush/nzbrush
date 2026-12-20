@@ -1,3 +1,4 @@
+mod apprise_api;
 mod mattermost;
 mod ntfy;
 
@@ -462,6 +463,7 @@ async fn send_apprise_url(
     let scheme = parsed.scheme().to_ascii_lowercase();
 
     match scheme.as_str() {
+        "apprise" | "apprises" => apprise_api::send(cfg, &parsed, event, title, message).await,
         "http" | "https" | "json" | "jsons" | "webhook" | "webhooks" | "post" | "posts" => {
             let http_scheme = if scheme == "https" || scheme.ends_with('s') {
                 "https"

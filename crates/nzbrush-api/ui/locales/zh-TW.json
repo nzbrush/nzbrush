@@ -1611,5 +1611,6 @@
   "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "關閉驗證僅適用於取得訂閱源。下載 NZB 或重新導向至其他網站時仍會驗證憑證。",
   "Wait for an unchanged file before automatic import (seconds)": "自動匯入前檔案需維持不變的時間（秒）",
   "NNTP reconnect delay (ms)": "NNTP 重連間隔（毫秒）",
-  "Maximum NNTP read size (KiB, 0 = automatic)": "NNTP 單次讀取上限（KiB，0 為自動）"
+  "Maximum NNTP read size (KiB, 0 = automatic)": "NNTP 單次讀取上限（KiB，0 為自動）",
+  "Apprise API or direct services": "Apprise API 或直接連接通知服務"
 }
