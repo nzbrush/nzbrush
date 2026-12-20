@@ -869,6 +869,7 @@ const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
     special_spec!("par2_streaming_verify", "boolean", "next_use", "Verify PAR2 slices incrementally while downloading articles", par2_streaming_verify),
     special_spec!("par2_full_md5_verify", "boolean", "next_use", "Require full MD5 + CRC32 verification on every PAR2 slice instead of CRC32-first quick check", par2_full_md5_verify),
     special_spec!("par2_inplace", "boolean", "next_use", "Repair damaged files in-place when safe", par2_inplace),
+    special_spec!("par2_time_limit_secs", "integer", "next_use", "Time limit per PAR2 repair in seconds (0 = unlimited)", par2_time_limit_secs),
     special_spec!("par2_threads", "integer", "next_use", "PAR2 Reed-Solomon worker thread count (0 = automatic CPU count)", par2_threads),
     special_spec!("par2_memory_mb", "integer", "next_use", "PAR2 repair stripe memory budget in MiB", par2_memory_mb),
     special_spec!(csv "quick_check_ext_ignore", "next_use", "Comma-separated file extensions ignored during PAR2 quick-check when all non-ignored files are intact", quick_check_ext_ignore),

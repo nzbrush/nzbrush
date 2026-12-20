@@ -214,6 +214,7 @@ fn build_misc_config_map(
         "par2_streaming_verify": cfg.par2_streaming_verify,
         "par2_full_md5_verify": cfg.par2_full_md5_verify,
         "par2_inplace": cfg.par2_inplace,
+        "par2_time_limit_secs": cfg.par2_time_limit_secs,
         "par2_threads": cfg.par2_threads,
         "par2_memory_mb": cfg.par2_memory_mb,
         "quick_check_ext_ignore": cfg.quick_check_ext_ignore,

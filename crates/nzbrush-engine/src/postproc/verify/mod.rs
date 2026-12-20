@@ -696,6 +696,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                         let par2_inplace = cfg.par2_inplace;
                         let par2_threads = cfg.par2_threads;
                         let par2_memory_mb = cfg.par2_memory_mb;
+                        let limit = std::time::Duration::from_secs(cfg.par2_time_limit_secs.into());
                         let cancel_rep = Arc::clone(cancel);
                         let repair_start = Instant::now();
                         tracing::info!(
@@ -713,14 +714,20 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                         let (repaired_set, repaired_vrep, rrep) =
                             crate::postproc::priority::spawn_blocking(move || {
                                 let _enter = span.enter();
-                                let rrep = repair_par2_set_cancellable(
-                                    &set,
-                                    &work_dir_rep,
-                                    &vrep,
-                                    par2_inplace,
-                                    par2_threads,
-                                    par2_memory_mb,
-                                    Some(&cancel_rep),
+                                let rrep = crate::postproc::par2_helpers::timed_repair(
+                                    limit,
+                                    &cancel_rep,
+                                    |stop| {
+                                        repair_par2_set_cancellable(
+                                            &set,
+                                            &work_dir_rep,
+                                            &vrep,
+                                            par2_inplace,
+                                            par2_threads,
+                                            par2_memory_mb,
+                                            Some(stop),
+                                        )
+                                    },
                                 )?;
                                 Ok::<_, NzbError>((set, vrep, rrep))
                             })

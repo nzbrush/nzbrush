@@ -869,6 +869,7 @@ fn apply_misc_setting(
             }
         }
         "ui_refresh_secs" => misc_num!(u64, ui_refresh_secs, |v: u64| v.min(3600)),
+        "par2_time_limit_secs" => misc_num!(u32, par2_time_limit_secs),
         "par2_threads" => misc_num!(usize, par2_threads),
         "par2_memory_mb" => misc_num!(usize, par2_memory_mb, |v: usize| v.max(16)),
         "ignore_samples" => misc_num!(u8, ignore_samples, |v: u8| v.min(2)),

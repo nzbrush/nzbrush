@@ -1018,3 +1018,75 @@ pub(super) fn format_par2_repair_action(
         )
     }
 }
+
+/// A private cancellation flag lets a timeout stop only the repair. Joining
+/// before returning ensures no writer outlives the repair's staging guards.
+pub(super) fn timed_repair<T>(
+    limit: std::time::Duration,
+    user: &std::sync::atomic::AtomicBool,
+    run: impl FnOnce(&std::sync::atomic::AtomicBool) -> nzbrush_core::error::Result<T>,
+) -> nzbrush_core::error::Result<T> {
+    use nzbrush_core::error::NzbError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    if limit.is_zero() || user.load(Ordering::Acquire) {
+        return run(user);
+    }
+    let stop = AtomicBool::new(false);
+    let expired = AtomicBool::new(false);
+    let start = Instant::now();
+    let result = std::thread::scope(|scope| {
+        let (done, rx) = std::sync::mpsc::channel::<()>();
+        let (stop, expired) = (&stop, &expired);
+        std::thread::Builder::new()
+            .name("par2-deadline".into())
+            .spawn_scoped(scope, move || loop {
+                let left = limit.saturating_sub(start.elapsed());
+                if left.is_zero() || user.load(Ordering::Acquire) {
+                    expired.store(left.is_zero(), Ordering::Release);
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                if !matches!(
+                    rx.recv_timeout(left.min(Duration::from_millis(50))),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            })?;
+        let result = run(stop);
+        drop(done);
+        result
+    });
+    match result {
+        Err(NzbError::Cancelled)
+            if expired.load(Ordering::Acquire) && !user.load(Ordering::Acquire) =>
+        {
+            Err(NzbError::Par2(format!(
+                "PAR2 repair exceeded time limit ({} s)",
+                limit.as_secs()
+            )))
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn deadline_does_not_cancel_job_or_discard_completed_repair() {
+    use nzbrush_core::error::NzbError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    let user = AtomicBool::new(false);
+    let res = timed_repair(Duration::from_millis(5), &user, |stop| {
+        while !stop.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        Err::<(), _>(NzbError::Cancelled)
+    });
+    assert!(matches!(res, Err(NzbError::Par2(_))));
+    assert!(!user.load(Ordering::Acquire));
+    assert_eq!(
+        timed_repair(Duration::from_secs(10), &user, |_| Ok(42)).unwrap(),
+        42
+    );
+}

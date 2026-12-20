@@ -1361,6 +1361,7 @@ pub struct Config {
     pub par2_inplace: bool,
     pub par2_threads: usize,
     pub par2_file_threads: usize,
+    pub par2_time_limit_secs: u32,
     pub par2_memory_mb: usize,
     /// File extensions (case-insensitive, with or without leading `.`) ignored during PAR2
     /// quick-check verification when every non-ignored file in the PAR2 set is intact
@@ -1556,6 +1557,7 @@ impl Default for Config {
             par2_inplace: true,
             par2_threads: 0,
             par2_file_threads: 0,
+            par2_time_limit_secs: 0,
             par2_memory_mb: 256,
             quick_check_ext_ignore: vec!["nfo".into(), "sfv".into(), "srr".into()],
             only_process_verified: false,
