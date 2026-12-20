@@ -124,6 +124,31 @@ or `"operator"` for both plus queue pause, resume, category, priority and move a
 Send the original token in X-Api-Key over HTTPS. Remove the entry and restart to revoke.
 Client grants are excluded from redacted backups.
 
+### Migration, routing and automation
+
+In the setup wizard, preview a local `nzbget.conf` or `sabnzbd.ini` before selecting
+settings to import. Review warnings and check the target directories separately.
+Imported NZBGet feeds and schedules in the wizard start disabled. Install trusted
+scripts separately. For a standalone conversion, write to a new private file
+with `nzbrush migrate --conf ./nzbget.conf --output ./converted.toml`.
+Review the result before using it as a live configuration.
+
+- A news server inherits the global proxy by default. Turn off its proxy switch
+  (`use_proxy = false`) for a direct NNTP connection. Indexer routing is separate.
+- Category aliases accept case-insensitive patterns with `*` and `?`. An exact
+  category name takes precedence.
+- Open **Details** on a search result to request release details or MediaInfo.
+  Each section makes its own quota-counted request on demand. The indexer may
+  lack a release ID or a media report. These requests do not consume the download token.
+- RSS rules can use `nzbget:series ( 1080p | 2160p ) -sample age:<7d`.
+  Keep whitespace around the parentheses and the OR operator. A feed's optional
+  script runs before filtering, including during preview. It edits the private
+  XML file named by `NZBFP_FILENAME` and returns 0 or 93 on success. Disabling
+  feed certificate verification leaves NZB downloads and cross-origin redirects protected.
+- A scheduled program must be an installed executable in `script_dir`. Use a
+  wrapper there for arguments. The scheduler passes `NZBRUSH_SCHEDULE_ID`,
+  applies `script_timeout_secs` and skips overlapping runs of the same schedule.
+
 ### Alternative releases and queue operations
 
 To keep different releases of the same episode in reserve, submit each NZB separately
@@ -138,6 +163,12 @@ Existing output files are retained. If no alternatives remain, the group can now
 RSS can derive the key from media titles. Check naming consistency before enabling it.
 Within one feed poll the strongest match is submitted first. Separate feeds run independently.
 
+Use `dupemode=SCORE` for ranked alternatives. `ALL` allows different releases
+regardless of score and still respects a good mark and exact-copy checks.
+`FORCE` bypasses duplicate detection even for the same NZB. For compatibility
+with Arr clients, an RPC append with ALL and an empty key keeps the local
+duplicate policy. Use a nonempty group key to explicitly group releases.
+
 Queue split and merge are for paused, unstarted jobs with independent media or documents.
 Archives, PAR2, passwords, ranked alternatives and partially downloaded jobs are excluded.
 Merge accepts up to 32 matching jobs with 16 MiB of NZB data in total.
@@ -150,13 +181,19 @@ Referer or Sec-Fetch-Site header are refused. The request body limit is 32 MiB.
 The `version` method reports the compatible protocol dialect (21.1).
 The read-only `config` method exposes output directories, categories, unpack
 policy and day-based retention. Other supported methods are `status`, `pausedownload`, `resumedownload`,
-`listgroups`, `history`, `append` and `editqueue` (GroupPause and GroupResume).
+`listgroups`, `history`, `append`, `listfiles`, `postqueue`, `log` and `editqueue`.
+Use file IDs from `listfiles` for file commands and NZBIDs for group commands.
+GroupDelete retains the private work for HistoryReturn. GroupFinalDelete skips
+retention. HistoryDelete hides a record and HistoryFinalDelete removes it.
+Published files remain untouched. Post moves apply to waiting jobs within
+a priority tier. HistoryProcess requires a failed job with retained input.
+Stage progress without a measured value is reported as zero.
 Use a separate subdirectory per job for automated imports. Shared outputs
 (including category paths ending in `*`) return empty history directories to
 prevent a client from importing or cleaning up other jobs.
 Use positional parameters. For append, pass a base64 NZB or an HTTP(S) URL.
-Only SCORE grouping is supported. ALL is accepted without a duplicate key
-and local duplicate checks still apply. The drone correlation tag is returned
-in queue and history Parameters. AddTop, other extension parameters, deletion
-and XML-RPC are outside this subset. Test a client's required methods
+The drone correlation tag and public post-processing parameters appear in
+queue and history Parameters. Use SetParameter commands for nonsecret script
+arguments. Scripts receive them with the `NZBPR_` prefix. AddTop and XML-RPC
+are outside this subset. Test a client's required methods
 before changing its download endpoint.
