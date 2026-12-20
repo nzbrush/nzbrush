@@ -312,6 +312,37 @@ async fn test_multiset_obfuscated_par2_recovery_volumes_repair_missing_article()
 }
 
 #[tokio::test]
+async fn missing_articles_release_a_ranked_alternative_before_health_pause() {
+    let (broken, mut bodies) = NzbFixtureBuilder::new("broken")
+        .add_file(NzbFileSpec::new("broken.mkv", &[1u8; 65536], 8192).drop_articles(&[2]))
+        .build()
+        .into_xml_and_bodies();
+    let (good, second) = NzbFixtureBuilder::new("good")
+        .file("good.mkv", &[2u8; 65536], 8192)
+        .build()
+        .into_xml_and_bodies();
+    bodies.extend(second);
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    let engine = make_par2_engine_with(&srv, true, |cfg| cfg.pause_on_missing_data = true);
+    let mut ids = Vec::new();
+    for (name, xml, score) in [("broken.nzb", broken, 30), ("good.nzb", good, 20)] {
+        let opts = crate::engine::AddJobOptions {
+            dupe_key: Some("ep".into()),
+            dupe_score: score,
+            ..Default::default()
+        };
+        let out = engine
+            .add_nzb_bytes(name, xml.as_bytes(), opts)
+            .await
+            .unwrap();
+        ids.push(out.nzo_ids[0].clone());
+    }
+    engine.run_until_idle().await.unwrap();
+    engine.assert_failed(&ids[0]);
+    engine.assert_published(&ids[1]);
+}
+
+#[tokio::test]
 async fn pause_instead_of_failing_missing_articles_allows_retry() {
     let (xml, mut bodies, mids) = NzbFixtureBuilder::new("health_pause")
         .file("movie.mkv", &[7u8; 65536], 8192)
