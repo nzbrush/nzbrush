@@ -220,6 +220,43 @@ fn text_match(text: &str, pattern: &str) -> Result<bool, String> {
 mod tests {
     use crate::rss::{evaluate_rss_rules, parse_rss_xml, rss_expression, validate_rss_expression};
     #[test]
+    fn rss_cached_numeric_fields_survive_reopening_without_raw_attributes() {
+        use crate::rss::{cache_filter_fields, reevaluate_stored_feed_items};
+        use nzbrush_core::state::{RssItemRecord, StateStore};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let store = StateStore::open(&path).unwrap();
+        let entry=parse_rss_xml(r#"<rss xmlns:newznab="urn:attr"><channel><item><title>Orbit</title><link>https://example.test/get</link>
+ <newznab:attr name="imdbid" value="tt12345"/><newznab:attr name="rating" value="8.2"/>
+ <newznab:attr name="genre" value="Drama"/><newznab:attr name="filename" value="secret-name"/>
+ <newznab:attr name="dupekey" value="https://example.test/key?signed=secret"/>
+ </item></channel></rss>"#).unwrap().remove(0);
+        let filter_fields = cache_filter_fields(&entry, &[]);
+        assert_eq!(filter_fields.len(), 3);
+        let item = RssItemRecord {
+            feed_name: "local".into(),
+            guid: "one".into(),
+            title: entry.title,
+            url: entry.url,
+            pub_date: 10,
+            size_bytes: 0,
+            category: String::new(),
+            status: "seen".into(),
+            nzo_id: None,
+            url_secret_ref: None,
+            filter_fields,
+        };
+        store.upsert_rss_item(&item).unwrap();
+        drop(store);
+        let store = StateStore::open(path).unwrap();
+        let feed=serde_json::from_str(r#"{"name":"local","uri":"https://example.test/rss","filters":[{"action":"accept_expression","pattern":"nzbget:rating:>8.0 imdbid:=12345 genre:Drama"}]}"#).unwrap();
+        let matches = reevaluate_stored_feed_items(&store, &feed).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(!serde_json::to_string(&matches[0].0)
+            .unwrap()
+            .contains("12345"));
+    }
+    #[test]
     fn rss_nzbget_grouped_terms_and_options() {
         let entries = parse_rss_xml(
             r#"<rss xmlns:newznab="urn:attr"><channel><item>

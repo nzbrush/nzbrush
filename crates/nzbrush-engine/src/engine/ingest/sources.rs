@@ -1024,6 +1024,7 @@ impl NzbEngine {
                     continue;
                 }
 
+                let filter_fields = crate::rss::cache_filter_fields(&entry, &item_secrets);
                 // First-poll safety: seed items as "seen" without auto-downloading all history,
                 // unless this is a cart feed or force_download_initial is set.
                 if is_first_poll && feed.skip_first_poll() && !force_download_initial {
@@ -1038,6 +1039,7 @@ impl NzbEngine {
                         category: safe_category,
                         status: "seen".into(),
                         nzo_id: None,
+                        filter_fields,
                         url_secret_ref,
                     };
                     self.store.upsert_rss_item(&rec)?;
@@ -1087,6 +1089,7 @@ impl NzbEngine {
                         category: safe_category,
                         status: "rejected".into(),
                         nzo_id: None,
+                        filter_fields,
                         url_secret_ref,
                     };
                     self.store.upsert_rss_item(&rec)?;
@@ -1114,6 +1117,7 @@ impl NzbEngine {
                 };
 
                 accepted.push((
+                    filter_fields,
                     entry,
                     item_secrets,
                     safe_url,
@@ -1129,8 +1133,17 @@ impl NzbEngine {
                     (opts.dupe_key.clone(), opts.dupe_score)
                 });
             }
-            for (entry, item_secrets, safe_url, safe_guid, safe_category, safe_title, eval, opts) in
-                accepted
+            for (
+                filter_fields,
+                entry,
+                item_secrets,
+                safe_url,
+                safe_guid,
+                safe_category,
+                safe_title,
+                eval,
+                opts,
+            ) in accepted
             {
                 match self.add_nzb_url(&entry.url, opts).await {
                     Ok(add_out) if add_out.accepted => {
@@ -1165,6 +1178,7 @@ impl NzbEngine {
                                 category: safe_category,
                                 status: "downloaded".into(),
                                 nzo_id: first_id,
+                                filter_fields,
                                 url_secret_ref,
                             };
                             self.store.upsert_rss_item(&rec)?;
@@ -1202,6 +1216,7 @@ impl NzbEngine {
                                 category: safe_category,
                                 status: "seen".into(),
                                 nzo_id: None,
+                                filter_fields,
                                 url_secret_ref,
                             };
                             self.store.upsert_rss_item(&rec)?;

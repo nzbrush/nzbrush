@@ -652,6 +652,42 @@ fn unescape_xml_lenient(raw: &str) -> String {
     out
 }
 
+/// Keep numeric metadata and short genre labels across restarts. Never copy
+/// arbitrary attributes, alternate URLs, filenames or password-bearing titles.
+pub(crate) fn cache_filter_fields(
+    entry: &ParsedRssEntry,
+    secrets: &[String],
+) -> std::collections::HashMap<String, String> {
+    entry
+        .fields
+        .iter()
+        .filter_map(|(key, value)| {
+            let allowed = match key.as_str() {
+                "genre" => {
+                    value.len() <= 128
+                        && value
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || " ,;/-&".contains(c))
+                }
+                "rating" | "imdbid" | "rageid" | "tvdbid" | "tvmazeid" | "season" | "episode"
+                | "priority" | "dupescore" => {
+                    value.len() <= 32
+                        && value
+                            .bytes()
+                            .all(|v| v.is_ascii_digit() || b"t.sSeE+-".contains(&v))
+                }
+                _ => false,
+            };
+            allowed.then(|| {
+                (
+                    key.clone(),
+                    nzbrush_core::config::sanitize_upstream_field(value, secrets),
+                )
+            })
+        })
+        .collect()
+}
+
 /// Evaluate ordered RSS filter rules on an entry.
 /// - `Accept` / `Reject` decide immediately when matched.
 /// - `Requires`, `RequiresCat`, `MinSize`, `MaxSize`, `MaxAge`, `FromSeasonEpisode` gate
@@ -1198,7 +1234,7 @@ pub fn reevaluate_stored_feed_items(
             title: item.title.clone(),
             url: item.url.clone(),
             details_url: String::new(),
-            fields: Default::default(),
+            fields: item.filter_fields.clone(),
             password: false,
             pub_date: item.pub_date,
             size_bytes: item.size_bytes,

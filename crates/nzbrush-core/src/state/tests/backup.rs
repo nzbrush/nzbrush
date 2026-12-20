@@ -538,6 +538,7 @@ fn inspect_restore_from_reports_live_vs_snapshot_diff_detects_legacy_schema_and_
             category: "*".into(),
             status: "Downloaded".into(),
             nzo_id: None,
+            filter_fields: Default::default(),
             url_secret_ref: None,
         })
         .unwrap();

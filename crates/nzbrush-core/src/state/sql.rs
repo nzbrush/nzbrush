@@ -358,6 +358,10 @@ pub(super) fn row_to_rss_item(r: &Row<'_>) -> rusqlite::Result<RssItemRecord> {
         status: r.get(7)?,
         nzo_id: r.get(8)?,
         url_secret_ref: r.get(9)?,
+        filter_fields: r
+            .get::<_, Option<String>>(10)?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
     })
 }
 

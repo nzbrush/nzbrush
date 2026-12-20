@@ -1085,6 +1085,7 @@ mod tests {
             category: "tv".into(),
             status: "matched".into(),
             nzo_id: None,
+            filter_fields: Default::default(),
             url_secret_ref: Some(ref_a),
         };
         store.upsert_rss_item(&item).unwrap();

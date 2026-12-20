@@ -343,6 +343,9 @@ pub struct RssItemRecord {
     pub nzo_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_secret_ref: Option<String>,
+    /// Only redacted attributes needed for re-evaluating stored feed items.
+    #[serde(skip)]
+    pub filter_fields: std::collections::HashMap<String, String>,
 }
 
 /// Application warning entry stored for API inspection.
@@ -760,6 +763,7 @@ impl StateStore {
                 status TEXT NOT NULL,
                 nzo_id TEXT,
                 url_secret_ref TEXT,
+                filter_fields TEXT,
                 PRIMARY KEY (feed_name, guid)
             );
 
@@ -955,7 +959,11 @@ impl StateStore {
             ],
         )?;
         records::timelines::init(conn)?;
-        ensure_columns(conn, "rss_items", &[("url_secret_ref", "TEXT")])?;
+        ensure_columns(
+            conn,
+            "rss_items",
+            &[("url_secret_ref", "TEXT"), ("filter_fields", "TEXT")],
+        )?;
 
         // Migrate any legacy inline `jobs.nzb_xml` payloads out of hot `jobs` rows into
         // cold `job_payloads` and clear `jobs.nzb_xml` so hot updates shed overflow pages.

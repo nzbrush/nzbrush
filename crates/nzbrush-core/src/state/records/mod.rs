@@ -578,8 +578,8 @@ impl StateStore {
             conn.execute(
                 r#"
                 INSERT OR REPLACE INTO rss_items (
-                    feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id, url_secret_ref
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id, url_secret_ref, filter_fields
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 "#,
                 params![
                     item.feed_name,
@@ -592,6 +592,7 @@ impl StateStore {
                     item.status,
                     item.nzo_id,
                     item.url_secret_ref,
+ if item.filter_fields.is_empty(){None}else{serde_json::to_string(&item.filter_fields).ok()},
                 ],
             )
             .map_err(db_err)?;
@@ -604,7 +605,7 @@ impl StateStore {
         let conn = self.read_conn();
         query_rows(
             &conn,
-            "SELECT feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id, url_secret_ref
+            "SELECT feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id, url_secret_ref, filter_fields
              FROM rss_items WHERE feed_name = ?1 ORDER BY pub_date DESC",
             params![feed_name],
             row_to_rss_item,
