@@ -1065,7 +1065,7 @@ impl NzbEngine {
                 }
 
                 let (dupe_key, dupe_score) =
-                    feed.media_candidate(&safe_title, eval.matched_rule_index);
+                    crate::rss::media_candidate(feed, &safe_title, eval.matched_rule_index);
                 let opts = AddJobOptions {
                     dupe_key,
                     dupe_score,
@@ -1251,7 +1251,8 @@ impl NzbEngine {
             } else {
                 item.url.clone()
             };
-            let (dupe_key, dupe_score) = feed.media_candidate(&item.title, eval.matched_rule_index);
+            let (dupe_key, dupe_score) =
+                crate::rss::media_candidate(&feed, &item.title, eval.matched_rule_index);
             let opts = AddJobOptions {
                 dupe_key,
                 dupe_score,

@@ -1419,12 +1419,18 @@ fn rss_media_candidate_scores_respect_zero_and_disabled_grouping() {
     let mut feed = make_accept_all_feed("tv", "https://example.org/rss".into());
     let title = "Show.S01E02.1080p";
     feed.dupe_score = -10;
-    assert_eq!(feed.media_candidate(title, Some(0)), (None, 0));
+    assert_eq!(
+        crate::rss::media_candidate(&feed, title, Some(0)),
+        (None, 0)
+    );
     feed.dupe_by_media = true;
-    let (key, score) = feed.media_candidate(title, Some(0));
+    let (key, score) = crate::rss::media_candidate(&feed, title, Some(0));
     assert!(key.is_some());
     assert_eq!(score, -10);
     feed.filters[0].dupe_score = Some(0);
-    assert_eq!(feed.media_candidate("Show.S01E02.720p", Some(0)), (key, 0));
-    assert_eq!(feed.media_candidate("", Some(0)), (None, 0));
+    assert_eq!(
+        crate::rss::media_candidate(&feed, "Show.S01E02.720p", Some(0)),
+        (key, 0)
+    );
+    assert_eq!(crate::rss::media_candidate(&feed, "", Some(0)), (None, 0));
 }

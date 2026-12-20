@@ -66,6 +66,26 @@ pub struct RssEvalOutcome {
     pub warnings: Vec<String>,
 }
 
+/// Apply only the accepting rule, preserving explicit zero and negative scores.
+pub(crate) fn media_candidate(
+    feed: &RssFeedConfig,
+    title: &str,
+    matched: Option<usize>,
+) -> (Option<String>, i32) {
+    let Some(key) = feed
+        .dupe_by_media
+        .then(|| nzbrush_core::dedup::smart_dedup_key(title))
+        .flatten()
+    else {
+        return (None, 0);
+    };
+    let score = matched
+        .and_then(|i| feed.filters.get(i))
+        .and_then(|rule| rule.dupe_score)
+        .unwrap_or(feed.dupe_score);
+    (Some(key), score)
+}
+
 impl RssEvalOutcome {
     fn rejected(matched_rule_index: Option<usize>, warnings: Vec<String>) -> Self {
         Self {
