@@ -156,6 +156,12 @@ In **Special → Network and connections**, set `max_concurrent_downloads` to
 pool. Higher limits can increase memory and disk use. Lowering the limit lets
 current jobs finish before admitting more. SCORE alternatives remain exclusive.
 
+In **Special → Extraction and post-processing**, `postproc_strategy` selects
+`serial` (one job), `balanced` (default, one standard worker plus a fast lane
+for lightweight jobs), or `parallel` (two standard workers plus the fast lane).
+The legacy `sequential_postproc=true` setting forces serial operation. The
+per-path extraction limit still applies.
+
 ### Alternative releases and queue operations
 
 To keep different releases of the same episode in reserve, submit each NZB separately

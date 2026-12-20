@@ -882,7 +882,26 @@ fn apply_misc_setting(
             }
         }
         "ui_refresh_secs" => misc_num!(u64, ui_refresh_secs, |v: u64| v.min(3600)),
-        "sequential_postproc" => misc_bool!(sequential_postproc),
+        "postproc_strategy" => {
+            let Ok(strategy) = serde_json::from_value(json!(value.trim().to_ascii_lowercase()))
+            else {
+                return bad_request("Expected serial, balanced or parallel");
+            };
+            c.set_postproc_strategy(strategy);
+            return misc_ok(keyword, strategy);
+        }
+        "sequential_postproc" => {
+            use nzbrush_core::config::PostprocStrategy;
+            let Some(serial) = web_api::parse_bool_opt(Some(value)) else {
+                return bad_request("Invalid boolean value");
+            };
+            if serial {
+                c.set_postproc_strategy(PostprocStrategy::Serial);
+            } else if c.effective_postproc_strategy() == PostprocStrategy::Serial {
+                c.set_postproc_strategy(PostprocStrategy::Balanced);
+            }
+            return misc_ok(keyword, serial);
+        }
         "pause_on_repair" => misc_bool!(pause_on_repair),
         "pause_on_unpack" => misc_bool!(pause_on_unpack),
         "pause_on_script" => misc_bool!(pause_on_script),

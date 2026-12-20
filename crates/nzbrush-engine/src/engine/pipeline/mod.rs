@@ -909,6 +909,10 @@ impl NzbEngine {
         ));
         handles.push(tokio::spawn(
             self.clone()
+                .run_queue_worker_loop(QueueWorkerKind::ParallelPostProc),
+        ));
+        handles.push(tokio::spawn(
+            self.clone()
                 .run_queue_worker_loop(QueueWorkerKind::FastPostProc),
         ));
 

@@ -1741,6 +1741,8 @@ async fn special_postproc_controls_roundtrip_and_reset() {
         assert_eq!(body["status"], true, "{k}: {body}");
     }
     let c = api.engine.config_snapshot();
+    use nzbrush_core::config::PostprocStrategy;
+    assert_eq!(c.effective_postproc_strategy(), PostprocStrategy::Serial);
     assert!(c.sequential_postproc && c.pause_on_repair && c.pause_on_unpack && c.pause_on_script);
     assert_eq!(c.par2_time_limit_secs, 60);
     assert_eq!(c.postproc_success_scripts, ["one", "two"]);
@@ -1752,6 +1754,33 @@ async fn special_postproc_controls_roundtrip_and_reset() {
     let c = api.engine.config_snapshot();
     assert!(
         !c.sequential_postproc && !c.pause_on_repair && !c.pause_on_unpack && !c.pause_on_script
+    );
+    assert_eq!(c.effective_postproc_strategy(), PostprocStrategy::Balanced);
+    let set = "mode=set_config&section=misc&keyword=postproc_strategy&value=";
+    assert_eq!(
+        api.post_json(&format!("{set}parallel")).await["status"],
+        true
+    );
+    assert_eq!(
+        api.engine.config_snapshot().effective_postproc_strategy(),
+        PostprocStrategy::Parallel
+    );
+    assert_eq!(
+        api.authed_post(&format!("{set}unknown"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        api.post_json("mode=reset_special&key=postproc_strategy")
+            .await["status"],
+        true
+    );
+    assert_eq!(
+        api.engine.config_snapshot().effective_postproc_strategy(),
+        PostprocStrategy::Balanced
     );
     assert_eq!(c.par2_time_limit_secs, 0);
     assert!(c.postproc_success_scripts.is_empty() && c.postproc_failure_scripts.is_empty());

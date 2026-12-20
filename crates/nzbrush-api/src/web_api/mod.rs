@@ -890,7 +890,26 @@ const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
     special_spec!("par2_streaming_verify", "boolean", "next_use", "Verify PAR2 slices incrementally while downloading articles", par2_streaming_verify),
     special_spec!("par2_full_md5_verify", "boolean", "next_use", "Require full MD5 + CRC32 verification on every PAR2 slice instead of CRC32-first quick check", par2_full_md5_verify),
     special_spec!("par2_inplace", "boolean", "next_use", "Repair damaged files in-place when safe", par2_inplace),
-    special_spec!("sequential_postproc", "boolean", "next_use", "Process one post-processing job at a time", sequential_postproc),
+    SpecialSettingSpec {
+        key: "postproc_strategy",
+        value_type: "strategy",
+        effect: "next_use",
+        description: "Post-processing concurrency",
+        project: |c| json!(c.effective_postproc_strategy()),
+        reset: |c, d| c.set_postproc_strategy(d.postproc_strategy),
+    },
+    SpecialSettingSpec {
+        key: "sequential_postproc",
+        value_type: "boolean",
+        effect: "next_use",
+        description: "Process one post-processing job at a time",
+        project: |c| json!(c.effective_postproc_strategy() == nzbrush_core::config::PostprocStrategy::Serial),
+        reset: |c, d| {
+            if c.effective_postproc_strategy() == nzbrush_core::config::PostprocStrategy::Serial {
+                c.set_postproc_strategy(d.postproc_strategy);
+            }
+        },
+    },
     special_spec!("pause_on_repair", "boolean", "next_use", "Pause normal downloads during PAR2 repair", pause_on_repair),
     special_spec!("pause_on_unpack", "boolean", "next_use", "Pause normal downloads during post-download extraction", pause_on_unpack),
     special_spec!("pause_on_script", "boolean", "next_use", "Pause normal downloads during post-processing scripts", pause_on_script),

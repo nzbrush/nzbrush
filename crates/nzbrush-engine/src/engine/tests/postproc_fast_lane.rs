@@ -1,4 +1,46 @@
 use super::*;
+
+#[tokio::test]
+async fn postproc_strategy_adds_a_standard_worker_only_in_parallel_mode() {
+    use nzbrush_core::config::PostprocStrategy;
+    let (first, mut bodies) = build_single_yenc_nzb("first", "first.bin", &[7; 256]);
+    let (second, more) = build_single_yenc_nzb("second", "second.bin", &[8; 256]);
+    bodies.extend(more);
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    let engine = TestEngine::builder()
+        .server(&srv, 2)
+        .pre_check(false)
+        .build();
+    for (name, xml) in [("first", first), ("second", second)] {
+        engine
+            .add_nzb_simple(&format!("{name}.nzb"), &xml, name, PostProcessLevel::Repair)
+            .await;
+        assert!(engine.download_next_job().await.unwrap());
+    }
+    engine.update_config(|c| c.set_postproc_strategy(PostprocStrategy::Serial));
+    assert!(engine.claim_next_postproc_job(true).unwrap().is_none());
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let gate = hold.clone();
+    *engine.postproc_before_run_hook.lock() = Some(Arc::new(move |_| Some(gate.clone())));
+    let _loops = engine.engine.spawn_background_loops();
+    let engine = &engine;
+    let wait_for_count = |count| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.active_postproc_jobs().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_for_count(1).await;
+    assert!(engine.claim_next_postproc_job(false).unwrap().is_none());
+    engine.update_config(|c| c.set_postproc_strategy(PostprocStrategy::Balanced));
+    assert!(engine.claim_next_postproc_job(true).unwrap().is_none());
+    engine.update_config(|c| c.set_postproc_strategy(PostprocStrategy::Parallel));
+    wait_for_count(2).await;
+    hold.notify_waiters();
+}
 use std::collections::HashSet;
 
 #[tokio::test]

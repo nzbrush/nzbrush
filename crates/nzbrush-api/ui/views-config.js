@@ -1038,7 +1038,7 @@
     const locked = auth.config_lock || cfg.misc?.config_lock || auth.can_write_config === false;
     const query = host.querySelector("#special-filter")?.value || "";
     const onlyChanged = !!host.querySelector("#special-changed")?.checked;
-    const items = APP.state.specialMeta || [];
+    const items = (APP.state.specialMeta || []).filter(it => it.key !== "sequential_postproc" || !APP.state.specialMeta.some(s => s.key === "postproc_strategy"));
     const types = new Map([
       ["integer", I18N.t("Integer")], ["optional_integer", I18N.t("Optional integer")],
       ["boolean", I18N.t("Boolean")], ["bytes", I18N.t("Bytes")],
@@ -1050,13 +1050,19 @@
       [I18N.t("Download scheduling"), ["max_inflight_articles", "tail_hedging", "tail_hedge_delay_ms"]],
       [I18N.t("Disk and cache"), ["storage_io_profile", "article_cache_limit_bytes", "max_open_file_handles", "hard_linking", "hard_linking_ignore_ext"]],
       [I18N.t("Verification and repair"), ["par2_streaming_verify", "par2_full_md5_verify", "par2_inplace", "par2_threads", "par2_memory_mb", "par2_time_limit_secs", "quick_check_ext_ignore"]],
-      [I18N.t("Extraction and post-processing"), ["sequential_postproc", "pause_on_repair", "pause_on_unpack", "pause_on_script", "postproc_success_scripts", "postproc_failure_scripts", "max_concurrent_unpack", "script_timeout_secs", "script_env_prefixes", "unrar_bin", "sevenz_bin"]],
+      [I18N.t("Extraction and post-processing"), ["postproc_strategy", "sequential_postproc", "pause_on_repair", "pause_on_unpack", "pause_on_script", "postproc_success_scripts", "postproc_failure_scripts", "max_concurrent_unpack", "script_timeout_secs", "script_env_prefixes", "unrar_bin", "sevenz_bin"]],
       [I18N.t("Performance monitoring"), ["download_timeline", "api_logging"]],
     ];
     const grouped = new Set(groups.flatMap(([, keys]) => keys));
     groups.push([I18N.t("Other settings"), items.map(it => it.key).filter(key => !grouped.has(key))]);
     const byKey = new Map(items.map(it => [it.key, it]));
     const profiles = [["auto", I18N.t("Automatic")], ["ssd", "SSD"], ["hdd", "HDD"]];
+    const strategies = [
+      ["serial", I18N.t("Serial (1 job)")],
+      ["balanced", I18N.t("Balanced (1 + fast lane)")],
+      ["parallel", I18N.t("Parallel (2 + fast lane)")],
+    ];
+    types.set("strategy", I18N.t("Post-processing concurrency"));
     types.set("profile", I18N.t("Storage type"));
     const effective = it => {
       if (it.effective == null) return "";
@@ -1067,11 +1073,13 @@
     function inputFor(it) {
       const attrs = `aria-label="${esc(I18N.message(it.description))}" data-spec-input="${esc(it.key)}" ${locked ? "disabled" : ""}`;
       if (it.type === "boolean") return `<select ${attrs}>${uiOptions(boolOptions, Number(it.current))}</select>`;
+      if (it.type === "strategy") return `<select ${attrs}>${uiOptions(strategies, it.current)}</select>`;
       if (it.type === "profile") return `<select ${attrs}>${uiOptions(profiles, it.current)}</select>`;
       const bounds = it.range ? `type="number" required min="${it.range[0]}" max="${it.range[1]}"` : 'type="text"';
       return `<input ${bounds} ${attrs} value="${esc(it.current ?? "")}" />`;
     }
     const defaultLabel = (value, it) => {
+      if (it.type === "strategy") return optionLabel(strategies, value);
       if (it.type === "profile" || (value === 0 && it.effective != null)) return I18N.t("Automatic");
       if (value == null || value === "") return I18N.t("Not set");
       return typeof value === "boolean" ? optionLabel(boolOptions, Number(value)) : value;

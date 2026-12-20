@@ -5,11 +5,13 @@
 //! behind a long-running PAR2 repair or full archive unpack occupying the standard PP worker.
 
 use super::*;
+use nzbrush_core::config::PostprocStrategy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum QueueWorkerKind {
     Download(usize),
     PostProc,
+    ParallelPostProc,
     FastPostProc,
 }
 
@@ -20,7 +22,7 @@ impl QueueWorkerKind {
                 "download",
                 "Download worker loop error; backing off before retry",
             ),
-            Self::PostProc => (
+            Self::PostProc | Self::ParallelPostProc => (
                 "postproc",
                 "Post-processing worker loop error; backing off before retry",
             ),
@@ -145,7 +147,10 @@ impl NzbEngine {
         }
         let active_dl = self.active_download_ids.lock().clone();
         let active_pp = self.active_postproc_ids.lock().clone();
-        if cfg.sequential_postproc && (fast_lane_only || !active_pp.is_empty()) {
+        let strategy = cfg.effective_postproc_strategy();
+        if active_pp.len() >= strategy.job_limit()
+            || (fast_lane_only && strategy == PostprocStrategy::Serial)
+        {
             return Ok(None);
         }
         let pp_provider_paused = self
@@ -226,6 +231,12 @@ impl NzbEngine {
                     None
                 } else {
                     let mut active_pp = self.active_postproc_ids.lock();
+                    let strategy = fresh_cfg.effective_postproc_strategy();
+                    if active_pp.len() >= strategy.job_limit()
+                        || (fast_lane_only && strategy == PostprocStrategy::Serial)
+                    {
+                        return Ok(None);
+                    }
                     if active_pp.insert(fresh.nzo_id.clone()) {
                         let token = self
                             .next_postproc_claim_token
@@ -292,6 +303,14 @@ impl NzbEngine {
                     }
                 }
                 QueueWorkerKind::PostProc => self.postproc_next_job().await,
+                QueueWorkerKind::ParallelPostProc => {
+                    let strategy = self.config.lock().effective_postproc_strategy();
+                    if strategy == PostprocStrategy::Parallel {
+                        self.postproc_next_job().await
+                    } else {
+                        Ok(false)
+                    }
+                }
                 QueueWorkerKind::FastPostProc => self.postproc_next_fast_job().await,
             };
             match step {

@@ -1027,6 +1027,26 @@ impl LogFormat {
     }
 }
 
+/// Daemon post-processing lanes. Extraction still observes the per-path I/O cap.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PostprocStrategy {
+    Serial,
+    #[default]
+    Balanced,
+    Parallel,
+}
+
+impl PostprocStrategy {
+    pub fn job_limit(self) -> usize {
+        match self {
+            Self::Serial => 1,
+            Self::Balanced => 2,
+            Self::Parallel => 3,
+        }
+    }
+}
+
 /// Storage I/O scheduling profile controlling write coalescing, active file concurrency,
 /// and multi-archive parallel unpack limits.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1305,6 +1325,7 @@ pub struct Config {
     pub par2_threads: usize,
     pub par2_file_threads: usize,
     pub sequential_postproc: bool,
+    pub postproc_strategy: PostprocStrategy,
     pub pause_on_repair: bool,
     pub pause_on_unpack: bool,
     pub pause_on_script: bool,
@@ -1517,6 +1538,7 @@ impl Default for Config {
             par2_threads: 0,
             par2_file_threads: 0,
             sequential_postproc: false,
+            postproc_strategy: PostprocStrategy::default(),
             pause_on_repair: false,
             pause_on_unpack: false,
             pause_on_script: false,
@@ -1662,6 +1684,19 @@ pub fn valid_ionice(value: &str) -> bool {
 }
 
 impl Config {
+    pub fn effective_postproc_strategy(&self) -> PostprocStrategy {
+        if self.sequential_postproc {
+            PostprocStrategy::Serial
+        } else {
+            self.postproc_strategy
+        }
+    }
+
+    pub fn set_postproc_strategy(&mut self, strategy: PostprocStrategy) {
+        self.sequential_postproc = strategy == PostprocStrategy::Serial;
+        self.postproc_strategy = strategy;
+    }
+
     pub const MAX_DOWNLOAD_JOBS: usize = 4;
 
     pub fn download_job_limit(&self) -> usize {
