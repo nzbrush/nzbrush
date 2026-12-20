@@ -47,6 +47,7 @@ zstd.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+nzbrush-test-support.workspace = true
 sevenz-rust.workspace = true
 proptest.workspace = true
 

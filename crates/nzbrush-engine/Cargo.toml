@@ -42,5 +42,6 @@ rustix = { version = "1", features = ["fs"] }
 windows-sys = {version="0.61", features=["Win32_Storage_FileSystem"]}
 
 [dev-dependencies]
+nzbrush-test-support.workspace = true
 rcgen.workspace = true
 nzbrush-core = { path = "../nzbrush-core", features = ["test-support"] }

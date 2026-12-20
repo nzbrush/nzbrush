@@ -9,6 +9,7 @@ members = [
     "crates/nzbrush-ffi",
     "crates/nzbrush-cli",
     "crates/nzbrush-testkit",
+    "crates/nzbrush-test-support",
 ]
 
 [workspace.package]
@@ -17,6 +18,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+nzbrush-test-support = { path = "crates/nzbrush-test-support" }
 aes = "0.8"
 anyhow = "1"
 axum = { version = "0.7", features = ["multipart", "macros"] }

@@ -33,5 +33,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+nzbrush-engine = { workspace = true, features = ["test-support"] }
+nzbrush-test-support.workspace = true
 rcgen.workspace = true
 flate2.workspace = true

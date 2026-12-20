@@ -22,5 +22,6 @@ url.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+nzbrush-test-support.workspace = true
 proptest.workspace = true
 rcgen.workspace = true

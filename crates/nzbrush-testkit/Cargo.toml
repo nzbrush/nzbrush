@@ -27,6 +27,7 @@ uuid.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+nzbrush-test-support.workspace = true
 jiff.workspace = true
 nzbrush-api.workspace = true
 nzbrush-engine = { workspace = true, features = ["test-support"] }

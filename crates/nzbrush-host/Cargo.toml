@@ -16,4 +16,5 @@ if-addrs = "0.15"
 uuid.workspace = true
 
 [dev-dependencies]
+nzbrush-test-support.workspace = true
 tempfile.workspace = true

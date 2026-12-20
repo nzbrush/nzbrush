@@ -1874,6 +1874,7 @@ dependencies = [
  "jiff",
  "nzbrush-core",
  "nzbrush-engine",
+ "nzbrush-test-support",
  "parking_lot",
  "quick-xml",
  "rcgen 0.13.2",
@@ -1929,6 +1930,7 @@ dependencies = [
  "libc",
  "md-5",
  "memchr",
+ "nzbrush-test-support",
  "parking_lot",
  "proptest",
  "quick-xml",
@@ -1965,6 +1967,7 @@ dependencies = [
  "libc",
  "nzbrush-core",
  "nzbrush-nntp",
+ "nzbrush-test-support",
  "parking_lot",
  "quick-xml",
  "rcgen 0.13.2",
@@ -1997,6 +2000,7 @@ dependencies = [
  "nzbrush-core",
  "nzbrush-engine",
  "nzbrush-host",
+ "nzbrush-test-support",
  "serde",
  "serde_json",
  "tempfile",
@@ -2014,6 +2018,7 @@ dependencies = [
  "nzbrush-api",
  "nzbrush-core",
  "nzbrush-engine",
+ "nzbrush-test-support",
  "socket2",
  "tempfile",
  "tokio",
@@ -2030,6 +2035,7 @@ dependencies = [
  "jiff",
  "memchr",
  "nzbrush-core",
+ "nzbrush-test-support",
  "parking_lot",
  "proptest",
  "rcgen 0.13.2",
@@ -2042,6 +2048,13 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "nzbrush-test-support"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -2059,6 +2072,7 @@ dependencies = [
  "nzbrush-core",
  "nzbrush-engine",
  "nzbrush-nntp",
+ "nzbrush-test-support",
  "parking_lot",
  "proptest",
  "rcgen 0.13.2",
