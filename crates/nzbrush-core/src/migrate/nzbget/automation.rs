@@ -34,42 +34,31 @@ fn rule(line: &str) -> Option<RssFilterRule> {
             if line[head.len()..].starts_with('(') {
                 let (opts, rest) = tail.split_once(')')?;
                 pattern = rest.trim_start().strip_prefix(':')?;
-                let mut pause = false;
-                for opt in opts.split(',').map(str::trim) {
-                    let (k, v) = opt.split_once(':').unwrap_or(("category", opt));
-                    let v = v.trim();
-                    match k.trim().to_ascii_lowercase().as_str() {
-                        "category" | "cat" | "c" if !v.is_empty() => rule.category = Some(v.into()),
-                        "priority" | "pr" | "r" => rule.priority = Some(priority(v)?),
-                        "pause" | "p" => {
-                            pause = match v.to_ascii_lowercase().as_str() {
-                                "y" => true,
-                                "n" => false,
-                                _ => parse_ini_bool_checked(v)?,
-                            };
-                        }
-                        "dupescore" | "ds" | "s" => rule.dupe_score = Some(v.parse().ok()?),
-                        "dupemode" | "dm" | "m" => {
-                            rule.dupe_mode = Some(match v.to_ascii_lowercase().as_str() {
-                                "s" => DupeMode::Score,
-                                "a" => DupeMode::All,
-                                "f" => DupeMode::Force,
-                                _ => DupeMode::parse(v)?,
-                            })
-                        }
-                        _ => return None,
-                    }
+                let o = crate::config::FeedOptions::parse(opts)?;
+                if !matches!(
+                    action,
+                    RssFilterAction::OptionsExpression | RssFilterAction::AcceptExpression
+                ) {
+                    return None;
                 }
-                if pause {
-                    rule.priority = Some(Priority::Paused);
-                }
+                rule.pattern = format!("nzbget:{line}");
+                rule.category = o.category.map(str::to_owned);
+                rule.dupe_mode = o.mode;
+                rule.dupe_score = o.score;
+                rule.priority = if o.pause == Some(true) {
+                    Some(Priority::Paused)
+                } else {
+                    o.priority.map(crate::config::FeedOptions::priority_level)
+                };
             }
         }
     }
     if pattern.trim().is_empty() {
         return None;
     }
-    rule.pattern = format!("nzbget:{}", pattern.trim());
+    if rule.pattern.is_empty() {
+        rule.pattern = format!("nzbget:{}", pattern.trim());
+    }
     Some(rule)
 }
 

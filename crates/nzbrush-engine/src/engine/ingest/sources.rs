@@ -995,7 +995,7 @@ impl NzbEngine {
             };
 
             let mut accepted = Vec::new();
-            for entry in entries {
+            for mut entry in entries {
                 report.items_seen += 1;
                 let mut item_secrets = secrets.clone();
                 item_secrets.extend(collect_url_secret_values(&entry.url));
@@ -1049,6 +1049,7 @@ impl NzbEngine {
 
                 let eval = if feed.is_cart && feed.filters.is_empty() {
                     crate::rss::RssEvalOutcome {
+                        selection: Default::default(),
                         dupe_mode: None,
                         score_rule: None,
                         accepted: true,
@@ -1060,7 +1061,9 @@ impl NzbEngine {
                         warnings: Vec::new(),
                     }
                 } else {
-                    evaluate_rss_rules(&entry, &feed.filters, now)
+                    entry.title = safe_title.clone();
+                    entry.category = safe_category.clone();
+                    crate::rss::evaluate_feed(&entry, feed, now)
                 };
                 report.warnings.extend(
                     eval.warnings
@@ -1097,7 +1100,7 @@ impl NzbEngine {
                 }
 
                 let (dupe_key, dupe_score) =
-                    crate::rss::media_candidate(feed, &safe_title, eval.score_rule);
+                    eval.selection.candidate(feed, &safe_title, eval.score_rule);
                 let opts = AddJobOptions {
                     dupe_mode: eval.dupe_mode.unwrap_or_default(),
                     dupe_key,
@@ -1128,7 +1131,7 @@ impl NzbEngine {
                     opts,
                 ));
             }
-            if feed.dupe_by_media && accepted.len() > 1 {
+            if accepted.len() > 1 {
                 rank_rss_candidates(&mut accepted, |(.., opts)| {
                     (opts.dupe_key.clone(), opts.dupe_score)
                 });
@@ -1289,9 +1292,10 @@ impl NzbEngine {
             format!("rss-recheck-{}", uuid::Uuid::new_v4().simple()),
         );
         let mut matched = reevaluate_stored_feed_items(&self.store, &feed)?;
-        if feed.dupe_by_media && matched.len() > 1 {
+        if matched.len() > 1 {
             rank_rss_candidates(&mut matched, |(item, eval)| {
-                crate::rss::media_candidate(&feed, &item.title, eval.score_rule)
+                eval.selection
+                    .candidate(&feed, &item.title, eval.score_rule)
             });
         }
         let mut added = Vec::new();
@@ -1321,7 +1325,8 @@ impl NzbEngine {
                 item.url.clone()
             };
             let (dupe_key, dupe_score) =
-                crate::rss::media_candidate(&feed, &item.title, eval.score_rule);
+                eval.selection
+                    .candidate(&feed, &item.title, eval.score_rule);
             let opts = AddJobOptions {
                 dupe_mode: eval.dupe_mode.unwrap_or_default(),
                 dupe_key,

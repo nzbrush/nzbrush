@@ -529,7 +529,7 @@ impl NzbEngine {
         let now = Timestamp::now().as_second();
 
         let mut items = Vec::with_capacity(entries.len());
-        for entry in entries {
+        for mut entry in entries {
             let mut item_secrets = secrets.clone();
             item_secrets.extend(collect_url_secret_values(&entry.url));
             item_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -548,6 +548,7 @@ impl NzbEngine {
                 .cloned();
             let eval = if feed.is_cart && feed.filters.is_empty() {
                 crate::rss::RssEvalOutcome {
+                    selection: Default::default(),
                     dupe_mode: None,
                     score_rule: None,
                     accepted: true,
@@ -559,7 +560,9 @@ impl NzbEngine {
                     warnings: Vec::new(),
                 }
             } else {
-                evaluate_rss_rules(&entry, &feed.filters, now)
+                entry.title = safe_title.clone();
+                entry.category = safe_category.clone();
+                crate::rss::evaluate_feed(&entry, feed, now)
             };
             let decision = if prev_status.as_deref() == Some("downloaded") && !feed.allow_duplicates
             {

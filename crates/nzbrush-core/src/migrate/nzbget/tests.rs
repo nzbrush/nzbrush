@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::DupeMode;
 fn parse(text: &str) -> (Config, MigrationReport) {
     import_legacy_ini(text, PathBuf::from("/tmp/nzbget-fixture")).unwrap()
 }

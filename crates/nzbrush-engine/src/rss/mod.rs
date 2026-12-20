@@ -1,5 +1,6 @@
 mod expression;
 mod feed_script;
+mod options;
 use crate::http_client::{
     feed_client, parse_retry_after_header, read_bounded_response_text, FIXED_USER_AGENT,
 };
@@ -61,6 +62,7 @@ impl std::fmt::Debug for ParsedRssEntry {
 /// Evaluation outcome of ordered RSS filter rules.
 #[derive(Debug, Clone)]
 pub struct RssEvalOutcome {
+    pub selection: options::Selection,
     pub dupe_mode: Option<nzbrush_core::config::DupeMode>,
     pub score_rule: Option<usize>,
     pub accepted: bool,
@@ -95,6 +97,7 @@ pub(crate) fn media_candidate(
 impl RssEvalOutcome {
     fn rejected(matched_rule_index: Option<usize>, warnings: Vec<String>) -> Self {
         Self {
+            selection: Default::default(),
             dupe_mode: None,
             score_rule: None,
             accepted: false,
@@ -698,6 +701,21 @@ pub fn evaluate_rss_rules(
     rules: &[RssFilterRule],
     now_ts: i64,
 ) -> RssEvalOutcome {
+    evaluate(entry, rules, now_ts, None)
+}
+pub(crate) fn evaluate_feed(
+    entry: &ParsedRssEntry,
+    feed: &RssFeedConfig,
+    now: i64,
+) -> RssEvalOutcome {
+    evaluate(entry, &feed.filters, now, Some(feed))
+}
+fn evaluate(
+    entry: &ParsedRssEntry,
+    rules: &[RssFilterRule],
+    now_ts: i64,
+    feed: Option<&RssFeedConfig>,
+) -> RssEvalOutcome {
     let mut warnings = Vec::new();
     if rules.is_empty() {
         return RssEvalOutcome::rejected(None, warnings);
@@ -709,56 +727,33 @@ pub fn evaluate_rss_rules(
             continue;
         }
         match rule.action {
-            RssFilterAction::RejectExpression
-            | RssFilterAction::RequiresExpression
-            | RssFilterAction::OptionsExpression => {
-                let matched = match rss_expression(Some(entry), &rule.pattern, now_ts) {
-                    Ok(v) => v,
+            RssFilterAction::RejectExpression | RssFilterAction::RequiresExpression => {
+                match rss_expression(Some(entry), &rule.pattern, now_ts) {
+                    Ok(matched)
+                        if matched != (rule.action == RssFilterAction::RejectExpression) => {}
+                    Ok(_) => return RssEvalOutcome::rejected(Some(idx), warnings),
                     Err(w) => {
                         warnings.push(w);
                         return RssEvalOutcome::rejected(Some(idx), warnings);
                     }
-                };
-                if rule.action == RssFilterAction::OptionsExpression {
-                    if matched {
-                        defaults.category = rule.category.clone().or(defaults.category);
-                        defaults.pp = rule.pp.or(defaults.pp);
-                        defaults.script = rule.script.clone().or(defaults.script);
-                        defaults.priority = rule.priority.or(defaults.priority);
-                        defaults.dupe_mode = rule.dupe_mode.or(defaults.dupe_mode);
-                        if rule.dupe_score.is_some() {
-                            defaults.score_rule = Some(idx)
-                        }
-                    }
-                } else if matched == (rule.action == RssFilterAction::RejectExpression) {
-                    return RssEvalOutcome::rejected(Some(idx), warnings);
                 }
             }
-            RssFilterAction::Accept | RssFilterAction::AcceptExpression => {
-                match if matches!(rule.action, RssFilterAction::AcceptExpression) {
-                    rss_expression(Some(entry), &rule.pattern, now_ts)
-                } else {
-                    matches_text_pattern(&entry.title, &rule.pattern)
-                } {
-                    Ok(true) => {
-                        return RssEvalOutcome {
-                            accepted: true,
-                            matched_rule_index: Some(idx),
-                            dupe_mode: rule.dupe_mode.or(defaults.dupe_mode),
-                            score_rule: if rule.dupe_score.is_some() {
-                                Some(idx)
-                            } else {
-                                defaults.score_rule
-                            },
-                            category: rule.category.clone().or(defaults.category),
-                            pp: rule.pp.or(defaults.pp),
-                            script: rule.script.clone().or(defaults.script),
-                            priority: rule.priority.or(defaults.priority),
-                            warnings,
-                        };
+            RssFilterAction::OptionsExpression
+            | RssFilterAction::Accept
+            | RssFilterAction::AcceptExpression => {
+                match options::check(entry, rule, now_ts, idx, &mut defaults, feed) {
+                    Ok(true) if rule.action != RssFilterAction::OptionsExpression => {
+                        defaults.accepted = true;
+                        defaults.matched_rule_index = Some(idx);
+                        defaults.warnings = warnings;
+                        return defaults;
                     }
-                    Ok(false) => {}
+                    Err(w) if rule.action != RssFilterAction::Accept => {
+                        warnings.push(w);
+                        return RssEvalOutcome::rejected(Some(idx), warnings);
+                    }
                     Err(w) => warnings.push(w),
+                    _ => {}
                 }
             }
             RssFilterAction::Reject => match matches_text_pattern(&entry.title, &rule.pattern) {
@@ -815,6 +810,16 @@ pub fn evaluate_rss_rules(
 
 /// Expressions use OR of AND clauses. Text predicates retain the existing
 /// wildcard and regex syntax. Do not allow querying signed URL fields.
+pub fn validate_rss_rule(
+    pattern: &str,
+    action: RssFilterAction,
+) -> std::result::Result<(), String> {
+    if let Some((_, source)) = options::split(pattern, action)? {
+        expression::evaluate(None, source, 0).map(|_| ())
+    } else {
+        validate_rss_expression(pattern)
+    }
+}
 pub fn validate_rss_expression(pattern: &str) -> std::result::Result<(), String> {
     rss_expression(None, pattern, 0).map(|_| ())
 }
@@ -1242,7 +1247,7 @@ pub fn reevaluate_stored_feed_items(
             thumbnail_url: None,
             thumbnail_candidates: Vec::new(),
         };
-        let eval = evaluate_rss_rules(&entry, &feed.filters, now);
+        let eval = evaluate_feed(&entry, feed, now);
         item.status = if eval.accepted {
             "matched".into()
         } else {

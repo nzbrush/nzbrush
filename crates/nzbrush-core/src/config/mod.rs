@@ -4,7 +4,7 @@ pub mod indexer_policy;
 mod proxy;
 mod rss;
 pub use ca::{https_ca_roots, validate_https_ca_pem};
-pub use rss::{RssCategorySource, RssFeedConfig, RssFilterAction, RssFilterRule};
+pub use rss::{FeedOptions, RssCategorySource, RssFeedConfig, RssFilterAction, RssFilterRule};
 pub mod secret_store;
 pub use https::*;
 mod secrets;

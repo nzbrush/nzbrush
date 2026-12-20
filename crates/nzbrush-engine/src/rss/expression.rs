@@ -9,6 +9,14 @@ pub(super) fn evaluate(
     source: &str,
     now: i64,
 ) -> Result<bool, String> {
+    matching(entry, source, now, &mut Vec::new())
+}
+pub(super) fn matching(
+    entry: Option<&ParsedRssEntry>,
+    source: &str,
+    now: i64,
+    groups: &mut Vec<String>,
+) -> Result<bool, String> {
     let tokens: Vec<_> = source.split_whitespace().collect();
     if tokens.len() > 96 {
         return Err("Too many RSS tokens".into());
@@ -18,6 +26,7 @@ pub(super) fn evaluate(
         now,
         words: &tokens,
         terms: 0,
+        groups,
     };
     let result = parser.group(0)?;
     if !parser.words.is_empty() {
@@ -31,12 +40,15 @@ struct Parser<'a> {
     now: i64,
     words: &'a [&'a str],
     terms: usize,
+    groups: &'a mut Vec<String>,
 }
 impl Parser<'_> {
     fn group(&mut self, depth: usize) -> Result<bool, String> {
         if depth > 8 {
             return Err("RSS nesting exceeds eight groups".into());
         }
+        let base = self.groups.len();
+        let mut kept = None;
         let (mut result, mut and, mut found) = (false, true, false);
         while let Some((&word, rest)) = self.words.split_first() {
             if word == ")" {
@@ -45,6 +57,10 @@ impl Parser<'_> {
             self.words = rest;
             match word {
                 "|" | "||" if found => {
+                    if and && kept.is_none() {
+                        kept = Some(self.groups.split_off(base));
+                    }
+                    self.groups.truncate(base);
                     result |= and;
                     and = true;
                     found = false;
@@ -71,9 +87,15 @@ impl Parser<'_> {
         if !found {
             return Err("Missing RSS term".into());
         }
+        if let Some(kept) = kept {
+            self.groups.truncate(base);
+            self.groups.extend(kept)
+        } else if !and {
+            self.groups.truncate(base)
+        }
         Ok(result || and)
     }
-    fn term(&self, word: &str) -> Result<bool, String> {
+    fn term(&mut self, word: &str) -> Result<bool, String> {
         let negate = word.starts_with('-');
         let token = word.strip_prefix(['+', '-']).unwrap_or(word);
         let (field, value) = if token.starts_with(['$', '@']) {
@@ -99,7 +121,15 @@ impl Parser<'_> {
                         }
                     }),
                 });
-                text_match(target, value)?
+                text_match(
+                    target,
+                    value,
+                    if !negate && matches!(field.as_str(), "title" | "category") {
+                        Some(self.groups)
+                    } else {
+                        None
+                    },
+                )?
             }
             "size" | "age" | "rating" | "imdbid" | "rageid" | "tvdbid" | "tvmazeid" | "season"
             | "episode" | "priority" | "dupescore" => {
@@ -151,26 +181,50 @@ fn number(field: &str, value: &str) -> Option<i64> {
         _ => value.parse().ok(),
     }
 }
-fn episode_field(field: &str, title: &str) -> Option<i64> {
+pub(super) fn episode_field(field: &str, title: &str) -> Option<i64> {
     let idx = match field {
         "season" => 1,
         "episode" => 2,
         _ => return None,
     };
     static EP: OnceLock<Regex> = OnceLock::new();
-    EP.get_or_init(|| Regex::new(r"(?i)s([0-9]{1,3})e([0-9]{1,4})").unwrap())
+    EP.get_or_init(|| Regex::new(r"(?i)(?:s|\b)([0-9]{1,3})[ex]([0-9]{1,4})").unwrap())
         .captures(title)?[idx]
         .parse()
         .ok()
 }
 
-fn text_match(text: &str, pattern: &str) -> Result<bool, String> {
+fn collect_matches(re: &Regex, text: &str, groups: Option<&mut Vec<String>>) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let Some(groups) = groups.filter(|_| re.captures_len() > 1) else {
+        return re.is_match(text);
+    };
+    let Some(found) = re.captures(text) else {
+        return false;
+    };
+    for group in found
+        .iter()
+        .skip(1)
+        .take(32usize.saturating_sub(groups.len()))
+    {
+        let capture = group.map_or("", |s| s.as_str());
+        groups.push(if capture.len() <= 256 {
+            capture.to_owned()
+        } else {
+            String::new()
+        });
+    }
+    true
+}
+fn text_match(text: &str, pattern: &str, groups: Option<&mut Vec<String>>) -> Result<bool, String> {
     thread_local! {
         static CACHE:RefCell<VecDeque<(String,Regex)>>=const{RefCell::new(VecDeque::new())};
     }
     CACHE.with_borrow_mut(|cache| {
         if let Some((_, re)) = cache.iter().find(|(key, _)| key == pattern) {
-            return Ok(!text.is_empty() && re.is_match(text));
+            return Ok(collect_matches(re, text, groups));
         }
         let src = if let Some(raw) = pattern.strip_prefix('$') {
             if raw.is_empty() {
@@ -187,13 +241,22 @@ fn text_match(text: &str, pattern: &str) -> Result<bool, String> {
                     .chars()
                     .any(|c| c.is_ascii_punctuation() && !matches!(c, '*' | '?' | '#' | '_'));
             let mut expr = String::new();
+            let mut group = false;
             for c in word.chars() {
+                let special = matches!(c, '#' | '*' | '?');
+                if special != group {
+                    expr.push(if special { '(' } else { ')' });
+                    group = special
+                }
                 match c {
                     '*' => expr.push_str(if whole { ".*" } else { r"\w*" }),
                     '?' => expr.push_str(if whole { "." } else { r"\w" }),
                     '#' => expr.push_str("[0-9]"),
                     _ => expr.push_str(&regex::escape(&c.to_string())),
                 }
+            }
+            if group {
+                expr.push(')')
             }
             if whole {
                 expr
@@ -207,7 +270,7 @@ fn text_match(text: &str, pattern: &str) -> Result<bool, String> {
             .dfa_size_limit(128 * 1024)
             .build()
             .map_err(|_| "Invalid or oversized RSS regex")?;
-        let result = !text.is_empty() && re.is_match(text);
+        let result = collect_matches(&re, text, groups);
         if cache.len() >= 32 {
             cache.pop_front();
         }

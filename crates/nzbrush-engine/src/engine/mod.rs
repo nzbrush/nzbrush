@@ -45,10 +45,7 @@ use crate::postproc::{
     sanitize_error_paths_for_config, split_leading_category_prefix, Par2RecoveryFetchReport,
     Par2VolumeFetcher, PostProcResult,
 };
-use crate::rss::{
-    evaluate_rss_rules, fetch_rss_feed_detailed_scheduled, reevaluate_stored_feed_items,
-    RssPollReport,
-};
+use crate::rss::{fetch_rss_feed_detailed_scheduled, reevaluate_stored_feed_items, RssPollReport};
 use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
 use crate::watch::{WatchScanReport, WatchScanner};
 pub use admin::{

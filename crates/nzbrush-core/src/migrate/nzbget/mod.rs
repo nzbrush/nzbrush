@@ -6,7 +6,7 @@ mod settings;
 mod tests;
 
 use super::*;
-use crate::config::{DupAction, DupeMode, IpVersion, RssCategorySource};
+use crate::config::{DupAction, IpVersion, RssCategorySource};
 use std::collections::BTreeMap;
 
 type Fields = HashMap<String, String>;

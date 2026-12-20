@@ -1149,7 +1149,7 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
             | RssFilterAction::RequiresExpression
             | RssFilterAction::OptionsExpression
     ) {
-        nzbrush_engine::rss::validate_rss_expression(&pattern)?;
+        nzbrush_engine::rss::validate_rss_rule(&pattern, action)?;
     }
     let dupe_score = v
         .get("dupe_score")
