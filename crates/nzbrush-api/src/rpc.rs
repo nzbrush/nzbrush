@@ -69,12 +69,24 @@ pub(crate) async fn handle(
     if authorize_api_action(&cfg, "status", None, scope, &client).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Ok(_permit) = state.upload_semaphore.clone().try_acquire_owned() else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    // Keep bounded upload admission for large/streamed requests. Small RPC
+    // polls have a separate hard read limit and never contend with uploads.
+    const SMALL: usize = 16 * 1024;
+    let small = headers
+        .get("content-length")
+        .and_then(|s| s.to_str().ok()?.parse::<usize>().ok())
+        .is_some_and(|n| n <= SMALL);
+    let _permit = if small {
+        None
+    } else {
+        let Ok(permit) = state.upload_semaphore.clone().try_acquire_owned() else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        Some(permit)
     };
     let bytes = match tokio::time::timeout(
         state.upload_total_timeout,
-        axum::body::to_bytes(body, MAX_RPC),
+        axum::body::to_bytes(body, if small { SMALL } else { MAX_RPC }),
     )
     .await
     {
@@ -270,7 +282,13 @@ fn parse_append(params: &Value) -> Option<Append> {
     params.insert("priority".into(), mapped.to_string());
     let key = match args.get(6) {
         None => "",
-        Some(v) => v.as_str()?.trim(),
+        Some(v) => {
+            let raw = v.as_str()?;
+            if raw.len() > 256 || raw.chars().any(char::is_control) {
+                return None;
+            }
+            raw.trim()
+        }
     };
     let score = match args.get(7) {
         None => 0,
@@ -424,6 +442,11 @@ mod tests {
         let opts = parse_append(&args).unwrap().params;
         assert_eq!(opts["dupekey"], "episode");
         assert_eq!(opts["dupescore"], "-5");
+        for invalid in ["x".repeat(257), "a\nb".into()] {
+            args[6] = json!(invalid);
+            assert!(parse_append(&args).is_none());
+        }
+        args[6] = json!("episode");
         args[8] = json!("FORCE");
         assert!(parse_append(&args).is_none());
     }

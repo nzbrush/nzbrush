@@ -222,7 +222,9 @@ pub(super) async fn dispatch_api(
             &params,
             &client,
             StatusCode::METHOD_NOT_ALLOWED,
-            if mode.starts_with("migrate_") {
+            if mode == "reshape_queue" {
+                "Queue changes require HTTP POST"
+            } else if mode.starts_with("migrate_") {
                 "Migration endpoints require HTTP POST"
             } else {
                 "HTTPS settings require HTTP POST"
@@ -944,7 +946,8 @@ fn project_client_response(body: &mut Value) {
                         | "paused"
                         | "noofslots"
                         | "noofslots_total"
-                        | "bytespersec"
+                        | "kbpersec"
+                        | "speed"
                         | "timeleft"
                 )
             });
