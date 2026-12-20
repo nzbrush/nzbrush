@@ -388,9 +388,9 @@ async fn scoped_stage_holds_nest_without_changing_global_pause() {
     let job = insert_test_job(&engine, dir.path(), "item", "movies", Priority::Normal);
     engine
         .scope_stage_pause(async {
-            assert!(crate::engine::hold_downloads(false).is_none());
-            let a = crate::engine::hold_downloads(true).unwrap();
-            let b = crate::engine::hold_downloads(true).unwrap();
+            assert!(crate::postproc::hold_downloads(false).is_none());
+            let a = crate::postproc::hold_downloads(true).unwrap();
+            let b = crate::postproc::hold_downloads(true).unwrap();
             assert!(engine.should_pause_download(&job));
             assert!(engine.select_next_downloadable_job().unwrap().is_none());
             drop(a);

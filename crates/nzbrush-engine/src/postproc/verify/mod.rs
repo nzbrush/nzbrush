@@ -696,7 +696,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                         let par2_inplace = cfg.par2_inplace;
                         let par2_threads = cfg.par2_threads;
                         let par2_memory_mb = cfg.par2_memory_mb;
-                        let repair_hold = crate::engine::hold_downloads(cfg.pause_on_repair);
+                        let repair_hold = crate::postproc::hold_downloads(cfg.pause_on_repair);
                         let limit = std::time::Duration::from_secs(cfg.par2_time_limit_secs.into());
                         let cancel_rep = Arc::clone(cancel);
                         let repair_start = Instant::now();

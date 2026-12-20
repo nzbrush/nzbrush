@@ -11,7 +11,7 @@ macro_rules! emit_dual_log {
 mod admin;
 mod checkpoint;
 mod control;
-pub(crate) use control::hold_downloads;
+
 mod download;
 mod facade;
 mod health;

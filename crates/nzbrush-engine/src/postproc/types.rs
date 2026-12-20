@@ -175,3 +175,42 @@ pub trait Par2VolumeFetcher {
         async { Ok(false) }
     }
 }
+
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+// Scoped to a single engine and future. The RAII hold outlives cancellation
+// paths and can overlap nested PAR2 repair or another post-processing lane.
+#[derive(Clone)]
+pub(crate) struct PauseContext {
+    pub(crate) holds: Arc<AtomicUsize>,
+    pub(crate) stop: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) interrupt: Arc<tokio::sync::Notify>,
+    pub(crate) queue: Arc<tokio::sync::Notify>,
+}
+tokio::task_local!(pub(crate) static PAUSE_CONTEXT: PauseContext);
+pub(crate) struct StageHold(PauseContext);
+impl Drop for StageHold {
+    fn drop(&mut self) {
+        if self.0.holds.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.queue.notify_waiters();
+        }
+    }
+}
+pub(crate) fn hold_downloads(enabled: bool) -> Option<StageHold> {
+    if !enabled {
+        return None;
+    }
+    PAUSE_CONTEXT
+        .try_with(|ctx| {
+            let first = ctx.holds.fetch_add(1, Ordering::SeqCst) == 0;
+            let hold = StageHold(ctx.clone());
+            if first {
+                (ctx.stop)();
+                ctx.interrupt.notify_waiters();
+            }
+            hold
+        })
+        .ok()
+}

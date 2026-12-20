@@ -1,3 +1,4 @@
+pub(crate) use types::{hold_downloads, PauseContext, PAUSE_CONTEXT};
 mod archive_ops;
 mod async_gc;
 mod completeness;

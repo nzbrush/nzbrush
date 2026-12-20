@@ -11,7 +11,7 @@ pub struct DownloadHealth {
 }
 
 pub(super) struct HealthTracker<'a> {
-    engine: &'a NzbEngine,
+    health: &'a Mutex<HashMap<String, DownloadHealth>>,
     id: String,
     previous: usize,
 }
@@ -43,7 +43,7 @@ impl DownloadHealth {
 
 impl<'a> HealthTracker<'a> {
     pub(super) fn start(
-        engine: &'a NzbEngine,
+        health: &'a Mutex<HashMap<String, DownloadHealth>>,
         id: &str,
         files: &[JobFileRecord],
         counts: &HashMap<usize, (String, u64)>,
@@ -73,13 +73,12 @@ impl<'a> HealthTracker<'a> {
             } else {
                 Some(0)
             };
-            engine
-                .download_health
+            health
                 .lock()
                 .insert(id.to_owned(), DownloadHealth::new(total, data, estimate));
         }
         Self {
-            engine,
+            health,
             id: id.to_owned(),
             previous: 0,
         }
@@ -88,7 +87,7 @@ impl<'a> HealthTracker<'a> {
     pub(super) fn observe(&mut self, missing: usize) {
         if self.previous != missing {
             self.previous = missing;
-            if let Some(h) = self.engine.download_health.lock().get_mut(&self.id) {
+            if let Some(h) = self.health.lock().get_mut(&self.id) {
                 h.observe(missing);
             }
         }
@@ -97,7 +96,7 @@ impl<'a> HealthTracker<'a> {
 
 impl Drop for HealthTracker<'_> {
     fn drop(&mut self) {
-        self.engine.download_health.lock().remove(&self.id);
+        self.health.lock().remove(&self.id);
     }
 }
 

@@ -256,7 +256,7 @@ impl NzbEngine {
             .map(|f| f.file_index)
             .collect();
         let mut health = health::HealthTracker::start(
-            self,
+            &self.download_health,
             &job.nzo_id,
             &all_files,
             &file_total_segs,

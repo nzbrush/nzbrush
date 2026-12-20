@@ -587,7 +587,7 @@ pub(super) async fn maybe_run_pp_script(
     if names.is_empty() {
         return None;
     }
-    let _hold = crate::engine::hold_downloads(cfg.pause_on_script);
+    let _hold = crate::postproc::hold_downloads(cfg.pause_on_script);
     let mut log: Option<ScriptLogRecord> = None;
     for sname in names {
         let entry = run_pp_hook(

@@ -9,50 +9,19 @@ use super::*;
 pub(super) const DOWNLOAD_FULL: &str = "Download disk full: ";
 pub(super) const DESTINATION_FULL: &str = "Destination disk full: ";
 
-// Scoped to a single engine and future. The RAII hold outlives cancellation
-// paths and can overlap nested PAR2 repair or another post-processing lane.
-#[derive(Clone)]
-struct PauseContext {
-    holds: Arc<AtomicUsize>,
-    streams: Arc<Mutex<Vec<ActiveStreamEntry>>>,
-    interrupt: Arc<tokio::sync::Notify>,
-    queue: Arc<tokio::sync::Notify>,
-}
-tokio::task_local!(static PAUSE_CONTEXT: PauseContext);
-pub(crate) struct StageHold(PauseContext);
-impl Drop for StageHold {
-    fn drop(&mut self) {
-        if self.0.holds.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.queue.notify_waiters();
-        }
-    }
-}
-pub(crate) fn hold_downloads(enabled: bool) -> Option<StageHold> {
-    if !enabled {
-        return None;
-    }
-    PAUSE_CONTEXT
-        .try_with(|ctx| {
-            let first = ctx.holds.fetch_add(1, Ordering::SeqCst) == 0;
-            let hold = StageHold(ctx.clone());
-            if first {
-                for entry in ctx.streams.lock().iter().filter(|s| !s.is_force) {
-                    entry.control.request_stop_sending();
-                }
-                ctx.interrupt.notify_waiters();
-            }
-            hold
-        })
-        .ok()
-}
-
+use crate::postproc::{PauseContext, PAUSE_CONTEXT};
 impl NzbEngine {
     pub(super) async fn scope_stage_pause<F: std::future::Future>(&self, work: F) -> F::Output {
+        let streams = self.active_streams.clone();
         PAUSE_CONTEXT
             .scope(
                 PauseContext {
                     holds: self.stage_holds.clone(),
-                    streams: self.active_streams.clone(),
+                    stop: Arc::new(move || {
+                        for entry in streams.lock().iter().filter(|s| !s.is_force) {
+                            entry.control.request_stop_sending();
+                        }
+                    }),
                     interrupt: self.drain_interrupt_notify.clone(),
                     queue: self.queue_notify.clone(),
                 },
