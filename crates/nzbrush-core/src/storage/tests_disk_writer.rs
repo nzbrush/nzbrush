@@ -831,7 +831,7 @@ fn replay_write_backlog(rotational: bool, bytes: usize) -> usize {
             assert!(buf.iter().all(|&b| b as usize == i * FILES + file));
         }
     }
-    eprintln!("rotational={rotational} batch_bytes={bytes} switches={switches} max_lag_batches={max_lag} write_and_sync={elapsed:?}");
+    eprintln!("rotational={rotational} batch_bytes={bytes} switches={switches} max_lag_batches={max_lag} buffered_write_and_sync={elapsed:?}");
     switches
 }
 
@@ -846,6 +846,8 @@ fn hdd_backlog_has_bounded_reordering_and_preserves_flush_barriers() {
 #[ignore = "manual disk locality A/B, set TMPDIR to the target filesystem"]
 fn hdd_locality_ab() {
     let _guard = POOL_TEST_LOCK.lock();
+    // A 96 MiB burst can be coalesced by page cache before sync. Elapsed time
+    // is not a seek-time measurement. Compare switches and bounded lag.
     // Reverse the order on alternating rounds. Only assert deterministic metrics.
     for grouped_first in [false, true, false, true] {
         let first = replay_write_backlog(grouped_first, 2 << 20);

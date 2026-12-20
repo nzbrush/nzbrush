@@ -43,6 +43,8 @@ struct Origin {
     delayed: Option<String>,
     delayed_hits: AtomicUsize,
     peak_depth: AtomicUsize,
+    pending_bodies: AtomicUsize,
+    peak_bodies: AtomicUsize,
     backup_hits: AtomicUsize,
     missing_hits: AtomicUsize,
     link: Option<parking_lot::Mutex<Instant>>,
@@ -83,6 +85,8 @@ async fn serve(socket: TcpStream, src: Arc<Origin>, backup: bool) -> std::io::Re
                 {
                     delay = 10_000;
                 }
+                src.peak_bodies
+                    .fetch_max(src.pending_bodies.fetch_add(1, Relaxed) + 1, Relaxed);
                 src.peak_depth
                     .fetch_max(pending.fetch_add(1, Relaxed) + 1, Relaxed);
             }
@@ -128,6 +132,7 @@ async fn serve(socket: TcpStream, src: Arc<Origin>, backup: bool) -> std::io::Re
                 } else {
                     write.write_all(b"430 unknown\r\n").await?;
                 }
+                src.pending_bodies.fetch_sub(1, Relaxed);
                 pending.fetch_sub(1, Relaxed);
             } else if cmd.starts_with("GROUP ") {
                 write.write_all(b"211 1 1 1 alt.test\r\n").await?;
@@ -381,7 +386,7 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
             } else {
                 16
             };
-            if local {
+            if local || inflight.is_some() {
                 use nzbrush_core::config::StorageIoProfile;
                 cfg.storage_io_profile = if disk {
                     StorageIoProfile::Hdd
@@ -447,6 +452,11 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
     h.shutdown();
     tasks.shutdown().await;
     let peak = src.peak_depth.load(Relaxed);
+    if inflight.is_some() {
+        // Discard runs with abandoned requests rather than reporting stale
+        // pending commands as concurrent BODY traffic.
+        assert_eq!(src.pending_bodies.load(Relaxed), 0);
+    }
     let hits = src.backup_hits.load(Relaxed);
     let misses = src.missing_hits.load(Relaxed);
     if high_bdp {
@@ -475,7 +485,7 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
     json!({"elapsed_ms":elapsed*1000.0,"mib_s":bytes as f64/MIB as f64/elapsed,"payload_bytes":bytes,
         "peak_cache_bytes":diag.peak_cache_bytes,"disk_bytes_read":diag.disk_bytes_read,
         "disk_bytes_written":diag.disk_bytes_written,"disk_write_ops":diag.disk_write_ops,
-        "rtt_ms":rtt,"connections":connections,"peak_socket_depth":peak,"backup_requests":hits,
+        "rtt_ms":rtt,"connections":connections,"peak_socket_depth":peak,"peak_pending_bodies":src.peak_bodies.load(Relaxed),"backup_requests":hits,
         "link_bytes_per_sec":if high_bdp { link_bps } else { 0 },
         "write_delay_ms":write_delay_ms,"primary_430":misses,
         "tail_requests":src.delayed_hits.load(Relaxed),"jobs":perf})
@@ -580,13 +590,15 @@ async fn network_matrix() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual release inflight sweep, 512 MiB per run"]
 async fn inflight_sweep() {
-    for limit in [256, 512, 512, 256, 256, 512, 512, 256] {
-        let row = timeout(Duration::from_secs(180), run("inflight", true, Some(limit)))
-            .await
-            .unwrap();
+    // BDP ~49 articles at 350 ms and 105 MiB/s. 32 is a bandwidth-limited
+    // control. 256 vs 512 measures headroom on this link, not a universal cap.
+    let sample = |limit| timeout(Duration::from_secs(180), run("inflight", true, Some(limit)));
+    sample(256).await.unwrap();
+    for limit in [32, 256, 512, 512, 256, 256, 512, 512, 256, 32] {
+        let row = sample(limit).await.unwrap();
         println!(
-            "limit={limit} mib_s={} peak_cache_bytes={} peak_socket_depth={}",
-            row["mib_s"], row["peak_cache_bytes"], row["peak_socket_depth"]
+            "limit={limit} mib_s={} peak_cache_bytes={} peak_socket_depth={} peak_pending_bodies={}",
+            row["mib_s"], row["peak_cache_bytes"], row["peak_socket_depth"],row["peak_pending_bodies"]
         );
     }
 }
