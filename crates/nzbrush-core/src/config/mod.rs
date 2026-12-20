@@ -1268,6 +1268,8 @@ pub struct Config {
     pub fail_hopeless_jobs: bool,
     pub pause_on_missing_data: bool,
     pub watch_stable_secs: u64,
+    pub article_retry_ms: u64,
+    pub article_read_kib: u64,
     pub max_art_tries: u32,
     pub top_only: bool,
     pub bandwidth_limit_bps: u64,
@@ -1487,6 +1489,8 @@ impl Default for Config {
             fail_hopeless_jobs: true,
             pause_on_missing_data: false,
             watch_stable_secs: 0,
+            article_retry_ms: 50,
+            article_read_kib: 0,
             max_art_tries: 3,
             top_only: false,
             bandwidth_limit_bps: 0,
@@ -1659,6 +1663,7 @@ impl Config {
     /// Apply global socket defaults only to NNTP connections, never HTTP fetches.
     pub fn nntp_network(&self) -> ProxyConfig {
         ProxyConfig {
+            article_read_kib: self.article_read_kib.min(1024) as usize,
             nntp_ipv4_only: !self.ipv6_servers,
             outgoing_nntp_ip: self.outgoing_nntp_ip.trim().to_owned(),
             // HTTPS trust anchors do not affect NNTP sockets or CONNECT tunnels.

@@ -7,7 +7,7 @@ use super::slots::DynamicGroupNotify;
 use super::{
     safe_nntp_err, ArticleProviderContext, FetchWorkResult, ProviderAuthFailure, ProviderPool,
     ProviderRuntime, ProviderWaitScope, RequiredServerFailure, StreamControl,
-    TemporaryProviderDecision, TemporaryProviderUnavailable, TRANSIENT_RETRY_BACKOFF,
+    TemporaryProviderDecision, TemporaryProviderUnavailable,
 };
 use crate::protocol::NntpError;
 use parking_lot::Mutex;
@@ -346,7 +346,7 @@ impl ProviderPool {
                         emitted_ok: true,
                     };
                 }
-                _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                _ = tokio::time::sleep(self.retry_delay()) => {}
             }
         }
         ConnRecovery::Retry

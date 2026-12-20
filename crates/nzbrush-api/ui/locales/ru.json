@@ -1609,5 +1609,7 @@
   "Allow different releases": "Разрешить разные релизы",
   "Skip duplicate checks": "Не проверять дубликаты",
   "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "Отключение проверки действует только для ленты. При загрузке NZB и переходе на другие сайты сертификаты по-прежнему проверяются.",
-  "Wait for an unchanged file before automatic import (seconds)": "Время без изменений файла до автоимпорта (секунды)"
+  "Wait for an unchanged file before automatic import (seconds)": "Время без изменений файла до автоимпорта (секунды)",
+  "NNTP reconnect delay (ms)": "Пауза перед переподключением NNTP (мс)",
+  "Maximum NNTP read size (KiB, 0 = automatic)": "Размер чтения NNTP (КиБ, 0 = авто)"
 }

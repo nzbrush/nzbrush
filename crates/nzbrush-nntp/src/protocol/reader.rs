@@ -23,6 +23,7 @@ enum BodyScanState {
 /// Uses a reusable 256 KiB read buffer and bulk-copy dot-unstuffing across chunk boundaries.
 pub struct NntpStreamReader {
     buf: Vec<u8>,
+    max_read: usize,
     pos: usize,
     filled: usize,
     bytes_consumed: u64,
@@ -40,8 +41,19 @@ impl NntpStreamReader {
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_read_limit(capacity, 0)
+    }
+
+    pub(crate) fn with_read_limit(capacity: usize, kib: usize) -> Self {
+        let max_read = if kib == 0 {
+            capacity
+        } else {
+            kib.min(1024) * 1024
+        }
+        .max(64);
         Self {
-            buf: vec![0u8; capacity.max(64)],
+            max_read,
+            buf: vec![0u8; max_read.max(capacity.min(MAX_LINE_BYTES))],
             pos: 0,
             filled: 0,
             bytes_consumed: 0,
@@ -104,8 +116,12 @@ impl NntpStreamReader {
             }
         }
 
+        let end = self
+            .buf
+            .len()
+            .min(self.filled.saturating_add(self.max_read));
         let n = reader
-            .read(&mut self.buf[self.filled..])
+            .read(&mut self.buf[self.filled..end])
             .await
             .map_err(map_io_error)?;
         if n == 0 {
@@ -659,4 +675,13 @@ unsafe fn find_lf_dot_neon(avail: &[u8]) -> Option<usize> {
 #[cfg(test)]
 pub(super) fn find_lf_dot_scalar(avail: &[u8]) -> Option<usize> {
     avail.windows(2).position(|s| s == b"\n.").map(|i| i + 1)
+}
+
+#[tokio::test]
+async fn small_read_cap_preserves_long_lines() {
+    let mut r = NntpStreamReader::with_read_limit(65536, 1);
+    let bytes = [vec![65u8; 4096], b"\r\n".to_vec()].concat();
+    let mut src = bytes.as_slice();
+    assert_eq!(r.fill_more(&mut src).await.unwrap(), 1024);
+    assert_eq!(r.read_line(&mut src).await.unwrap().len(), 4096);
 }

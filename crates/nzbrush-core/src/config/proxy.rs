@@ -71,6 +71,8 @@ pub struct ProxyConfig {
     #[serde(skip)]
     pub nntp_ipv4_only: bool,
     #[serde(skip)]
+    pub article_read_kib: usize,
+    #[serde(skip)]
     pub outgoing_nntp_ip: String,
     /// SOCKS5 URL e.g. `socks5://user:pass@127.0.0.1:1080` or `socks5h://...`.
     pub socks5_url: Option<String>,

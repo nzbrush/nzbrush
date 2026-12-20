@@ -174,7 +174,7 @@ impl NntpConnection {
         };
         let mut conn = Self {
             transport,
-            reader: NntpStreamReader::with_capacity(reader_cap),
+            reader: NntpStreamReader::with_read_limit(reader_cap, proxy.article_read_kib),
             write_buf: Vec::with_capacity(16 * 1024),
             timeout,
             current_group: None,

@@ -1046,7 +1046,7 @@
     ]);
     const boolOptions = [[1, I18N.t("Enabled")], [0, I18N.t("Disabled")]];
     const groups = [
-      [I18N.t("Network and connections"), ["articles_per_request", "adaptive_pipeline", "max_pipeline_depth", "adaptive_connections"]],
+      [I18N.t("Network and connections"), ["articles_per_request", "adaptive_pipeline", "max_pipeline_depth", "adaptive_connections", "article_retry_ms", "article_read_kib"]],
       [I18N.t("Download scheduling"), ["max_inflight_articles", "tail_hedging", "tail_hedge_delay_ms"]],
       [I18N.t("Disk and cache"), ["storage_io_profile", "article_cache_limit_bytes", "max_open_file_handles", "hard_linking", "hard_linking_ignore_ext"]],
       [I18N.t("Verification and repair"), ["par2_streaming_verify", "par2_full_md5_verify", "par2_inplace", "par2_threads", "par2_memory_mb", "par2_time_limit_secs", "quick_check_ext_ignore"]],

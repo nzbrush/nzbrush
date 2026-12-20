@@ -41,8 +41,6 @@ pub(super) fn safe_nntp_err(err: &NntpError) -> String {
     redact_urls_in_text(&err.to_string())
 }
 
-/// Brief backoff before reconnecting after a transient server error (e.g., 503 or transient 502).
-pub(super) const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 /// Default base backoff when a provider rejects connections due to concurrent IP/connection limits.
 const DEFAULT_CONNECTION_LIMIT_BACKOFF_BASE: Duration = Duration::from_secs(2);
 /// Upper cap for exponential backoff on connection/IP limit responses.
@@ -687,6 +685,7 @@ pub struct ProviderPool {
     downstream_backpressure: Arc<AtomicBool>,
     busy_writers: Arc<Mutex<usize>>,
     backpressure_telemetry: Arc<BackpressureTelemetry>,
+    retry_ms: AtomicUsize,
     max_art_tries: AtomicUsize,
     limiter: Arc<BandwidthLimiter>,
     pub total_bytes_downloaded: AtomicU64,
@@ -731,6 +730,7 @@ impl ProviderPool {
             downstream_backpressure: Arc::new(AtomicBool::new(false)),
             busy_writers: Arc::new(Mutex::new(0)),
             backpressure_telemetry: Arc::new(BackpressureTelemetry::new()),
+            retry_ms: AtomicUsize::new(50),
             max_art_tries: AtomicUsize::new(max_art_tries.max(1) as usize),
             limiter: Arc::new(BandwidthLimiter::new(bandwidth_limit_bps)),
             total_bytes_downloaded: AtomicU64::new(0),
@@ -755,6 +755,7 @@ impl ProviderPool {
             downstream_backpressure: Arc::clone(&self.downstream_backpressure),
             busy_writers: Arc::clone(&self.busy_writers),
             backpressure_telemetry: Arc::clone(&self.backpressure_telemetry),
+            retry_ms: AtomicUsize::new(self.retry_ms.load(Ordering::Relaxed)),
             max_art_tries: AtomicUsize::new(self.max_art_tries.load(Ordering::Relaxed)),
             limiter: Arc::clone(&self.limiter),
             total_bytes_downloaded: AtomicU64::new(0),
@@ -795,7 +796,15 @@ impl ProviderPool {
         }
     }
 
+    fn retry_delay(&self) -> Duration {
+        Duration::from_millis(self.retry_ms.load(Ordering::Relaxed) as u64)
+    }
+
     pub fn sync_tuning(&self, settings: &nzbrush_core::config::Config) {
+        self.retry_ms.store(
+            settings.article_retry_ms.min(5000) as usize,
+            Ordering::Relaxed,
+        );
         let providers = self.providers.lock();
         let changed = self
             .no_penalties
@@ -1198,7 +1207,7 @@ impl ProviderPool {
             if attempt >= max_tries || !matches!(result, Err(NntpError::ConnectFailed(_))) {
                 break result;
             }
-            tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
+            tokio::time::sleep(self.retry_delay()).await;
             attempt += 1;
             self.total_retries.fetch_add(1, Ordering::Relaxed);
         };

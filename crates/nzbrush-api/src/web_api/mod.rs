@@ -876,6 +876,8 @@ const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
     special_spec!("max_pipeline_depth", "integer", "hot", "Maximum pipeline depth (0 = automatic)", max_pipeline_depth),
     special_spec!("adaptive_connections", "boolean", "hot", "Reduce connections when fewer deliver the same speed", adaptive_connections),
     special_spec!("watch_stable_secs", "integer", "next_cycle", "Wait for an unchanged file before automatic import (seconds)", watch_stable_secs),
+    special_spec!("article_retry_ms", "integer", "hot", "NNTP reconnect delay (ms)", article_retry_ms),
+    special_spec!("article_read_kib", "integer", "next_use", "Maximum NNTP read size (KiB, 0 = automatic)", article_read_kib),
     special_spec!("tail_hedging", "boolean", "next_use", "Retry stalled final articles in parallel (uses extra traffic)", tail_hedging),
     special_spec!("tail_hedge_delay_ms", "integer", "next_use", "Wait before duplicate requests (ms)", tail_hedge_delay_ms),
     special_spec!("max_concurrent_unpack", "integer", "hot", "Concurrent extractions per storage path (0 = automatic)", max_concurrent_unpack),
@@ -950,6 +952,8 @@ pub(crate) fn special_range(key: &str) -> Option<(usize, usize)> {
     match key {
         "max_pipeline_depth" => Some((0, 64)),
         "watch_stable_secs" => Some((0, 86400)),
+        "article_retry_ms" => Some((0, 5000)),
+        "article_read_kib" => Some((0, 1024)),
         "tail_hedge_delay_ms" => Some((500, 30000)),
         "max_concurrent_unpack" => Some((0, 4)),
         "max_open_file_handles" => Some((4, 1024)),

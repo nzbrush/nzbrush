@@ -1609,5 +1609,7 @@
   "Allow different releases": "Consenti versioni diverse",
   "Skip duplicate checks": "Salta il controllo dei duplicati",
   "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "La disattivazione vale solo per il feed. I download NZB e i reindirizzamenti verso altri siti continuano a verificare i certificati.",
-  "Wait for an unchanged file before automatic import (seconds)": "Attesa senza modifiche prima dell’importazione automatica (secondi)"
+  "Wait for an unchanged file before automatic import (seconds)": "Attesa senza modifiche prima dell’importazione automatica (secondi)",
+  "NNTP reconnect delay (ms)": "Attesa riconnessione NNTP (ms)",
+  "Maximum NNTP read size (KiB, 0 = automatic)": "Lettura massima NNTP (KiB, 0 = automatica)"
 }

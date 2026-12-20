@@ -181,6 +181,8 @@ fn build_misc_config_map(
         "keep_broken_archives": cfg.keep_broken_archives,
         "fail_hopeless_jobs": cfg.fail_hopeless_jobs,
         "watch_stable_secs": cfg.watch_stable_secs,
+        "article_retry_ms": cfg.article_retry_ms,
+        "article_read_kib": cfg.article_read_kib,
         "max_art_tries": cfg.max_art_tries,
         "pre_check": cfg.pre_check,
         "propagation_delay": cfg.propagation_delay_mins,

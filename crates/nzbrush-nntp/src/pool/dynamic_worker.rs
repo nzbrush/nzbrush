@@ -1404,7 +1404,7 @@ impl ProviderPool {
                         );
                         break;
                     }
-                    let need_backoff = matches!(e, NntpError::ServiceUnavailable(_));
+                    let need_backoff = e.is_transient_reconnectable();
                     if matches!(
                         self.recover_dynamic_conn_error(
                             &env,
