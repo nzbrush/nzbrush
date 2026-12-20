@@ -360,6 +360,8 @@ impl NzbEngine {
             pause_on_post_processing: AtomicBool::new(pause_on_post_processing),
             preserve_paused_state: AtomicBool::new(preserve),
             global_paused: AtomicBool::new(false),
+            scan_paused: AtomicBool::new(false),
+            scheduled_resume: Mutex::new(None),
             pp_paused: AtomicBool::new(false),
             download_floor_paused: AtomicBool::new(false),
             quota_paused: AtomicBool::new(false),

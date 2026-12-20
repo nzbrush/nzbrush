@@ -10,6 +10,7 @@ pub(super) fn valid(method: &str, args: &[Value]) -> bool {
     match (method, args) {
         ("postqueue", [] | [_]) | ("listfiles", []) => true,
         ("listfiles", [from, to, _]) => from == 0 && to == 0,
+        ("loadlog", [id, from, count]) => id != 0 && (from == 0 || count == 0),
         ("log", [from, count]) => from == 0 || count == 0,
         _ => false,
     }
@@ -17,7 +18,7 @@ pub(super) fn valid(method: &str, args: &[Value]) -> bool {
 
 pub(super) fn read(e: &Arc<NzbEngine>, method: &str, args: &[Value]) -> Option<Value> {
     let cfg = e.config_snapshot();
-    let secrets = collect_config_secrets(&cfg);
+    let secrets = rpc_secrets(&cfg);
     let clean = |s: &str| {
         nzbrush_core::logging::redact_braced_passwords(&scrub_secrets_in_text(s, &secrets))
     };
@@ -25,6 +26,19 @@ pub(super) fn read(e: &Arc<NzbEngine>, method: &str, args: &[Value]) -> Option<V
     let mut out = vec![];
     let entry = |(id, r): (u64, nzbrush_core::logging::RuntimeLogEntry)| json!({"ID":id,"Time":r.time,"Kind":if r.level_name=="TRACE" {"DETAIL"}else{&r.level_name},"Text":clean(&r.message)});
     match method {
+        "loadlog" => {
+            if let Some(key) = e.state_store().rpc_job_key(n(0) as i32).ok()? {
+                out = e
+                    .numbered_logs(n(1), 0)
+                    .into_iter()
+                    .filter(|(_, r)| r.nzo_id.as_ref() == Some(&key))
+                    .map(entry)
+                    .collect();
+                if n(2) > 0 {
+                    out.drain(..out.len().saturating_sub(n(2) as usize));
+                }
+            }
+        }
         "log" => {
             out = e
                 .numbered_logs(n(0), n(1) as usize)

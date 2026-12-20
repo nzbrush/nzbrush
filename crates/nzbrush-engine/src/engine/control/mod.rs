@@ -476,6 +476,15 @@ impl NzbEngine {
     /// and return `true`.
     pub fn check_timed_pause_expiry(&self) -> bool {
         let now = Timestamp::now();
+        let resume_all = self
+            .scheduled_resume
+            .lock()
+            .take_if(|deadline| *deadline <= now)
+            .is_some();
+        if resume_all {
+            self.set_scan_paused(false);
+            self.resume_pp();
+        }
         let (resumed, provider_expired) = {
             let mut timer = self.pause_until.lock();
             let mut provider = self.provider_limit_backoff_until.lock();
@@ -487,7 +496,10 @@ impl NzbEngine {
                     self.pool.clear_provider_backoffs_for_auto_retry();
                 }
             }
-            let resumed = timer.is_some_and(|until| until <= now)
+            if resume_all {
+                self.save_user_pause(0);
+            }
+            let resumed = (resume_all || timer.is_some_and(|until| until <= now))
                 && self.release_user_pause(&mut timer, *provider);
             (resumed, provider_expired)
         };
@@ -649,6 +661,26 @@ impl NzbEngine {
         self.global_paused.load(Ordering::SeqCst)
             || self.quota_paused.load(Ordering::SeqCst)
             || self.download_floor_paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_scan_paused(&self, paused: bool) {
+        self.scan_paused.store(paused, Ordering::Release);
+    }
+
+    pub fn is_scan_paused(&self) -> bool {
+        self.scan_paused.load(Ordering::Acquire)
+    }
+
+    /// Independent from the download pause, which may include a provider hold.
+    pub fn schedule_resume(&self, seconds: u32) {
+        *self.scheduled_resume.lock() = (seconds != 0).then(|| {
+            Timestamp::from_second(Timestamp::now().as_second() + i64::from(seconds)).unwrap()
+        });
+        self.notify_queue();
+    }
+
+    pub fn scheduled_resume_time(&self) -> Option<i64> {
+        self.scheduled_resume.lock().map(|t| t.as_second())
     }
 
     pub fn pause_pp(&self) {

@@ -23,6 +23,17 @@ mod edit;
 mod inspect;
 const MAX_RPC: usize = 32 * 1024 * 1024;
 
+fn rpc_secrets(cfg: &nzbrush_core::config::Config) -> Vec<String> {
+    let mut secrets = collect_config_secrets(cfg);
+    secrets.extend([
+        cfg.api_key.clone(),
+        cfg.nzb_key.clone(),
+        cfg.web_password.clone(),
+    ]);
+    secrets.extend(cfg.servers.iter().map(|s| s.password.clone()));
+    secrets
+}
+
 fn credential(headers: &HeaderMap) -> Option<String> {
     if let Some(key) = extract_header_api_key(headers) {
         return Some(key.to_owned());
@@ -122,14 +133,75 @@ pub(crate) async fn handle(
         .unwrap_or("")
         .to_owned();
     let method = method.as_str();
-    let inspection = matches!(method, "listfiles" | "postqueue" | "log").then(|| args.to_vec());
+    let inspection =
+        matches!(method, "listfiles" | "postqueue" | "log" | "loadlog").then(|| args.to_vec());
     let mut params = HashMap::new();
     let mut uploaded = None;
     let mut drone = None;
     let mut edit = None;
+    let number = args
+        .first()
+        .and_then(Value::as_u64)
+        .filter(|n| *n <= i32::MAX as u64);
+    let mut saved_rate = None;
+    let mut log_entry = None;
     let mode = match method {
+        "pausepost" if args.is_empty() => "pause_pp",
+        "resumepost" if args.is_empty() => "resume_pp",
+        "pausescan" | "resumescan" if args.is_empty() => "watched_now",
+        "scan" if matches!(args, [] | [Value::Bool(_)]) => "watched_now",
+        "shutdown" if args.is_empty() => "shutdown",
+        "reload" if args.is_empty() => "restart",
+        "saveconfig" => {
+            // The only persisted compatibility option. Reject arbitrary paths,
+            // credential fields and partial application of multi-option writes.
+            let [Value::Array(rows)] = args else {
+                return bad();
+            };
+            let [Value::Object(row)] = rows.as_slice() else {
+                return bad();
+            };
+            if row.len() != 2 || !row.get("Name").is_some_and(|n| n == "DownloadRate") {
+                return bad();
+            }
+            let Some(limit) = row
+                .get("Value")
+                .and_then(Value::as_str)
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n <= i32::MAX as u32)
+            else {
+                return bad();
+            };
+            saved_rate = Some(u64::from(limit) * 1024);
+            "set_config"
+        }
+        "loadconfig" if args.is_empty() => "get_config",
+        "rate" if args.len() == 1 && number.is_some() => "config",
+        "scheduleresume" if args.len() == 1 && number.is_some_and(|n| n <= 365 * 86400) => {
+            params.insert("name".into(), "set_pause".into());
+            "config"
+        }
+        "fetchfeed" if args.len() == 1 && number.is_some() => "rss_now",
+        "writelog" => {
+            let [Value::String(kind), Value::String(message)] = args else {
+                return bad();
+            };
+            let level = match kind.as_str() {
+                "WARNING" | "ERROR" => 0,
+                "INFO" => 1,
+                "DEBUG" => 2,
+                "DETAIL" => 3,
+                _ => return bad(),
+            };
+            if message.len() > 4096 || message.chars().any(char::is_control) {
+                return bad();
+            }
+            let clean = scrub_secrets_in_text(message, &rpc_secrets(&cfg));
+            log_entry = Some((level, format!("[{kind}] {clean}")));
+            "config"
+        }
         "listfiles" | "postqueue" if inspect::valid(method, args) => "queue",
-        "log" if inspect::valid(method, args) => "get_logs",
+        "log" | "loadlog" if inspect::valid(method, args) => "get_logs",
         "version" | "status" if args.is_empty() => "status",
         "config" if args.is_empty() => "get_config",
         "pausedownload" | "resumedownload" if args.is_empty() => {
@@ -183,6 +255,77 @@ pub(crate) async fn handle(
         // Download clients negotiate the NZBGet dialect with a numeric version.
         // Keep the application version separate from this compatibility level.
         "version" => json!("21.1"),
+        "pausescan" | "resumescan" => {
+            engine.set_scan_paused(method == "pausescan");
+            json!(true)
+        }
+        "scan" if !hidden => {
+            if engine.is_scan_paused() {
+                json!(false)
+            } else {
+                tokio::spawn(async move {
+                    let _ = engine.scan_watch_dir(false).await;
+                });
+                json!(true)
+            }
+        }
+        "scan" if engine.is_scan_paused() => json!(false),
+        "rate" => {
+            let limit = number.unwrap_or_default();
+            engine.set_speed_limit_spec(limit * 1024, (limit == 0).then_some(0));
+            json!(true)
+        }
+        "scheduleresume" => {
+            engine.schedule_resume(number.unwrap_or_default() as u32);
+            json!(true)
+        }
+        "fetchfeed" => {
+            let feed = number.unwrap_or_default() as usize;
+            let report = if feed == 0 {
+                engine.poll_rss(false).await
+            } else if let Some(f) = cfg.rss_feeds.get(feed - 1) {
+                engine.poll_single_rss_feed(&f.name, false).await
+            } else {
+                return bad();
+            };
+            json!(report.is_ok_and(|r| r.feeds_failed.is_empty()))
+        }
+        "writelog" => {
+            let Some((level, message)) = log_entry else {
+                return bad();
+            };
+            engine.record_log(level, "rpc", &message);
+            json!(true)
+        }
+        "saveconfig" => {
+            let Some(rate) = saved_rate else { return bad() };
+            let saved = tokio::task::spawn_blocking(move || {
+                engine.try_update_config_with(|c| {
+                    use nzbrush_core::error::NzbError;
+                    if c.config_lock || engine.auth_epoch() != epoch {
+                        return Err(NzbError::Config("Access denied".into()));
+                    }
+                    c.bandwidth_max_bps = rate;
+                    c.bandwidth_limit_bps = rate;
+                    c.speedlimit_percent = None;
+                    Ok(())
+                })
+            })
+            .await;
+            json!(matches!(saved, Ok(Ok(()))))
+        }
+        "loadconfig" => {
+            let Some(path) = engine.config_path() else {
+                return failed();
+            };
+            let Ok(Ok(disk)) =
+                tokio::task::spawn_blocking(move || nzbrush_core::config::Config::load_toml(&path))
+                    .await
+            else {
+                return failed();
+            };
+            client_config(&disk)
+        }
         "editqueue" => {
             let Some(request) = edit else { return bad() };
             let Ok(ok) = tokio::task::spawn_blocking(move || edit::apply(&engine, request)).await
@@ -191,7 +334,7 @@ pub(crate) async fn handle(
             };
             json!(ok.unwrap_or(false))
         }
-        "listfiles" | "postqueue" | "log" => {
+        "listfiles" | "postqueue" | "log" | "loadlog" => {
             let op = method.to_owned();
             let params = inspection.unwrap_or_default();
             let Ok(Some(v)) =
@@ -252,7 +395,7 @@ fn client_config(cfg: &nzbrush_core::config::Config) -> Value {
     use nzbrush_core::category::resolve_category_dir;
     use nzbrush_core::config::PostProcessLevel;
     let mut rows = Vec::new();
-    let secrets = collect_config_secrets(cfg);
+    let secrets = rpc_secrets(cfg);
     let mut push = |name: &str, value: &str| {
         rows.push(json!({"Name":name,"Value":scrub_secrets_in_text(value,&secrets)}))
     };
@@ -265,6 +408,7 @@ fn client_config(cfg: &nzbrush_core::config::Config) -> Value {
     };
     let default = cfg.categories.iter().find(|c| c.name == "*");
     let dir = resolve_category_dir(&cfg.complete_dir, default.map_or("", |c| &c.dir)).0;
+    push("DownloadRate", &(cfg.bandwidth_max_bps / 1024).to_string());
     push("DestDir", &dir.to_string_lossy());
     push("AppendCategoryDir", "no");
     push(
@@ -426,7 +570,7 @@ fn sizes(row: &mut Value, key: &str, bytes: u64) {
 
 fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value> {
     let cfg = engine.config_snapshot();
-    let secrets = collect_config_secrets(&cfg);
+    let secrets = rpc_secrets(&cfg);
     let clean = |s: &str| {
         nzbrush_core::logging::redact_braced_passwords(&scrub_secrets_in_text(s, &secrets))
     };
@@ -495,7 +639,7 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
         let standby = engine.standby_candidates().ok()?;
         if method == "status" {
             let d = engine.diagnostics();
-            let mut row = json!({"DownloadPaused":d.global_paused,"PostPaused":d.pp_paused,"DownloadRate":d.current_bytes_per_sec as u64,"DownloadLimit":d.bandwidth_limit_bps,"PostJobCount":jobs.iter().filter(|j|j.status.is_postproc()).count()});
+            let mut row = json!({"DownloadPaused":d.global_paused,"PostPaused":d.pp_paused,"ScanPaused":engine.is_scan_paused(),"ResumeTime":engine.scheduled_resume_time().or(d.pause_until_ts).unwrap_or_default(),"DownloadRate":d.current_bytes_per_sec as u64,"DownloadLimit":d.bandwidth_limit_bps,"PostJobCount":jobs.iter().filter(|j|j.status.is_postproc()).count()});
             sizes(
                 &mut row,
                 "RemainingSize",
@@ -717,6 +861,55 @@ mod tests {
                 body
             }
         };
+        for (cmd, field, paused) in [
+            ("pausepost", "PostPaused", true),
+            ("pausescan", "ScanPaused", true),
+            ("resumepost", "PostPaused", false),
+            ("resumescan", "ScanPaused", false),
+        ] {
+            assert_eq!(rpc(cmd, json!([])).await["result"], true);
+            assert_eq!(rpc("status", json!([])).await["result"][field], paused);
+        }
+        let options = json!([[{"Name":"DownloadRate","Value":"123"}]]);
+        assert_eq!(rpc("saveconfig", options.clone()).await["result"], true);
+        assert!(rpc("loadconfig", json!([])).await["result"]
+            .as_array()
+            .unwrap()
+            .contains(&options[0][0]));
+        assert!(rpc(
+            "saveconfig",
+            json!([[{"Name":"ControlPassword","Value":"x"}]])
+        )
+        .await
+        .get("error")
+        .is_some());
+        for limit in [100, 0] {
+            assert_eq!(rpc("rate", json!([limit])).await["result"], true);
+            assert_eq!(
+                rpc("status", json!([])).await["result"]["DownloadLimit"],
+                limit * 1024
+            );
+        }
+        assert_eq!(rpc("scheduleresume", json!([60])).await["result"], true);
+        assert!(api.engine.scheduled_resume_time().is_some());
+        assert!(!api.engine.is_global_paused());
+        assert_eq!(rpc("scheduleresume", json!([0])).await["result"], true);
+        assert_eq!(api.engine.scheduled_resume_time(), None);
+        assert_eq!(
+            rpc("writelog", json!(["INFO", "test-api-key"])).await["result"],
+            true
+        );
+        assert_eq!(rpc("loadlog", json!([1, 0, 10])).await["result"], json!([]));
+        api.engine.update_config(|c| c.config_lock = true);
+        for (cmd, args) in [
+            ("rate", json!([50])),
+            ("reload", json!([])),
+            ("shutdown", json!([])),
+            ("scheduleresume", json!([60])),
+        ] {
+            assert_eq!(post(cmd, args).send().await.unwrap().status(), 403);
+        }
+        api.engine.update_config(|c| c.config_lock = false);
         assert_eq!(rpc("postqueue", json!([0])).await["result"], json!([]));
         assert!(rpc("log", json!([0, 10])).await["result"].is_array());
         assert!(rpc("log", json!([1, 1])).await.get("error").is_some());

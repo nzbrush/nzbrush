@@ -603,6 +603,8 @@ pub struct NzbEngine {
     pause_on_post_processing: AtomicBool,
     preserve_paused_state: AtomicBool,
     global_paused: AtomicBool,
+    scan_paused: AtomicBool,
+    scheduled_resume: Mutex<Option<Timestamp>>,
     pp_paused: AtomicBool,
     download_floor_paused: AtomicBool,
     quota_paused: AtomicBool,

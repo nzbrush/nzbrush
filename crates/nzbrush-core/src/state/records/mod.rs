@@ -667,6 +667,17 @@ impl StateStore {
 impl StateStore {
     /// Numeric identifiers for external clients. Keep the same identity through
     /// queue/history transitions. Never recycle identifiers when history is purged.
+    pub fn rpc_job_key(&self, id: i32) -> Result<Option<String>> {
+        self.read_conn()
+            .query_row(
+                "SELECT nzo_id FROM rpc_job_ids WHERE rpc_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
     pub fn rpc_append_id(&self, job: &str, drone: Option<&str>) -> Result<i32> {
         // A poll may have allocated the ID before append returned.
         self.conn

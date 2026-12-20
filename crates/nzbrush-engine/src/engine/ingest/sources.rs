@@ -127,6 +127,9 @@ impl NzbEngine {
     ) -> Result<WatchScanReport> {
         let _watch_scan_guard = self.watch_scan_lock.lock().await;
         let mut report = WatchScanReport::default();
+        if self.is_scan_paused() {
+            return Ok(report);
+        }
         let (directory, stable) = {
             let cfg = self.config.lock();
             (

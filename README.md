@@ -196,6 +196,12 @@ The `version` method reports the compatible protocol dialect (21.1).
 The read-only `config` method exposes output directories, categories, unpack
 policy and day-based retention. Other supported methods are `status`, `pausedownload`, `resumedownload`,
 `listgroups`, `history`, `append`, `listfiles`, `postqueue`, `log` and `editqueue`.
+Management methods include `pausepost`, `resumepost`, `pausescan`, `resumescan`,
+`scan` (optional wait flag), `fetchfeed` (1-based feed number, 0 for all),
+`rate` (KiB/s), `scheduleresume` (seconds, 0 cancels the in-memory timer),
+`loadlog` (retained job messages), `writelog`, `shutdown` and `reload` (restart request).
+`loadconfig` reads the public subset from disk. `saveconfig` accepts only a single
+`DownloadRate` string option in KiB/s and updates the persistent bandwidth ceiling.
 Use file IDs from `listfiles` for file commands and NZBIDs for group commands.
 GroupDelete retains the private work for HistoryReturn. GroupFinalDelete skips
 retention. HistoryDelete hides a record and HistoryFinalDelete removes it.
