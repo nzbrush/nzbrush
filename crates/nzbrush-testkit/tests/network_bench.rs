@@ -47,6 +47,7 @@ struct Origin {
     missing_hits: AtomicUsize,
     link: Option<parking_lot::Mutex<Instant>>,
     connections: AtomicUsize,
+    link_bps: usize,
     rtt: u64,
     slow: bool,
     jitter: bool,
@@ -118,7 +119,7 @@ async fn serve(socket: TcpStream, src: Arc<Origin>, backup: bool) -> std::io::Re
                         let due = {
                             let mut next = link.lock();
                             *next = Instant::now().max(*next)
-                                + Duration::from_secs_f64(body.len() as f64 / LINK_BPS as f64);
+                                + Duration::from_secs_f64(body.len() as f64 / src.link_bps as f64);
                             *next
                         };
                         sleep_until(due).await;
@@ -183,6 +184,7 @@ fn fixture(case: &str, full: bool, index: usize, src: &mut Origin) -> (Workload,
         1
     };
     let size = match case {
+        "inflight" => 512 * MIB,
         "high-bdp" => 64 * MIB,
         "disk-pressure" => MIB,
         "missing-articles" => 16 * MIB,
@@ -287,12 +289,19 @@ const CASES: &[&str] = &[
     "repair-overlap",
 ];
 
-async fn run(case: &str, full: bool) -> Value {
+async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
     let single = matches!(case, "serial" | "pipeline");
     let local = LOCAL_CASES.contains(&case);
     let disk = case == "disk-pressure";
-    let high_bdp = case == "high-bdp";
-    let rtt = if high_bdp {
+    let high_bdp = case == "high-bdp" || inflight.is_some();
+    let link_bps = if inflight.is_some() {
+        105 * MIB
+    } else {
+        LINK_BPS
+    };
+    let rtt = if inflight.is_some() {
+        350
+    } else if high_bdp {
         200
     } else if case == "missing-articles" {
         50
@@ -305,6 +314,7 @@ async fn run(case: &str, full: bool) -> Value {
     };
     let mut src = Origin {
         rtt,
+        link_bps,
         link: high_bdp.then(|| parking_lot::Mutex::new(Instant::now())),
         slow: case == "slow-sockets",
         jitter: case == "jitter",
@@ -362,7 +372,9 @@ async fn run(case: &str, full: bool) -> Value {
                 cfg.servers.push(named_server_cfg("backup", port, 2, 1));
             }
             cfg.direct_unpack = true;
-            cfg.max_inflight_articles = if local {
+            cfg.max_inflight_articles = if let Some(limit) = inflight {
+                limit
+            } else if local {
                 128
             } else if full {
                 256
@@ -438,7 +450,7 @@ async fn run(case: &str, full: bool) -> Value {
     let hits = src.backup_hits.load(Relaxed);
     let misses = src.missing_hits.load(Relaxed);
     if high_bdp {
-        assert!(elapsed >= bytes as f64 / LINK_BPS as f64);
+        assert!(elapsed >= bytes as f64 / link_bps as f64);
     }
     if disk {
         assert!(diag.disk_write_ops > 0);
@@ -464,7 +476,7 @@ async fn run(case: &str, full: bool) -> Value {
         "peak_cache_bytes":diag.peak_cache_bytes,"disk_bytes_read":diag.disk_bytes_read,
         "disk_bytes_written":diag.disk_bytes_written,"disk_write_ops":diag.disk_write_ops,
         "rtt_ms":rtt,"connections":connections,"peak_socket_depth":peak,"backup_requests":hits,
-        "link_bytes_per_sec":if high_bdp { LINK_BPS } else { 0 },
+        "link_bytes_per_sec":if high_bdp { link_bps } else { 0 },
         "write_delay_ms":write_delay_ms,"primary_430":misses,
         "tail_requests":src.delayed_hits.load(Relaxed),"jobs":perf})
 }
@@ -472,7 +484,7 @@ async fn run(case: &str, full: bool) -> Value {
 async fn timed(case: &str, full: bool) -> Value {
     timeout(
         Duration::from_secs(if full { 900 } else { 60 }),
-        run(case, full),
+        run(case, full, None),
     )
     .await
     .unwrap_or_else(|_| panic!("{case} did not complete"))
@@ -560,5 +572,21 @@ async fn network_matrix() {
     if let Some(path) = std::env::var_os("NZB_BENCH_OUT") {
         let file = std::fs::File::create_new(path).unwrap();
         serde_json::to_writer_pretty(file, &report).unwrap();
+    }
+}
+
+/// Manual paired measurement. Keep the same fixture and alternate the first
+/// limit in each pair to reduce warm-up and ordering bias.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual release inflight sweep, 512 MiB per run"]
+async fn inflight_sweep() {
+    for limit in [256, 512, 512, 256, 256, 512, 512, 256] {
+        let row = timeout(Duration::from_secs(180), run("inflight", true, Some(limit)))
+            .await
+            .unwrap();
+        println!(
+            "limit={limit} mib_s={} peak_cache_bytes={} peak_socket_depth={}",
+            row["mib_s"], row["peak_cache_bytes"], row["peak_socket_depth"]
+        );
     }
 }
