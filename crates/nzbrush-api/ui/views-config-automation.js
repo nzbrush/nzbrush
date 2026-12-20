@@ -42,6 +42,9 @@
   const rssRuleActions = () => [
     ["accept", I18N.t("Accept")],
     ["accept_expression", I18N.t("Accept by expression")],
+    ["reject_expression", I18N.t("Reject by expression")],
+    ["requires_expression", I18N.t("Require expression match")],
+    ["options_expression", I18N.t("Apply options on match and continue")],
     ["reject", I18N.t("Reject")],
     ["requires", I18N.t("Requires")],
     ["requires_cat", I18N.t("Requires Category")],
@@ -708,6 +711,7 @@
 
           <h3>${esc(I18N.t("Ordered Filter Rules ("))}<span id="rss-rules-count">${editingRssFilters.length}</span>)</h3>
           <p class="muted">${esc(I18N.t("Accept by expression"))}: <code>category:TV &amp;&amp; title:1080p &amp;&amp; !title:CAM || min_size:1G &amp;&amp; max_size:4G &amp;&amp; max_age:7d</code></p>
+          <p class="muted">NZBGet · <code>nzbget:series ( 1080p | 2160p ) -sample age:&lt;7d size:&gt;1GB</code></p>
           <div id="rss-rules-list" class="stack"></div>
           <div class="row">
             <select id="rf-action">${uiOptions(rssRuleActions())}</select>
@@ -764,7 +768,7 @@
       const ruleScore = document.getElementById("rf-score");
       const updateScore = () => {
         document.getElementById("rss-score").disabled = !media.checked;
-        ruleScore.disabled = !media.checked || !["accept", "accept_expression"].includes(action.value);
+        ruleScore.disabled = !media.checked || !["accept", "accept_expression", "options_expression"].includes(action.value);
       };
       media.addEventListener("change", updateScore);
       action.addEventListener("change", updateScore);

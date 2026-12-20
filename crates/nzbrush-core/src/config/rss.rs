@@ -25,6 +25,9 @@ pub struct RssFilterRule {
 pub enum RssFilterAction {
     Accept,
     AcceptExpression,
+    RejectExpression,
+    RequiresExpression,
+    OptionsExpression,
     Reject,
     Requires,
     RequiresCat,

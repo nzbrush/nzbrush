@@ -548,6 +548,7 @@ impl NzbEngine {
                 .cloned();
             let eval = if feed.is_cart && feed.filters.is_empty() {
                 crate::rss::RssEvalOutcome {
+                    score_rule: None,
                     accepted: true,
                     matched_rule_index: None,
                     category: None,

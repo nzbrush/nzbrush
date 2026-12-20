@@ -1121,6 +1121,9 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
     let action = match action_s.as_str() {
         "accept" => RssFilterAction::Accept,
         "accept_expression" => RssFilterAction::AcceptExpression,
+        "reject_expression" => RssFilterAction::RejectExpression,
+        "requires_expression" => RssFilterAction::RequiresExpression,
+        "options_expression" => RssFilterAction::OptionsExpression,
         "reject" => RssFilterAction::Reject,
         "requires" => RssFilterAction::Requires,
         "requires_cat" => RssFilterAction::RequiresCat,
@@ -1130,7 +1133,7 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
         "from_season_episode" => RssFilterAction::FromSeasonEpisode,
         _ => {
             return Err(format!(
-                "Unknown RSS filter action '{action_s}' (expected accept, accept_expression, reject, requires, requires_cat, min_size, max_size, max_age, or from_season_episode)"
+                "Unknown RSS filter action '{action_s}' (expected accept, accept_expression, reject_expression, requires_expression, options_expression, reject, requires, requires_cat, min_size, max_size, max_age, or from_season_episode)"
             ));
         }
     };
@@ -1139,7 +1142,13 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
         .and_then(|x| x.as_str())
         .ok_or_else(|| "RSS filter rule missing string 'pattern'".to_string())?
         .to_string();
-    if matches!(action, RssFilterAction::AcceptExpression) {
+    if matches!(
+        action,
+        RssFilterAction::AcceptExpression
+            | RssFilterAction::RejectExpression
+            | RssFilterAction::RequiresExpression
+            | RssFilterAction::OptionsExpression
+    ) {
         nzbrush_engine::rss::validate_rss_expression(&pattern)?;
     }
     let dupe_score = v
@@ -1154,10 +1163,12 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
     if dupe_score.is_some()
         && !matches!(
             action,
-            RssFilterAction::Accept | RssFilterAction::AcceptExpression
+            RssFilterAction::Accept
+                | RssFilterAction::AcceptExpression
+                | RssFilterAction::OptionsExpression
         )
     {
-        return Err("Only accept rules support dupe_score".into());
+        return Err("Only accept and options rules support dupe_score".into());
     }
     Ok(RssFilterRule {
         dupe_score,

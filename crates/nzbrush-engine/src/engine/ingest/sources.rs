@@ -1047,6 +1047,7 @@ impl NzbEngine {
 
                 let eval = if feed.is_cart && feed.filters.is_empty() {
                     crate::rss::RssEvalOutcome {
+                        score_rule: None,
                         accepted: true,
                         matched_rule_index: None,
                         category: None,
@@ -1092,7 +1093,7 @@ impl NzbEngine {
                 }
 
                 let (dupe_key, dupe_score) =
-                    crate::rss::media_candidate(feed, &safe_title, eval.matched_rule_index);
+                    crate::rss::media_candidate(feed, &safe_title, eval.score_rule);
                 let opts = AddJobOptions {
                     dupe_key,
                     dupe_score,
@@ -1273,7 +1274,7 @@ impl NzbEngine {
         let mut matched = reevaluate_stored_feed_items(&self.store, &feed)?;
         if feed.dupe_by_media && matched.len() > 1 {
             rank_rss_candidates(&mut matched, |(item, eval)| {
-                crate::rss::media_candidate(&feed, &item.title, eval.matched_rule_index)
+                crate::rss::media_candidate(&feed, &item.title, eval.score_rule)
             });
         }
         let mut added = Vec::new();
@@ -1303,7 +1304,7 @@ impl NzbEngine {
                 item.url.clone()
             };
             let (dupe_key, dupe_score) =
-                crate::rss::media_candidate(&feed, &item.title, eval.matched_rule_index);
+                crate::rss::media_candidate(&feed, &item.title, eval.score_rule);
             let opts = AddJobOptions {
                 dupe_key,
                 dupe_score,
