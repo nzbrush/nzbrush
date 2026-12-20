@@ -468,6 +468,12 @@ pub struct IndexerSearchQuery {
     pub tvdbid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmdbid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traktid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tvmazeid: Option<String>,
 }
 
 fn normalize_imdb_id(raw: Option<&str>) -> Result<Option<String>, String> {
@@ -603,7 +609,7 @@ impl IndexerSearchQuery {
                 ep: None,
                 imdbid: None,
                 tvdbid: None,
-                tmdbid: None,
+                ..Default::default()
             },
             NewznabSearchType::TvSearch => Self {
                 search_type,
@@ -614,6 +620,7 @@ impl IndexerSearchQuery {
                 imdbid,
                 tvdbid,
                 tmdbid,
+                ..Default::default()
             },
             NewznabSearchType::Movie => Self {
                 search_type,
@@ -624,9 +631,24 @@ impl IndexerSearchQuery {
                 imdbid,
                 tvdbid: None,
                 tmdbid,
+                ..Default::default()
             },
         };
         Ok(normalized)
+    }
+
+    pub fn with_tv_ids(
+        mut self,
+        rid: Option<&str>,
+        trakt: Option<&str>,
+        maze: Option<&str>,
+    ) -> Result<Self, String> {
+        if self.search_type == NewznabSearchType::TvSearch {
+            self.rid = normalize_numeric_id("rid", rid)?;
+            self.traktid = normalize_numeric_id("traktid", trakt)?;
+            self.tvmazeid = normalize_numeric_id("tvmazeid", maze)?;
+        }
+        Ok(self)
     }
 
     /// Return whether at least one structured media ID applicable to `search_type` is present.
@@ -634,7 +656,12 @@ impl IndexerSearchQuery {
         match self.search_type {
             NewznabSearchType::Search => false,
             NewznabSearchType::TvSearch => {
-                self.imdbid.is_some() || self.tvdbid.is_some() || self.tmdbid.is_some()
+                self.imdbid.is_some()
+                    || self.tvdbid.is_some()
+                    || self.rid.is_some()
+                    || self.tvmazeid.is_some()
+                    || self.traktid.is_some()
+                    || self.tmdbid.is_some()
             }
             NewznabSearchType::Movie => self.imdbid.is_some() || self.tmdbid.is_some(),
         }
@@ -644,8 +671,7 @@ impl IndexerSearchQuery {
     pub fn validate_executable(&self) -> Result<(), String> {
         if self.query.is_empty() && !self.has_active_structured_id() {
             return Err(
-                "Search query 'q' is required (or provide imdbid, tvdbid, or tmdbid for tvsearch/movie)"
-                    .to_string(),
+                "Search query 'q' is required (or provide a supported TV or movie ID)".to_string(),
             );
         }
         Ok(())
@@ -1412,6 +1438,15 @@ async fn query_single_indexer_scheduled(
                 if let Some(ref ep) = query.ep {
                     if !ep.is_empty() {
                         pairs.append_pair("ep", ep);
+                    }
+                }
+                for (name, value) in [
+                    ("rid", &query.rid),
+                    ("traktid", &query.traktid),
+                    ("tvmazeid", &query.tvmazeid),
+                ] {
+                    if let Some(v) = value {
+                        pairs.append_pair(name, v);
                     }
                 }
                 if let Some(ref tvdb) = query.tvdbid {

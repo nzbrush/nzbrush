@@ -1251,6 +1251,15 @@ async fn test_indexer_caps_caching_refresh_test_warming_auth_and_structured_sear
     );
     assert_eq!(search_hits.load(Ordering::SeqCst), 4);
 
+    for key in ["rid", "traktid", "tvmazeid"] {
+        let query = format!("mode=search_indexers&search_type=tvsearch&{key}=42");
+        assert_eq!(api.get_status(&format!("{query}x")).await, 400);
+        let response = api.get_json(&query).await;
+        assert_eq!(response["search"]["cached"], false, "{response}");
+        assert_eq!(recorded_queries.lock().last().unwrap()[key], "42");
+        assert_eq!(api.get_json(&query).await["search"]["cached"], true);
+    }
+
     // Verify outbound Newznab parameters recorded on the mock server.
     let reqs = recorded_queries.lock().clone();
     assert_eq!(reqs[0].get("t").map(String::as_str), Some("movie"));

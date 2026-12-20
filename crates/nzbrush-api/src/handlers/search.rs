@@ -168,7 +168,14 @@ async fn search_response(
         params.get("imdbid").map(|s| s.as_str()),
         params.get("tvdbid").map(|s| s.as_str()),
         params.get("tmdbid").map(|s| s.as_str()),
-    ) {
+    )
+    .and_then(|query| {
+        query.with_tv_ids(
+            params.get("rid").map(String::as_str),
+            params.get("traktid").map(String::as_str),
+            params.get("tvmazeid").map(String::as_str),
+        )
+    }) {
         Ok(sq) => sq,
         Err(msg) => {
             return (
@@ -537,9 +544,9 @@ pub(super) async fn handle_indexer_caps(
                     "movie": true,
                 },
                 "supported_params": {
-                    "tvsearch": ["q", "season", "ep", "tvdbid", "imdbid", "tmdbid"],
+                    "tvsearch": ["q", "season", "ep", "tvdbid", "imdbid", "tmdbid", "rid", "traktid", "tvmazeid"],
                     "movie": ["q", "imdbid", "tmdbid"],
-                    "all": ["q", "season", "ep", "tvdbid", "imdbid", "tmdbid"],
+                    "all": ["q", "season", "ep", "tvdbid", "imdbid", "tmdbid", "rid", "traktid", "tvmazeid"],
                 },
                 "max_limit": Value::Null,
                 "indexers": [],
@@ -772,9 +779,9 @@ pub(super) async fn handle_indexer_caps(
                 "movie": true,
             }),
             json!({
-                "tvsearch": ["q", "season", "ep", "tvdbid", "imdbid", "tmdbid"],
+                "tvsearch": ["q", "season", "ep", "tvdbid", "imdbid", "tmdbid", "rid", "traktid", "tvmazeid"],
                 "movie": ["q", "imdbid", "tmdbid"],
-                "all": ["q", "season", "ep", "tvdbid", "imdbid", "tmdbid"],
+                "all": ["q", "season", "ep", "tvdbid", "imdbid", "tmdbid", "rid", "traktid", "tvmazeid"],
             }),
         )
     };

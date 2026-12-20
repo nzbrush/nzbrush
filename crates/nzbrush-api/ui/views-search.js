@@ -107,6 +107,9 @@
     if (st.searchType === "tvsearch") {
       return Boolean(
         String(st.searchTvdbId || "").trim() ||
+        String(st.searchRageId || "").trim() ||
+        String(st.searchTraktId || "").trim() ||
+        String(st.searchMazeId || "").trim() ||
         String(st.searchImdbId || "").trim() ||
         String(st.searchTmdbId || "").trim()
       );
@@ -137,11 +140,17 @@
     const seasonEl = document.getElementById("search-season");
     const epEl = document.getElementById("search-ep");
     const tvdbEl = document.getElementById("search-tvdbid");
+    const rageEl = document.getElementById("search-rid");
+    const traktEl = document.getElementById("search-traktid");
+    const mazeEl = document.getElementById("search-tvmazeid");
     const imdbEl = document.getElementById("search-imdbid");
     const tmdbEl = document.getElementById("search-tmdbid");
     if (seasonEl) seasonEl.hidden = !isTv;
     if (epEl) epEl.hidden = !isTv;
     if (tvdbEl) tvdbEl.hidden = !isTv;
+    if (rageEl) rageEl.hidden = !isTv;
+    if (traktEl) traktEl.hidden = !isTv;
+    if (mazeEl) mazeEl.hidden = !isTv;
     if (imdbEl) imdbEl.hidden = !(isTv || isMovie);
     if (tmdbEl) tmdbEl.hidden = !(isTv || isMovie);
 
@@ -616,6 +625,9 @@
       if (String(st.searchSeason || "").trim()) params.season = String(st.searchSeason).trim();
       if (String(st.searchEp || "").trim()) params.ep = String(st.searchEp).trim();
       if (String(st.searchTvdbId || "").trim()) params.tvdbid = String(st.searchTvdbId).trim();
+      if (String(st.searchRageId || "").trim()) params.rid = String(st.searchRageId).trim();
+      if (String(st.searchTraktId || "").trim()) params.traktid = String(st.searchTraktId).trim();
+      if (String(st.searchMazeId || "").trim()) params.tvmazeid = String(st.searchMazeId).trim();
       if (String(st.searchImdbId || "").trim()) params.imdbid = String(st.searchImdbId).trim();
       if (String(st.searchTmdbId || "").trim()) params.tmdbid = String(st.searchTmdbId).trim();
     } else if (st.searchType === "movie") {
@@ -791,6 +803,9 @@
       ["search-season", "searchSeason"],
       ["search-ep", "searchEp"],
       ["search-tvdbid", "searchTvdbId"],
+      ["search-rid", "searchRageId"],
+      ["search-traktid", "searchTraktId"],
+      ["search-tvmazeid", "searchMazeId"],
       ["search-imdbid", "searchImdbId"],
       ["search-tmdbid", "searchTmdbId"],
     ]) {
@@ -808,6 +823,9 @@
       APP.state.searchSeason = document.getElementById("search-season").value;
       APP.state.searchEp = document.getElementById("search-ep").value;
       APP.state.searchTvdbId = document.getElementById("search-tvdbid").value;
+      APP.state.searchRageId = document.getElementById("search-rid").value;
+      APP.state.searchTraktId = document.getElementById("search-traktid").value;
+      APP.state.searchMazeId = document.getElementById("search-tvmazeid").value;
       APP.state.searchImdbId = document.getElementById("search-imdbid").value;
       APP.state.searchTmdbId = document.getElementById("search-tmdbid").value;
       if (!hasRunnableSearch(APP.state)) {
@@ -940,6 +958,9 @@
       "search-season",
       "search-ep",
       "search-tvdbid",
+      "search-rid",
+      "search-traktid",
+      "search-tvmazeid",
       "search-imdbid",
       "search-tmdbid",
     ]) {

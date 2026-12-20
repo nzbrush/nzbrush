@@ -542,6 +542,9 @@
     searchEp: "",
     searchImdbId: "",
     searchTvdbId: "",
+    searchRageId: "",
+    searchTraktId: "",
+    searchMazeId: "",
     searchTmdbId: "",
     searchCaps: null,
     searchCapsLoading: false,
@@ -830,6 +833,9 @@
     state.searchEp = "";
     state.searchImdbId = "";
     state.searchTvdbId = "";
+    state.searchRageId = "";
+    state.searchTraktId = "";
+    state.searchMazeId = "";
     state.searchTmdbId = "";
     state.searchCaps = null;
     state.searchCapsLoading = false;
