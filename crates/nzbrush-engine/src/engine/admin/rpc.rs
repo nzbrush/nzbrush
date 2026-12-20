@@ -64,6 +64,35 @@ impl NzbEngine {
         let size = offset.unsigned_abs().min(10000) as usize;
         match cmd {
             "filepause" | "fileresume" => self.store.rpc_pause_files(id, files, cmd == "filepause"),
+            "filedelete" => {
+                let cfg = self.config_snapshot();
+                let dir = canonical_or_normalized(&job.work_dir);
+                if !dir.starts_with(canonical_or_normalized(&cfg.download_dir))
+                    || is_protected_root_dir(&dir, &cfg)
+                    || dir.starts_with(canonical_or_normalized(&cfg.admin_dir))
+                    || self.is_dir_shared_with_other_records(&dir, id)
+                    || job.work_dir.is_symlink()
+                {
+                    return Ok(false);
+                }
+                let rows = self.store.get_job_files(id)?;
+                for &idx in files {
+                    if !rows.iter().any(|f| {
+                        f.file_index == idx
+                            && !f.completed
+                            && !f.deleted
+                            && Path::new(&f.filename).file_name() == Some(f.filename.as_ref())
+                    }) {
+                        return Ok(false);
+                    }
+                }
+                for &idx in files {
+                    if !self.delete_job_file(id, idx)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             "filereorder" => self.store.rpc_reorder_files(id, files),
             "filemovetop" => self.store.reorder_job_files(id, files, 0),
             "filemovebottom" => self.store.reorder_job_files(id, files, usize::MAX),

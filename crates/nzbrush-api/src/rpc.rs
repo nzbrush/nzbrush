@@ -19,6 +19,7 @@ use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
+mod edit;
 mod inspect;
 const MAX_RPC: usize = 32 * 1024 * 1024;
 
@@ -125,6 +126,7 @@ pub(crate) async fn handle(
     let mut params = HashMap::new();
     let mut uploaded = None;
     let mut drone = None;
+    let mut edit = None;
     let mode = match method {
         "listfiles" | "postqueue" if inspect::valid(method, args) => "queue",
         "log" if inspect::valid(method, args) => "get_logs",
@@ -155,36 +157,11 @@ pub(crate) async fn handle(
             }
         }
         "editqueue" => {
-            let (command, ids) = match args {
-                [cmd, p, Value::Array(ids)] if p == "" => (cmd, ids),
-                [cmd, offset, p, Value::Array(ids)] if p == "" && offset.as_i64() == Some(0) => {
-                    (cmd, ids)
-                }
-                _ => return bad(),
-            };
-            let action = match command.as_str() {
-                Some("GroupPause") => "pause",
-                Some("GroupResume") => "resume",
-                _ => return bad(),
-            };
-            if ids.is_empty() || ids.len() > 1024 {
-                return bad();
-            }
-            let Some(ids) = ids
-                .iter()
-                .map(|id| id.as_u64().and_then(|v| i32::try_from(v).ok()))
-                .collect::<Option<Vec<_>>>()
-            else {
+            let Some(request) = edit::parse(args) else {
                 return bad();
             };
-            let engine = state.engine.clone();
-            let Ok(Some(keys)) =
-                tokio::task::spawn_blocking(move || active_ids(&engine, &ids)).await
-            else {
-                return bad();
-            };
-            params.insert("name".into(), action.into());
-            params.insert("value".into(), keys);
+            edit = Some(request);
+            params.insert("name".into(), "edit".into());
             "queue"
         }
         _ => return error(&id, -32601, "Unsupported method or arguments"),
@@ -206,6 +183,14 @@ pub(crate) async fn handle(
         // Download clients negotiate the NZBGet dialect with a numeric version.
         // Keep the application version separate from this compatibility level.
         "version" => json!("21.1"),
+        "editqueue" => {
+            let Some(request) = edit else { return bad() };
+            let Ok(ok) = tokio::task::spawn_blocking(move || edit::apply(&engine, request)).await
+            else {
+                return failed();
+            };
+            json!(ok.unwrap_or(false))
+        }
         "listfiles" | "postqueue" | "log" => {
             let op = method.to_owned();
             let params = inspection.unwrap_or_default();
@@ -429,33 +414,6 @@ fn parse_append(params: &Value) -> Option<Append> {
     })
 }
 
-fn active_ids(engine: &NzbEngine, ids: &[i32]) -> Option<String> {
-    let keys: Vec<_> = engine
-        .list_active_jobs()
-        .ok()?
-        .into_iter()
-        .filter(|j| !j.status.is_postproc())
-        .map(|j| j.nzo_id)
-        .collect();
-    let by_id: HashMap<_, _> = engine
-        .rpc_job_refs(&keys)
-        .ok()?
-        .into_iter()
-        .map(|job| job.id)
-        .zip(keys)
-        .collect();
-    let targets = ids
-        .iter()
-        .map(|id| {
-            by_id
-                .get(id)
-                .filter(|s| !s.is_empty() && !s.contains(',') && s.as_str() != "all")
-                .cloned()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(targets.join(","))
-}
-
 fn sizes(row: &mut Value, key: &str, bytes: u64) {
     row[format!("{key}Lo")] = json!(bytes as u32);
     row[format!("{key}Hi")] = json!(bytes >> 32);
@@ -521,7 +479,7 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
                 "UnpackStatus":if status=="FAILURE/UNPACK" {"FAILURE"}else{stage(unpack)},
                 "MoveStatus":if ok {"SUCCESS"}else{"NONE"},
                 "ScriptStatus":stage(ran("Script")),"ScriptStatuses":[],
-                "DeleteStatus":if deleted {"MANUAL"}else{"NONE"},"MarkStatus":"NONE",
+                "DeleteStatus":if deleted && item.fail_message=="DUPE" {"DUPE"}else if deleted {"MANUAL"}else{"NONE"},"MarkStatus":"NONE",
                 "UrlStatus":"NONE",
             });
             sizes(&mut row, "FileSize", item.bytes);
@@ -797,6 +755,71 @@ mod tests {
             assert_eq!(groups["result"][0]["NZBID"], *id);
         }
         assert_eq!(rpc("history", json!([false])).await["result"], json!([]));
+        let f = rpc("listfiles", json!([0, 0, id])).await["result"][0]["ID"].clone();
+        for (cmd, param, target) in [
+            ("GroupResume", "", id),
+            ("FilePause", "", &f),
+            ("FileResume", "", &f),
+            ("GroupSetName", "changed", id),
+            ("GroupSetCategory", "tv", id),
+            ("GroupSetPriority", "50", id),
+            ("GroupSetParameter", "*Unpack:=yes", id),
+            ("GroupPause", "", id),
+            ("GroupDelete", "", id),
+        ] {
+            assert_eq!(
+                rpc("editqueue", json!([cmd, param, [target]])).await["result"],
+                true,
+                "{cmd}"
+            );
+            if cmd.starts_with("File") {
+                assert_eq!(
+                    rpc("listfiles", json!([0, 0, id])).await["result"][0]["Paused"],
+                    cmd == "FilePause"
+                )
+            }
+        }
+        assert_eq!(rpc("listgroups", json!([])).await["result"], json!([]));
+        let h = rpc("history", json!([false])).await;
+        assert_eq!(h["result"][0]["Status"], "DELETED/MANUAL");
+        assert_eq!(h["result"][0]["Name"], "changed");
+        for cmd in ["HistoryReturn", "GroupDupeDelete", "HistoryDelete"] {
+            assert_eq!(
+                rpc("editqueue", json!([cmd, 0, "", [id]])).await["result"],
+                true,
+                "{cmd}"
+            );
+        }
+        assert_eq!(rpc("history", json!([false])).await["result"], json!([]));
+        assert_eq!(
+            rpc("history", json!([true])).await["result"][0]["DeleteStatus"],
+            "DUPE"
+        );
+        assert_eq!(
+            rpc("editqueue", json!(["HistoryFinalDelete", "", [id]])).await["result"],
+            true
+        );
+        assert_eq!(rpc("history", json!([true])).await["result"], json!([]));
+        let again = rpc(
+            "append",
+            json!([
+                "second.nzb",
+                STANDARD.encode(sample_nzb()),
+                "",
+                0,
+                false,
+                true
+            ]),
+        )
+        .await;
+        let second = again["result"].as_i64().unwrap();
+        assert!(second > 0);
+        assert_eq!(
+            rpc("editqueue", json!(["GroupFinalDelete", "", [second]])).await["result"],
+            true
+        );
+        assert_eq!(rpc("history", json!([true])).await["result"], json!([]));
+        assert_eq!(rpc("listgroups", json!([])).await["result"], json!([]));
         for (cmd, paused) in [("pausedownload", true), ("resumedownload", false)] {
             assert_eq!(rpc(cmd, json!([])).await["result"], true);
             assert_eq!(
