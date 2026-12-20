@@ -35,6 +35,7 @@ async fn run_extract_into_slot_blocking(
     crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         let _turn = gate.enter(&cancel_c).ok_or(NzbError::Cancelled)?;
+        let _hold = gate.pause_downloads();
         extract_archive_set_into_slot(
             &arch_c,
             &files_c,
@@ -229,14 +230,17 @@ pub(super) async fn unpack_outer_archives_parallel(
                 let start = Instant::now();
                 // Pass ONLY the real user cancellation token `cancel_w` so in-flight sibling sets
                 // never spuriously return `NzbError::Cancelled` when another set hits WrongPassword.
-                let outcome = extract_archive_set_into_slot(
-                    arch,
-                    &work_files_w,
-                    slot_dir,
-                    extract_opts,
-                    &passwords_w,
-                    Some(&cancel_w),
-                );
+                let outcome = {
+                    let _hold = gate_w.pause_downloads();
+                    extract_archive_set_into_slot(
+                        arch,
+                        &work_files_w,
+                        slot_dir,
+                        extract_opts,
+                        &passwords_w,
+                        Some(&cancel_w),
+                    )
+                };
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 let should_stop = match &outcome {
                     Err(_) => true,

@@ -703,6 +703,7 @@ pub(super) async fn run_extract_in_blocking(
     crate::postproc::priority::spawn_blocking(move || {
         let _enter = span.enter();
         let _turn = gate.enter(&cancel_c).ok_or(NzbError::Cancelled)?;
+        let _hold = gate.pause_downloads();
         extract_archive_set_with_options(
             &arch_c,
             &files_c,

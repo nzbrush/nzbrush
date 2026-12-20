@@ -1509,3 +1509,45 @@ async fn multipart_sort_labels_number_only_colliding_targets_in_natural_order() 
         assert_eq!(std::fs::read(path).unwrap(), orig.as_bytes());
     }
 }
+
+#[tokio::test]
+async fn unpack_pause_is_scoped_to_real_extractions() {
+    use nzbrush_core::archive::create_7z_volumes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (enabled, archive, expected) in [(true, false, 0), (false, true, 0), (true, true, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if archive { "outer.7z" } else { "payload.bin" };
+        let mut h = PostProcTestHarness::new(dir.path(), "pause_scope", &[name]);
+        h.cfg.pause_on_unpack = enabled;
+        if archive {
+            create_7z_volumes(
+                &[("payload.bin", b"hello")],
+                h.work_dir(),
+                "outer",
+                0,
+                None,
+                false,
+            )
+            .unwrap();
+        } else {
+            std::fs::write(h.work_dir().join(name), b"hello").unwrap();
+        }
+        let stops = Arc::new(AtomicUsize::new(0));
+        let calls = stops.clone();
+        let holds = Arc::new(AtomicUsize::new(0));
+        let ctx = crate::postproc::PauseContext {
+            holds: holds.clone(),
+            stop: Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }),
+            interrupt: Arc::default(),
+            queue: Arc::default(),
+        };
+        let res = crate::postproc::PAUSE_CONTEXT
+            .scope(ctx, h.bytes_tried(100).run_ok())
+            .await;
+        assert!(matches!(res, PostProcResult::Completed { .. }), "{res:?}");
+        assert_eq!(stops.load(Ordering::SeqCst), expected);
+        assert_eq!(holds.load(Ordering::SeqCst), 0);
+    }
+}

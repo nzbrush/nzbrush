@@ -198,19 +198,29 @@ impl Drop for StageHold {
         }
     }
 }
-pub(crate) fn hold_downloads(enabled: bool) -> Option<StageHold> {
-    if !enabled {
-        return None;
+impl PauseContext {
+    // Capture on the originating async task. Only take a hold once the
+    // blocking worker has acquired all required I/O slots.
+    pub(super) fn capture(enabled: bool) -> Option<Self> {
+        if !enabled {
+            return None;
+        }
+        PAUSE_CONTEXT.try_with(Clone::clone).ok()
     }
-    PAUSE_CONTEXT
-        .try_with(|ctx| {
-            let first = ctx.holds.fetch_add(1, Ordering::SeqCst) == 0;
-            let hold = StageHold(ctx.clone());
-            if first {
-                (ctx.stop)();
-                ctx.interrupt.notify_waiters();
-            }
-            hold
-        })
-        .ok()
+
+    pub(super) fn hold(&self) -> StageHold {
+        let first = self.holds.fetch_add(1, Ordering::SeqCst) == 0;
+        let hold = StageHold(self.clone());
+        if first {
+            (self.stop)();
+            self.interrupt.notify_waiters();
+        }
+        hold
+    }
+}
+
+pub(crate) fn hold_downloads(enabled: bool) -> Option<StageHold> {
+    PauseContext::capture(enabled)
+        .as_ref()
+        .map(PauseContext::hold)
 }

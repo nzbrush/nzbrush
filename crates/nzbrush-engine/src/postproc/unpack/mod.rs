@@ -489,7 +489,6 @@ async fn run_timed_unpack(
             }
         }
 
-        let _hold = crate::postproc::hold_downloads(cfg.pause_on_unpack);
         timing.advance(Phase::Outer);
         if !used_direct_unpack {
             let _partial_slot_guard = PartialReuseSlotsGuard::new(&partial_reuse_sets);

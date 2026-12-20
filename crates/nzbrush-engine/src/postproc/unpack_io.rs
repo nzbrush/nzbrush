@@ -221,7 +221,7 @@ impl Gate {
 /// Always account for reading the download disk. Remote staging additionally
 /// shares the destination directory's budget. Use one lock order across jobs.
 #[derive(Clone)]
-pub(crate) struct Extraction(Vec<Arc<Gate>>);
+pub(crate) struct Extraction(Vec<Arc<Gate>>, Option<super::PauseContext>);
 impl Extraction {
     pub(crate) fn new(cfg: &Config, staging: &std::path::Path) -> Self {
         let mut gates = vec![Gate::for_config(cfg)];
@@ -235,7 +235,11 @@ impl Extraction {
                 gates.dedup_by(|a, b| Arc::ptr_eq(a, b));
             }
         }
-        Self(gates)
+        Self(gates, super::PauseContext::capture(cfg.pause_on_unpack))
+    }
+
+    pub(super) fn pause_downloads(&self) -> Option<super::types::StageHold> {
+        self.1.as_ref().map(super::PauseContext::hold)
     }
 
     pub(crate) fn enter(&self, stop: &AtomicBool) -> Option<Vec<Turn>> {
