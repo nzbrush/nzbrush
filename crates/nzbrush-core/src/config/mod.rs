@@ -1413,12 +1413,23 @@ impl Config {
     }
 
     pub fn save_toml(&self, path: &Path) -> crate::error::Result<()> {
-        use std::io::Write;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let content = toml::to_string_pretty(self)
             .map_err(|e| crate::error::NzbError::Config(e.to_string()))?;
+        let tmp_path = Self::staging_path(path);
+        let mut file = Self::create_private_config(&tmp_path)?;
+        let written = Self::sync_config(&mut file, content.as_bytes());
+        drop(file);
+        if let Err(err) = written.and_then(|()| std::fs::rename(&tmp_path, path)) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn staging_path(path: &Path) -> PathBuf {
         let base_name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1428,7 +1439,10 @@ impl Config {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tmp_name = format!(".{base_name}.tmp.{}.{unique}", std::process::id());
-        let tmp_path = path.with_file_name(tmp_name);
+        path.with_file_name(tmp_name)
+    }
+
+    fn create_private_config(path: &Path) -> std::io::Result<std::fs::File> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -1436,29 +1450,26 @@ impl Config {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = opts.open(&tmp_path)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        Ok(())
+        opts.open(path)
     }
 
-    pub fn ensure_dirs(&self) -> crate::error::Result<()> {
+    fn sync_config(file: &mut std::fs::File, content: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(content)?;
+        file.sync_all()
+    }
+
+    pub fn prepare_download_dir(&self) -> std::io::Result<()> {
         if self.wait_for_dfolder {
             std::fs::read_dir(&self.download_dir)?;
         } else {
             std::fs::create_dir_all(&self.download_dir)?;
         }
+        Ok(())
+    }
+
+    pub fn ensure_dirs(&self) -> crate::error::Result<()> {
+        self.prepare_download_dir()?;
         std::fs::create_dir_all(&self.complete_dir)?;
         std::fs::create_dir_all(&self.admin_dir)?;
         if let Some(ref d) = self.nzb_backup_dir {
