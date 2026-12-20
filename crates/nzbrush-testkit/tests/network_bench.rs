@@ -473,7 +473,14 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
             "missing primary or backup activity"
         );
     }
-    if high_bdp || case == "pipeline" {
+    // The low control has fewer requests than sockets, so overlap is
+    // expected across connections, not necessarily within one connection.
+    if inflight.is_some_and(|limit| limit <= connections) {
+        assert!(
+            src.peak_bodies.load(Relaxed) > 1,
+            "no concurrent BODY requests"
+        );
+    } else if high_bdp || case == "pipeline" {
         assert!(peak > 1, "RTTs did not overlap");
     }
     if case == "backup" {
