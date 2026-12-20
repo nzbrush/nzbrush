@@ -530,11 +530,7 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             rows.push(row);
         }
     }
-    for ((row, reference), key) in rows
-        .iter_mut()
-        .zip(engine.rpc_job_refs(&keys).ok()?)
-        .zip(&keys)
-    {
+    for (row, reference) in rows.iter_mut().zip(engine.rpc_job_refs(&keys).ok()?) {
         // Both group and history readers enumerate Parameters. Do not project
         // job passwords, URLs or arbitrary submission metadata into this array.
         if reference.shared_output && method == "history" {
@@ -552,7 +548,7 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             || json!([]),
             |tag| json!([{"Name":"drone","Value":clean(&tag)}]),
         );
-        for (name, value) in engine.state_store().rpc_pp_params(key).ok()? {
+        for (name, value) in reference.parameters {
             row["Parameters"]
                 .as_array_mut()?
                 .push(json!({"Name":clean(&name),"Value":clean(&value)}));

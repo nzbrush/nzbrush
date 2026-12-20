@@ -230,6 +230,7 @@ pub struct JobSegmentRecord {
 }
 
 pub struct RpcJobRef {
+    pub parameters: Vec<(String, String)>,
     pub id: i32,
     pub drone: Option<String>,
     pub shared_output: bool,

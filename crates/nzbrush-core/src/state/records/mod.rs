@@ -686,7 +686,7 @@ impl StateStore {
         }
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        let ids = {
+        let mut ids = {
             let mut lookup=tx.prepare_cached("SELECT rpc_id,drone,shared_output,COALESCE(c.mode,'SCORE'),COALESCE(c.score,0),COALESCE(c.mark,'NONE'),COALESCE(c.backup,0)
                 FROM rpc_job_ids LEFT JOIN dupe_candidates c USING(nzo_id) WHERE nzo_id=?1").map_err(db_err)?;
             let mut assign = tx
@@ -694,6 +694,7 @@ impl StateStore {
                 .map_err(db_err)?;
             let from_row = |r: &rusqlite::Row<'_>| {
                 Ok(super::RpcJobRef {
+                    parameters: Vec::new(),
                     id: r.get(0)?,
                     drone: r.get(1)?,
                     shared_output: r.get(2)?,
@@ -717,6 +718,27 @@ impl StateStore {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        // Keep parameters and identities in the same snapshot. Use the input
+        // array index so repeated jobs still have distinct response positions.
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT j.key,p.name,p.value FROM json_each(?1) j
+                 JOIN rpc_pp_params p ON p.nzo_id=j.value ORDER BY j.key,p.name",
+                )
+                .map_err(db_err)?;
+            let mut rows =
+                stmt.query([
+                    serde_json::to_string(jobs).map_err(|e| NzbError::Storage(e.to_string()))?
+                ])
+                .map_err(db_err)?;
+            while let Some(row) = rows.next().map_err(db_err)? {
+                let index: usize = row.get(0).map_err(db_err)?;
+                ids[index]
+                    .parameters
+                    .push((row.get(1).map_err(db_err)?, row.get(2).map_err(db_err)?));
+            }
+        }
         tx.commit().map_err(db_err)?;
         Ok(ids)
     }
