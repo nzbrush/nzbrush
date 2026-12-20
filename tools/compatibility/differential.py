@@ -20,6 +20,24 @@ NAMES = [
     "北极光.2023.2160p.WEB-DL.mkv", "ドラマ.S02E04.字幕.mkv",
     "Orbit.S03E04.sample.1080p.mkv", "Orbit.S02E02.2160p.HEVC.mkv",
 ]
+# Cross scripts, separator styles, episode numbering and release tags.
+# Synthetic titles keep both offline oracles independent of user metadata.
+NAMES.extend([
+    "Atlas.S00E01.Special.mkv", "Atlas.S10E120.Extended.mkv",
+    "Atlas - S02E03 - The Return.mkv", "Atlas.s03e05.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP.mkv",
+    "Atlas.12x09.720p.HDTV.x264.mkv", "Atlas.Season.5.Complete.mkv",
+    "Atlas.2023.12.31.720p.mkv", "Atlas.2024.02.29.HDTV.mkv",
+    "Studio.54.1998.1080p.mkv", "Signal.2020.REMASTERED.BluRay.mkv",
+    "South Station (1997) [1080p].mp4", "Météore.2010.MULTi.1080p.mkv",
+])
+for title in ("Copper.River", "La.Lumière", "白夜", "Новая.Земля", "별빛", "青い空",
+              "Der.Winter", "El.Camino", "แสงดาว", "Horizonte"):
+    NAMES.extend(f"{title}.{suffix}" for suffix in (
+        "S01E03.720p.HDTV.mkv", "S09E18.1080p.WEB-DL.H264-GRP.mkv",
+        "2x04.Finale.avi", "S03.Complete.1080p", "2025.10.12.Special.mkv",
+        "1986.720p.BluRay.x264.mkv", "2021.2160p.WEB-DL.HDR.HEVC.mkv",
+        "2015.1080p.REPACK.BluRay.mkv",
+    ))
 RULES = ["orbit 1080p -sample", "orbit ( 720p | 2160p )",
          "Reject: sample % Accept(category:TV): orbit S##E##",
          "A(c:Films): 2020 1080p % A(c:HD): orbit 720p",
