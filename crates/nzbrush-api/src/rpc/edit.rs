@@ -76,21 +76,6 @@ fn pause_pars(e: &NzbEngine, id: &str, selected: Option<&[usize]>, extra: bool) 
             .unwrap_or(false)
 }
 
-// Stop the stream before changing a file plan. Never touch a file still
-// owned by a writer or a postprocessor.
-fn drain(e: &NzbEngine, key: &str) -> bool {
-    if !e.pause_job(key).unwrap_or(false) {
-        return false;
-    }
-    for _ in 0..100 {
-        if !e.rpc_busy(key) {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    false
-}
-
 fn files(e: &Arc<NzbEngine>, edit: &Edit) -> Option<bool> {
     let mut map = HashMap::new();
     for job in e
@@ -113,11 +98,8 @@ fn files(e: &Arc<NzbEngine>, edit: &Edit) -> Option<bool> {
         return None;
     }
     for (key, indices) in groups {
-        let running = e.rpc_busy(&key);
+        let _drain = e.rpc_drain(&key)?;
         let restart = cmd == "fileresume" && e.state_store().rpc_file_stop(&key).ok()?;
-        if running && (cmd == "filesplit" || !drain(e, &key)) {
-            return Some(false);
-        }
         let ok = match cmd {
             "filepauseallpars" | "filepauseextrapars" => {
                 pause_pars(e, &key, Some(&indices), cmd == "filepauseextrapars")
@@ -131,10 +113,7 @@ fn files(e: &Arc<NzbEngine>, edit: &Edit) -> Option<bool> {
                 .rpc_edit_files(&key, &indices, cmd, edit.param.parse().unwrap_or_default())
                 .unwrap_or(false),
         };
-        if (running || (restart && ok))
-            && cmd != "filesplit"
-            && !e.resume_after_file_edit(&key).ok()?
-        {
+        if restart && ok && !e.resume_after_file_edit(&key).ok()? {
             return Some(false);
         }
         if !ok {
@@ -261,19 +240,12 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
             "grouppause" => e.pause_job(key).ok()?,
             "groupresume" => e.resume_job(key).ok()?,
             "groupdelete" | "groupdupedelete" | "groupfinaldelete" => {
-                if e.rpc_busy(key) && !drain(e, key) {
-                    return Some(false);
-                }
                 e.rpc_delete_group(key, cmd).ok()?
             }
             "postdelete" => e.rpc_post_delete(key).ok()?,
             "grouppauseallpars" | "grouppauseextrapars" => {
-                let active = e.rpc_busy(key);
-                if active && !drain(e, key) {
-                    return Some(false);
-                }
-                let applied = pause_pars(e, key, None, cmd == "grouppauseextrapars");
-                (!active || e.resume_after_file_edit(key).ok()?) && applied
+                let _drain = e.rpc_drain(key)?;
+                pause_pars(e, key, None, cmd == "grouppauseextrapars")
             }
             "groupsetpriority" => priority(e, key, param),
             "groupapplycategory" => e.change_job_category(key, param).ok()?,

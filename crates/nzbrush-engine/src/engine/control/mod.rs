@@ -904,6 +904,7 @@ impl NzbEngine {
         if self.download_floor_paused.load(Ordering::Acquire)
             || self.is_quota_paused()
             || self.paused_jobs.contains(&job.nzo_id)
+            || self.rpc_draining.contains(&job.nzo_id)
         {
             return true;
         }

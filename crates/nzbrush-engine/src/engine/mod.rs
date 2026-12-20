@@ -609,6 +609,7 @@ pub struct NzbEngine {
     quota_paused: AtomicBool,
     paused_categories: TrackedStringSet,
     paused_jobs: TrackedStringSet,
+    rpc_draining: TrackedStringSet,
     cancelled_jobs: TrackedStringSet,
     cancelled_del_files_jobs: Mutex<HashSet<String>>,
     last_pause_reason: Mutex<Option<String>>,

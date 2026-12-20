@@ -364,6 +364,7 @@ impl NzbEngine {
             quota_paused: AtomicBool::new(false),
             paused_categories: TrackedStringSet::new(),
             paused_jobs: TrackedStringSet::new(),
+            rpc_draining: TrackedStringSet::new(),
             cancelled_jobs: TrackedStringSet::new(),
             cancelled_del_files_jobs: Mutex::new(HashSet::new()),
             last_pause_reason: Mutex::new(None),

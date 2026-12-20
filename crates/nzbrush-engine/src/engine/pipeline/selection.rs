@@ -209,7 +209,7 @@ impl NzbEngine {
         }
         let mut seen_non_pp = 0usize;
         for job in jobs {
-            if standby.contains(&job.nzo_id) {
+            if standby.contains(&job.nzo_id) || self.rpc_draining.contains(&job.nzo_id) {
                 continue;
             }
             // Skip jobs that are still fetching an NZB URL, already downloading,
@@ -502,6 +502,7 @@ impl NzbEngine {
                 .store
                 .get_job(&job.nzo_id)?
                 .is_some_and(|j| j.status == JobStatus::Queued && !j.paused)
+                || self.rpc_draining.contains(&job.nzo_id)
                 || self.store.candidate_in_use(&job.nzo_id, &active)?
                 || !active.insert(job.nzo_id.clone())
             {

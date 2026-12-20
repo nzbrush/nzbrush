@@ -1,15 +1,48 @@
 use super::*;
 
+struct DrainGuard<'a> {
+    engine: &'a NzbEngine,
+    id: String,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.rpc_draining.lock().remove(&self.id);
+        self.engine.notify_queue();
+    }
+}
+
 impl NzbEngine {
-    pub fn rpc_busy(&self, id: &str) -> bool {
-        self.active_download_ids.lock().contains(id)
+    /// Temporary admission barrier, deliberately independent of user pauses.
+    /// A timeout, competing edit, or failed validation cannot consume a real
+    /// pause or leave a job flagged as paused in SQLite.
+    pub fn rpc_drain<'a>(&'a self, id: &str) -> Option<impl Drop + 'a> {
+        self.rpc_drain_for(id, std::time::Duration::from_secs(5))
+    }
+
+    fn rpc_drain_for(&self, id: &str, timeout: std::time::Duration) -> Option<DrainGuard<'_>> {
+        if !self.rpc_draining.lock().insert(id.to_string()) {
+            return None;
+        }
+        let guard = DrainGuard {
+            engine: self,
+            id: id.to_owned(),
+        };
+        let start = std::time::Instant::now();
+        while self.active_download_ids.lock().contains(id) {
+            self.stop_active_streams_for_job(id);
+            if start.elapsed() >= timeout {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Some(guard)
     }
     pub fn rpc_delete_group(&self, id: &str, cmd: &str) -> Result<bool> {
-        let _gate = self.restore_gate.read();
-        let active = self.active_download_ids.lock();
-        if active.contains(id) {
+        let Some(_drain) = self.rpc_drain(id) else {
             return Ok(false);
-        }
+        };
+        let _gate = self.restore_gate.read();
         let Some(job) = self.store.get_job(id)? else {
             return Ok(false);
         };
@@ -30,7 +63,6 @@ impl NzbEngine {
             return self.delete_job(id, true);
         }
         let done = self.store.rpc_soft_delete(id, cmd)?;
-        drop(active);
         if done {
             self.clear_resume_pause_state(id);
             self.clear_clean_resume_cache_for_job(id);
@@ -316,5 +348,50 @@ impl NzbEngine {
         self.store.persist_queue_order(&jobs)?;
         self.notify_queue();
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn rpc_drain_timeout_and_final_delete_do_not_steal_pauses_or_deadlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::with_base_dir(tmp.path().join("data"));
+        let e = NzbEngine::new(cfg.clone()).unwrap();
+        let xml=br#"<nzb><file poster="u" date="1700000000" subject="sample.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="128" number="1">a@test</segment></segments></file></nzb>"#;
+        let id = e
+            .add_nzb_bytes("sample.nzb", xml, Default::default())
+            .await
+            .unwrap()
+            .nzo_ids
+            .remove(0);
+        let (_, worker) = e.claim_next_downloadable_job().unwrap().unwrap();
+        assert!(e.rpc_drain_for(&id, std::time::Duration::ZERO).is_none());
+        assert!(!e.is_job_paused(&id));
+        assert!(!e.rpc_draining.contains(&id));
+        assert!(!e.get_job(&id).unwrap().unwrap().paused);
+        e.pause_job(&id).unwrap();
+        assert!(e.rpc_drain_for(&id, std::time::Duration::ZERO).is_none());
+        assert!(e.is_job_paused(&id));
+        drop(worker);
+        let edit = e.rpc_drain(&id).unwrap();
+        assert!(e.rpc_drain(&id).is_none());
+        assert!(e.is_job_paused(&id));
+        e.resume_job(&id).unwrap();
+        assert!(e.claim_next_downloadable_job().unwrap().is_none());
+        drop(edit);
+        assert!(e.claim_next_downloadable_job().unwrap().is_some());
+        let staging = cfg.complete_dir.join(format!(".nzbrush_unpack_{id}"));
+        std::fs::create_dir_all(&staging).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(e.rpc_delete_group(&id, "groupfinaldelete"));
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("staging cleanup tried to re-lock active downloads")
+            .unwrap());
+        assert!(!staging.exists());
     }
 }
