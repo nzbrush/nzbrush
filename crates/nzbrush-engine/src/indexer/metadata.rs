@@ -99,7 +99,28 @@ pub(crate) async fn lookup(
 }
 
 // Preserve UTF-8. Legacy scene releases commonly use DOS line drawing characters.
-pub(super) fn decode_nfo(raw: Vec<u8>) -> String {
+pub(super) fn decode_nfo(mut raw: Vec<u8>) -> String {
+    // A DOS EOF marker may precede an optional COMNT block and a fixed
+    // 128-byte SAUCE record. Never display the binary trailer as text.
+    if let Some((start, record)) = raw.len().checked_sub(128).map(|i| (i, &raw[i..])) {
+        if record.starts_with(b"SAUCE00") {
+            let comments = usize::from(record[104]);
+            let mut end = start;
+            if comments > 0 {
+                if let Some(i) = start.checked_sub(5 + comments * 64) {
+                    if raw[i..start].starts_with(b"COMNT") {
+                        end = i;
+                    }
+                }
+            }
+            if end > 0 && raw[end - 1] == 0x1a {
+                raw.truncate(end);
+            }
+        }
+    }
+    if raw.last() == Some(&0x1a) {
+        raw.pop();
+    }
     const HIGH: [char; 128] = [
         'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ',
         'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú',
@@ -110,7 +131,7 @@ pub(super) fn decode_nfo(raw: Vec<u8>) -> String {
         '∞', 'φ', 'ε', '∩', '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²',
         '■', '\u{a0}',
     ];
-    String::from_utf8(raw).unwrap_or_else(|err| {
+    let text = String::from_utf8(raw).unwrap_or_else(|err| {
         err.into_bytes()
             .into_iter()
             .map(|b| {
@@ -121,7 +142,12 @@ pub(super) fn decode_nfo(raw: Vec<u8>) -> String {
                 }
             })
             .collect()
-    })
+    });
+    // These DOS decorations also occur in otherwise ASCII-only files.
+    text.replace('\x10', "►")
+        .replace('\x11', "◄")
+        .replace('\x1e', "▲")
+        .replace('\x1f', "▼")
 }
 
 // t=info is a plain text document. Do not expose upstream error pages,
@@ -312,6 +338,25 @@ fn parse(body: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dos_nfo_trailers_and_arrows_do_not_hide_release_text() {
+        let parse = |raw| super::nfo_text(super::decode_nfo(raw));
+        assert_eq!(
+            parse(b"\x10Title\x11\x1a".to_vec()).as_deref(),
+            Some("►Title◄")
+        );
+        let mut doc = vec![30, 219, 31, 26];
+        let mut sauce = [0; 128];
+        sauce[..7].copy_from_slice(b"SAUCE00");
+        sauce[104] = 1;
+        doc.extend(b"COMNT");
+        doc.extend([0; 64]);
+        doc.extend(sauce);
+        assert_eq!(parse(doc).as_deref(), Some("▲█▼"));
+        assert!(parse(b"a\x1ab".to_vec()).is_none());
+        assert!(parse(b"a\x1bb".to_vec()).is_none());
+    }
+
     #[test]
     fn raw_nfo_preserves_utf8_and_dos_art() {
         assert_eq!(super::decode_nfo("标题 █".as_bytes().to_vec()), "标题 █");
