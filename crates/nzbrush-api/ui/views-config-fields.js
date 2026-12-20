@@ -289,7 +289,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["srv-enabled", "enabled", "Enabled"],
       ["srv-required", "required", "Pause the queue if this server fails"],
       ["srv-optional", "optional", "Temporarily skip this server on failure"],
-      ["srv-use-proxy", "use_proxy", "Use global proxy settings for NNTP"],
+      ["srv-use-proxy", "proxy_name", "NNTP proxy"],
       ["srv-sendgroup", "send_group", "Send GROUP"],
     ],
     categories: [

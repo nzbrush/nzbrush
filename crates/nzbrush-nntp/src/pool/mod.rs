@@ -1178,7 +1178,9 @@ impl ProviderPool {
         let tls_cfg = match provider.tls_client_config(&srv_cfg, conn_gen) {
             Ok(cfg) => cfg,
             Err(e) => {
-                let proxy_mode = if srv_cfg.use_proxy {
+                let proxy_mode = if srv_cfg.use_proxy && !srv_cfg.proxy_name.is_empty() {
+                    "named"
+                } else if srv_cfg.use_proxy {
                     crate::client::proxy_mode_for(&srv_cfg.host, &proxy_cfg)
                 } else {
                     "direct"

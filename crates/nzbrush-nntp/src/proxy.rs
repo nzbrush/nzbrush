@@ -582,6 +582,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_nntp_proxy_overrides_global_bypass_and_fails_closed() {
+        let (addr, task) = spawn_one_shot_proxy(|mut socket| async move {
+            let mut req = [0; 512];
+            let n = socket.read(&mut req).await.unwrap();
+            assert!(req[..n].starts_with(b"CONNECT news.invalid:119 HTTP/1.1"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\n200 Ready\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0; 200];
+            while socket.read(&mut buf).await.unwrap_or(0) > 0 {
+                if socket.write_all(b"200 Ready\r\n").await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        let mut proxy = ProxyConfig {
+            no_proxy: vec!["*".into()],
+            ..Default::default()
+        };
+        let server = nzbrush_core::config::ServerConfig {
+            host: "news.invalid".into(),
+            port: 119,
+            proxy_name: "test".into(),
+            timeout_secs: 2,
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::client::NntpConnection::connect(&server, &proxy).await,
+            Err(NntpError::Proxy(_))
+        ));
+        proxy
+            .named_proxies
+            .insert("test".into(), format!("http://{addr}"));
+        crate::client::NntpConnection::connect(&server, &proxy)
+            .await
+            .unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn provider_can_bypass_unavailable_global_proxy() {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

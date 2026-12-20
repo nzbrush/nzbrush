@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Controls how NNTP connections use configured HTTP/HTTPS forward proxies via HTTP CONNECT
 /// when no SOCKS5 proxy is configured.
@@ -56,6 +57,7 @@ enum RawNntpHttpConnectValue {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ProxyConfigWire {
+    named_proxies: BTreeMap<String, String>,
     socks5_url: Option<String>,
     http_proxy: Option<String>,
     https_proxy: Option<String>,
@@ -67,6 +69,9 @@ struct ProxyConfigWire {
 /// Proxy settings.
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ProxyConfig {
+    /// Explicit NNTP endpoints, independent of HTTP routing and no_proxy.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_proxies: BTreeMap<String, String>,
     /// Runtime-only dial policy resolved from the global settings.
     #[serde(skip)]
     pub nntp_ipv4_only: bool,
@@ -128,6 +133,7 @@ impl<'de> Deserialize<'de> for ProxyConfig {
             }
         };
         Ok(Self {
+            named_proxies: raw.named_proxies,
             socks5_url,
             http_proxy,
             https_proxy,
@@ -239,6 +245,49 @@ pub fn validate_nntp_http_connect_proxy_url(
 }
 
 impl ProxyConfig {
+    pub fn valid_named_endpoint(raw: &str) -> bool {
+        validate_socks5_proxy_url(raw)
+            .or_else(|_| validate_nntp_http_connect_proxy_url(raw).map(|(url, _, _)| url))
+            .is_ok_and(|url| {
+                matches!(url.path(), "" | "/")
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && !raw.contains(super::SECRET_MASK)
+            })
+    }
+
+    /// Return an explicit override, or None to inherit the global route.
+    pub fn nntp_override(
+        &self,
+        server: &super::ServerConfig,
+    ) -> Result<Option<Self>, &'static str> {
+        if server.use_proxy && server.proxy_name.is_empty() {
+            return Ok(None);
+        }
+        let mut route = self.clone();
+        route.named_proxies.clear();
+        route.socks5_url = None;
+        route.http_proxy = None;
+        route.https_proxy = None;
+        route.no_proxy.clear();
+        if !server.use_proxy {
+            route.no_proxy.push("*".into());
+        } else {
+            let url = self
+                .named_proxies
+                .get(&server.proxy_name)
+                .filter(|raw| Self::valid_named_endpoint(raw))
+                .ok_or("Missing or invalid named NNTP proxy")?;
+            if validate_socks5_proxy_url(url).is_ok() {
+                route.socks5_url = Some(url.clone());
+            } else {
+                route.http_proxy = Some(url.clone());
+                route.nntp_over_http_connect = NntpHttpConnectMode::Enabled;
+            }
+        }
+        Ok(Some(route))
+    }
+
     /// Bypass both configured and environment proxies without changing TLS trust.
     pub fn direct_http(&self) -> Self {
         Self {
@@ -305,6 +354,29 @@ mod tests {
     #[serde(default)]
     struct ProxyToml {
         proxy: ProxyConfig,
+    }
+
+    #[test]
+    fn named_nntp_proxy_survives_toml_and_overrides_global_settings() {
+        let mut cfg = ProxyConfig {
+            http_proxy: Some("http://localhost:8899".into()),
+            no_proxy: vec!["*".into()],
+            ..Default::default()
+        };
+        let url = "socks5h://u:pass@localhost:1080";
+        cfg.named_proxies.insert("test".into(), url.into());
+        let restored: ProxyConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg, restored);
+        let mut server = crate::config::ServerConfig::default();
+        assert!(restored.nntp_override(&server).unwrap().is_none());
+        server.proxy_name = "test".into();
+        let route = restored.nntp_override(&server).unwrap().unwrap();
+        assert_eq!(route.socks5_url.as_deref(), Some(url));
+        assert!(route.http_proxy.is_none() && route.no_proxy.is_empty());
+        assert!(!ProxyConfig::valid_named_endpoint(
+            "http://localhost:8080/?secret=test"
+        ));
+        assert!(!ProxyConfig::valid_named_endpoint("https://localhost:8080"));
     }
 
     #[test]

@@ -72,6 +72,8 @@
     const days = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "day" });
     const seconds = new Intl.NumberFormat(I18N.locale(), { style: "unit", unit: "second" });
     const editing = editingServerName ? servers.find((s) => s.name === editingServerName) || null : null;
+    const proxyNames = new Set(cfg.proxy?.named_proxies || []);
+    if (editing?.proxy_name) proxyNames.add(editing.proxy_name);
     const serverLabel = id => servers.find(s => s.name === id)?.displayname || id;
     const showServerForm = getCreatingSection() === "server" || Boolean(editing);
 
@@ -100,7 +102,7 @@
                 : `${Number(st.availability ?? 100).toFixed(1)}% (${triedSum - failedSum}/${triedSum}, ${I18N.t("Failed")} ${failedSum})`;
             const policyTags = [
               sv.enabled ? `<span class="pill ok">${esc(I18N.t("Enabled"))}</span>` : `<span class="pill">${esc(I18N.t("Disabled"))}</span>`,
-              sv.use_proxy === false ? `<span class="pill">${esc(I18N.t("Direct"))}</span>` : "",
+              sv.use_proxy === false ? `<span class="pill">${esc(I18N.t("Direct"))}</span>` : sv.proxy_name ? `<span class="pill">${esc(I18N.t("Proxy"))} · ${esc(sv.proxy_name)}</span>` : "",
               sv.required ? `<span class="pill">${esc(I18N.t("Required server"))}</span>` : "",
               sv.optional ? `<span class="pill">${esc(I18N.t("Optional"))}</span>` : "",
               sv.ssl ? `<span class="pill info">TLS(${sv.ssl_verify})</span>` : `<span class="pill">${esc(I18N.t("Plain"))}</span>`,
@@ -168,13 +170,13 @@
             ${uiSelect({ id: "srv-adapt", param: "adaptive_pipeline", label: I18N.t("Adaptive pipeline"), options: policyOptions, selected: policy(editing?.adaptive_pipeline) })}
             ${uiField({ id: "srv-depth", param: "max_pipeline_depth", type: "number", min: 1, max: 64, placeholder: inherit, label: I18N.t("Maximum pipeline depth"), value: editing?.max_pipeline_depth || "" })}
             ${uiSelect({ id: "srv-conns-auto", param: "adaptive_connections", label: I18N.t("Adaptive connections"), options: policyOptions, selected: policy(editing?.adaptive_connections) })}
+            ${uiSelect({ id: "srv-use-proxy", param: "proxy_name", label: I18N.t("NNTP proxy"), options: [["global", inherit], ["direct", I18N.t("Direct")], ...Array.from(proxyNames, name => [name, name])], selected: editing?.use_proxy === false ? "direct" : editing?.proxy_name || "global" })}
             ${uiField({ id: "srv-notes", param: "notes", label: I18N.t("Notes"), value: editing ? editing.notes || "" : "" })}
           </div>
           <div class="row">
             ${uiCheck({ id: "srv-enabled", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
             ${uiCheck({ id: "srv-required", param: "required", checked: !!(editing && editing.required), label: I18N.t("Pause the queue if this server fails") })}
             ${uiCheck({ id: "srv-optional", param: "optional", checked: !!(editing && editing.optional), label: I18N.t("Temporarily skip this server on failure") })}
-            ${uiCheck({ id: "srv-use-proxy", param: "use_proxy", checked: editing?.use_proxy !== false, label: I18N.t("Use global proxy settings for NNTP") })}
             ${uiCheck({ id: "srv-sendgroup", param: "send_group", checked: !!(editing && editing.send_group), label: I18N.t("Send GROUP") })}
             ${editing ? `${uiCheck({ id: "srv-clear-user", label: I18N.t("Clear saved username") })}${uiCheck({ id: "srv-clear-pass", label: I18N.t("Clear saved password") })}` : ""}
           </div>
@@ -851,6 +853,20 @@
       </div>
 
       <div class="card">
+        <h2>${esc(I18N.t("Named NNTP proxies"))}</h2>
+        ${(px.named_proxies || []).map(name => `<div class="row-between"><strong>${esc(name)}</strong>
+          <button type="button" class="secondary danger" data-delete-proxy="${esc(name)}">${esc(I18N.t("Delete"))}</button></div>`).join("")}
+        <p class="muted">${esc(I18N.t("Reuse a name to replace its proxy URL."))}</p>
+        <form id="cfg-named-proxy-form" class="stack">
+          <div class="grid-2">
+            ${uiField({ id: "px-name", param: "proxy_name", required: true, trim: true, label: I18N.t("Name") })}
+            ${uiField({ id: "px-url", param: "proxy_url", required: true, trim: true, type: "password", label: I18N.t("NNTP proxy") + " URL", placeholder: "socks5:// · socks5h:// · http://" })}
+          </div>
+          <div class="row form-actions"><button type="submit">${esc(I18N.t("save"))}</button></div>
+        </form>
+      </div>
+
+      <div class="card">
         <h2>${esc(I18N.t("Proxy diagnostics"))}</h2>
         <form id="cfg-proxy-explain-form" class="stack">
           <div class="grid-3">
@@ -867,6 +883,14 @@
       </div>
     `;
 
+    bindPostForm("cfg-named-proxy-form", "set_proxy", {
+      okMsg: I18N.t("Proxy configuration saved."),
+      onSuccess: () => {
+        const form = document.getElementById("cfg-named-proxy-form");
+        if (form) { form.reset(); APP.formSaved?.(form); }
+        invalidateHash();
+      },
+    });
     bindPostForm("cfg-proxy-form", "set_proxy", { okMsg: I18N.t("Proxy configuration saved.") });
 
     const explainForm = document.getElementById("cfg-proxy-explain-form");
@@ -904,6 +928,14 @@
     });
 
     APP.bindActionButtons(host, [
+      {
+        selector: "[data-delete-proxy]",
+        onClick: btn => confirmConfigDelete({
+          entityLabel: I18N.t("NNTP proxy"), displayName: btn.dataset.deleteProxy, triggerEl: btn,
+          mode: "set_proxy", params: { proxy_name: btn.dataset.deleteProxy, delete_named: "1" },
+          conflictMsg: I18N.t("NNTP proxy is in use"),
+        }),
+      },
       { selector: "#btn-px-clear-socks", confirm: confirmProxyRemoval, mode: "set_proxy", params: { clear_socks5: "1" }, refreshOnError: false, okMsg: I18N.t("SOCKS5 proxy cleared.") },
       {
         selector: "#btn-px-clear-http", confirm: confirmProxyRemoval,

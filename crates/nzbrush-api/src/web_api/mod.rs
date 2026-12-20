@@ -500,6 +500,18 @@ async fn handle_test_server(
         };
     }
 
+    if params.contains_key("use_proxy") {
+        let Some(enabled) = parse_bool_opt(params.get("use_proxy")) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({"status":false,"error":"Invalid use_proxy"}),
+            );
+        };
+        candidate.use_proxy = enabled;
+    }
+    if let Err(msg) = apply_server_proxy(&mut candidate, &cfg_snap, params) {
+        return (StatusCode::BAD_REQUEST, json!({"status":false,"error":msg}));
+    }
     let tls_verify_rank = |lvl: TlsVerifyLevel| -> u8 {
         match lvl {
             TlsVerifyLevel::Disabled => 0,
@@ -511,6 +523,8 @@ async fn handle_test_server(
     let target_changed = existing.is_some_and(|ex| {
         !candidate.host.trim().eq_ignore_ascii_case(ex.host.trim())
             || candidate.port != ex.port
+            || candidate.use_proxy != ex.use_proxy
+            || candidate.proxy_name != ex.proxy_name
             || candidate.ssl != ex.ssl
             || (ex.ssl
                 && candidate.ssl
@@ -556,15 +570,6 @@ async fn handle_test_server(
         candidate.timeout_secs = t.clamp(2, 15);
     }
 
-    if params.contains_key("use_proxy") {
-        let Some(enabled) = parse_bool_opt(params.get("use_proxy")) else {
-            return (
-                StatusCode::BAD_REQUEST,
-                json!({"status":false,"error":"Invalid use_proxy"}),
-            );
-        };
-        candidate.use_proxy = enabled;
-    }
     let result = engine.test_server_connection(&candidate).await;
     (
         StatusCode::OK,
@@ -614,7 +619,80 @@ fn validate_http_proxy_url(key: &str, raw: &str) -> std::result::Result<(), Stri
         .map_err(|e| format!("Invalid proxy URL for '{key}': {e}"))
 }
 
+pub(crate) fn apply_server_proxy(
+    server: &mut ServerConfig,
+    cfg: &Config,
+    params: &HashMap<String, String>,
+) -> Result<(), &'static str> {
+    if let Some(name) = params.get("proxy_name").map(|s| s.trim()) {
+        server.use_proxy = name != "direct";
+        server.proxy_name = match name {
+            "global" | "direct" | "" => String::new(),
+            _ if cfg.proxy.named_proxies.contains_key(name) => name.to_owned(),
+            _ => return Err("Unknown NNTP proxy"),
+        };
+    } else if !server.use_proxy {
+        server.proxy_name.clear();
+    }
+    Ok(())
+}
+
+fn save_named_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    use nzbrush_core::error::NzbError;
+    let name = params
+        .get("proxy_name")
+        .map(|s| s.trim())
+        .unwrap_or_default();
+    let url = params
+        .get("proxy_url")
+        .map(|s| s.trim())
+        .unwrap_or_default();
+    let delete = parse_bool_opt(params.get("delete_named")).unwrap_or(false);
+    if name.is_empty()
+        || name.len() > 64
+        || matches!(name, "global" | "direct")
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || (!delete && (url.len() > 4096 || !ProxyConfig::valid_named_endpoint(url)))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({"status":false,"error":"Invalid NNTP proxy name or endpoint"}),
+        );
+    }
+    let result = engine.try_update_config_with(|cfg| {
+        if delete {
+            if cfg.servers.iter().any(|s| s.proxy_name == name) {
+                return Err(NzbError::Config("NNTP proxy is in use".into()));
+            }
+            cfg.proxy.named_proxies.remove(name);
+        } else {
+            cfg.proxy
+                .named_proxies
+                .insert(name.to_owned(), url.to_owned());
+        }
+        Ok::<_, NzbError>(proxy_to_safe_json(&cfg.proxy))
+    });
+    match result {
+        Ok(proxy) => (StatusCode::OK, json!({"status":true,"proxy":proxy})),
+        Err(NzbError::Config(msg)) if msg == "NNTP proxy is in use" => {
+            (StatusCode::CONFLICT, json!({"status":false,"error":msg}))
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"status":false,"error":"Could not save proxy"}),
+        ),
+    }
+}
+
 fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    if params.contains_key("proxy_name")
+        || params.contains_key("proxy_url")
+        || params.contains_key("delete_named")
+    {
+        return save_named_proxy(engine, params);
+    }
     let mut next_proxy = engine.config_snapshot().proxy;
     let normalize_empty = |slot: &mut Option<String>| {
         if slot.as_deref().is_some_and(|s| s.trim().is_empty()) {
@@ -737,6 +815,7 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
     engine.update_config(|cfg| {
         // Proxy form saves must not overwrite an independently updated trust bundle.
         next_proxy.https_ca_pem = std::mem::take(&mut cfg.proxy.https_ca_pem);
+        next_proxy.named_proxies = std::mem::take(&mut cfg.proxy.named_proxies);
         cfg.proxy = next_proxy;
     });
 
@@ -752,6 +831,7 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
 
 pub(crate) fn proxy_to_safe_json(proxy: &ProxyConfig) -> Value {
     json!({
+        "named_proxies": proxy.named_proxies.keys().collect::<Vec<_>>(),
         "socks5_url": proxy.socks5_url.as_deref().map(redact_url_secrets),
         "http_proxy": proxy.http_proxy.as_deref().map(redact_url_secrets),
         "https_proxy": proxy.https_proxy.as_deref().map(redact_url_secrets),

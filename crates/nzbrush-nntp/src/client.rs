@@ -107,14 +107,10 @@ impl NntpConnection {
         ensure_rustls_crypto_provider();
         let connect_start = Instant::now();
         let timeout = Duration::from_secs(server.timeout_secs.max(1));
-        let mut direct;
-        let proxy = if server.use_proxy {
-            proxy
-        } else {
-            direct = proxy.clone();
-            direct.no_proxy = vec!["*".into()];
-            &direct
-        };
+        let override_route = proxy
+            .nntp_override(server)
+            .map_err(|err| NntpError::Proxy(err.into()))?;
+        let proxy = override_route.as_ref().unwrap_or(proxy);
         let proxy_mode = proxy_mode_for(&server.host, proxy);
         let warn_fail = |reason: &dyn std::fmt::Display, msg: &'static str| {
             let safe_reason = redact_urls_in_text(&reason.to_string());

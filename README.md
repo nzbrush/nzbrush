@@ -161,6 +161,19 @@ Review the result before using it as a live configuration.
   wrapper there for arguments. The scheduler passes `NZBRUSH_SCHEDULE_ID`,
   applies `script_timeout_secs` and skips overlapping runs of the same schedule.
 
+### Provider proxy selection
+
+In **Proxy → Named NNTP proxies**, save a name and a `socks5://`, `socks5h://`
+or `http://` CONNECT endpoint. Select that name in the server editor, inherit
+global routing, or choose direct access. A named route ignores global bypass
+rules and fails if its endpoint is missing. Reusing a name replaces the endpoint
+for all bound servers. Unbind servers before deleting a proxy.
+
+POST `mode=set_proxy` with `proxy_name` and `proxy_url` or `delete_named=1`.
+Use `proxy_name=global`, `direct` or a saved name in `set_server` and
+`test_server`. Configuration responses list names only. Store the configuration
+file securely because proxy URLs may contain credentials.
+
 ### Queue concurrency
 
 In **Special → Network and connections**, set `max_concurrent_downloads` to

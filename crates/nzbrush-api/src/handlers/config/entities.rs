@@ -45,7 +45,7 @@ fn upsert_server_from_params(
     server_name: &str,
     params: &HashMap<String, String>,
     native_mode: bool,
-) -> Value {
+) -> Result<Value, &'static str> {
     let cfg_snap = engine.config_snapshot();
     let existing = cfg_snap.servers.iter().find(|s| s.name == server_name);
     let existed = existing.is_some();
@@ -211,9 +211,10 @@ fn upsert_server_from_params(
         }
     }
 
+    web_api::apply_server_proxy(&mut srv, &cfg_snap, params)?;
     engine.upsert_server(srv.clone());
     let updated_cfg = engine.config_snapshot();
-    server_to_config_json(&srv, &updated_cfg)
+    Ok(server_to_config_json(&srv, &updated_cfg))
 }
 
 fn upsert_category_from_params(
@@ -321,7 +322,10 @@ pub(super) fn handle_set_config_server(
     if let Some(err) = invalid_tuning(params) {
         return err;
     }
-    let srv_json = upsert_server_from_params(engine, server_name, params, false);
+    let srv_json = match upsert_server_from_params(engine, server_name, params, false) {
+        Ok(server) => server,
+        Err(msg) => return super::bad_request(msg),
+    };
     (
         StatusCode::OK,
         json!({ "status": true, "config": { "servers": [srv_json] } }),
@@ -368,7 +372,10 @@ pub(in super::super) fn handle_set_server(
     if let Some(err) = invalid_tuning(params) {
         return err;
     }
-    let srv_json = upsert_server_from_params(engine, name, params, true);
+    let srv_json = match upsert_server_from_params(engine, name, params, true) {
+        Ok(server) => server,
+        Err(msg) => return super::bad_request(msg),
+    };
     (
         StatusCode::OK,
         json!({ "status": true, "server": srv_json }),

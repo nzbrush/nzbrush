@@ -1721,6 +1721,54 @@ async fn private_ca_can_be_saved_and_cleared_without_accepting_keys() {
 }
 
 #[tokio::test]
+async fn named_nntp_proxy_binding_and_redaction() {
+    let api = TestApiHarness::new(false).await;
+    for (name, url) in [
+        ("primary", "socks5h://user:proxyPassword@localhost:1080"),
+        ("secondary", "http://localhost:8080"),
+    ] {
+        let body = api
+            .post_form_json(
+                "mode=set_proxy",
+                &[("proxy_name", name), ("proxy_url", url)],
+            )
+            .await;
+        assert_eq!(body["status"], true);
+        assert!(!body.to_string().contains("proxyPassword"));
+    }
+    let save = "mode=set_server&name=bound&host=news.invalid&proxy_name=";
+    let body = api.post_json(&format!("{save}primary")).await;
+    assert_eq!(body["server"]["proxy_name"], "primary");
+    let snapshot = api.engine.config_snapshot();
+    assert!(!format!("{:?}", snapshot.proxy).contains("proxyPassword"));
+    assert!(!serde_json::to_string(&snapshot.redacted_for_backup())
+        .unwrap()
+        .contains("proxyPassword"));
+    let cfg = api.get_json("mode=get_config&section=proxy").await;
+    assert!(!cfg.to_string().contains("proxyPassword"));
+    assert_eq!(
+        cfg["config"]["proxy"]["named_proxies"],
+        json!(["primary", "secondary"])
+    );
+    let delete = "mode=set_proxy&proxy_name=primary&delete_named=1";
+    assert_eq!(api.authed_post(delete).send().await.unwrap().status(), 409);
+    assert_eq!(
+        api.authed_post(&format!("{save}unknown"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let body = api.post_json(&format!("{save}direct")).await;
+    assert_eq!(body["server"]["use_proxy"], false);
+    assert_eq!(api.post_json(delete).await["status"], true);
+    let body = api.post_json(&format!("{save}global")).await;
+    assert_eq!(body["server"]["use_proxy"], true);
+    assert_eq!(body["server"]["proxy_name"], "");
+}
+
+#[tokio::test]
 async fn special_postproc_controls_roundtrip_and_reset() {
     let api = TestApiHarness::new(false).await;
     let keys = [

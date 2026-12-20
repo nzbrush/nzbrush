@@ -325,6 +325,9 @@ pub fn collect_url_secret_values(raw: &str) -> Vec<String> {
 /// Collect all configured indexer API keys and RSS feed URL secrets from `cfg` for scrubbing.
 pub fn collect_config_secrets(cfg: &Config) -> Vec<String> {
     let mut secrets = Vec::new();
+    for url in cfg.proxy.named_proxies.values() {
+        secrets.extend(collect_url_secret_values(url));
+    }
     for idx in &cfg.indexers {
         let k = idx.api_key.as_str();
         if !k.is_empty() && k != SECRET_MASK && !is_secret_ref(k) {
@@ -771,6 +774,16 @@ impl Config {
         out.nzb_key.clear();
         out.web_password.clear();
 
+        out.proxy.named_proxies.retain(|_, raw| {
+            if !super::ProxyConfig::valid_named_endpoint(raw) {
+                return false;
+            }
+            let Some(safe) = strip_proxy_userinfo(raw) else {
+                return false;
+            };
+            *raw = safe;
+            true
+        });
         out.proxy.socks5_url = out
             .proxy
             .socks5_url
@@ -884,6 +897,18 @@ impl Config {
             }
         }
 
+        self.proxy.named_proxies.retain(|name, url| {
+            if !is_placeholder(url) {
+                return true;
+            }
+            missing.push(MissingCredential {
+                section: "proxy".into(),
+                name: name.clone(),
+                field: "named_proxies".into(),
+                reason: "Re-enter named NNTP proxy URL".into(),
+            });
+            false
+        });
         for (field, slot) in [
             ("socks5_url", &mut self.proxy.socks5_url),
             ("http_proxy", &mut self.proxy.http_proxy),

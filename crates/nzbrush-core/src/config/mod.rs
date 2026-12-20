@@ -183,6 +183,9 @@ pub struct ServerConfig {
     /// Inherit global NNTP routing unless this endpoint explicitly opts out.
     #[serde(default = "default_true")]
     pub use_proxy: bool,
+    /// Empty inherits global NNTP routing. A missing named proxy fails closed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_name: String,
     /// Priority 0 (highest) to 99 (lowest).
     #[serde(default)]
     pub priority: u8,
@@ -241,6 +244,7 @@ impl Default for ServerConfig {
             retention_days: 0,
             server_group: 0,
             use_proxy: true,
+            proxy_name: String::new(),
             priority: 0,
             enabled: true,
             required: false,
@@ -1749,6 +1753,7 @@ impl Config {
             outgoing_nntp_ip: self.outgoing_nntp_ip.trim().to_owned(),
             // HTTPS trust anchors do not affect NNTP sockets or CONNECT tunnels.
             https_ca_pem: String::new(),
+            named_proxies: self.proxy.named_proxies.clone(),
             socks5_url: self.proxy.socks5_url.clone(),
             http_proxy: self.proxy.http_proxy.clone(),
             https_proxy: self.proxy.https_proxy.clone(),

@@ -44,7 +44,7 @@ pub(super) fn server_to_config_json(s: &ServerConfig, cfg: &Config) -> Value {
         "adaptive_connections":s.adaptive_connections.or((!s.adaptive_pipeline && s.adaptive_pipeline_override.is_none()).then_some(false)),
         "max_pipeline_depth":s.max_pipeline_depth,
         "send_group": if s.send_group { 1 } else { 0 },
-        "server_group": s.server_group,"use_proxy":s.use_proxy,
+        "server_group": s.server_group,"use_proxy":s.use_proxy,"proxy_name":s.proxy_name,
         "retention": s.retention_days,
         "retention_days": s.retention_days,
         "expire_date": s.expire_date.as_deref().unwrap_or(""),
