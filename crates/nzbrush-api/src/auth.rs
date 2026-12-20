@@ -81,6 +81,7 @@ pub enum KeyScope {
     None,
     Invalid,
     NzbKey,
+    Scoped(nzbrush_core::config::ClientRole),
     ApiKey,
 }
 
@@ -606,6 +607,12 @@ pub fn evaluate_key(cfg: &Config, provided: Option<&str>) -> KeyScope {
     if is_nzb {
         return KeyScope::NzbKey;
     }
+    if kb.len() >= 32 && !cfg.scoped_api_keys.is_empty() {
+        let hash = hex::encode(ring::digest::digest(&ring::digest::SHA256, kb));
+        if let Some(role) = cfg.scoped_api_keys.get(&hash) {
+            return KeyScope::Scoped(*role);
+        }
+    }
     KeyScope::Invalid
 }
 
@@ -758,6 +765,25 @@ pub(crate) fn authorize_api_action(
                 return Err("API Key Incorrect");
             }
         }
+        KeyScope::Scoped(role) => {
+            use nzbrush_core::config::ClientRole::*;
+            let read = matches!(mode, "queue" | "history") && name.is_none();
+            let submit = matches!(mode, "addfile" | "addurl");
+            let control = mode == "queue"
+                && name.is_some_and(|n| {
+                    matches!(
+                        n.to_ascii_lowercase().as_str(),
+                        "pause" | "resume" | "priority" | "change_cat" | "move"
+                    )
+                });
+            if !match role {
+                Read => read,
+                Submit => submit,
+                Operator => read || submit || control,
+            } {
+                return Err("Client key does not allow this action");
+            }
+        }
         KeyScope::ApiKey => {}
     }
 
@@ -893,6 +919,29 @@ fn matches_trusted_proxy(ip: IpAddr, trusted: &[String], allow_wildcard: bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scoped_clients_only_run_explicit_actions() {
+        use nzbrush_core::config::ClientRole::*;
+        let mut cfg = Config::default();
+        let client = resolve_client_access(&cfg, None, &HeaderMap::new());
+        for role in [Read, Submit, Operator] {
+            let key = uuid::Uuid::new_v4().simple().to_string();
+            let hash = hex::encode(ring::digest::digest(&ring::digest::SHA256, key.as_bytes()));
+            cfg.scoped_api_keys.insert(hash.clone(), role);
+            let scope = evaluate_key(&cfg, Some(&key));
+            assert_eq!(scope, KeyScope::Scoped(role));
+            let can = |mode, name| authorize_api_action(&cfg, mode, name, scope, &client).is_ok();
+            assert_eq!(can("queue", None), role != Submit);
+            assert_eq!(can("addfile", None), role != Read);
+            assert_eq!(can("queue", Some("pause")), role == Operator);
+            assert!(!can("queue", Some("delete")));
+            assert!(!can("history", Some("delete")));
+            assert!(!can("get_config", None));
+            cfg.scoped_api_keys.remove(&hash);
+            assert_eq!(evaluate_key(&cfg, Some(&key)), KeyScope::Invalid);
+        }
+    }
+
     use super::*;
     use axum::http::HeaderValue;
 

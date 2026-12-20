@@ -90,6 +90,7 @@ pub(super) async fn dispatch_api(
     } else {
         match key_scope {
             KeyScope::ApiKey => (KeyScope::ApiKey, "apikey"),
+            KeyScope::Scoped(_) => (key_scope, "client"),
             KeyScope::NzbKey => (KeyScope::NzbKey, "nzbkey"),
             KeyScope::Invalid => (KeyScope::Invalid, "invalid"),
             KeyScope::None => (KeyScope::None, "none"),
@@ -312,8 +313,11 @@ pub(super) async fn dispatch_api(
     };
     let version_request = mode == "version";
     let audit_mode = api_logging.then(|| mode.clone());
-    let (status, payload) =
+    let (status, mut payload) =
         route_api_mode_inner(state, cfg, mode, params, uploaded, staged_backup, caller).await;
+    if matches!(scope, KeyScope::Scoped(_)) {
+        project_client_response(&mut payload);
+    }
     if let Some(ref logged_mode) = audit_mode {
         emit_api_audit_log(true, logged_mode, status, req_start);
     }
@@ -394,6 +398,7 @@ async fn route_api_mode_inner(
             let has_web_login = !cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty();
             let scope_label = match scope {
                 KeyScope::ApiKey => "api",
+                KeyScope::Scoped(_) => "client",
                 KeyScope::NzbKey => "nzb",
                 KeyScope::Invalid => "invalid",
                 KeyScope::None => "none",
@@ -419,9 +424,10 @@ async fn route_api_mode_inner(
                 return (StatusCode::OK, payload);
             }
             let can_add_nzb = authorize_api_call(&cfg, "addfile", scope, &client).is_ok();
-            let can_manage_queue = authorize_api_call(&cfg, "queue", scope, &client).is_ok();
+            let can_manage_queue =
+                authorize_api_action(&cfg, "queue", Some("pause"), scope, &client).is_ok();
             let can_write_config = authorize_api_call(&cfg, "set_config", scope, &client).is_ok();
-            if scope == KeyScope::NzbKey {
+            if matches!(scope, KeyScope::NzbKey | KeyScope::Scoped(_)) {
                 return (
                     StatusCode::OK,
                     json!({
@@ -886,4 +892,55 @@ async fn route_api_mode_inner(
             }
         }
     }
+}
+
+// Scoped clients never receive archive passwords, paths, script output or source URLs.
+fn project_client_response(body: &mut Value) {
+    for field in ["queue", "history"] {
+        if let Some(obj) = body.get_mut(field).and_then(Value::as_object_mut) {
+            obj.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "slots"
+                        | "status"
+                        | "paused"
+                        | "noofslots"
+                        | "noofslots_total"
+                        | "bytespersec"
+                        | "timeleft"
+                )
+            });
+            if let Some(slots) = obj.get_mut("slots").and_then(Value::as_array_mut) {
+                for slot in slots {
+                    if let Some(row) = slot.as_object_mut() {
+                        row.retain(|k, _| {
+                            matches!(
+                                k.as_str(),
+                                "nzo_id"
+                                    | "filename"
+                                    | "name"
+                                    | "status"
+                                    | "category"
+                                    | "cat"
+                                    | "priority"
+                                    | "bytes"
+                                    | "bytes_total"
+                                    | "bytes_left"
+                                    | "percentage"
+                                    | "completed"
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn restricted_slots_do_not_expose_secrets() {
+    let mut v = json!({"queue":{"slots":[{"password":"private","nzo_id":"id","work_dir":"private"}]},"history":{"slots":[{"stage_log":"private","url":"private"}]}});
+    project_client_response(&mut v);
+    assert!(!v.to_string().contains("private"));
+    assert_eq!(v["queue"]["slots"][0]["nzo_id"], "id");
 }

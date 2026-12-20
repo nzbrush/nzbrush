@@ -1288,6 +1288,7 @@ fn handle_restore_config(
         Ok(mut loaded) => {
             if preserve_keys {
                 loaded.api_key = cfg.api_key.clone();
+                loaded.scoped_api_keys.clone_from(&cfg.scoped_api_keys);
                 loaded.nzb_key = cfg.nzb_key.clone();
                 loaded.web_username = cfg.web_username.clone();
                 loaded.web_password = cfg.web_password.clone();

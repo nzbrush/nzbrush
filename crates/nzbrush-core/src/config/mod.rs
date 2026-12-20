@@ -1177,6 +1177,15 @@ mod retention;
 use retention::deserialize_history_retention;
 pub use retention::*;
 
+/// Non-administrative clients authenticated with a high-entropy bearer token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    Read,
+    Submit,
+    Operator,
+}
+
 /// Main NZBrush configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1198,6 +1207,9 @@ pub struct Config {
     pub port: u16,
     pub url_base: String,
     pub api_key: String,
+    /// Lowercase SHA-256 hex of a random token -> role. Never persist bearer tokens.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scoped_api_keys: std::collections::BTreeMap<String, ClientRole>,
     pub nzb_key: String,
     /// Optional web login username for cookie-backed UI sessions (empty = API key auth only).
     pub web_username: String,
@@ -1437,6 +1449,7 @@ impl Default for Config {
             host: "127.0.0.1".to_string(),
             port: 8080,
             url_base: String::new(),
+            scoped_api_keys: Default::default(),
             api_key: "nzbrush-api-key".to_string(),
             nzb_key: "nzbrush-nzb-key".to_string(),
             web_username: String::new(),

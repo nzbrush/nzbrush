@@ -277,7 +277,9 @@ pub async fn api_post_handler(
 
                 if _stream_permit.is_none() {
                     let stream_sem = match key_scope {
-                        KeyScope::NzbKey => &state.nzb_upload_stream_semaphore,
+                        KeyScope::NzbKey | KeyScope::Scoped(_) => {
+                            &state.nzb_upload_stream_semaphore
+                        }
                         _ => &state.upload_stream_semaphore,
                     };
                     match acquire_upload_permit(stream_sem, state.upload_permit_wait_timeout).await

@@ -112,3 +112,13 @@ For notifications on the machine hosting NZBrush, the Web UI also offers **Confi
 - [Specification & Test Coverage Matrix](docs/SPEC_COVERAGE.md)
 - [Benchmarks & Resource Measurements](docs/BENCHMARKS.md)
 - [Dependency & License Inventory](docs/DEPENDENCIES.md)
+
+### Scoped API clients
+
+Keep administrator credentials configured. Generate a separate high-entropy token per client
+(e.g. `openssl rand -hex 32`). Store only the lowercase SHA-256 digest of its exact text
+without a trailing newline as a key under `[scoped_api_keys]` in the TOML config.
+Set its value to `"read"` for limited queue and history listings, `"submit"` for addfile/addurl,
+or `"operator"` for both plus queue pause, resume, category, priority and move actions.
+Send the original token in X-Api-Key over HTTPS. Remove the entry and restart to revoke.
+Client grants are excluded from redacted backups.

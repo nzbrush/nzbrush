@@ -766,6 +766,7 @@ impl Config {
         out.bandwidth_limit_bps = 0;
 
         out.api_key.clear();
+        out.scoped_api_keys.clear();
         out.nzb_key.clear();
         out.web_password.clear();
 
