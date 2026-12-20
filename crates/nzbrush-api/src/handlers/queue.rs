@@ -403,6 +403,10 @@ fn handle_queue_sync(
     // Jobs past their transfer belong to History (as `Queued` while they wait for a PP
     // slot); the Queue lists only work the downloader owns, plus jobs fetching PAR2
     // recovery volumes, whose transfer is the selected volumes only.
+    let standby = engine
+        .state_store()
+        .standby_candidates()
+        .unwrap_or_default();
     let fetching = engine.par2_fetch_progress();
     let mut pp_jobs: Vec<JobRecord> = Vec::new();
     let mut all_jobs: Vec<JobRecord> = Vec::new();
@@ -425,6 +429,9 @@ fn handle_queue_sync(
     let pp_running = pp_jobs.len() - pp_waiting;
     let total_unfiltered = all_jobs.len();
     let has_active_download = all_jobs.iter().any(|j| {
+        if standby.contains(&j.nzo_id) {
+            return false;
+        }
         matches!(
             j.status,
             JobStatus::Downloading | JobStatus::Fetching | JobStatus::Queued
@@ -441,6 +448,7 @@ fn handle_queue_sync(
     // in a post-processing job's manifest do not contribute to its transfer estimate.
     let (transfer_total, transfer_left) = all_jobs
         .iter()
+        .filter(|j| !standby.contains(&j.nzo_id))
         .filter(|j| {
             matches!(
                 j.status,
@@ -554,6 +562,10 @@ fn handle_queue_sync(
                 engine,
                 is_local_unpack(j),
             );
+            if standby.contains(&j.nzo_id) {
+                slot["standby"] = json!(true);
+                slot["activity"] = json!("Standby");
+            }
             if let Some(p) = fetching.get(&j.nzo_id) {
                 slot["status"] = json!("Fetching");
                 slot["activity"] = json!("Fetching");

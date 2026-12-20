@@ -243,8 +243,12 @@ impl NzbEngine {
         let mut last_rejection = None;
 
         let mut first_error = None;
+        let multi = entries.len() > 1;
         for entry in entries {
             let mut single_opts = opts.clone();
+            if multi {
+                single_opts.dupe_key = None;
+            }
             if single_opts.original_filename.is_none() {
                 single_opts.original_filename = Some(entry.name.clone());
             }
@@ -653,9 +657,15 @@ impl NzbEngine {
             || report.recovered_incomplete
             || priority == Priority::Paused
             || placeholder.map(|ph| ph.paused).unwrap_or(false);
+        let rank = opts
+            .dupe_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(|key| (key, opts.dupe_score));
         let mut duplicate_of: Option<String> = None;
         let mut dup_audit: Option<DupAudit> = None;
-        if fail_immediately.is_none() && rerun_from.is_none() {
+        if fail_immediately.is_none() && rerun_from.is_none() && rank.is_none() {
             let dup_decision = check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
             match backup_names::check(&cfg, entry_name, dup_decision) {
                 DupDecision::Unique => {}
@@ -915,11 +925,12 @@ impl NzbEngine {
             }
             let safe_job_name = sanitize_log_filename(&job.name);
             let candidate = job.password.clone();
-            let replaced = self.store.replace_fetched_placeholder_sorted(
+            let replaced = self.store.replace_fetched_placeholder_sorted_ranked(
                 &mut job,
                 &nzb,
                 Some(ph),
                 &cfg.auto_sort,
+                rank,
             )?;
             if job.password != candidate {
                 password_source = if job.password.is_some() {
@@ -970,7 +981,7 @@ impl NzbEngine {
         backup_names::write(&cfg, entry_name, &nzo_id, &nzb_xml);
         if placeholder.is_none() && rerun_from.is_none() {
             self.store
-                .enqueue_sorted(&job, &nzb, None, &cfg.auto_sort)?;
+                .enqueue_sorted_ranked(&job, &nzb, None, &cfg.auto_sort, rank)?;
         }
         if let Some(hpw) = opts.indexer_header_pw {
             if let Err(e) = self.store.set_job_indexer_password(&nzo_id, &hpw) {

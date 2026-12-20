@@ -203,8 +203,14 @@ impl NzbEngine {
         let active_pp = self.active_postproc_ids.lock().clone();
         let now = Timestamp::now().as_second();
 
+        let standby = self.store.standby_candidates()?;
         let mut seen_non_pp = 0usize;
         for job in jobs {
+            if standby.contains(&job.nzo_id)
+                || self.store.candidate_in_use(&job.nzo_id, &active_dl)?
+            {
+                continue;
+            }
             // Skip jobs that are still fetching an NZB URL, already downloading,
             // or finished downloading and in/awaiting post-processing.
             if matches!(
@@ -491,7 +497,9 @@ impl NzbEngine {
         };
         {
             let mut active = self.active_download_ids.lock();
-            if !active.insert(job.nzo_id.clone()) {
+            if self.store.candidate_in_use(&job.nzo_id, &active)?
+                || !active.insert(job.nzo_id.clone())
+            {
                 return Ok(None);
             }
         }
@@ -567,5 +575,53 @@ mod availability_tests {
         assert!(a.below(100.2));
         a.count(true, 2, true);
         assert!(!a.below(100.2));
+    }
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+    #[tokio::test]
+    async fn candidate_choice_survives_restart_and_releases_on_failure_or_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::with_base_dir(tmp.path());
+        let engine = NzbEngine::new(cfg.clone()).unwrap();
+        let mut ids = Vec::new();
+        for score in [10, 30, 20] {
+            let xml = format!(
+                r#"<nzb><file poster="u" date="1700000000" subject="a{score}.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="32" number="1">{score}@test</segment></segments></file></nzb>"#
+            );
+            let opts = crate::engine::AddJobOptions {
+                dupe_key: Some("one".into()),
+                dupe_score: score,
+                ..Default::default()
+            };
+            ids.push(
+                engine
+                    .add_nzb_bytes(&format!("{score}.nzb"), xml.as_bytes(), opts)
+                    .await
+                    .unwrap()
+                    .nzo_ids[0]
+                    .clone(),
+            );
+        }
+        drop(engine);
+        let e = NzbEngine::new(cfg).unwrap();
+        for (index, status) in [(1, JobStatus::Failed), (2, JobStatus::Completed)] {
+            let (mut j, guard) = e.claim_next_downloadable_job().unwrap().unwrap();
+            assert_eq!(j.nzo_id, ids[index]);
+            assert!(e.claim_next_downloadable_job().unwrap().is_none());
+            j.status = status;
+            e.store.update_job(&j).unwrap();
+            e.record_history_entry(&j, 1, 0).unwrap();
+            drop(guard);
+        }
+        assert!(e.claim_next_downloadable_job().unwrap().is_none());
+        assert!(e.reject_candidate(&ids[2]).unwrap());
+        assert!(!e.reject_candidate(&ids[2]).unwrap());
+        assert_eq!(
+            e.select_next_downloadable_job().unwrap().unwrap().nzo_id,
+            ids[0]
+        );
     }
 }

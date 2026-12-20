@@ -269,7 +269,25 @@ pub(super) async fn dispatch_api(
         }
     }
 
-    if matches!(mode.as_str(), "history_rerun" | "history_export_nzb") {
+    if matches!(mode.as_str(), "addurl" | "addfile" | "addlocalfile")
+        && (params
+            .get("dupekey")
+            .is_some_and(|s| s.len() > 256 || s.chars().any(char::is_control))
+            || params.get("dupescore").is_some_and(|s| {
+                s.parse::<i32>().is_err()
+                    || params.get("dupekey").is_none_or(|k| k.trim().is_empty())
+            }))
+    {
+        return format_api_response(
+            StatusCode::BAD_REQUEST,
+            &output_fmt,
+            json!({"status":false,"error":"Invalid candidate group or score"}),
+        );
+    }
+    if matches!(
+        mode.as_str(),
+        "history_rerun" | "history_export_nzb" | "mark_bad"
+    ) {
         if !is_post {
             emit_api_audit_log(
                 api_logging,
@@ -555,6 +573,20 @@ async fn route_api_mode_inner(
         }
         "warnings" => handle_warnings(engine, params).await,
         "history" => handle_history(engine, params, state.sabconnect_compat).await,
+        "mark_bad" => {
+            run_blocking_api("mark_bad", move || {
+                match engine
+                    .reject_candidate(params.get("value").map(String::as_str).unwrap_or_default())
+                {
+                    Ok(true) => (StatusCode::OK, json!({"status":true})),
+                    _ => (
+                        StatusCode::CONFLICT,
+                        json!({"status":false,"error":"No eligible candidate"}),
+                    ),
+                }
+            })
+            .await
+        }
         "history_rerun" => {
             history::rerun(
                 &engine,

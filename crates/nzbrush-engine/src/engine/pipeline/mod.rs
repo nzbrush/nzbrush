@@ -789,7 +789,8 @@ impl NzbEngine {
             return Ok(());
         }
         let active = self.store.list_active_jobs()?;
-        if active.is_empty() {
+        let standby = self.store.standby_candidates()?;
+        if active.iter().all(|job| standby.contains(&job.nzo_id)) {
             let cfg = self.config_snapshot();
             if cfg.disconnect_on_empty_queue {
                 self.pool.disconnect_idle().await;

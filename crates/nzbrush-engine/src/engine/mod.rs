@@ -119,6 +119,10 @@ use tokio::sync::{mpsc, Semaphore};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 
 pub struct AddJobOptions {
+    #[serde(default)]
+    pub dupe_key: Option<String>,
+    #[serde(default)]
+    pub dupe_score: i32,
     pub name: Option<String>,
     pub category: Option<String>,
     pub priority: Option<Priority>,
@@ -1115,6 +1119,16 @@ impl NzbEngine {
         self.notify_queue();
     }
 
+    pub fn reject_candidate(&self, id: &str) -> Result<bool> {
+        let _gate = self.restore_gate.read();
+        let changed = self.store.mark_candidate_bad(id)?;
+        if changed {
+            let _ = self.store.bump_history_update();
+            self.notify_queue();
+        }
+        Ok(changed)
+    }
+
     fn notify_queue(&self) {
         self.ui_state_seq.fetch_add(1, Ordering::SeqCst);
         self.queue_notify.notify_waiters();
@@ -1281,7 +1295,13 @@ impl NzbEngine {
             .await;
 
         // If `new_nzb_on_failure` is enabled and `X-DNZB-Failure` URL exists, enqueue replacement NZB!
-        if cfg.new_nzb_on_failure && fetch_replacement {
+        if cfg.new_nzb_on_failure
+            && fetch_replacement
+            && !self
+                .store
+                .has_ranked_alternative(&job.nzo_id)
+                .unwrap_or(true)
+        {
             match self.resolve_job_failure_url(job.failure_url.as_deref()) {
                 Ok(Some(fail_url)) => {
                     let safe_origin = redact_url_secrets(&fail_url);

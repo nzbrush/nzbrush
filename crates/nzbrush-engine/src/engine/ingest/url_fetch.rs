@@ -690,6 +690,9 @@ impl NzbEngine {
 
                     for entry in entries {
                         let mut single_opts = bg_opts.clone();
+                        if entries_count > 1 {
+                            single_opts.dupe_key = None;
+                        }
                         if single_opts.original_filename.is_none() {
                             single_opts.original_filename = Some(entry.name.clone());
                         }

@@ -317,6 +317,10 @@ fn handle_history_sync(
     let items = page.rows;
 
     // explicitly omit deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`
+    let winners = engine
+        .state_store()
+        .winning_candidates()
+        .unwrap_or_default();
     let slots: Vec<Value> = active_page
         .iter()
         .map(|row| {
@@ -332,6 +336,9 @@ fn handle_history_sync(
             // The full trace is requested only from the expanded performance view.
             let has_timeline = page.timeline_ids.contains(&h.nzo_id);
             let mut slot = history_to_slot(engine, h, page.added_at.get(&h.nzo_id).copied());
+            if winners.contains(&h.nzo_id) {
+                slot["can_mark_bad"] = json!(true);
+            }
             if has_timeline {
                 slot["has_timeline"] = json!(true);
             }

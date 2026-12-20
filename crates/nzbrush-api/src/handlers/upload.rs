@@ -472,6 +472,14 @@ pub(super) fn too_many_uploads_response(params: &HashMap<String, String>) -> Res
 
 fn parse_add_opts(params: &HashMap<String, String>, kind: &str, origin: &str) -> AddJobOptions {
     AddJobOptions {
+        dupe_key: params
+            .get("dupekey")
+            .filter(|s| !s.trim().is_empty())
+            .cloned(),
+        dupe_score: params
+            .get("dupescore")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_default(),
         name: params.get("nzbname").cloned().filter(|s| !s.is_empty()),
         category: params.get("cat").cloned().filter(|s| !s.is_empty()),
         priority: params

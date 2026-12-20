@@ -1,3 +1,4 @@
+mod candidates;
 mod ordering;
 mod retry;
 
@@ -49,8 +50,19 @@ impl StateStore {
         source: Option<&str>,
         auto_sort: &str,
     ) -> Result<bool> {
+        self.enqueue_sorted_ranked(job, nzb, source, auto_sort, None)
+    }
+
+    pub fn enqueue_sorted_ranked(
+        &self,
+        job: &JobRecord,
+        nzb: &NzbDocument,
+        source: Option<&str>,
+        auto_sort: &str,
+        rank: Option<(&str, i32)>,
+    ) -> Result<bool> {
         let mut created = Vec::new();
-        let result = self.prepare_and_insert_job(job, nzb, source, auto_sort, &mut created);
+        let result = self.prepare_and_insert_job(job, nzb, source, auto_sort, rank, &mut created);
         // The transaction and writer guard have both been dropped here.
         if !matches!(result, Ok(true)) {
             self.reclaim_unreferenced_secret_refs(&created);
@@ -64,6 +76,7 @@ impl StateStore {
         nzb: &NzbDocument,
         source: Option<&str>,
         auto_sort: &str,
+        rank: Option<(&str, i32)>,
         created: &mut Vec<String>,
     ) -> Result<bool> {
         let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
@@ -98,6 +111,7 @@ impl StateStore {
         }
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
+        candidates::register(&tx, &job.nzo_id, rank)?;
         sql::store_encoded_payload(&tx, &job.nzo_id, &nzb_xml, encoded)?;
         let stats = insert_nzb_files_and_segments(&tx, job, nzb)?;
         if stats.dropped_duplicate_files > 0 {
@@ -186,6 +200,17 @@ impl StateStore {
         original: Option<&JobRecord>,
         auto_sort: &str,
     ) -> Result<bool> {
+        self.replace_fetched_placeholder_sorted_ranked(job, nzb, original, auto_sort, None)
+    }
+
+    pub fn replace_fetched_placeholder_sorted_ranked(
+        &self,
+        job: &mut JobRecord,
+        nzb: &NzbDocument,
+        original: Option<&JobRecord>,
+        auto_sort: &str,
+        rank: Option<(&str, i32)>,
+    ) -> Result<bool> {
         let id = job.nzo_id.clone();
         let snapshot = |conn: &Connection| {
             conn.query_row(
@@ -251,6 +276,7 @@ impl StateStore {
                 secret_lifecycle::collect_pending_fetch_refs_on_conn(&tx, &job.nzo_id, reclaim)?;
             }
             replace_fetching_job_row(&tx, &enc)?;
+        candidates::register(&tx,&job.nzo_id,rank)?;
             sql::store_encoded_payload(&tx, &job.nzo_id, &nzb_xml, encoded)?;
             for tbl in ["pending_fetches", "job_segments", "job_files"] {
                 tx.execute(&format!("DELETE FROM {tbl} WHERE nzo_id = ?1"), params![job.nzo_id])

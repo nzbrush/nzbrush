@@ -787,6 +787,11 @@ impl StateStore {
             -- History view shows (final rows, and jobs entering, moving between, or leaving
             -- post-processing stages) bumps it; it survives restarts so pollers never see a
             -- reused value for different content.
+            CREATE TABLE IF NOT EXISTS dupe_candidates (
+                nzo_id TEXT PRIMARY KEY REFERENCES jobs(nzo_id) ON DELETE CASCADE ON UPDATE CASCADE,
+                bucket BLOB NOT NULL, score INTEGER NOT NULL, rejected INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_dupe_bucket ON dupe_candidates(bucket);
             CREATE TABLE IF NOT EXISTS state_meta (
                 key TEXT PRIMARY KEY,
                 value INTEGER NOT NULL
