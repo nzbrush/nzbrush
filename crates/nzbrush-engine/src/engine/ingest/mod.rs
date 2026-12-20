@@ -667,12 +667,15 @@ impl NzbEngine {
             warnings: report.warnings.clone(),
             rejected_reason: Some(NzbError::DuplicateCandidate.to_string()),
         };
+        let default_key = (opts.dupe_mode != nzbrush_core::config::DupeMode::Score)
+            .then(|| job_name.to_lowercase());
         let rank = opts
             .dupe_key
             .as_deref()
             .map(str::trim)
             .filter(|key| !key.is_empty())
-            .map(|key| (key, opts.dupe_score));
+            .or(default_key.as_deref())
+            .map(|key| (key, opts.dupe_score, opts.dupe_mode));
         let mut duplicate_of: Option<String> = None;
         let mut dup_audit: Option<DupAudit> = None;
         if fail_immediately.is_none() && rerun_from.is_none() && rank.is_none() {

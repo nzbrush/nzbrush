@@ -587,6 +587,37 @@ mod availability_tests {
 mod candidate_tests {
     use super::*;
     #[tokio::test]
+    async fn all_keeps_variants_and_force_bypasses_exact_duplicates() {
+        use nzbrush_core::config::DupeMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = NzbEngine::new(Config::with_base_dir(tmp.path())).unwrap();
+        for (variant, mode, expected) in [
+            (1, DupeMode::Score, true),
+            (2, DupeMode::All, true),
+            (1, DupeMode::Score, false),
+            (1, DupeMode::Force, true),
+        ] {
+            let xml = format!(
+                r#"<nzb><file poster="u" date="1700000000" subject="a{variant}.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="32" number="1">{variant}@test</segment></segments></file></nzb>"#
+            );
+            let r = engine
+                .add_nzb_bytes(
+                    "same.nzb",
+                    xml.as_bytes(),
+                    crate::engine::AddJobOptions {
+                        dupe_key: Some("movie".into()),
+                        dupe_mode: mode,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.accepted, expected);
+        }
+        assert!(engine.standby_candidates().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn candidate_choice_survives_restart_and_releases_on_failure_or_rejection() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config::with_base_dir(tmp.path());

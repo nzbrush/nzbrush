@@ -472,6 +472,10 @@ pub(super) fn too_many_uploads_response(params: &HashMap<String, String>) -> Res
 
 fn parse_add_opts(params: &HashMap<String, String>, kind: &str, origin: &str) -> AddJobOptions {
     AddJobOptions {
+        dupe_mode: params
+            .get("dupemode")
+            .and_then(|m| nzbrush_core::config::DupeMode::parse(m))
+            .unwrap_or_default(),
         dupe_key: params
             .get("dupekey")
             .filter(|s| !s.trim().is_empty())

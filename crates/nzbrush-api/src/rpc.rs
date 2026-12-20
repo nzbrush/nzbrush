@@ -391,18 +391,15 @@ fn parse_append(params: &Value) -> Option<Append> {
     } else if score != 0 {
         return None;
     }
-    // With no explicit key, "all" leaves duplicate handling to the local
-    // policy. Never silently change the requested semantics for ranked jobs.
-    let mode = match args.get(8) {
-        None => "",
-        Some(mode) => mode.as_str()?,
-    };
-    if args.get(4).is_some_and(|v| v != false)
-        || !(mode.is_empty()
-            || mode.eq_ignore_ascii_case("score")
-            || (key.is_empty() && mode.eq_ignore_ascii_case("all")))
-    {
+    if args.get(4).is_some_and(|v| v != false) {
         return None;
+    }
+    if let Some(value) = args.get(8) {
+        let mode = value.as_str()?.trim();
+        if !mode.is_empty() {
+            let mode = nzbrush_core::config::DupeMode::parse(mode)?;
+            params.insert("dupemode".into(), mode.as_str().into());
+        }
     }
     // Newer NZBGet adds AutoCategory before the PPParameters array.
     let drone = match args.get(9..) {
@@ -645,7 +642,7 @@ mod tests {
         assert_eq!(opts.params["name"], "https://example.invalid/get");
         assert_eq!(opts.params["cat"], "test");
         assert_eq!(opts.params["priority"], "-2");
-        assert_eq!(opts.params.len(), 3);
+        assert_eq!(opts.params["dupemode"], "ALL");
         for pp in [json!([]), json!([{"Name":"drone","Value":"abc"}])] {
             args[9] = pp;
             assert!(parse_append(&args).is_some());
@@ -664,7 +661,7 @@ mod tests {
         args.as_array_mut().unwrap().push(json!(["drone", "abc"]));
         assert!(parse_append(&args).is_some());
         args[6] = json!("ranked");
-        assert!(parse_append(&args).is_none());
+        assert!(parse_append(&args).is_some());
         args[8] = json!("score");
         assert!(parse_append(&args).is_some());
         args[9] = json!(true);
@@ -683,6 +680,8 @@ mod tests {
         }
         args[6] = json!("episode");
         args[8] = json!("FORCE");
+        assert_eq!(parse_append(&args).unwrap().params["dupemode"], "FORCE");
+        args[8] = json!("invalid");
         assert!(parse_append(&args).is_none());
     }
 

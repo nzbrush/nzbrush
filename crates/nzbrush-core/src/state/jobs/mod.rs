@@ -61,7 +61,7 @@ impl StateStore {
         nzb: &NzbDocument,
         source: Option<&str>,
         auto_sort: &str,
-        rank: Option<(&str, i32)>,
+        rank: Option<(&str, i32, crate::config::DupeMode)>,
     ) -> Result<bool> {
         let mut created = Vec::new();
         let result = self.prepare_and_insert_job(job, nzb, source, auto_sort, rank, &mut created);
@@ -78,7 +78,7 @@ impl StateStore {
         nzb: &NzbDocument,
         source: Option<&str>,
         auto_sort: &str,
-        rank: Option<(&str, i32)>,
+        rank: Option<(&str, i32, crate::config::DupeMode)>,
         created: &mut Vec<String>,
     ) -> Result<bool> {
         let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
@@ -211,7 +211,7 @@ impl StateStore {
         nzb: &NzbDocument,
         original: Option<&JobRecord>,
         auto_sort: &str,
-        rank: Option<(&str, i32)>,
+        rank: Option<(&str, i32, crate::config::DupeMode)>,
     ) -> Result<bool> {
         let id = job.nzo_id.clone();
         let snapshot = |conn: &Connection| {

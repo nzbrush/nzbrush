@@ -281,8 +281,11 @@ pub(super) async fn dispatch_api(
 
     if matches!(mode.as_str(), "addurl" | "addfile" | "addlocalfile")
         && (params
-            .get("dupekey")
-            .is_some_and(|s| s.len() > 256 || s.chars().any(char::is_control))
+            .get("dupemode")
+            .is_some_and(|m| nzbrush_core::config::DupeMode::parse(m).is_none())
+            || params
+                .get("dupekey")
+                .is_some_and(|s| s.len() > 256 || s.chars().any(char::is_control))
             || params.get("dupescore").is_some_and(|s| {
                 s.parse::<i32>().is_err()
                     || params.get("dupekey").is_none_or(|k| k.trim().is_empty())

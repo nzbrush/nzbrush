@@ -123,6 +123,8 @@ pub struct AddJobOptions {
     pub dupe_key: Option<String>,
     #[serde(default)]
     pub dupe_score: i32,
+    #[serde(default)]
+    pub dupe_mode: nzbrush_core::config::DupeMode,
     pub name: Option<String>,
     pub category: Option<String>,
     pub priority: Option<Priority>,

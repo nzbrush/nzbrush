@@ -1897,3 +1897,29 @@ pub fn normalize_loaded_indexers(cfg: &mut Config) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DupeMode {
+    #[default]
+    Score,
+    All,
+    Force,
+}
+impl DupeMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "score" => Some(Self::Score),
+            "all" => Some(Self::All),
+            "force" => Some(Self::Force),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Score => "SCORE",
+            Self::All => "ALL",
+            Self::Force => "FORCE",
+        }
+    }
+}

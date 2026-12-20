@@ -896,6 +896,15 @@ impl StateStore {
                 ("shared_output", "INTEGER NOT NULL DEFAULT 0"),
             ],
         )?;
+        ensure_columns(
+            conn,
+            "dupe_candidates",
+            &[
+                ("mode", "TEXT NOT NULL DEFAULT 'SCORE'"),
+                ("mark", "TEXT NOT NULL DEFAULT 'NONE'"),
+                ("backup", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )?;
         let had_articles_unclassified =
             table_has_column(conn, "server_stats", "articles_unclassified")?;
         let server_stats_cols = &[
