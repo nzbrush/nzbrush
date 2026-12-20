@@ -352,7 +352,7 @@ mod tests {
         cfg.wait_for_dfolder = true;
         cfg.save_toml(&opts.config_path).unwrap();
         let mut stopped = false;
-        let run = serve(&opts, tokio::time::sleep(Duration::from_millis(30)), |ev| {
+        let run = serve(&opts, tokio::task::yield_now(), |ev| {
             assert!(matches!(ev, Lifecycle::Stopping));
             stopped = true;
         });

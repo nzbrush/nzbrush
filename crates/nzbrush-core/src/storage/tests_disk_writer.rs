@@ -2,7 +2,7 @@ use super::*;
 use crate::error::NzbError;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn make_deterministic_bytes(len: usize, seed: usize) -> Vec<u8> {
     (0..len)
@@ -378,7 +378,8 @@ fn disk_writer_fifo_truncate_after_inflight_write_and_abort_cleanup() {
             .unwrap();
         fault_writer.send(DiskWriteCommand::WriteBatch(b)).unwrap();
     }
-    let abort_started = Instant::now();
+    let abort_started = nzbrush_test_support::Stopwatch::start();
+
     fault_writer.abort_and_join_blocking();
     assert!(
         abort_started.elapsed() < Duration::from_millis(500),
@@ -769,7 +770,8 @@ fn replay_write_backlog(rotational: bool, bytes: usize) -> usize {
             writer.send(barrier((i + 1) as u64)).unwrap();
         }
     }
-    let began = Instant::now();
+    let began = nzbrush_test_support::Stopwatch::start();
+
     start.send(()).unwrap();
     writer.begin_graceful_shutdown().unwrap().join().unwrap();
     for file in 0..FILES {

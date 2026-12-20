@@ -375,7 +375,8 @@ fn test_7z_discover_and_extract_huge_gap_and_many_gaps_bounded() {
     std::fs::write(&v_huge, b"tail").unwrap();
     let sparse_vols = vec![v1.clone(), v_huge];
 
-    let start = std::time::Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     let err = discover_7z_volumes(&v1, &sparse_vols)
         .expect_err("huge gap must return MissingVolumes error");
     assert!(
@@ -418,7 +419,8 @@ fn test_7z_discover_and_extract_huge_gap_and_many_gaps_bounded() {
         source: "manual".into(),
         value: "candidate".into(),
     }];
-    let extract_start = std::time::Instant::now();
+    let extract_start = nzbrush_test_support::Stopwatch::start();
+
     match extract_archive_set(
         &v1,
         &sparse_vols,

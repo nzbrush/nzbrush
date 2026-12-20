@@ -296,13 +296,15 @@ mod tests {
         });
         let enabled = || Some(example());
         publisher.update(enabled());
-        let now = Instant::now();
+        let now = publisher.next;
+
         publisher.tick(now);
         publisher.tick(now + Duration::from_secs(14));
         publisher.tick(now + Duration::from_secs(15));
         publisher.update(None);
         publisher.update(enabled());
-        publisher.tick(Instant::now());
+        publisher.tick(publisher.next);
+
         drop(publisher);
         let packets = packets.into_inner();
         assert_eq!(packets.len(), 5);

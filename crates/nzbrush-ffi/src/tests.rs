@@ -26,8 +26,8 @@ fn config_json(dir: &TempDir, http: bool) -> String {
 
 /// Read events until one matches `want`, returning it.
 fn wait_for_event(rt: &EmbeddedRuntime, what: &str, want: impl Fn(&Value) -> bool) -> Value {
-    let deadline = std::time::Instant::now() + WAIT;
-    while std::time::Instant::now() < deadline {
+    let deadline = nzbrush_test_support::Poll::within(WAIT);
+    while !deadline.expired() {
         if let Some(event) = rt.next_event(Duration::from_millis(200)).unwrap() {
             if want(&event) {
                 return event;

@@ -1546,7 +1546,7 @@ fn test_late_par2_backfill_buffer_o1_caps_overwrite_and_fifo_backfill() {
 
 #[test]
 fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const FILE_LEN: usize = 1024;
     const COUNTS: [usize; 4] = [512, 1024, 2048, 4096];
@@ -1599,7 +1599,8 @@ fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
             let mut timings = Vec::with_capacity(COUNTS.len());
             for &(n, ref vol_path) in &built_vols {
                 let unpack_dir = run_tmp.path().join(format!("unpack_{n}"));
-                let t0 = Instant::now();
+                let t0 = nzbrush_test_support::Stopwatch::start();
+
                 let mut du = DirectUnpacker::new(unpack_dir.clone(), false);
                 assert!(du.feed_volume(vol_path).unwrap());
                 let rep = du.finish().expect("DirectUnpacker must finish cleanly");

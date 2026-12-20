@@ -761,7 +761,7 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
             let ctime_base_mtime = ctime_base_meta.modified().unwrap();
             let ctime_base_ino = ctime_base_meta.ino();
             let ctime_base_pair = (ctime_base_meta.ctime(), ctime_base_meta.ctime_nsec());
-            std::thread::sleep(Duration::from_millis(5));
+
             let ctime_off = 2 * slice_size + 777;
             {
                 let mut f = OpenOptions::new().write(true).open(&obf).unwrap();

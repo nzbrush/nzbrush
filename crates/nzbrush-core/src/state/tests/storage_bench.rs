@@ -1,7 +1,6 @@
 //! Deterministic SQLite workload. Timings are observations, never test thresholds.
 use super::test_helpers::{nzb_doc, nzb_file};
 use super::*;
-use std::time::Instant;
 
 const JOBS: usize = 65;
 const FILES: usize = 16;
@@ -72,12 +71,14 @@ fn storage_lifecycle_benchmark() {
     let updates: Vec<_> = (1..=PARTS)
         .map(|n| (n, (n - 1) as u64 * BYTES, BYTES, 0xaabbccdd))
         .collect();
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     for (job, doc) in &jobs {
         store.insert_job(job, doc).unwrap();
     }
     let insert = start.elapsed();
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     for (job, _) in &jobs {
         for f in 0..FILES {
             for batch in updates.chunks(64) {
@@ -89,7 +90,8 @@ fn storage_lifecycle_benchmark() {
     }
     let verify = start.elapsed();
     measure(&store, "active");
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     for (job, _) in &jobs {
         for f in 0..FILES {
             assert_eq!(
@@ -102,7 +104,8 @@ fn storage_lifecycle_benchmark() {
         }
     }
     let read = start.elapsed();
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     for (job, _) in &jobs {
         let mut done = job.clone();
         done.status = JobStatus::Completed;
@@ -131,7 +134,8 @@ fn storage_lifecycle_benchmark() {
         .unwrap();
     measure(&store, "recycled");
     drop(store);
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     let store = StateStore::open(&path).unwrap();
     let reopen = start.elapsed();
     for (job, doc) in &jobs {
@@ -186,7 +190,8 @@ fn storage_lifecycle_benchmark_upgrade() {
     measure(&store, "legacy");
     drop(store);
     let before = path.metadata().unwrap().len();
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     let store = StateStore::open(&path).unwrap();
     println!(
         "migration={:?} closed_legacy_main_bytes={before}",

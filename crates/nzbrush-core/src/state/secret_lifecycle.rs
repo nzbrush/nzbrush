@@ -1633,13 +1633,11 @@ mod tests {
             std::thread::scope(|scope| {
                 let writer = store.conn.lock();
                 let replace = scope.spawn(|| store.replace_placeholder_job_with_nzb(&job, &doc));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let deadline =
+                    nzbrush_test_support::Poll::within(std::time::Duration::from_secs(5));
                 while count_occurrences_in_credentials(&ss, "metadata candidate") == 0 {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "preparation blocked on writer"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    assert!(!deadline.expired(), "preparation blocked on writer");
+                    deadline.retry_blocking();
                 }
                 let old: String = writer
                     .query_row("SELECT password FROM jobs WHERE nzo_id='fetch'", [], |r| {
@@ -1702,13 +1700,10 @@ mod tests {
         std::thread::scope(|scope| {
             let writer = store.conn.lock();
             let replace = scope.spawn(|| store.replace_placeholder_job_with_nzb(&job, &doc));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(5));
             while count_occurrences_in_credentials(&ss, pw) == 0 {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "preparation blocked on writer"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                assert!(!deadline.expired(), "preparation blocked on writer");
+                deadline.retry_blocking();
             }
             writer
                 .execute("DELETE FROM jobs WHERE nzo_id='fetch'", [])
@@ -1803,7 +1798,8 @@ mod tests {
 
         let mut ready = ph.clone();
         ready.status = JobStatus::Queued;
-        let started = std::time::Instant::now();
+        let started = nzbrush_test_support::Stopwatch::start();
+
         assert!(store
             .replace_placeholder_job_with_nzb(&ready, &tiny_nzb)
             .unwrap());

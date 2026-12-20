@@ -140,8 +140,6 @@ impl<R: Read> Read for CountingReader<R> {
 
 #[test]
 fn test_zero_byte_bzip2_bomb_rejected_immediately() {
-    use std::time::Instant;
-
     // Build a 10 MiB all-zero bzip2 bomb
     let bomb = bzip2_bytes(&vec![0u8; 10 * 1024 * 1024], bzip2::Compression::best());
     assert!(bomb.len() < 4096, "bomb should compress tightly");
@@ -151,7 +149,8 @@ fn test_zero_byte_bzip2_bomb_rejected_immediately() {
         inner: BzDecoder::new(bomb.as_slice()),
         bytes_read: 0,
     };
-    let t0 = Instant::now();
+    let t0 = nzbrush_test_support::Stopwatch::start();
+
     let err = read_bounded_nzb_stream(&mut counting, MAX_NZB_DECOMPRESSED_BYTES).unwrap_err();
     let elapsed = t0.elapsed();
     assert!(
@@ -169,7 +168,8 @@ fn test_zero_byte_bzip2_bomb_rejected_immediately() {
     );
 
     // End-to-end through extract_nzbs_from_container
-    let t1 = Instant::now();
+    let t1 = nzbrush_test_support::Stopwatch::start();
+
     let err2 = extract_nzbs_from_container("bomb.nzb.bz2", &bomb).unwrap_err();
     assert!(matches!(err2, NzbError::Parse(_)));
     assert!(t1.elapsed().as_millis() < 100);

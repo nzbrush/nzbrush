@@ -986,14 +986,17 @@ fn run_unwritable_log_dir_auto_recovery_case(
 
     if check_throttle_probe {
         assert!(!runtime.try_recover_file_sink_at(
-            std::time::Instant::now() + std::time::Duration::from_secs(5)
+            nzbrush_test_support::Stopwatch::start().started_at()
+                + std::time::Duration::from_secs(5)
         ));
         assert!(!runtime.file_writable.load(Ordering::Relaxed));
         assert!(runtime.output_mode_label().contains("(unavailable)"));
     }
 
-    assert!(runtime
-        .try_recover_file_sink_at(std::time::Instant::now() + std::time::Duration::from_secs(31)));
+    assert!(runtime.try_recover_file_sink_at(
+        nzbrush_test_support::Stopwatch::start().started_at() + std::time::Duration::from_secs(31)
+    ));
+
     assert!(runtime.file_writable.load(Ordering::Relaxed));
     assert!(runtime.warned_unwritable_dir.lock().is_none());
     assert!(runtime.last_dir_probe.lock().is_none());

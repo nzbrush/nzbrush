@@ -622,14 +622,16 @@ fn history_page_scale_100k() {
         )
         .unwrap();
     for _ in 0..3 {
-        let started = std::time::Instant::now();
+        let started = nzbrush_test_support::Stopwatch::start();
+
         let full = store.list_history(false, false, None, None).unwrap();
         let mut totals = HistoryTotals::default();
         for r in &full {
             totals.record(r.completed, r.bytes, 100000);
         }
         let legacy = started.elapsed();
-        let started = std::time::Instant::now();
+        let started = nzbrush_test_support::Stopwatch::start();
+
         let page = store
             .history_page(Some(false), &HistoryFilter::default(), &[], 200, 20, 100000)
             .unwrap();

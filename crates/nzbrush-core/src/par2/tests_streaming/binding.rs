@@ -197,7 +197,7 @@ fn test_par2_metadata_only_loader_rescans_metadata_hidden_by_bogus_recvslic_leng
 
 #[test]
 fn test_par2_phase2_sliding_window_8mib_slice_linear_time() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let slice_size = 8 * 1024 * 1024u64; // 8 MiB
     let slice_usize = slice_size as usize;
@@ -224,7 +224,8 @@ fn test_par2_phase2_sliding_window_8mib_slice_linear_time() {
     assert_eq!(vrep.files[0].damaged_slices, vec![0, 1]);
 
     let reread_before_p2 = vrep.disk_reread_bytes;
-    let started = Instant::now();
+    let started = nzbrush_test_support::Stopwatch::start();
+
     verify_par2_set_phase2_cancellable(fx.set(), fx.dir(), &mut vrep, &HashSet::new(), None)
         .unwrap();
     let elapsed = started.elapsed();
