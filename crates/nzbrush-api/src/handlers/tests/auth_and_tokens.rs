@@ -974,12 +974,12 @@ async fn test_p1_01_signed_search_download_links_stay_bound_to_indexer_version_w
     let wait_waiter = |origin: OriginKey| {
         let sched = Arc::clone(&scheduler);
         async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while tokio::time::Instant::now() < deadline {
+            let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(3));
+            while !deadline.expired() {
                 if sched.waiter_count_for(&origin) >= 1 {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                deadline.retry().await;
             }
             panic!("timed out waiting for queued waiter on {origin}");
         }
@@ -988,15 +988,15 @@ async fn test_p1_01_signed_search_download_links_stay_bound_to_indexer_version_w
     let wait_failed = |nzo_id: String| {
         let eng = Arc::clone(&engine);
         async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-            while tokio::time::Instant::now() < deadline {
+            let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(8));
+            while !deadline.expired() {
                 let hist = eng.list_history(false, false, None, None).unwrap();
                 if let Some(row) = hist.into_iter().find(|h| h.nzo_id == nzo_id) {
                     if row.status == "Failed" {
                         return row;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                deadline.retry().await;
             }
             panic!("timed out waiting for {nzo_id} to fail into history");
         }
@@ -1110,16 +1110,16 @@ async fn test_p1_01_signed_search_download_links_stay_bound_to_indexer_version_w
         .await;
     assert_eq!(add3["status"], true);
     let nzo3 = add3["nzo_ids"][0].as_str().unwrap().to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(8));
     let mut queued = false;
-    while tokio::time::Instant::now() < deadline {
+    while !deadline.expired() {
         if let Ok(Some(job)) = engine.get_job(&nzo3) {
             if job.status == JobStatus::Queued {
                 queued = true;
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        deadline.retry().await;
     }
     assert!(queued, "unchanged off-origin signed download must succeed");
     assert!(

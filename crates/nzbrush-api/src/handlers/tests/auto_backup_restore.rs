@@ -344,13 +344,13 @@ async fn auto_backup_download_and_restore_closed_loop_security_and_conflict_guar
     let worker_eng = Arc::clone(&api.engine);
     let worker_task = tokio::spawn(async move { worker_eng.run_until_idle().await });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while api.engine.ui_event_fingerprint().active_downloads == 0 {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            !deadline.expired(),
             "expected active download worker to claim job"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        deadline.retry().await;
     }
 
     let conflict_resp = api
@@ -367,10 +367,10 @@ async fn auto_backup_download_and_restore_closed_loop_security_and_conflict_guar
     nntp_task.abort();
 
     // Wait briefly for active_download_ids guard to drop cleanly.
-    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let idle_deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while api.engine.ui_event_fingerprint().active_downloads > 0 {
-        assert!(tokio::time::Instant::now() < idle_deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!idle_deadline.expired());
+        idle_deadline.retry().await;
     }
 
     // 7. config_lock blocks restore_auto_backup with 403 while download_auto_backup still works.
@@ -523,7 +523,7 @@ async fn restore_reconciles_redacted_and_recoverable_fetching_jobs_p2_02() {
     // Restore snapshot:
     // - secret_id (redacted URL in scrubbed backup) must transition to Failed + History (not stuck in Fetching)
     // - public_id (valid unredacted public URL) must be re-dispatched and complete fetch into Queued!
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     let restored = loop {
         let resp = api
             .post_form_resp("mode=restore_auto_backup", &[("value", db_name.as_str())])
@@ -531,10 +531,10 @@ async fn restore_reconciles_redacted_and_recoverable_fetching_jobs_p2_02() {
         if resp.status() == StatusCode::CONFLICT {
             release_initial.notify_waiters();
             assert!(
-                tokio::time::Instant::now() < deadline,
+                !deadline.expired(),
                 "initial fetch tasks did not clear before restore"
             );
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            deadline.retry().await;
             continue;
         }
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1195,17 +1195,14 @@ async fn manual_restore_api_returns_409_during_active_url_fetch_and_rescrubs_leg
     assert_eq!(conflict_body["code"], "restore_conflict");
 
     let _ = release_tx.send(());
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(5));
     loop {
         let r = api.post_form_resp("mode=restore", &[]).await;
         if r.status() == StatusCode::OK {
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "manual restore never cleared 409"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(!deadline.expired(), "manual restore never cleared 409");
+        deadline.retry().await;
     }
     srv.abort();
 }

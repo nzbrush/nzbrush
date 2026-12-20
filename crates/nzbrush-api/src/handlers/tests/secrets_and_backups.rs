@@ -280,27 +280,18 @@ pub(super) async fn wait_for_job_status(
     nzo_id: &str,
     expected: JobStatus,
 ) -> bool {
-    for _ in 0..80 {
-        if let Ok(Some(j)) = engine.get_job(nzo_id) {
-            if j.status == expected {
-                return true;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    false
+    nzbrush_test_support::until(
+        Duration::from_secs(8),
+        || matches!(engine.get_job(nzo_id), Ok(Some(job)) if job.status == expected),
+    )
+    .await
 }
 
 pub(super) async fn wait_for_history_item(engine: &NzbEngine, nzo_id: &str) -> bool {
-    for _ in 0..80 {
-        if let Ok(list) = engine.list_history(false, false, None, None) {
-            if list.iter().any(|h| h.nzo_id == nzo_id) {
-                return true;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    false
+    nzbrush_test_support::until(Duration::from_secs(8), || {
+        matches!(engine.get_history_item(nzo_id), Ok(Some(_)))
+    })
+    .await
 }
 
 #[tokio::test]
@@ -581,7 +572,11 @@ async fn test_managed_indexer_pending_fetch_restart_unchanged_vs_changed() {
             let id = add["nzo_ids"][0].as_str().unwrap().to_string();
             // Request shutdown while fetch is blocked on srv gate -> placeholder stays Fetching in SQLite.
             engine.request_shutdown();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                nzbrush_test_support::until(Duration::from_secs(5), || !engine
+                    .has_active_url_fetches())
+                .await
+            );
             assert_no_sentinel_in_db_and_wal(
                 "pending managed fetch db",
                 engine.state_db_path(),
@@ -671,7 +666,11 @@ async fn test_managed_indexer_pending_fetch_restart_unchanged_vs_changed() {
                 .await;
             }
             engine.request_shutdown();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                nzbrush_test_support::until(Duration::from_secs(5), || !engine
+                    .has_active_url_fetches())
+                .await
+            );
             id
         };
 
@@ -744,7 +743,11 @@ async fn test_external_signed_addurl_restart_succeeds_from_secret_store_with_zer
             )
             .unwrap();
         engine.request_shutdown();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            nzbrush_test_support::until(Duration::from_secs(5), || !engine
+                .has_active_url_fetches())
+            .await
+        );
         assert_no_sentinel_in_db_and_wal(
             "pending external signed db",
             engine.state_db_path(),
@@ -795,7 +798,10 @@ async fn test_external_signed_addurl_restart_succeeds_from_secret_store_with_zer
             .enqueue_add_url_async(ext_missing_url, AddJobOptions::default())
             .unwrap();
         eng.request_shutdown();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            nzbrush_test_support::until(Duration::from_secs(5), || !eng.has_active_url_fetches())
+                .await
+        );
         // Wipe local SecretStore credentials file to simulate cross-instance restore.
         let _ = std::fs::remove_file(eng.secret_store().file_path());
         id

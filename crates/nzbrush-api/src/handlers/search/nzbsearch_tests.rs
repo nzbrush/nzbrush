@@ -107,13 +107,15 @@ async fn nzbsearch_caps_query_cache_and_single_use_addurl() {
     assert_eq!(replay.status(), 400);
     let id = added["nzo_ids"][0].as_str().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         loop {
             let job = api.engine.get_job(id).unwrap().expect("fetch failed");
             if job.status != nzbrush_core::state::JobStatus::Fetching {
                 assert!(job.bytes_total > 0);
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await

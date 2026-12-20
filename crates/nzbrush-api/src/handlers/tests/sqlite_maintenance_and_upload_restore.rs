@@ -189,13 +189,13 @@ async fn sqlite_maintenance_auth_guards_busy_conflict_and_execution() {
     let worker_eng = Arc::clone(&api.engine);
     let worker_task = tokio::spawn(async move { worker_eng.run_until_idle().await });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while api.engine.ui_event_fingerprint().active_downloads == 0 {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            !deadline.expired(),
             "expected download worker to become active"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        deadline.retry().await;
     }
 
     let cp_busy = api
@@ -221,10 +221,10 @@ async fn sqlite_maintenance_auth_guards_busy_conflict_and_execution() {
     let _ = tokio::time::timeout(Duration::from_secs(5), worker_task).await;
     nntp_task.abort();
 
-    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let idle_deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while api.engine.ui_event_fingerprint().active_downloads > 0 {
-        assert!(tokio::time::Instant::now() < idle_deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!idle_deadline.expired());
+        idle_deadline.retry().await;
     }
 
     // 7. Vacuum succeeds when idle and returns complete metrics.
@@ -472,10 +472,10 @@ async fn restore_uploaded_backup_security_validation_conflict_and_full_restore()
     let worker_eng = Arc::clone(&api.engine);
     let worker_task = tokio::spawn(async move { worker_eng.run_until_idle().await });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while api.engine.ui_event_fingerprint().active_downloads == 0 {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!deadline.expired());
+        deadline.retry().await;
     }
 
     let conflict_resp = api
@@ -496,10 +496,10 @@ async fn restore_uploaded_backup_security_validation_conflict_and_full_restore()
     let _ = tokio::time::timeout(Duration::from_secs(5), worker_task).await;
     nntp_task.abort();
 
-    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let idle_deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while api.engine.ui_event_fingerprint().active_downloads > 0 {
-        assert!(tokio::time::Instant::now() < idle_deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!idle_deadline.expired());
+        idle_deadline.retry().await;
     }
 
     // 8. Valid external .sqlite3 upload (FullWeb via trusted proxy) succeeds, hides backup_dir,
@@ -714,13 +714,15 @@ async fn restore_uploaded_backup_keeps_tokio_heartbeat_responsive_and_cleans_sta
     let hb_ticks = Arc::clone(&ticks);
     let hb_max_gap = Arc::clone(&max_gap_ms);
     let heartbeat = tokio::spawn(async move {
-        let mut prev = tokio::time::Instant::now();
-        let mut interval = tokio::time::interval(Duration::from_millis(10));
+        let mut prev = nzbrush_test_support::Stopwatch::start().started_at();
+
+        let mut interval = nzbrush_test_support::sampler(Duration::from_millis(10));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
         while !hb_stop.load(Ordering::Relaxed) {
             interval.tick().await;
-            let now = tokio::time::Instant::now();
+            let now = nzbrush_test_support::Stopwatch::start().started_at();
+
             let gap =
                 u64::try_from(now.saturating_duration_since(prev).as_millis()).unwrap_or(u64::MAX);
             hb_max_gap.fetch_max(gap, Ordering::Relaxed);
@@ -738,7 +740,8 @@ async fn restore_uploaded_backup_keeps_tokio_heartbeat_responsive_and_cleans_sta
         }
         let end = (offset + 32 * 1024).min(buf.len());
         let piece = buf[offset..end].to_vec();
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_millis(2)).await;
+
         Some((Ok::<Vec<u8>, std::io::Error>(piece), (buf, end)))
     });
     let part =

@@ -542,7 +542,7 @@ impl SlowMultipartConn {
                     break;
                 }
                 let _ = writer.flush().await;
-                tokio::time::sleep(interval).await;
+                nzbrush_test_support::Pacer::latency(interval).await;
             }
         });
         let mut raw = Vec::new();
@@ -615,7 +615,9 @@ fn uptime_formats_the_first_minute_in_seconds() {
 #[tokio::test]
 async fn uptime_includes_time_before_first_status_request() {
     let api = TestApiHarness::with_custom_state(|state| {
-        let started_at = std::time::Instant::now() - std::time::Duration::from_secs(305);
+        let started_at = nzbrush_test_support::Stopwatch::start().started_at()
+            - std::time::Duration::from_secs(305);
+
         *state = ApiState::with_start_time(state.engine.clone(), started_at);
     })
     .await;

@@ -302,7 +302,7 @@ async fn test_p2_01_archive_passwords_protected_in_db_wal_backup_and_recovered_o
         assert_eq!(bk_resp["redacted"], true);
 
         engine.request_shutdown();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        engine.wait_for_active_flush(Duration::from_secs(5)).await;
 
         let db_path = engine.state_db_path().to_path_buf();
         assert_no_sentinel_in_db_and_wal("p2-01 live sqlite", &db_path, &all_pw_sentinels);
@@ -512,7 +512,6 @@ async fn test_p1_02_mixed_apikey_and_signature_download_url_protected_in_db_wal_
         .await;
     assert_eq!(add_json["status"], true);
     let nzo_id = add_json["nzo_ids"][0].as_str().unwrap().to_string();
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // 3. Export SQLite backup while fetch is pending and audit live .db, -wal, AND backup bytes.
     let admin_dir = engine.config_snapshot().admin_dir;
@@ -629,7 +628,7 @@ async fn test_p2_01_nzb_xml_meta_password_protected_in_db_wal_and_backup() {
         assert_no_sentinel_in_file("p2-01 meta sqlite backup", &db_backup, &sentinels);
 
         engine.request_shutdown();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        engine.wait_for_active_flush(Duration::from_secs(5)).await;
         (nzo_id, db_backup, db_path)
     };
 

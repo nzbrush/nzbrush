@@ -104,17 +104,16 @@ async fn test_concurrent_upload_limit_returns_503() {
     assert_eq!(parsed["error"], "Too many concurrent uploads");
 
     // 2. If a permit frees before the wait timeout expires, the queued upload succeeds with 200.
-    let release_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        drop(p1);
-    });
-    let ok_body = api
-        .upload_nzb("mode=addfile", "name", "queued_ok.nzb", sample_nzb())
-        .await;
+    let queued = api.upload_nzb("mode=addfile", "name", "queued_ok.nzb", sample_nzb());
+    tokio::pin!(queued);
+    assert!(tokio::time::timeout(Duration::from_millis(40), &mut queued)
+        .await
+        .is_err());
+    drop(p1);
+    let ok_body = queued.await;
     assert_eq!(ok_body["status"], true);
     assert_eq!(ok_body["nzo_ids"].as_array().unwrap().len(), 1);
 
-    release_task.await.unwrap();
     drop(p2);
 }
 
@@ -166,6 +165,7 @@ async fn test_stalled_upload_returns_408_without_blocking_concurrent_uploads() {
 
     // Launch 3 stalled authenticated uploads (more than MAX_CONCURRENT_UPLOADS = 2).
     // They must NOT hold parse permits while streaming and must time out with HTTP 408.
+    let initial = api.state.upload_stream_semaphore.available_permits();
     let mut stalled_tasks = Vec::new();
     for idx in 0..3 {
         let hp = host_port.clone();
@@ -183,7 +183,14 @@ async fn test_stalled_upload_returns_408_without_blocking_concurrent_uploads() {
         }));
     }
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        nzbrush_test_support::until(Duration::from_secs(3), || api
+            .state
+            .upload_stream_semaphore
+            .available_permits()
+            == initial - 3)
+        .await
+    );
 
     // While all 3 stalled uploads are in flight, a normal authenticated upload must succeed
     // immediately with HTTP 200 without being blocked by the stalled streams.
@@ -340,7 +347,14 @@ async fn test_nzb_key_stream_pool_cannot_starve_full_api_key_uploads() {
         }));
     }
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        nzbrush_test_support::until(Duration::from_secs(3), || api
+            .state
+            .nzb_upload_stream_semaphore
+            .available_permits()
+            == 0)
+        .await
+    );
     assert_eq!(
         api.state.nzb_upload_stream_semaphore.available_permits(),
         0,

@@ -399,16 +399,11 @@ async fn test_addlocalfile_and_addurl_malformed_nzb_handling() {
         assert_eq!(ids.len(), 1);
         let id = ids[0].as_str().unwrap();
 
-        let mut entry = None;
-        for _ in 0..100 {
-            let hist = engine.list_history(false, false, None, None).unwrap();
-            if let Some(found) = hist.into_iter().find(|h| h.nzo_id == id) {
-                entry = Some(found);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let entry = entry.expect("failed history entry missing");
+        assert!(super::secrets_and_backups::wait_for_history_item(engine, id).await);
+        let entry = engine
+            .get_history_item(id)
+            .unwrap()
+            .expect("failed history entry missing");
         assert_eq!(entry.status, "Failed");
         assert_eq!(
             entry.fail_message,
@@ -494,11 +489,12 @@ async fn test_addurl_failure_redacts_secrets_in_response_history_and_warnings() 
         );
     }
 
-    for _ in 0..500 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(10000));
+    while !wait.expired() {
         if engine.list_history(false, false, None, None).unwrap().len() >= 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait.retry().await;
     }
 
     let hist_text = api.get_text("mode=history").await;

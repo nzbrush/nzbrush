@@ -132,16 +132,16 @@ async fn test_indexer_use_proxy_false_bypasses_unreachable_global_proxy_for_sear
         .await;
     assert_eq!(add_direct["status"], true, "add_direct={add_direct}");
     let direct_nzo = add_direct["nzo_ids"][0].as_str().unwrap().to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(8));
     let mut direct_queued = false;
-    while tokio::time::Instant::now() < deadline {
+    while !deadline.expired() {
         if let Ok(Some(job)) = engine.get_job(&direct_nzo) {
             if job.status == JobStatus::Queued {
                 direct_queued = true;
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        deadline.retry().await;
     }
     assert!(
         direct_queued,
@@ -179,9 +179,9 @@ async fn test_indexer_use_proxy_false_bypasses_unreachable_global_proxy_for_sear
         .await;
     assert_eq!(add_proxied["status"], true, "add_proxied={add_proxied}");
     let proxied_nzo = add_proxied["nzo_ids"][0].as_str().unwrap().to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(8));
     let mut proxied_failed = false;
-    while tokio::time::Instant::now() < deadline {
+    while !deadline.expired() {
         let hist = engine.list_history(false, false, None, None).unwrap();
         if hist
             .iter()
@@ -190,7 +190,7 @@ async fn test_indexer_use_proxy_false_bypasses_unreachable_global_proxy_for_sear
             proxied_failed = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        deadline.retry().await;
     }
     assert!(
         proxied_failed,
@@ -438,16 +438,16 @@ async fn test_search_cache_pagination_nocache_invalidation_errors_and_caps_detec
         .await;
     assert_eq!(add_cached["status"], true, "add_cached={add_cached}");
     let cached_nzo = add_cached["nzo_ids"][0].as_str().unwrap().to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(8));
     let mut queued = false;
-    while tokio::time::Instant::now() < deadline {
+    while !deadline.expired() {
         if let Ok(Some(job)) = engine.get_job(&cached_nzo) {
             if job.status == JobStatus::Queued {
                 queued = true;
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        deadline.retry().await;
     }
     assert!(
         queued,
@@ -789,14 +789,14 @@ async fn test_search_cache_skips_sensitive_resource_urls_and_caches_standard_url
                 .await;
             assert_eq!(add["status"], true, "addurl failed: {add}");
             let nzo_id = add["nzo_ids"][0].as_str().unwrap().to_string();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-            while tokio::time::Instant::now() < deadline {
+            let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(8));
+            while !deadline.expired() {
                 if let Ok(Some(job)) = engine_ref.get_job(&nzo_id) {
                     if job.status == JobStatus::Queued {
                         return;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                deadline.retry().await;
             }
             panic!("job {nzo_id} did not reach Queued");
         }

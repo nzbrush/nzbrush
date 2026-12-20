@@ -558,11 +558,13 @@ async fn metrics_reports_pipeline_sqlite_storage_and_live_download_pressure_with
     tokio::time::timeout(Duration::from_secs(10), async {
         body_seen.notified().await;
         // Wait for the stream pressure probe (500ms period) to record an active sample.
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         loop {
             if !engine.download_pressure().is_empty() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await

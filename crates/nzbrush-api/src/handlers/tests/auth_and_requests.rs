@@ -196,9 +196,9 @@ async fn test_auth_error_log_sanitizes_mode_and_throttles_per_client_ip() {
 #[test]
 fn test_auth_log_throttle_global_and_per_ip_budgets() {
     use super::super::{AuthLogDecision, AuthLogThrottle};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    let t0 = Instant::now();
+    let t0 = nzbrush_test_support::epoch();
 
     // 1. Rotating through 60 distinct IPs within 60s:
     //    50 EmitWarn + 1 EmitGlobalCapSummary + 9 Throttled.

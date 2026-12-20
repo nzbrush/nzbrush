@@ -342,16 +342,16 @@ async fn sse_subscriber_cap_returns_429_and_decrements_on_disconnect() {
     drop(reader1);
     drop(reader2);
     // Trigger a state change so the server observes closed sockets immediately if idle
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while api.state.sse_subscribers.load(Ordering::SeqCst) > 0 {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            !deadline.expired(),
             "sse_subscribers did not decrement to 0 after disconnect (still {})",
             api.state.sse_subscribers.load(Ordering::SeqCst)
         );
         api.engine.pause_pp();
         api.engine.resume_pp();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        deadline.retry().await;
     }
 
     // Slot is free again -> new subscriber connects cleanly
@@ -402,10 +402,10 @@ async fn sse_honors_url_base_and_terminates_cleanly_on_shutdown() {
         "expected stream EOF on shutdown, got {eof:?}"
     );
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(3));
     while api.state.sse_subscribers.load(Ordering::SeqCst) > 0 {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!deadline.expired());
+        deadline.retry().await;
     }
 }
 
@@ -451,13 +451,13 @@ async fn sse_revokes_active_stream_on_rotate_api_key() {
     );
     drop(reader);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(3));
     while api.state.sse_subscribers.load(Ordering::SeqCst) > 0 {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            !deadline.expired(),
             "sse_subscribers did not return to 0 after rotate_api_key"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        deadline.retry().await;
     }
 
     // Old key is now rejected; new key can subscribe cleanly
@@ -526,13 +526,13 @@ async fn sse_revokes_active_stream_on_inet_exposure_and_xff_trusted_hosts_change
     );
     drop(reader1);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(3));
     while api.state.sse_subscribers.load(Ordering::SeqCst) > 0 {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            !deadline.expired(),
             "sse_subscribers did not return to 0 after inet_exposure change"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        deadline.retry().await;
     }
 
     // 2. Changing xff_trusted_hosts revokes active SSE stream promptly
@@ -573,12 +573,12 @@ async fn sse_revokes_active_stream_on_inet_exposure_and_xff_trusted_hosts_change
     );
     drop(reader2);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(3));
     while api.state.sse_subscribers.load(Ordering::SeqCst) > 0 {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            !deadline.expired(),
             "sse_subscribers did not return to 0 after xff_trusted_hosts change"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        deadline.retry().await;
     }
 }

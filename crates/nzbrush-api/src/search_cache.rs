@@ -636,7 +636,8 @@ mod tests {
         }
 
         let mut cache = SearchResultCache::with_limits(2, Duration::from_secs(300));
-        let t0 = Instant::now();
+        let t0 = nzbrush_test_support::epoch();
+
         let k1 = SearchCacheKey::from_request("one", None, 0, 25, &cfg);
         let k2 = SearchCacheKey::from_request("two", None, 0, 25, &cfg);
         let k3 = SearchCacheKey::from_request("three", None, 0, 25, &cfg);
@@ -816,7 +817,7 @@ mod tests {
     #[test]
     fn indexer_caps_cache_enforces_ttl_lru_key_versioning_and_scrubs_secrets() {
         let mut cache = IndexerCapsCache::with_limits(2, Duration::from_secs(3600));
-        let t0 = Instant::now();
+        let t0 = nzbrush_test_support::epoch();
 
         let k1 = IndexerCapsCacheKey {
             indexer_id: "idx-1".into(),

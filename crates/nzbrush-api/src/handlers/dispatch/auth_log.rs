@@ -349,8 +349,10 @@ mod tests {
         record_api_warning(Some(&engine), ip, StatusCode::METHOD_NOT_ALLOWED);
         record_api_warning(Some(&engine), ip, StatusCode::UNAUTHORIZED);
         tokio::time::timeout(Duration::from_secs(3), async {
+            let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
             while engine.list_warnings().unwrap().is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                assert!(!polling.expired(), "condition did not settle");
+                polling.retry().await;
             }
         })
         .await

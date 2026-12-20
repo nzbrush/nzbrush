@@ -43,7 +43,8 @@ async fn test_retry_and_retry_all_response_shapes() {
     let wait_failed = |id: String| {
         let engine = engine.clone();
         async move {
-            for _ in 0..200 {
+            let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(4000));
+            while !wait.expired() {
                 if engine
                     .get_history_item(&id)
                     .unwrap()
@@ -51,7 +52,7 @@ async fn test_retry_and_retry_all_response_shapes() {
                 {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                wait.retry().await;
             }
             panic!("{id} never failed");
         }
@@ -100,7 +101,12 @@ async fn test_retry_and_retry_all_response_shapes() {
     assert_eq!(job.source.kind, "upload");
     assert_eq!(job.pp_level, PostProcessLevel::Repair);
     assert!(engine.get_history_item(&third).unwrap().is_none());
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !nzbrush_test_support::until(std::time::Duration::from_millis(200), || hits
+            .load(Ordering::SeqCst)
+            != 3)
+        .await
+    );
     assert_eq!(
         hits.load(Ordering::SeqCst),
         3,

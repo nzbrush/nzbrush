@@ -251,10 +251,20 @@ mod tests {
             )
         };
         for (http, len) in [(301, 70000), (403, 70000), (200, 63)] {
-            let sample = bandwidth(as_response(http, len), Instant::now()).await;
+            let sample = bandwidth(
+                as_response(http, len),
+                nzbrush_test_support::Stopwatch::start().started_at(),
+            )
+            .await;
+
             assert!(sample["bytes_per_sec"].is_null());
         }
-        let sample = bandwidth(as_response(206, BANDWIDTH_LIMIT + 10), Instant::now()).await;
+        let sample = bandwidth(
+            as_response(206, BANDWIDTH_LIMIT + 10),
+            nzbrush_test_support::Stopwatch::start().started_at(),
+        )
+        .await;
+
         assert_eq!(sample["bytes"], BANDWIDTH_LIMIT);
         assert_eq!(
             bandwidth_sample(206, Duration::from_secs(2), 131072, true)["bytes_per_sec"],
