@@ -1568,5 +1568,10 @@
   "Rule score (optional)": "規則評分（選填）",
   "Category source": "分類來源",
   "Download matching items on first poll": "首次檢查時下載符合條件的項目",
-  "Accept by expression": "依運算式接受"
+  "Accept by expression": "依運算式接受",
+  "Alternative group (optional)": "候選群組（選填）",
+  "Score (higher first)": "評分（高分優先）",
+  "Standby": "候補中",
+  "Try next candidate": "嘗試下一版本",
+  "Reject this version and allow the next candidate? Existing files will be kept.": "捨棄此版本並允許下載下一個候選版本？現有檔案會保留。"
 }

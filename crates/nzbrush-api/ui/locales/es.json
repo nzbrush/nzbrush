@@ -1568,5 +1568,10 @@
   "Rule score (optional)": "Puntuación de la regla (opcional)",
   "Category source": "Origen de la categoría",
   "Download matching items on first poll": "Descargar coincidencias en la primera consulta",
-  "Accept by expression": "Aceptar por expresión"
+  "Accept by expression": "Aceptar por expresión",
+  "Alternative group (optional)": "Grupo de alternativas (opcional)",
+  "Score (higher first)": "Puntuación (de mayor a menor)",
+  "Standby": "En reserva",
+  "Try next candidate": "Probar la siguiente alternativa",
+  "Reject this version and allow the next candidate? Existing files will be kept.": "¿Descartar esta versión y permitir la siguiente? Se conservarán los archivos existentes."
 }

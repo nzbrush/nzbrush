@@ -252,7 +252,7 @@
             .map((s, rowIdx) => {
               const checked = st.selectedQueueIds.has(s.nzo_id);
               const activity = s.activity || s.status;
-              const stage = I18N.stageLabel(activity);
+              const stage = s.standby ? I18N.t("Standby") : I18N.stageLabel(activity);
               const showTransferProgress = ["Downloading", "Queued", "Paused", "Grabbing", "Fetching"].includes(activity);
               const pillClass =
                 s.status === "Paused"

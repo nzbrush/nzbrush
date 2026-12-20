@@ -54,6 +54,8 @@
             ${uiSelect({ id: "add-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, I18N.t("Default")] }) })}
             ${uiSelect({ id: "add-pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, I18N.t("Default (inherit)")] }) })}
             <label class="field"><span>${esc(I18N.t("Script"))}</span><select id="add-script"></select></label>
+            <label class="field"><span>${esc(I18N.t("Alternative group (optional)"))}</span><input id="add-dupe-key" maxlength="256" autocomplete="off"></label>
+            <label class="field"><span>${esc(I18N.t("Score (higher first)"))}</span><input id="add-dupe-score" type="number" min="-2147483648" max="2147483647" step="1" placeholder="0"></label>
           </div>
         </details>
 
@@ -156,6 +158,11 @@
       const pp = document.getElementById("add-pp").value;
       const script = document.getElementById("add-script").value;
       if (name) p.nzbname = name;
+      const key = document.getElementById("add-dupe-key")?.value?.trim();
+      if (key) {
+        p.dupekey = key;
+        p.dupescore = document.getElementById("add-dupe-score")?.value || "0";
+      }
       if (pw) p.password = pw;
       if (cat) p.cat = cat;
       if (prio && prio !== "-100") p.priority = prio;
@@ -208,7 +215,7 @@
         fd.append("nzbfile", f, f.name);
         for (const [k, v] of Object.entries(shared)) {
           // Only apply nzbname override when single file uploaded
-          if (k === "nzbname" && files.length > 1) continue;
+          if (["nzbname", "dupekey", "dupescore"].includes(k) && files.length > 1) continue;
           fd.append(k, v);
         }
         const res = await APP.apiRequest("addfile", {}, { method: "POST", body: fd });

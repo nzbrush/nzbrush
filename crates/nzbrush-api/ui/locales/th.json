@@ -1568,5 +1568,10 @@
   "Rule score (optional)": "คะแนนกฎ (ไม่บังคับ)",
   "Category source": "แหล่งหมวดหมู่",
   "Download matching items on first poll": "ดาวน์โหลดรายการที่ตรงกันในการตรวจสอบครั้งแรก",
-  "Accept by expression": "ยอมรับตามนิพจน์"
+  "Accept by expression": "ยอมรับตามนิพจน์",
+  "Alternative group (optional)": "กลุ่มตัวเลือก (ไม่บังคับ)",
+  "Score (higher first)": "คะแนน (สูงสุดก่อน)",
+  "Standby": "รอสำรอง",
+  "Try next candidate": "ลองตัวเลือกถัดไป",
+  "Reject this version and allow the next candidate? Existing files will be kept.": "ปฏิเสธเวอร์ชันนี้และอนุญาตตัวเลือกถัดไปหรือไม่ ไฟล์เดิมจะยังคงอยู่"
 }

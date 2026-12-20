@@ -1568,5 +1568,10 @@
   "Rule score (optional)": "Оценка правила (необязательно)",
   "Category source": "Источник категории",
   "Download matching items on first poll": "Загружать совпадения при первой проверке",
-  "Accept by expression": "Принять по выражению"
+  "Accept by expression": "Принять по выражению",
+  "Alternative group (optional)": "Группа вариантов (необязательно)",
+  "Score (higher first)": "Оценка (по убыванию)",
+  "Standby": "В резерве",
+  "Try next candidate": "Попробовать следующий вариант",
+  "Reject this version and allow the next candidate? Existing files will be kept.": "Отклонить эту версию и разрешить следующую? Существующие файлы сохранятся."
 }

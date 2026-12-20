@@ -1568,5 +1568,10 @@
   "Rule score (optional)": "Regelscore (optioneel)",
   "Category source": "Categoriebron",
   "Download matching items on first poll": "Bij de eerste controle ook overeenkomsten downloaden",
-  "Accept by expression": "Accepteren op basis van expressie"
+  "Accept by expression": "Accepteren op basis van expressie",
+  "Alternative group (optional)": "Alternatievengroep (optioneel)",
+  "Score (higher first)": "Score (hoogste eerst)",
+  "Standby": "In reserve",
+  "Try next candidate": "Volgende alternatief proberen",
+  "Reject this version and allow the next candidate? Existing files will be kept.": "Deze versie afwijzen en de volgende toestaan? Bestaande bestanden blijven behouden."
 }

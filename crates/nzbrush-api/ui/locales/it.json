@@ -1568,5 +1568,10 @@
   "Rule score (optional)": "Punteggio regola (facoltativo)",
   "Category source": "Origine categoria",
   "Download matching items on first poll": "Scarica le corrispondenze al primo controllo",
-  "Accept by expression": "Accetta per espressione"
+  "Accept by expression": "Accetta per espressione",
+  "Alternative group (optional)": "Gruppo di alternative (facoltativo)",
+  "Score (higher first)": "Punteggio (decrescente)",
+  "Standby": "In attesa",
+  "Try next candidate": "Prova la prossima alternativa",
+  "Reject this version and allow the next candidate? Existing files will be kept.": "Scartare questa versione e consentire la prossima? I file esistenti saranno conservati."
 }

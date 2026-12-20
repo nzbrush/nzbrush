@@ -1568,5 +1568,10 @@
   "Rule score (optional)": "규칙 점수(선택 사항)",
   "Category source": "카테고리 출처",
   "Download matching items on first poll": "첫 조회 시 일치 항목도 다운로드",
-  "Accept by expression": "조건식으로 허용"
+  "Accept by expression": "조건식으로 허용",
+  "Alternative group (optional)": "후보 그룹(선택)",
+  "Score (higher first)": "점수(높은 순)",
+  "Standby": "대기 중",
+  "Try next candidate": "다음 후보 시도",
+  "Reject this version and allow the next candidate? Existing files will be kept.": "이 버전을 제외하고 다음 후보를 허용할까요? 기존 파일은 유지됩니다."
 }
