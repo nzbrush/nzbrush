@@ -485,6 +485,7 @@ pub struct UiEventSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuthExposureSnapshot {
+    clients: std::collections::BTreeMap<String, nzbrush_core::config::ClientRole>,
     api_key: String,
     nzb_key: String,
     web_username: String,
@@ -500,6 +501,7 @@ struct AuthExposureSnapshot {
 impl AuthExposureSnapshot {
     fn from_config(cfg: &Config) -> Self {
         Self {
+            clients: cfg.scoped_api_keys.clone(),
             api_key: cfg.api_key.clone(),
             nzb_key: cfg.nzb_key.clone(),
             web_username: cfg.web_username.clone(),

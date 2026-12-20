@@ -5,7 +5,7 @@ use nzbrush_core::config::{PostProcessLevel, Priority};
 use std::collections::{BTreeMap, HashSet};
 
 pub(super) struct Edit {
-    cmd: String,
+    pub(super) cmd: String,
     param: String,
     ids: Vec<i32>,
 }

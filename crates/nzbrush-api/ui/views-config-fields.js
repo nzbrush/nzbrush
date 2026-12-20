@@ -871,5 +871,50 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     loadDir(currentPath);
   }
 
-  return { bindConfigValidation, bindNetworkTest, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+  function bindClientKeys(m, backupPermAttrs, confirmChange, invalidateHash) {
+    const grants = {
+      queue:I18N.t("Queue"), history:I18N.t("History"), addfile:I18N.t("Add NZB"), addurl:I18N.t("Add URL"),
+      pause:I18N.t("Pause")+" / "+I18N.t("Resume"), priority:I18N.t("Priority"), category:I18N.t("Category"), reorder:I18N.t("Reorder queue"),
+    };
+    const renderClients = () => {
+      const root = document.getElementById("client-keys");
+      if (!root) return;
+      root.innerHTML = [...(m.clients || []), {id:"",permissions:{queue:true}}].map(({id,permissions}) =>
+        `<fieldset data-client="${esc(id)}" class="stack"${backupPermAttrs}>
+          <legend>${esc(id || I18N.t("Create client key"))}</legend>
+          <div class="row">${Object.entries(grants).map(([k,label]) =>
+            `<label><input type="checkbox" value="${k}" ${permissions[k] ? "checked" : ""}> ${esc(label)}</label>`).join("")}</div>
+          <div class="row"><button type="button" data-save>${esc(id ? I18N.t("Save") : I18N.t("Create client key"))}</button>
+          ${id ? `<button type="button" class="secondary caution" data-revoke>${esc(I18N.t("Revoke"))}</button>` : ""}</div>
+        </fieldset>`).join("");
+      for (const group of root.querySelectorAll("[data-client]")) {
+        const id = group.dataset.client;
+        const save = group.querySelector("[data-save]");
+        const selected = () => Array.from(group.querySelectorAll("input:checked"), el => [el.value,true]);
+        group.onchange = () => { save.disabled = !selected().length; };
+        const change = async revoke => {
+          if (revoke && !await confirmChange(group.querySelector("[data-revoke]"), I18N.t("Revoke")+" "+id+"?")) return;
+          group.disabled = true;
+          try {
+            const result = await APP.apiRequest(revoke ? "revoke_client" : id ? "update_client" : "create_client",
+              {id,permissions:JSON.stringify(Object.fromEntries(selected()))}, {method:"POST"});
+            if (!root.isConnected) return;
+            if (!result.ok) return APP.showToast(result.error, "danger", true);
+            m.clients = result.data.clients;
+            const box = document.getElementById("rotated-key-box");
+            box.hidden = !result.data.client_key;
+            box.textContent = box.hidden ? "" : result.data.id+" · "+I18N.t("Copy now")+" · "+result.data.client_key;
+            invalidateHash();
+            renderClients();
+          } finally { group.disabled = false; }
+        };
+        save.onclick = () => change(false);
+        if (id) group.querySelector("[data-revoke]").onclick = () => change(true);
+      }
+    };
+    renderClients();
+
+  }
+
+  return { bindConfigValidation, bindClientKeys, bindNetworkTest, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
 };

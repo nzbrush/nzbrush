@@ -68,7 +68,7 @@
   const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
 
   const {
-    bindNetworkTest, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
+    bindClientKeys, bindNetworkTest, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
   } = window.NZB_CONFIG_FIELDS(section => {
     creatingSection = section;
     invalidateAndRender();
@@ -284,6 +284,8 @@
           <p class="muted">${esc(I18N.t("Admin API Key grants full control; NZB Key can only submit NZBs (returns HTTP 403 on queue/history/config)."))}</p>
           <div class="row-between"><span>${esc(I18N.t("Admin API Key:"))} <code class="mono">${esc(m.api_key || I18N.t("Not set"))}</code></span><button type="button" class="secondary caution sm" id="btn-rot-api">${esc(I18N.t("Rotate Admin Key"))}</button></div>
           <div class="row-between"><span>${esc(I18N.t("Add-Only NZB Key:"))} <code class="mono">${esc(m.nzb_key || I18N.t("Not set"))}</code></span><button type="button" class="secondary caution sm" id="btn-rot-nzb">${esc(I18N.t("Rotate NZB Key"))}</button></div>
+          <h3>${esc(I18N.t("Client API keys"))}</h3>
+          <div class="stack" id="client-keys"></div>
           <div id="rotated-key-box" class="banner ok" hidden></div>
         </div>
 
@@ -410,6 +412,7 @@
       restartMsg: "General settings saved. Network changes (host/port/url_base) require a daemon restart to take effect.",
     });
 
+    bindClientKeys(m, backupPermAttrs, confirmChange, invalidateHash);
     const bindRotate = (btnId, keyword, field, label, applyKey = false) => {
       document.getElementById(btnId).addEventListener("click", async () => {
         if (!await confirmChange(document.getElementById(btnId), I18N.t("The old key will stop working immediately. Update any apps that use it."))) return;

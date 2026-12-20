@@ -1,3 +1,4 @@
+pub(super) mod clients;
 mod entities;
 mod read;
 

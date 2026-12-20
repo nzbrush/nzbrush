@@ -205,6 +205,7 @@ fn build_misc_config_map(
         "extensions": nzbrush_engine::scripts::extensions::discover(cfg),
         "script_env_prefixes": cfg.script_env_prefixes,
         "inet_exposure": cfg.inet_exposure as u8,
+        "clients": super::clients::list(cfg),
         "api_key": mask_secret(&cfg.api_key),
         "nzb_key": mask_secret(&cfg.nzb_key),
         "web_username": cfg.web_username,

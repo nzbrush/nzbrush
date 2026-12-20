@@ -72,14 +72,14 @@ pub(crate) async fn handle(
     let client = resolve_client_access(&cfg, peer.map(|p| p.0), &headers);
     let scope = evaluate_key(&cfg, credential(&headers).as_deref());
     // No cookie sessions, public version exception or add-only credentials.
-    if scope != KeyScope::ApiKey {
+    if !matches!(scope, KeyScope::ApiKey | KeyScope::Scoped(_)) {
         return (
             StatusCode::UNAUTHORIZED,
             [("www-authenticate", "Basic realm=\"NZBrush\"")],
         )
             .into_response();
     }
-    if authorize_api_action(&cfg, "status", None, scope, &client).is_err() {
+    if authorize_api_action(&cfg, "status", None, KeyScope::ApiKey, &client).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
     // Keep bounded upload admission for large/streamed requests. Small RPC
@@ -238,20 +238,38 @@ pub(crate) async fn handle(
         }
         _ => return error(&id, -32601, "Unsupported method or arguments"),
     };
+    // Restrict scoped RPC to the same actions and fields as the SAB API.
+    // Never authorize the generic queue edit handler as a read operation.
+    let mut action = params.get("name").map(String::as_str);
+    let mut check_mode = mode;
+    if matches!(scope, KeyScope::Scoped(_)) {
+        match method {
+            "listgroups" | "history" | "append" => {}
+            "editqueue" => {
+                action = Some(match edit.as_ref().map(|e| e.cmd.as_str()) {
+                    Some("grouppause") => "pause",
+                    Some("groupresume") => "resume",
+                    Some("groupsetpriority") => "priority",
+                    Some("groupsetcategory") => "change_cat",
+                    Some("groupmoveoffset" | "groupmovetop" | "groupmovebottom") => "move",
+                    _ => return StatusCode::FORBIDDEN.into_response(),
+                })
+            }
+            "pausedownload" | "resumedownload" => {
+                check_mode = "queue";
+                action = Some(mode)
+            }
+            "status" | "version" => check_mode = "queue",
+            _ => return StatusCode::FORBIDDEN.into_response(),
+        }
+    }
     if state.engine.auth_epoch() != epoch
-        || authorize_api_action(
-            &cfg,
-            mode,
-            params.get("name").map(String::as_str),
-            scope,
-            &client,
-        )
-        .is_err()
+        || authorize_api_action(&cfg, check_mode, action, scope, &client).is_err()
     {
         return StatusCode::FORBIDDEN.into_response();
     }
     let engine = state.engine.clone();
-    let result = match method {
+    let mut result = match method {
         // Download clients negotiate the NZBGet dialect with a numeric version.
         // Keep the application version separate from this compatibility level.
         "version" => json!("21.1"),
@@ -387,6 +405,28 @@ pub(crate) async fn handle(
             }
         }
     };
+    if matches!(scope, KeyScope::Scoped(_)) {
+        if let Some(rows) = result.as_array_mut() {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                row.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "Name"
+                            | "NZBName"
+                            | "NZBNicename"
+                            | "NZBID"
+                            | "ID"
+                            | "Category"
+                            | "Priority"
+                            | "Status"
+                            | "HistoryTime"
+                            | "FileSizeMB"
+                            | "RemainingSizeMB"
+                    )
+                });
+            }
+        }
+    }
     Json(json!({"version":"1.1","id":id,"result":result})).into_response()
 }
 

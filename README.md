@@ -124,6 +124,18 @@ or `"operator"` for both plus queue pause, resume, category, priority and move a
 Send the original token in X-Api-Key over HTTPS. Remove the entry and restart to revoke.
 Client grants are excluded from redacted backups.
 
+Under **Config → General → Client API keys**, create a key and copy it immediately.
+The 16-character ID identifies the grant for editing or revocation. Admin clients
+can POST form fields to `/api?mode=create_client` with `permissions` containing a
+JSON object such as `{"queue":true,"addfile":true}`. The response contains
+`client_key` once. Use `get_config` → `misc.clients` to list grants, POST
+`update_client` with `id` and the complete permissions object to replace a grant,
+or POST `revoke_client` with `id`. Other boolean permissions are `history`,
+`addurl`, `pause` (including global resume), `priority`, `category` and `reorder`.
+Scoped JSON-RPC uses the same permissions for filtered listings, status/version
+(queue permission), submission and corresponding group edits. Logs, configuration,
+deletion, post-processing and daemon administration require the full key.
+
 ### Migration, routing and automation
 
 In the setup wizard, preview a local `nzbget.conf` or `sabnzbd.ini` before selecting

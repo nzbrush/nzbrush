@@ -361,6 +361,9 @@ pub fn is_config_write_mode(mode: &str) -> bool {
     matches!(
         mode,
         "set_config"
+            | "create_client"
+            | "update_client"
+            | "revoke_client"
             | "del_config"
             | "config"
             | "set_server"
@@ -767,21 +770,22 @@ pub(crate) fn authorize_api_action(
             }
         }
         KeyScope::Scoped(role) => {
-            use nzbrush_core::config::ClientRole::*;
-            let read = matches!(mode, "queue" | "history") && name.is_none();
-            let submit = matches!(mode, "addfile" | "addurl");
-            let control = mode == "queue"
-                && name.is_some_and(|n| {
-                    matches!(
-                        n.to_ascii_lowercase().as_str(),
-                        "pause" | "resume" | "priority" | "change_cat" | "move"
-                    )
-                });
-            if !match role {
-                Read => read,
-                Submit => submit,
-                Operator => read || submit || control,
-            } {
+            let p = role.permissions();
+            let allowed = match (mode, name) {
+                ("queue", None) => p.queue,
+                ("history", None) => p.history,
+                ("addfile", _) => p.addfile,
+                ("addurl", _) => p.addurl,
+                ("queue", Some(n)) => match n.to_ascii_lowercase().as_str() {
+                    "pause" | "resume" => p.pause,
+                    "priority" => p.priority,
+                    "change_cat" => p.category,
+                    "move" => p.reorder,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !allowed {
                 return Err("Client key does not allow this action");
             }
         }

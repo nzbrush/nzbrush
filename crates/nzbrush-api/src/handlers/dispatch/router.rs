@@ -203,7 +203,10 @@ pub(super) async fn dispatch_api(
     if !is_post
         && matches!(
             mode.as_str(),
-            "reshape_queue"
+            "create_client"
+                | "update_client"
+                | "revoke_client"
+                | "reshape_queue"
                 | "migrate_preview"
                 | "migrate_apply"
                 | "preflight_https"
@@ -222,7 +225,9 @@ pub(super) async fn dispatch_api(
             &params,
             &client,
             StatusCode::METHOD_NOT_ALLOWED,
-            if mode == "reshape_queue" {
+            if mode.ends_with("_client") {
+                "Client changes require HTTP POST"
+            } else if mode == "reshape_queue" {
                 "Queue changes require HTTP POST"
             } else if mode.starts_with("migrate_") {
                 "Migration endpoints require HTTP POST"
@@ -645,6 +650,12 @@ async fn route_api_mode_inner(
             run_blocking_api("get_scripts", move || {
                 let scripts = list_scripts(&cfg);
                 (StatusCode::OK, json!({ "scripts": scripts }))
+            })
+            .await
+        }
+        "create_client" | "update_client" | "revoke_client" => {
+            run_blocking_api("clients", move || {
+                crate::handlers::config::clients::change(&engine, &mode, &params)
             })
             .await
         }
