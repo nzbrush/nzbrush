@@ -50,6 +50,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -174,6 +175,7 @@ pub(super) async fn run_unpack_stage_for_lane(
             .unwrap_or_else(|| Arc::new(Mutex::new(NestedPar2Cache::new())));
         let mut _unpack_cache_guard: Option<ScopedUnpackPar2CacheGuard> = None;
         let mut unpack_actions = Vec::new();
+        let password_start = Instant::now();
         let name_pw = unpack_filename_password(job);
         let nzb_meta_pws = load_job_nzb_meta_passwords(store, job);
         let mut passwords = resolve_password_candidates(
@@ -187,6 +189,8 @@ pub(super) async fn run_unpack_stage_for_lane(
             append_extra_nzb_meta_passwords(&mut passwords, &nzb_meta_pws[1..]);
         }
 
+        let password_lookup_ms = password_start.elapsed().as_millis() as u64;
+        let reuse_start = Instant::now();
         // Reuse Direct Unpack results when no byte-level repair occurred on a set (including pure
         // zero-copy PAR2 atomic renames and selective per-set PartialReuse across multi-set jobs).
         let mut partial_reuse_sets: Vec<DirectUnpackReusableSet> = Vec::new();
@@ -195,7 +199,7 @@ pub(super) async fn run_unpack_stage_for_lane(
                 &unpack_staging,
                 Arc::clone(&nested_par2_cache),
             ));
-            match evaluate_direct_unpack_reuse_for_job_with_sets_ex(
+            let decision = evaluate_direct_unpack_reuse_for_job_with_sets_ex(
                 &job.work_dir,
                 &unpack_staging,
                 &mut du_rep,
@@ -206,7 +210,15 @@ pub(super) async fn run_unpack_stage_for_lane(
                 &passwords,
                 Some(&job.name),
                 fast_lane,
-            )? {
+            );
+            // Emit before branching: the fast lane can defer or fail here.
+            tracing::info!(
+                component = "unpack", nzo_id = %job.nzo_id,
+                fast_lane, password_lookup_ms,
+                reuse_check_ms = reuse_start.elapsed().as_millis() as u64,
+                "Direct Unpack reuse evaluation"
+            );
+            match decision? {
                 DirectUnpackReuseDecision::Reuse {
                     remapped_sources,
                     renamed_volumes,
@@ -344,6 +356,8 @@ pub(super) async fn run_unpack_stage_for_lane(
             }
         }
 
+        let reuse_stage_ms = reuse_start.elapsed().as_millis() as u64;
+        let outer_start = Instant::now();
         if !used_direct_unpack {
             let _partial_slot_guard = PartialReuseSlotsGuard::new(&partial_reuse_sets);
             // Clear any stale `_UNPACK_` staging directory left behind by a prior crashed or
@@ -552,6 +566,8 @@ pub(super) async fn run_unpack_stage_for_lane(
         }
 
         // Nested PAR2 verification & repair inside `_UNPACK_` (before recursive unpack or publish).
+        let outer_stage_ms = outer_start.elapsed().as_millis() as u64;
+        let nested_par2_start = Instant::now();
         let mut processed_inner_par2_sets: HashSet<(PathBuf, [u8; 16])> = HashSet::new();
         if extracted_any && unpack_staging.exists() {
             if let Some(failed) = verify_and_repair_nested_par2_stage(
@@ -581,6 +597,8 @@ pub(super) async fn run_unpack_stage_for_lane(
         }
 
         // Recursive unpack of nested archives inside `_UNPACK_`
+        let initial_nested_par2_ms = nested_par2_start.elapsed().as_millis() as u64;
+        let recursive_start = Instant::now();
         if extracted_any && cfg.recursive_unpack && unpack_staging.exists() {
             let mut attempted_nested: HashSet<PathBuf> = HashSet::new();
             let mut rar_recovery_attempted_dirs: HashSet<PathBuf> = HashSet::new();
@@ -759,6 +777,13 @@ pub(super) async fn run_unpack_stage_for_lane(
             }
         }
 
+        tracing::info!(
+            component = "unpack", nzo_id = %job.nzo_id,
+            fast_lane, used_direct_unpack, password_lookup_ms,
+            reuse_stage_ms, outer_stage_ms, initial_nested_par2_ms,
+            recursive_stage_ms = recursive_start.elapsed().as_millis() as u64,
+            "Unpack stage timings"
+        );
         if !unpack_actions.is_empty() {
             stages.push(StageLogEntry {
                 name: "Unpack".into(),
