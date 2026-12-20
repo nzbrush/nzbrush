@@ -122,3 +122,32 @@ Set its value to `"read"` for limited queue and history listings, `"submit"` for
 or `"operator"` for both plus queue pause, resume, category, priority and move actions.
 Send the original token in X-Api-Key over HTTPS. Remove the entry and restart to revoke.
 Client grants are excluded from redacted backups.
+
+### Alternative releases and queue operations
+
+To keep different releases of the same episode in reserve, submit each NZB separately
+with the same optional `dupekey` and a signed integer `dupescore` (default 0).
+Use a stable identifier such as `series-42-s01e08`. Never put credentials in a group name.
+This opts into candidate selection in place of ordinary duplicate checks. The highest
+score wins among unstarted alternatives. A started transfer takes precedence.
+Other releases stay on standby until the winner fails or an administrator chooses
+**Try next candidate** in History (`POST /api?mode=mark_bad&value=<job-id>`).
+Existing output files are retained. Remove unwanted alternatives from the queue.
+RSS can derive the key from media titles. Check naming consistency before enabling it.
+Within one feed poll the strongest match is submitted first. Separate feeds run independently.
+
+Queue split and merge are for paused, unstarted jobs with independent media or documents.
+Archives, PAR2, passwords, ranked alternatives and partially downloaded jobs are excluded.
+Merge accepts up to 32 matching jobs with 16 MiB of NZB data in total.
+
+### NZBGet client compatibility
+
+Use POST at `/jsonrpc` under the configured URL base with the full API key as
+the Basic password or in `X-Api-Key` over HTTPS. Browser requests with an Origin,
+Referer or Sec-Fetch-Site header are refused. The request body limit is 32 MiB.
+Supported methods are `version`, `status`, `pausedownload`, `resumedownload`,
+`listgroups`, `history`, `append` and `editqueue` (GroupPause and GroupResume).
+Use positional parameters. For append, pass a base64 NZB or an HTTP(S) URL.
+Only SCORE grouping is supported. AddTop, nonempty extension parameters,
+deletion and XML-RPC are outside this subset. Test a client's required methods
+before changing its download endpoint.
