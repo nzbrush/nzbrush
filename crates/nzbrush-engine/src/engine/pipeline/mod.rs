@@ -990,7 +990,12 @@ impl NzbEngine {
                             }
                         }
                     } else {
+                        // A hot change can release scheduled ownership mid-sleep.
+                        // Recheck within the shortest enabled polling interval.
                         last.clear();
+                        for feed in cfg.rss_feeds.iter().filter(|f| f.enabled) {
+                            wait = wait.min(Duration::from_secs(feed.interval_secs(global)));
+                        }
                     }
                     (wait, (!due.is_empty()).then(|| (cfg.clone(), due)))
                 };
