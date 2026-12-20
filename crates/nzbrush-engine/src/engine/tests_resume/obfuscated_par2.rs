@@ -312,6 +312,27 @@ async fn test_multiset_obfuscated_par2_recovery_volumes_repair_missing_article()
 }
 
 #[tokio::test]
+async fn pause_instead_of_failing_missing_articles_allows_retry() {
+    let fixture = NzbFixtureBuilder::new("health_pause")
+        .add_file(NzbFileSpec::new("movie.mkv", &[7u8; 65536], 8192).drop_articles(&[2]))
+        .build();
+    let (engine, _srv, id, _) = run_par2_delete_fixture(
+        "health_pause.nzb",
+        "HealthPause",
+        true,
+        |cfg| cfg.pause_on_missing_data = true,
+        fixture,
+    )
+    .await;
+    let paused = engine.job(&id);
+    assert_eq!(paused.status, JobStatus::Paused);
+    assert!(paused.fail_message.contains("missing articles"));
+    assert!(engine.download_health(&id).is_none());
+    assert!(engine.resume_job(&id).unwrap());
+    assert_eq!(engine.job(&id).status, JobStatus::Queued);
+}
+
+#[tokio::test]
 async fn test_non_obfuscated_index_only_par2_still_fails_fast_on_missing_article() {
     let fx = build_rar4_movie_par2_fixture(0x0BF4_0004, "set", "movie", "movie.mkv", 0);
     let (engine, srv, nzo_id, file_mids) = run_par2_delete_fixture(

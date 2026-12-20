@@ -661,6 +661,7 @@ fn apply_misc_setting(
             c.outgoing_nntp_ip = v.into();
             return misc_ok("outgoing_nntp_ip", v);
         }
+        "pause_on_missing_data" => misc_bool!(pause_on_missing_data),
         "fast_fail" => misc_bool!(fast_fail),
         "req_completion_rate" => {
             let Some(v) = nzbrush_core::config::parse_completion_rate(value) else {

@@ -49,7 +49,7 @@ use super::*;
 pub(super) const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB minimum / single-inflight byte budget
 #[cfg(not(test))]
 const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB minimum / single-inflight byte budget
-const ARTICLES_MISSING: &str = "Download failed - Not on your server(s)";
+pub(super) const ARTICLES_MISSING: &str = "Download failed - Not on your server(s)";
 #[cfg(test)]
 pub(super) const MAX_INFLIGHT_BYTE_BUDGET: usize = 384 * 1024 * 1024; // 384 MiB ceiling
 #[cfg(not(test))]

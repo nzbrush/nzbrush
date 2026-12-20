@@ -701,6 +701,7 @@ fn job_to_queue_slot(
         "percentage": pct.to_string(),
         "size": format_mb(j.bytes_total),
         "sizeleft": format_mb(left),
+        "download_health": engine.download_health(&j.nzo_id),
         "direct_unpack": engine.direct_unpack_progress(&j.nzo_id),
         "timeleft": engine.format_timeleft(left),
         "avg_age": avg_age,

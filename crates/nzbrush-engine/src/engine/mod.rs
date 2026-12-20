@@ -14,6 +14,7 @@ mod control;
 pub(crate) use control::hold_downloads;
 mod download;
 mod facade;
+mod health;
 mod ingest;
 mod live_download;
 pub use live_download::{DownloadPressure, Signal as DownloadSignal};
@@ -576,6 +577,7 @@ pub struct NzbEngine {
     pub(in crate::engine) active_url_fetch_ids: Arc<Mutex<HashSet<String>>>,
     /// Live Direct Unpack sessions of running downloads: consumed-volume counter, optional
     /// single-set volume count, and active background OS worker teardown barriers.
+    download_health: Mutex<HashMap<String, health::DownloadHealth>>,
     pub(in crate::engine) direct_unpack_progress: DirectUnpackProgressMap,
     active_postproc_ids: Mutex<HashSet<String>>,
     /// Serializes post-processing selection and claim across concurrent standard and fast-lane

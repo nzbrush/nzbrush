@@ -666,6 +666,24 @@ impl NzbEngine {
                 .map_err(|(e, _)| e)?;
                 Ok(true)
             }
+            // Only the existing recovery checks can declare terminal data loss.
+            // Never stop a job on the estimated percentage alone.
+            DownloadPhaseOutcome::Failed(reason)
+                if cfg.pause_on_missing_data && reason == super::download::ARTICLES_MISSING =>
+            {
+                if !is_job_removed() {
+                    job.paused = true;
+                    job.status = JobStatus::Paused;
+                    job.fail_message =
+                        "Paused: missing articles with no usable recovery data".into();
+                    self.paused_jobs.lock().insert(job.nzo_id.clone());
+                    self.store.update_job_progress(&job)?;
+                    self.notify_queue();
+                }
+                drop(_guard);
+                self.check_idle_and_end_of_queue().await?;
+                Ok(true)
+            }
             DownloadPhaseOutcome::Failed(reason) => {
                 tracing::warn!(
                     component = "pipeline",

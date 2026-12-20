@@ -21,6 +21,16 @@
     onSubmit: submitQueueInlinePassword,
   });
 
+  function downloadHealthHtml(health) {
+    if (!health || !Number.isFinite(health.health_percent)) return "";
+    const data = { pct: health.health_percent.toFixed(2), n: health.missing_articles };
+    const parts = [I18N.t("Health {pct}% · missing articles: {n}", data)];
+    if (Number.isFinite(health.estimated_critical_percent)) {
+      parts.push(I18N.t("Estimated critical level: {pct}%", { pct: health.estimated_critical_percent.toFixed(2) }));
+    }
+    return '<div class="muted">' + esc(parts.join(" · ")) + '</div>';
+  }
+
   function canSlotMoveUp(slot, totalCount, fallbackIdx = -1) {
     if (!slot || slot.status === "Fetching") return false;
     if (typeof slot.can_move_up === "boolean") return slot.can_move_up;
@@ -319,6 +329,7 @@
                     <div>${esc(progressText)}</div>
                     ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
                     ${activity === "Downloading" && speed !== "—" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
+                    ${downloadHealthHtml(s.download_health)}
                     ${s.direct_unpack ? `<div class="muted">${esc(I18N.t("directUnpackProgress", { progress: s.direct_unpack }))}</div>` : ""}
                   </td>
                   <td data-label="${esc(I18N.etaLabel())}"${etaText ? "" : ` class="cell-empty"`}>${esc(etaText)}</td>

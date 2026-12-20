@@ -128,6 +128,7 @@ fn build_misc_config_map(
         "ipv6_servers": cfg.ipv6_servers,
         "outgoing_nntp_ip": cfg.outgoing_nntp_ip,
         "fast_fail": cfg.fast_fail,
+        "pause_on_missing_data": cfg.pause_on_missing_data,
         "req_completion_rate": cfg.req_completion_rate,
         "direct_decode": cfg.direct_decode,
         "nomedia_marker": cfg.nomedia_marker,

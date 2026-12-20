@@ -348,6 +348,7 @@ impl NzbEngine {
             active_download_ids: Mutex::new(HashSet::new()),
             local_unpack_ids: Mutex::new(HashSet::new()),
             active_url_fetch_ids: Arc::new(Mutex::new(HashSet::new())),
+            download_health: Mutex::new(HashMap::new()),
             direct_unpack_progress: Mutex::new(HashMap::new()),
             active_postproc_ids: Mutex::new(HashSet::new()),
             postproc_claim_lock: Mutex::new(()),

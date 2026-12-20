@@ -255,6 +255,14 @@ impl NzbEngine {
             })
             .map(|f| f.file_index)
             .collect();
+        let mut health = health::HealthTracker::start(
+            self,
+            &job.nzo_id,
+            &all_files,
+            &file_total_segs,
+            &ignorable_aux_indices,
+            can_repair,
+        );
         let decode_limit = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -492,6 +500,7 @@ impl NzbEngine {
                 )?;
             }
 
+            health.observe(missing_data_segments);
             // 1. Check stop / cancel / pause signals
             if self.is_job_cancelled(&job.nzo_id) {
                 control.request_abort();

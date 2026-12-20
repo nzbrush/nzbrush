@@ -145,6 +145,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     ["sw-precheck", "pre_check", "Check availability before download (warn only if automatic abort is off)"],
     ["sw-new_nzb_on_failure", "new_nzb_on_failure", "Request a replacement NZB on failure if available"],
     ["sw-fast_fail", "fast_fail", "Stop early if most files are missing their first segment"],
+    ["sw-health-pause", "pause_on_missing_data", "Pause instead of failing when missing articles cannot be recovered"],
     ["sw-failhopeless", "fail_hopeless_jobs", "Abort hopeless jobs when missing blocks exceed recovery"],
     ["sw-allowinc", "allow_incomplete_nzb", "Try to read incomplete NZB files"],
     ["sw-rss_filenames", "rss_filenames", "Use NZB filenames for RSS downloads"],
