@@ -358,6 +358,7 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
     } else {
         4
     };
+    let concurrent = case == "concurrent";
     let h = EngineTestHarness::builder()
         .no_primary_server()
         .pp(match case {
@@ -375,6 +376,9 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
             cfg.servers.push(server);
             if let Some(port) = backup {
                 cfg.servers.push(named_server_cfg("backup", port, 2, 1));
+            }
+            if concurrent {
+                cfg.max_concurrent_downloads = job_count;
             }
             cfg.direct_unpack = true;
             cfg.max_inflight_articles = if let Some(limit) = inflight {
@@ -428,9 +432,7 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
             Box::pin(h.engine.download_next_job())
         );
         assert!(pp.unwrap() && download.unwrap());
-    } else if case == "concurrent" {
-        // Poll each claim on the same task. Otherwise all three workers can
-        // simultaneously select the first job before any claims it.
+    } else if concurrent {
         let (a, b, c) = tokio::join!(
             Box::pin(h.engine.download_next_job()),
             Box::pin(h.engine.download_next_job()),
