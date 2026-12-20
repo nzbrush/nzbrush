@@ -232,20 +232,9 @@ fn parse(cfg: &Config, script: &str) -> Option<Extension> {
     })
 }
 
-/// Return the declared hooks for one validated directory extension, without
+/// Return the declared hooks for one validated extension, without
 /// exporting option values or any other manifest-provided text.
 pub fn manifest_kind(cfg: &Config, script: &str) -> Option<String> {
-    if !leaf(script)
-        || !cfg
-            .script_dir
-            .as_ref()?
-            .join(script)
-            .symlink_metadata()
-            .ok()?
-            .is_dir()
-    {
-        return None;
-    }
     Some(parse(cfg, script)?.kind)
 }
 

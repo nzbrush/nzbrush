@@ -119,17 +119,14 @@ pub(crate) fn extensions(cfg: &Config) -> Value {
         if main.chars().any(char::is_control) || scrub_secrets_in_text(main, &secrets) != main {
             continue;
         }
-        let kind = if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
-            let Some(k) = nzbrush_engine::scripts::extensions::manifest_kind(cfg, &name) else {
-                continue;
-            };
-            Some(k.to_ascii_uppercase())
-        } else {
-            None
-        };
+        let kind = nzbrush_engine::scripts::extensions::manifest_kind(cfg, &name)
+            .map(|k| k.to_ascii_uppercase());
+        if kind.is_none() && entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            continue;
+        }
         let declares = |hook: &str| {
             kind.as_ref()
-                .is_some_and(|k| k.split([',', ';', ' ']).any(|h| h == hook))
+                .is_some_and(|k| k.split([',', ';', ' ', '/', '|']).any(|h| h == hook))
         };
         #[cfg(unix)]
         {
@@ -202,6 +199,22 @@ fn local_inventory_hides_secrets_and_never_executes_files() {
     assert!(!inventory.to_string().contains("password-secret"));
     std::fs::write(&manifest, r#"{"main":"../visible.sh","kind":"SCAN"}"#).unwrap();
     assert_eq!(extensions(&cfg), result);
+    std::fs::write(
+        tmp.path().join("visible.sh"),
+        b"### NZBGET SCAN/QUEUE SCRIPT\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &manifest,
+        r#"{"main":"main.sh","kind":"POST-PROCESSING/SCHEDULER"}"#,
+    )
+    .unwrap();
+    let hooks = extensions(&cfg);
+    assert_eq!(hooks[0]["PostScript"], true);
+    assert_eq!(hooks[0]["SchedulerScript"], true);
+    assert_eq!(hooks[1]["ScanScript"], true);
+    assert_eq!(hooks[1]["QueueScript"], true);
+    assert_eq!(hooks[1]["PostScript"], false);
     cfg.servers.clear();
     assert!(health(&cfg)["Alerts"]
         .as_array()
