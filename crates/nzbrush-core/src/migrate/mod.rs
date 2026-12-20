@@ -1,3 +1,5 @@
+mod nzbget;
+pub use nzbget::is_nzbget_conf;
 mod pickle;
 mod queue;
 #[cfg(test)]
@@ -59,6 +61,11 @@ pub fn import_legacy_ini_with_context(
         redacted_secrets_count: 0,
         warnings: Vec::new(),
     };
+
+    if is_nzbget_conf(ini_text) {
+        nzbget::apply(ini_text, &mut cfg, &mut report)?;
+        return Ok((cfg, report));
+    }
 
     // Parse simple nested INI format (`[section]`, `[[subsection]]`)
     let mut section = String::new();

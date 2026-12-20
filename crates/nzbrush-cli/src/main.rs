@@ -60,9 +60,9 @@ enum Commands {
         #[arg(short, long, default_value = "./nzbrush.toml")]
         output: PathBuf,
     },
-    /// Import a legacy INI configuration (and optional history/queue JSON + partial downloads) into NZBrush
+    /// Import SABnzbd INI or NZBGet.conf (and optional history/queue JSON + partial downloads) into NZBrush
     Migrate {
-        #[arg(long)]
+        #[arg(long, visible_alias = "conf")]
         ini: PathBuf,
         #[arg(long)]
         output: PathBuf,
