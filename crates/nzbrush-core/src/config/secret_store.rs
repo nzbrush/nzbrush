@@ -200,7 +200,7 @@ impl SecretStore {
 
     /// Store an indexer API key `value` bound to `binding` under a freshly generated `sec:<uuid>`
     /// reference, verifying disk read-back before returning the reference.
-    pub fn put_bound_indexer_secret(
+    pub(super) fn put_bound_indexer_secret(
         &self,
         value: &str,
         binding: IndexerSecretBinding,
@@ -212,7 +212,7 @@ impl SecretStore {
 
     /// Store an indexer API key `value` bound to `binding` at an explicit `sec:<id>` reference,
     /// verifying disk read-back before returning.
-    pub fn put_bound_indexer_secret_at(
+    fn put_bound_indexer_secret_at(
         &self,
         secret_ref: &str,
         value: &str,
@@ -251,7 +251,7 @@ impl SecretStore {
 
     /// Retrieve the plaintext secret and optional [`IndexerSecretBinding`] for `secret_ref`,
     /// or `Ok(None)` if absent.
-    pub fn get_bound_indexer_secret(
+    pub(super) fn get_bound_indexer_secret(
         &self,
         secret_ref: &str,
     ) -> Result<Option<(String, Option<IndexerSecretBinding>)>> {

@@ -65,7 +65,7 @@ impl Default for IndexerConfig {
 }
 
 /// Allocate the next monotonic indexer credential version (never reused even across deletes).
-pub fn next_credential_version(indexers: &[IndexerConfig], counter: &mut u64) -> u64 {
+pub(super) fn next_credential_version(indexers: &[IndexerConfig], counter: &mut u64) -> u64 {
     let max_existing = indexers
         .iter()
         .map(|i| i.credential_version)
