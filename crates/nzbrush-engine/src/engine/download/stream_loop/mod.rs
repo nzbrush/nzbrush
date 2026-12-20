@@ -622,8 +622,7 @@ impl NzbEngine {
                                 Instant::now(),
                                 Reading {
                                     signal: Signal::Handles,
-                                    disk_p95_ms: (telemetry.disk_write_hist.total_ops > 0)
-                                        .then(|| telemetry.disk_write_hist.p95_ms()),
+                                    disk_p95_ms: telemetry.disk_p95_ms(),
                                     request_limit: wire_max_inflight,
                                     decode_bytes: decode_budget.used_bytes(),
                                     decode_limit: decode_budget.budget().capacity_bytes(),
@@ -720,12 +719,11 @@ impl NzbEngine {
                     if pre_active_len >= admission_policy.max_active_files
                         && active_files.len() > pre_active_len
                     {
-                        telemetry.record(TelemetryEvent::ExtraAdmission);
-                        if unpack_credit
-                            && admit_snap.normal_active + 1 == admission_policy.max_active_files
-                        {
-                            telemetry.du_lookahead_admissions += 1;
-                        }
+                        telemetry.record(TelemetryEvent::ExtraAdmission {
+                            unpack: unpack_credit
+                                && admit_snap.normal_active + 1
+                                    == admission_policy.max_active_files,
+                        });
                     }
                     disk_coord.observe_admission_snapshot(
                         admission::classify_active_files(
@@ -1112,8 +1110,7 @@ impl NzbEngine {
                         remaining,
                         decode_bytes: resident_for_wait,
                         decode_limit: decode_budget.budget().capacity_bytes(),
-                        disk_p95_ms: (telemetry.disk_write_hist.total_ops > 0)
-                            .then(|| telemetry.disk_write_hist.p95_ms()),
+                        disk_p95_ms: telemetry.disk_p95_ms(),
                         response_gap_ms: telemetry.response_gap_ms(
                             select_started,
                             flight_started,
@@ -1850,9 +1847,7 @@ impl NzbEngine {
             && summary.cancelled_items.is_empty()
             && !control.is_stop_sending();
         hedges.reconcile_deferral(&mut summary, drained && segments_missing == 0);
-        telemetry.nntp_pipeline = summary.pipeline_telemetry;
-        telemetry.tail = tail_metrics.snapshot(drained);
-        telemetry.du_promoted_retries = du_session.promoted_retries();
+        telemetry.finish_stream(&summary, &tail_metrics, drained, &du_session);
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
         self.record_provider_warnings_for_job(job, &summary.provider_warnings);
 

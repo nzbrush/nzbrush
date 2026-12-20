@@ -138,7 +138,7 @@ enum TelemetryEvent {
     BudgetBlocked(Duration, BudgetBlockReasons),
     FileAdmissionBlocked(Duration),
     DrainingFiles(usize),
-    ExtraAdmission,
+    ExtraAdmission { unpack: bool },
     WorkChanFullHit,
     DecodedInline,
     DecodedBlocking,
@@ -277,6 +277,21 @@ struct DownloadPipelineTelemetry {
 }
 
 impl DownloadPipelineTelemetry {
+    fn disk_p95_ms(&self) -> Option<u64> {
+        (self.disk_write_hist.total_ops > 0).then(|| self.disk_write_hist.p95_ms())
+    }
+    fn finish_stream(
+        &mut self,
+        summary: &nzbrush_nntp::pool::FetchStreamSummary,
+        metrics: &tail_metrics::TailMetrics,
+        drained: bool,
+        unpack: &DirectUnpackSession,
+    ) {
+        self.nntp_pipeline = summary.pipeline_telemetry;
+        self.tail = metrics.snapshot(drained);
+        self.du_promoted_retries = unpack.promoted_retries();
+    }
+
     fn new(
         effective_max_conns: usize,
         effective_depth: usize,
@@ -440,7 +455,8 @@ impl DownloadPipelineTelemetry {
                     self.current_draining_files = count;
                 }
             }
-            TelemetryEvent::ExtraAdmission => {
+            TelemetryEvent::ExtraAdmission { unpack } => {
+                self.du_lookahead_admissions += usize::from(unpack);
                 self.extra_admissions = self.extra_admissions.saturating_add(1);
             }
             TelemetryEvent::WorkChanFullHit => {
@@ -1680,8 +1696,8 @@ mod tests {
         assert!((tel.avg_draining_files() - 2.5).abs() < 0.01);
         assert_eq!(tel.draining_files_peak, 4);
 
-        tel.record(TelemetryEvent::ExtraAdmission);
-        tel.record(TelemetryEvent::ExtraAdmission);
+        tel.record(TelemetryEvent::ExtraAdmission { unpack: false });
+        tel.record(TelemetryEvent::ExtraAdmission { unpack: false });
         tel.record(TelemetryEvent::FileAdmissionBlocked(Duration::from_millis(
             35,
         )));
