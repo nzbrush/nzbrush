@@ -625,7 +625,13 @@ pub(crate) fn apply_server_proxy(
     params: &HashMap<String, String>,
 ) -> Result<(), &'static str> {
     if let Some(name) = params.get("proxy_name").map(|s| s.trim()) {
-        server.use_proxy = name != "direct";
+        // Empty is also the serialized name for a direct connection.
+        // Preserve an explicit legacy flag on config round trips.
+        server.use_proxy = if name.is_empty() {
+            parse_bool_opt(params.get("use_proxy")).unwrap_or(server.use_proxy)
+        } else {
+            name != "direct"
+        };
         server.proxy_name = match name {
             "global" | "direct" | "" => String::new(),
             _ if cfg.proxy.named_proxies.contains_key(name) => name.to_owned(),

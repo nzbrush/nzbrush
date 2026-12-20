@@ -212,9 +212,28 @@ fn upsert_server_from_params(
     }
 
     web_api::apply_server_proxy(&mut srv, &cfg_snap, params)?;
-    engine.upsert_server(srv.clone());
-    let updated_cfg = engine.config_snapshot();
-    Ok(server_to_config_json(&srv, &updated_cfg))
+    // Recheck on the same serialized configuration writer as named proxy deletion.
+    use nzbrush_core::error::NzbError;
+    let response = engine
+        .try_update_config_with(|cfg| {
+            if cfg.config_lock {
+                return Err(NzbError::Config("Configuration is locked".into()));
+            }
+            cfg.proxy
+                .nntp_override(&srv)
+                .map_err(|msg| NzbError::Config(msg.into()))?;
+            if let Some(current) = cfg.servers.iter_mut().find(|s| s.name == srv.name) {
+                *current = srv.clone();
+            } else {
+                cfg.servers.push(srv.clone());
+            }
+            Ok::<_, NzbError>(server_to_config_json(&srv, cfg))
+        })
+        .map_err(|_| {
+            "Could not save server. Check the selected proxy and configuration permissions."
+        })?;
+    engine.upsert_server_live(srv);
+    Ok(response)
 }
 
 fn upsert_category_from_params(

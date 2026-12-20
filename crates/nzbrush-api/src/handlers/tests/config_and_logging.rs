@@ -1774,6 +1774,9 @@ async fn named_nntp_proxy_binding_and_redaction() {
     );
     let body = api.post_json(&format!("{save}direct")).await;
     assert_eq!(body["server"]["use_proxy"], false);
+    let roundtrip = api.post_json(&format!("{save}&use_proxy=0")).await;
+    assert_eq!(roundtrip["server"]["use_proxy"], false);
+    assert_eq!(roundtrip["server"]["proxy_name"], "");
     assert_eq!(api.post_json(delete).await["status"], true);
     let body = api.post_json(&format!("{save}global")).await;
     assert_eq!(body["server"]["use_proxy"], true);

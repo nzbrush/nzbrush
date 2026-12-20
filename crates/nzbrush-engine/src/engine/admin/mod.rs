@@ -106,7 +106,11 @@ impl NzbEngine {
     pub fn upsert_server_live(&self, server: ServerConfig) {
         {
             let cfg = self.config.lock();
-            self.pool.upsert_server(cfg.runtime_server(server));
+            // A newer save may have completed before this caller reached the pool.
+            let Some(current) = cfg.servers.iter().find(|s| s.name == server.name) else {
+                return;
+            };
+            self.pool.upsert_server(cfg.runtime_server(current.clone()));
         }
         self.provider_auth_paused.store(false, Ordering::SeqCst);
         *self.provider_limit_backoff_until.lock() = None;
