@@ -150,7 +150,8 @@ Review the result before using it as a live configuration.
 - Category aliases accept case-insensitive patterns with `*` and `?`. An exact
   category name takes precedence.
 - Open **Details** on a search result to request release details or MediaInfo.
-  Each section makes its own quota-counted request on demand. The indexer may
+  The **NFO** button opens plain text from `t=info` (up to 256 KiB).
+  Each lookup makes its own quota-counted request on demand. The indexer may
   lack a release ID or a media report. These requests do not consume the download token.
 - RSS rules can use `nzbget:series ( 1080p | 2160p ) -sample age:<7d`.
   Keep whitespace around the parentheses and the OR operator. A feed's optional

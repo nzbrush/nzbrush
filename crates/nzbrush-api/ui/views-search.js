@@ -549,7 +549,7 @@
                 ? it.thumbnail_url
                 : "";
             const details = isQueued ? "" : `<button type="button" class="secondary sm" data-search-details="${esc(tok)}" aria-label="${esc(I18N.t("Details"))} · ${esc(it.title)}">${esc(I18N.t("Details"))}</button>`;
-            const titleBody = `<span class="search-title-wrap"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}${details}</span>`;
+            const titleBody = `<span class="search-title-wrap"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}${details}${isQueued ? "" : `<button type="button" class="secondary sm" data-search-nfo="${esc(tok)}" aria-label="NFO · ${esc(it.title)}">NFO</button>`}</span>`;
             const titleCell = thumb
               ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" />${titleBody}</div>`
               : titleBody;
@@ -712,6 +712,27 @@
   // Keep the search summary available without spending quota. Only explicit
   // requests load metadata. Reopening a loaded section costs nothing.
   let releasePanel = null;
+  async function openNfo(item, triggerEl) {
+    const identity = APP.getIdentitySeq();
+    const panel = document.createElement("pre");
+    panel.className = "release-nfo";
+    panel.setAttribute("aria-live", "polite");
+    panel.tabIndex = 0;
+    panel.textContent = I18N.t("Loading...");
+    APP.openModal({
+      title: "NFO · " + item.title, bodyEl: panel, triggerEl,
+      actions: [{ label: I18N.t("close") }],
+      onClose: () => { releasePanel = null; },
+    });
+    releasePanel = panel;
+    const res = await APP.apiRequest("release_metadata", { download_token:item.download_token, kind:"nfo" }, { method:"POST" });
+    if (panel !== releasePanel || res.stale || identity !== APP.getIdentitySeq()) return;
+    panel.textContent = res.ok && res.data?.nfo ? res.data.nfo
+      : res.httpStatus === 429 ? I18N.t("Quota reached")
+      : res.data?.error === "expired_result" ? I18N.t("Search again to refresh this result.")
+      : I18N.t("No metadata available from this indexer.");
+  }
+
   function openReleasePanel(item, triggerEl) {
     const identity = APP.getIdentitySeq();
     const panel = document.createElement("div");
@@ -901,6 +922,12 @@
     });
     document.getElementById("search-body").addEventListener("click", async (ev) => {
       if (APP.state.searchLoading || APP.state.searchError || !APP.state.searchData) return;
+      const nfo = ev.target.closest("button[data-search-nfo]");
+      if (nfo) {
+        const item = APP.state.searchData.items.find(it => it.download_token === nfo.dataset.searchNfo);
+        if (item) await openNfo(item, nfo);
+        return;
+      }
       const details = ev.target.closest("button[data-search-details]");
       if (details) {
         const item = APP.state.searchData.items.find(it => it.download_token === details.dataset.searchDetails);

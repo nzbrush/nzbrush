@@ -5,12 +5,14 @@ use serde_json::Value;
 pub enum ReleaseLookup {
     Details,
     MediaInfo,
+    Nfo,
 }
 impl ReleaseLookup {
     pub fn operation(self) -> &'static str {
         match self {
             Self::Details => "details",
             Self::MediaInfo => "mediainfo",
+            Self::Nfo => "info",
         }
     }
 }
@@ -75,6 +77,11 @@ pub(crate) async fn lookup(
     if body.len() > 1024 * 1024 {
         return Err(LookupError::Unavailable);
     }
+    if matches!(kind, ReleaseLookup::Nfo) {
+        return nfo_text(body)
+            .map(|text| vec![("nfo".to_owned(), text)])
+            .ok_or(LookupError::Unavailable);
+    }
     let rows = tokio::task::spawn_blocking(move || parse(&body))
         .await
         .map_err(|_| LookupError::Unavailable)?;
@@ -83,6 +90,27 @@ pub(crate) async fn lookup(
     } else {
         Ok(rows)
     }
+}
+
+// t=info is a plain text document. Do not expose upstream error pages,
+// structured envelopes, terminal escapes or binary downloads as a release.
+fn nfo_text(mut text: String) -> Option<String> {
+    if text.len() > 256 * 1024
+        || text.trim().is_empty()
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return None;
+    }
+    let head = text.trim_start_matches('\u{feff}').trim_start();
+    if head.starts_with('<')
+        || (head.starts_with(['{', '[']) && serde_json::from_str::<Value>(head).is_ok())
+    {
+        return None;
+    }
+    text.retain(|c| !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'));
+    Some(text)
 }
 
 // Only export recognized scalars. Never return URL, raw metadata, local paths,
@@ -253,6 +281,23 @@ fn parse(body: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nfo_plain_text_only() {
+        for body in [
+            " ",
+            "<?xml version='1.0'?><error/>",
+            "<html>login</html>",
+            r#"{"error":"bad"}"#,
+            "archive\0data",
+            "\x1b[31m",
+        ] {
+            assert!(super::nfo_text(body.into()).is_none());
+        }
+        assert!(super::nfo_text("x".repeat(256 * 1024 + 1)).is_none());
+        let art = "  | title |\n  └───────┘";
+        assert_eq!(super::nfo_text(art.into()).as_deref(), Some(art));
+    }
+
     #[test]
     fn restrict_untrusted_metadata_to_bounded_fields() {
         for body in [

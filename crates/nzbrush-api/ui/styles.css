@@ -4053,6 +4053,14 @@ tr.q-drop-invalid td {
   font: .9rem/1.45 var(--font-ui);
 }
 
+.release-nfo {
+  max-width: 100%;
+  max-height: 65vh;
+  overflow: auto;
+  white-space: pre;
+  line-height: 1.2;
+  tab-size: 4;
+}
 .release-panel {
   display: grid;
   gap: .65rem;

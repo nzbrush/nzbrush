@@ -1293,6 +1293,9 @@ async fn release_metadata_binds_origin_charges_quota_and_preserves_download_toke
                     return format!(r#"<rss version="2.0"><channel><item><title>Demo</title><guid>{origin}/details/9ca52909ba9b9e5e6758d815fef4ecda</guid><enclosure url="{origin}/api?t=get&amp;apikey=MockSecret1234" length="8192" type="application/x-nzb"/></item></channel></rss>"#);
                 }
                 assert!(q.contains("id=9ca52909ba9b9e5e6758d815fef4ecda"));
+                if q.contains("t=info"){
+                    return "  Demo <b>text</b>\nMockSecret1234 test-api-key".into()
+                }
                 if q.contains("t=details"){
                     return r#"<rss><channel><item><title>Release MockSecret1234</title><link>private-url</link><newznab:attr name="grabs" value="101"/></item></channel></rss>"#.into()
                 }
@@ -1320,7 +1323,7 @@ async fn release_metadata_binds_origin_charges_quota_and_preserves_download_toke
                 ("enabled", "1"),
                 ("use_proxy", "0"),
                 ("api_limit_enabled", "1"),
-                ("api_limit_count", "3"),
+                ("api_limit_count", "4"),
             ],
         )
         .await;
@@ -1349,6 +1352,15 @@ async fn release_metadata_binds_origin_charges_quota_and_preserves_download_toke
             && !details.to_string().contains("MockSecret1234")
             && !details.to_string().contains("private-url")
     );
+    let nfo = api
+        .post_form_json(mode, &[("kind", "nfo"), ("download_token", &tok)])
+        .await;
+    assert!(nfo["nfo"]
+        .as_str()
+        .unwrap()
+        .starts_with("  Demo <b>text</b>\n"));
+    assert!(!nfo.to_string().contains("MockSecret1234"));
+    assert!(!nfo.to_string().contains("test-api-key"));
     let media = api
         .post_form_json(mode, &[("kind", "mediainfo"), ("download_token", &tok)])
         .await;
@@ -1375,6 +1387,6 @@ async fn release_metadata_binds_origin_charges_quota_and_preserves_download_toke
         .status(),
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
     server.abort();
 }

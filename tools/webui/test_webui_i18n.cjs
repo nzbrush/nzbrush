@@ -2698,12 +2698,14 @@ test("release metadata loads on demand without consuming the result or rendering
     if (tag === "dd") values.push(el);
     return el;
   };
-  app.openModal = () => {};
+  let viewer;
+  app.openModal = opts => { viewer = opts.bodyEl; };
   app.apiRequest = async (mode, params, opts) => {
     calls.push([mode, params.kind, params.download_token, opts.method]);
+    if (params.kind === "nfo") return { ok:true, data:{ nfo:"  <b>title</b>" } };
     return { ok: true, data: { fields: [["format", "<b>HEVC</b>"]] } };
   };
-  await getEl("search-body").dispatch("click", { target: { closest: () => ({ dataset: { searchDetails: "st_test" } }) } });
+  await getEl("search-body").dispatch("click", { target: { closest: q => q.includes("data-search-details") && ({ dataset: { searchDetails: "st_test" } }) } });
   assert.equal(calls.length, 0);
   assert.equal(sections.length, 2);
   for (const el of sections) {
@@ -2713,4 +2715,8 @@ test("release metadata loads on demand without consuming the result or rendering
   assert.deepEqual(calls, [["release_metadata", "details", "st_test", "POST"], ["release_metadata", "mediainfo", "st_test", "POST"]]);
   assert.equal(values[0].textContent, "<b>HEVC</b>");
   assert.equal(values[0].innerHTML, "");
+  await getEl("search-body").dispatch("click",{ target:{closest: q => q.includes("data-search-nfo") && ({ dataset:{searchNfo:"st_test"} })} });
+  assert.deepEqual(calls[2], ["release_metadata","nfo","st_test","POST"]);
+  assert.equal(viewer.textContent, "  <b>title</b>");
+  assert.equal(viewer.innerHTML, "");
 });

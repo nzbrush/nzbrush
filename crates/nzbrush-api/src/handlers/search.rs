@@ -935,6 +935,7 @@ pub(super) async fn handle_release_metadata(
     let kind = match params.get("kind").map(String::as_str) {
         Some("details") => ReleaseLookup::Details,
         Some("mediainfo") => ReleaseLookup::MediaInfo,
+        Some("nfo") => ReleaseLookup::Nfo,
         _ => return fail(StatusCode::BAD_REQUEST, "invalid_kind"),
     };
     let invalid = || fail(StatusCode::BAD_REQUEST, "expired_result");
@@ -971,6 +972,17 @@ pub(super) async fn handle_release_metadata(
     secrets.extend(collect_url_secret_values(&idx.url));
     if let Ok(url) = entry.resource.materialize(idx) {
         secrets.extend(collect_url_secret_values(&url));
+    }
+    if matches!(kind, ReleaseLookup::Nfo) {
+        secrets.extend([
+            cfg.api_key.clone(),
+            cfg.nzb_key.clone(),
+            cfg.web_password.clone(),
+            tok.clone(),
+        ]);
+        secrets.extend(cfg.servers.iter().map(|s| s.password.clone()));
+        let text = nzbrush_core::config::scrub_secrets_in_text(&rows[0].1, &secrets);
+        return (StatusCode::OK, json!({"status":true,"nfo":text}));
     }
     let fields: Vec<_> = rows
         .into_iter()
