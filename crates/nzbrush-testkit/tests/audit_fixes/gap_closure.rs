@@ -631,7 +631,22 @@ async fn test_webui_live_management_and_full_migration() {
         .await;
     let api = h.spawn_api("ui_secret").await;
 
-    let html = api.get_path("/").await.text().await.unwrap();
+    let mut html = api.get_path("/").await.text().await.unwrap();
+    // Controls live in external, versioned bundles. Inspect what the page
+    // actually loads rather than expecting script strings in the HTML.
+    for asset in ["views-main.js", "views-config.js"] {
+        let prefix = format!("/ui/js/{asset}?v=");
+        let url = html.split('"').find(|s| s.starts_with(&prefix)).unwrap();
+        let script = api
+            .get_path(url)
+            .await
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        html.push_str(&script);
+    }
     for needle in [
         "mode=addfile",
         "mode=addurl",
