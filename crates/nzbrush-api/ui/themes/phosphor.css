@@ -389,6 +389,7 @@
 }
 
 /* Inputs: underscored prompt fields. */
+[data-ui="phosphor"] input:is(:not([type]), [type=""]),
 [data-ui="phosphor"] input[type="text"],
 [data-ui="phosphor"] input[type="email"],
 [data-ui="phosphor"] input[type="password"],

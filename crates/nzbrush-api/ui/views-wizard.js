@@ -55,7 +55,7 @@
             ${uiSelect({ id: "add-pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, I18N.t("Default (inherit)")] }) })}
             <label class="field"><span>${esc(I18N.t("Script"))}</span><select id="add-script"></select></label>
             ${uiSelect({ id: "add-dupe-mode", label: I18N.t("Duplicate mode"), optionsHtml: uiOptions([["score", "SCORE · " + I18N.t("Default")], ["all", "ALL · " + I18N.t("Allow different releases")], ["force", "FORCE · " + I18N.t("Skip duplicate checks")]]) })}
-            <label class="field"><span>${esc(I18N.t("Alternative group (optional, one NZB at a time)"))}</span><input id="add-dupe-key" maxlength="256" autocomplete="off"></label>
+            <label class="field"><span>${esc(I18N.t("Alternative group (optional, one NZB at a time)"))}</span><input id="add-dupe-key" type="text" maxlength="256" autocomplete="off"></label>
             <label class="field"><span>${esc(I18N.t("Score (higher first)"))}</span><input id="add-dupe-score" type="number" min="-2147483648" max="2147483647" step="1" placeholder="0"></label>
           </div>
         </details>

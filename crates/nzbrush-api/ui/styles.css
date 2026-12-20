@@ -1012,6 +1012,7 @@ label.check {
   cursor: pointer;
 }
 
+input:is(:not([type]), [type=""]),
 input[type="text"],
 input[type="email"],
 input[type="password"],
@@ -1040,6 +1041,7 @@ textarea::placeholder {
   opacity: 1;
 }
 
+input:is(:not([type]), [type=""]):focus-visible,
 input[type="text"]:focus-visible,
 input[type="email"]:focus-visible,
 input[type="password"]:focus-visible,
@@ -2511,6 +2513,7 @@ pre.log-box {
   }
 
   button:not(.plain),
+  input:is(:not([type]), [type=""]),
   input[type="text"],
   input[type="email"],
   input[type="password"],
@@ -2779,6 +2782,7 @@ pre.log-box {
     overflow-wrap: anywhere;
   }
 
+  table.responsive-cards td input:is(:not([type]), [type=""]),
   table.responsive-cards td input[type="text"],
   table.responsive-cards td select,
   table.responsive-cards td .select-trigger {

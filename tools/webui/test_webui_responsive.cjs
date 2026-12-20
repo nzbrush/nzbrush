@@ -1009,3 +1009,14 @@ test("row hover is reserved for selectable records across all themes", () => {
     assert.doesNotMatch(sheet, /\.dropzone:hover/, file);
   }
 });
+
+test("implicit text inputs follow explicit text fields in every layout and focus state", () => {
+  assert.match(readUi("views-wizard.js"), /id="add-dupe-key" type="text"/);
+  for (const file of ["styles.css", ...THEME_FILES]) {
+    const css = stripCssComments(readUi(file));
+    for (const line of css.split("\n").filter(line => line.includes('input[type="text"]'))) {
+      const fallback = line.replace('input[type="text"]', 'input:is(:not([type]), [type=""])');
+      assert.ok(css.includes(fallback + "\n" + line), file + ": missing implicit input selector for " + line);
+    }
+  }
+});
