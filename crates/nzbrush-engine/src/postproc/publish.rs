@@ -1645,7 +1645,7 @@ pub(super) async fn stage_and_publish_output(
             job_snap.status = JobStatus::RunningScript;
         }
         let db_commit_start = Instant::now();
-        if let Err(db_err) = store_pub.update_published_job(&job_snap, &final_files) {
+        if let Err(db_err) = store_pub.update_published_job(&job_snap, &final_files,omit_subdir || shared) {
             if used_direct_work_dir_rename && std::fs::rename(&dest_c, &work_dir_c).is_ok() {
                 restore_work_dir_stash(&stashed_moves, &stash_dir);
             }

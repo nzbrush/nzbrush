@@ -598,11 +598,28 @@ impl StateStore {
         &self,
         job: &JobRecord,
         files: &[std::path::PathBuf],
+        shared_output: bool,
     ) -> Result<()> {
         let enc = EncodedJobProgress::new(job, None);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         update_job_progress_row(&tx, &enc)?;
+        // Never expose a shared destination as a client-owned job directory,
+        // even after category changes. Commit this with the publication snapshot.
+        if shared_output {
+            tx.execute(
+                "INSERT INTO rpc_job_ids(nzo_id,shared_output) VALUES (?1,1)
+             ON CONFLICT(nzo_id) DO UPDATE SET shared_output=1",
+                [&job.nzo_id],
+            )
+            .map_err(db_err)?;
+        } else {
+            tx.execute(
+                "UPDATE rpc_job_ids SET shared_output=0 WHERE nzo_id=?1 AND shared_output=1",
+                [&job.nzo_id],
+            )
+            .map_err(db_err)?;
+        }
         tx.execute(
             "DELETE FROM published_outputs WHERE nzo_id=?1",
             [&job.nzo_id],

@@ -676,7 +676,7 @@ impl StateStore {
             )
             .map_err(db_err)
     }
-    pub fn rpc_job_refs(&self, jobs: &[String]) -> Result<Vec<(i32, Option<String>)>> {
+    pub fn rpc_job_refs(&self, jobs: &[String]) -> Result<Vec<super::RpcJobRef>> {
         if jobs.is_empty() {
             return Ok(vec![]);
         }
@@ -684,7 +684,9 @@ impl StateStore {
         let tx = conn.transaction().map_err(db_err)?;
         let ids = {
             let mut lookup = tx
-                .prepare_cached("SELECT rpc_id,drone FROM rpc_job_ids WHERE nzo_id=?1")
+                .prepare_cached(
+                    "SELECT rpc_id,drone,shared_output FROM rpc_job_ids WHERE nzo_id=?1",
+                )
                 .map_err(db_err)?;
             let mut assign = tx
                 .prepare_cached("INSERT INTO rpc_job_ids(nzo_id) VALUES (?1) RETURNING rpc_id")
@@ -692,14 +694,26 @@ impl StateStore {
             jobs.iter()
                 .map(|job| {
                     if let Some(id) = lookup
-                        .query_row([job], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .query_row([job], |r| {
+                            Ok(super::RpcJobRef {
+                                id: r.get(0)?,
+                                drone: r.get(1)?,
+                                shared_output: r.get(2)?,
+                            })
+                        })
                         .optional()
                         .map_err(db_err)?
                     {
                         Ok(id)
                     } else {
                         assign
-                            .query_row([job], |r| Ok((r.get(0)?, None)))
+                            .query_row([job], |r| {
+                                Ok(super::RpcJobRef {
+                                    id: r.get(0)?,
+                                    drone: None,
+                                    shared_output: false,
+                                })
+                            })
                             .map_err(db_err)
                     }
                 })

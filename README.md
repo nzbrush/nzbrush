@@ -150,6 +150,9 @@ The `version` method reports the compatible protocol dialect (21.1).
 The read-only `config` method exposes output directories, categories, unpack
 policy and day-based retention. Other supported methods are `status`, `pausedownload`, `resumedownload`,
 `listgroups`, `history`, `append` and `editqueue` (GroupPause and GroupResume).
+Use a separate subdirectory per job for automated imports. Shared outputs
+(including category paths ending in `*`) return empty history directories to
+prevent a client from importing or cleaning up other jobs.
 Use positional parameters. For append, pass a base64 NZB or an HTTP(S) URL.
 Only SCORE grouping is supported. ALL is accepted without a duplicate key
 and local duplicate checks still apply. The drone correlation tag is returned

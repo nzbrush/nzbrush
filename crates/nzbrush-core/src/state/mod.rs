@@ -229,6 +229,12 @@ pub struct JobSegmentRecord {
     pub attempts: u32,
 }
 
+pub struct RpcJobRef {
+    pub id: i32,
+    pub drone: Option<String>,
+    pub shared_output: bool,
+}
+
 /// History entry schema (omits deprecated fields completeness/meta/series/id/script_log).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryRecord {
@@ -875,7 +881,14 @@ impl StateStore {
             ],
         )?;
         ensure_columns(conn, "jobs", &[("indexer_password", "TEXT")])?;
-        ensure_columns(conn, "rpc_job_ids", &[("drone", "TEXT")])?;
+        ensure_columns(
+            conn,
+            "rpc_job_ids",
+            &[
+                ("drone", "TEXT"),
+                ("shared_output", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )?;
         let had_articles_unclassified =
             table_has_column(conn, "server_stats", "articles_unclassified")?;
         let server_stats_cols = &[

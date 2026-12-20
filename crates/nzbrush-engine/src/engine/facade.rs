@@ -3,7 +3,7 @@ use super::*;
 impl NzbEngine {
     // ── StateStore facade ──────────────────────────────────────────────────────
 
-    pub fn rpc_job_refs(&self, jobs: &[String]) -> Result<Vec<(i32, Option<String>)>> {
+    pub fn rpc_job_refs(&self, jobs: &[String]) -> Result<Vec<nzbrush_core::state::RpcJobRef>> {
         self.store.rpc_job_refs(jobs)
     }
     pub fn rpc_append_id(&self, job: &str, drone: Option<&str>) -> Result<i32> {

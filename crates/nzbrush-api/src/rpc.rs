@@ -430,7 +430,7 @@ fn active_ids(engine: &NzbEngine, ids: &[i32]) -> Option<String> {
         .rpc_job_refs(&keys)
         .ok()?
         .into_iter()
-        .map(|(id, _)| id)
+        .map(|job| job.id)
         .zip(keys)
         .collect();
     let targets = ids
@@ -452,7 +452,8 @@ fn sizes(row: &mut Value, key: &str, bytes: u64) {
 }
 
 fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value> {
-    let secrets = collect_config_secrets(&engine.config_snapshot());
+    let cfg = engine.config_snapshot();
+    let secrets = collect_config_secrets(&cfg);
     let clean = |s: &str| {
         nzbrush_core::logging::redact_braced_passwords(&scrub_secrets_in_text(s, &secrets))
     };
@@ -483,7 +484,24 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             };
             // Arr also evaluates individual fields, independently of Status.
             // Never report a failed transfer as a successful, skipped check.
-            let dir = clean(&item.path);
+            // Also protect legacy rows predating shared_output.
+            let category = cfg
+                .categories
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&item.category))
+                .or_else(|| cfg.categories.iter().find(|c| c.name == "*"));
+            let (root, flat) = nzbrush_core::category::resolve_category_dir(
+                &cfg.complete_dir,
+                category.map_or("", |c| &c.dir),
+            );
+            let dir = if flat
+                || std::path::Path::new(&item.path) == root
+                || std::path::Path::new(&item.path) == cfg.complete_dir
+            {
+                String::new()
+            } else {
+                clean(&item.path)
+            };
             let mut row = json!({
                 "Kind":"NZB","Name":clean(&item.name),"NZBName":clean(&item.name),
                 "Category":clean(&item.category),"HistoryTime":item.completed,
@@ -538,10 +556,15 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             rows.push(row);
         }
     }
-    for (row, (id, marker)) in rows.iter_mut().zip(engine.rpc_job_refs(&keys).ok()?) {
+    for (row, reference) in rows.iter_mut().zip(engine.rpc_job_refs(&keys).ok()?) {
         // Both group and history readers enumerate Parameters. Do not project
         // job passwords, URLs or arbitrary submission metadata into this array.
-        row["Parameters"] = marker.map_or_else(
+        if reference.shared_output && method == "history" {
+            row["DestDir"] = json!("");
+            row["FinalDir"] = json!("");
+        }
+        let id = reference.id;
+        row["Parameters"] = reference.drone.map_or_else(
             || json!([]),
             |tag| json!([{"Name":"drone","Value":clean(&tag)}]),
         );
@@ -808,6 +831,18 @@ mod tests {
         assert_eq!(history[0]["DeleteStatus"], "NONE");
         assert_eq!(history[0]["ParStatus"], "NONE");
         assert!(!history.to_string().contains("synthetic-secret"));
+        engine.update_config(|cfg| {
+            cfg.categories.push(nzbrush_core::config::CategoryConfig {
+                name: "shows".into(),
+                dir: "shows*".into(),
+                ..Default::default()
+            })
+        });
+        rec.category = "shows".into();
+        engine.upsert_history_record(&rec).unwrap();
+        let flat = read_rpc(engine, "history", false).unwrap();
+        assert_eq!(flat[0]["DestDir"], "");
+        assert_eq!(flat[0]["FinalDir"], "");
         rec.nzo_id = job.nzo_id.clone();
         rec.completed += 1;
         rec.status = "Failed".into();
