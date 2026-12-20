@@ -199,6 +199,11 @@ fn rekey_failed_job_for_retry_moves_rows_and_clears_published() {
         ..HistoryRecord::test_new("old_attempt", "RetryJob", "Failed")
     };
     store.upsert_history(&hist).unwrap();
+    let file_ids = store.rpc_file_ids("old_attempt").unwrap();
+    let rpc_id = store.rpc_append_id("old_attempt", Some("tag")).unwrap();
+    assert!(store
+        .rpc_set_parameter("old_attempt", "Sort:Mode", "tv")
+        .unwrap());
     assert!(!store.history_retry_available("old_attempt").unwrap());
     assert!(!store
         .rekey_failed_job_for_retry("old_attempt", "new_attempt")
@@ -222,6 +227,9 @@ fn rekey_failed_job_for_retry_moves_rows_and_clears_published() {
     assert!(store.get_job("old_attempt").unwrap().is_none());
     assert!(store.get_history_item("old_attempt").unwrap().is_none());
     assert!(store.get_job_files("old_attempt").unwrap().is_empty());
+    assert_eq!(store.rpc_file_ids("new_attempt").unwrap(), file_ids);
+    assert_eq!(store.rpc_append_id("new_attempt", None).unwrap(), rpc_id);
+    assert_eq!(store.rpc_pp_params("new_attempt").unwrap()[0].1, "tv");
     let moved = store.get_job("new_attempt").unwrap().unwrap();
     assert_eq!(moved.work_dir, job.work_dir);
     assert_eq!(store.get_job_files("new_attempt").unwrap().len(), 1);

@@ -311,7 +311,7 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
                 .is_some(),
             "historyredownload" => {
                 tokio::runtime::Handle::current()
-                    .block_on(e.rerun_history(key))
+                    .block_on(e.rpc_redownload(key))
                     .ok()??
                     .accepted
             }

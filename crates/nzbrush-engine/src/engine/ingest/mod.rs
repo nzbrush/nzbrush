@@ -355,6 +355,14 @@ impl NzbEngine {
     }
 
     pub async fn rerun_history(&self, id: &str) -> Result<Option<AddJobOutcome>> {
+        self.rerun_history_as(id, "history").await
+    }
+
+    pub async fn rpc_redownload(&self, id: &str) -> Result<Option<AddJobOutcome>> {
+        self.rerun_history_as(id, "rpc-redownload").await
+    }
+
+    async fn rerun_history_as(&self, id: &str, source_kind: &str) -> Result<Option<AddJobOutcome>> {
         let Some(job) = self.history_job(id)? else {
             return Ok(None);
         };
@@ -388,7 +396,7 @@ impl NzbEngine {
             script: Some(job.script),
             password: job.password,
             indexer_header_pw: self.store.get_job_indexer_password(id)?,
-            source_kind: "history".into(),
+            source_kind: source_kind.into(),
             source_origin: id.to_owned(),
             ..Default::default()
         };

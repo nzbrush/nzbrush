@@ -103,8 +103,8 @@ impl StateStore {
         if let Some(id) = source {
             let allowed: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM history h JOIN jobs j USING(nzo_id)
-                   JOIN job_payloads p USING(nzo_id) WHERE h.nzo_id=?1 AND h.status IN ('Completed','Failed')
-                   AND j.status IN ('Completed','Failed'))",
+                   JOIN job_payloads p USING(nzo_id) WHERE h.nzo_id=?1 AND h.status IN ('Completed','Failed','Deleted')
+                   AND j.status IN ('Completed','Failed','Deleted'))",
                 params![id], |r| r.get(0)
             ).map_err(db_err)?;
             if !allowed || has_active_content_hash(&conn, &job.content_hash)? {
@@ -114,6 +114,23 @@ impl StateStore {
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
         candidates::register(&tx, &job.nzo_id, rank)?;
+        if let Some(id) = source.filter(|_| job.source.kind == "rpc-redownload") {
+            // Publish the new attempt, hide old history and move the external ID
+            // in one transaction. Preserve old output and any private working files.
+            tx.execute("UPDATE history SET archived=1 WHERE nzo_id=?", [id])
+                .map_err(db_err)?;
+            tx.execute(
+                "UPDATE rpc_job_ids SET nzo_id=?2, shared_output=0 WHERE nzo_id=?1",
+                params![id, job.nzo_id],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO rpc_pp_params SELECT ?2,name,value FROM rpc_pp_params WHERE nzo_id=?1",
+                params![id, job.nzo_id],
+            )
+            .map_err(db_err)?;
+            tx.execute("UPDATE dupe_candidates SET nzo_id=?2,mark='NONE',backup=0,rejected=0 WHERE nzo_id=?1",params![id,job.nzo_id]).map_err(db_err)?;
+        }
         sql::store_encoded_payload(&tx, &job.nzo_id, &nzb_xml, encoded)?;
         let stats = insert_nzb_files_and_segments(&tx, job, nzb)?;
         if stats.dropped_duplicate_files > 0 {
@@ -440,6 +457,8 @@ impl StateStore {
                 "job_payloads",
                 "job_payload_secret_refs",
                 "job_files",
+                "rpc_file_ids",
+                "rpc_job_ids",
                 "job_segments",
                 "clean_restart_files",
                 "clean_restart_par2",
@@ -505,6 +524,8 @@ impl StateStore {
                 "job_payloads",
                 "job_payload_secret_refs",
                 "job_files",
+                "rpc_file_ids",
+                "rpc_job_ids",
                 "job_segments",
                 "clean_restart_files",
                 "clean_restart_par2",

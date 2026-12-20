@@ -880,11 +880,26 @@ mod tests {
         .await;
         let second = again["result"].as_i64().unwrap();
         assert!(second > 0);
+        for (cmd, param) in [
+            ("GroupSetParameter", "Sort:Type=music"),
+            ("GroupDelete", ""),
+            ("HistoryRedownload", ""),
+        ] {
+            assert_eq!(
+                rpc("editqueue", json!([cmd, param, [second]])).await["result"],
+                true,
+                "{cmd}"
+            );
+        }
+        let new_group = &rpc("listgroups", json!([])).await["result"][0];
+        assert_eq!(new_group["NZBID"], second);
+        assert_eq!(new_group["Parameters"][0]["Value"], "music");
+        assert_eq!(rpc("history", json!([false])).await["result"], json!([]));
         assert_eq!(
             rpc("editqueue", json!(["GroupFinalDelete", "", [second]])).await["result"],
             true
         );
-        assert_eq!(rpc("history", json!([true])).await["result"], json!([]));
+        assert_eq!(rpc("history", json!([false])).await["result"], json!([]));
         assert_eq!(rpc("listgroups", json!([])).await["result"], json!([]));
         for (cmd, paused) in [("pausedownload", true), ("resumedownload", false)] {
             assert_eq!(rpc(cmd, json!([])).await["result"], true);
