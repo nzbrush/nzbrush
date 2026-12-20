@@ -589,6 +589,7 @@ pub(super) async fn maybe_run_pp_script(
     }
     let _hold = crate::postproc::hold_downloads(cfg.pause_on_script);
     let mut log: Option<ScriptLogRecord> = None;
+    let mut context = ctx.clone();
     for sname in names {
         let entry = run_pp_hook(
             cfg,
@@ -598,12 +599,17 @@ pub(super) async fn maybe_run_pp_script(
             job_ok,
             final_files,
             primary_group,
-            ctx,
+            &context,
             faults,
             sname,
         )
         .await;
         let failed = entry.exit_code != 0;
+        context.previous_status = Some(if failed || context.previous_status == Some("FAILURE") {
+            "FAILURE"
+        } else {
+            "SUCCESS"
+        });
         if let Some(ref mut previous) = log {
             previous.script_name.push_str(" -> ");
             previous.script_name.push_str(sname);

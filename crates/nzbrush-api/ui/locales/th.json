@@ -674,6 +674,7 @@
   "Use all, archive, keep:N or days:N (1 ≤ N ≤ 4294967295).": "ใช้ all, archive, keep:N หรือ days:N (1 ≤ N ≤ 4294967295)",
   "Preview: Keep all history entries indefinitely (no automatic archive/deletion).": "ตัวอย่าง: เก็บรายการประวัติทั้งหมดไว้ตลอดไป (ไม่เก็บถาวรหรือลบอัตโนมัติ)",
   "Preview: Completed entries are marked archived rather than permanently deleted.": "ตัวอย่าง: รายการที่เสร็จสมบูรณ์จะถูกทำเครื่องหมายเก็บถาวรแทนการลบอย่างถาวร",
+  "NZBGet extensions": "ส่วนขยาย NZBGet",
   "Switches saved.": "บันทึกสวิตช์ทั้งหมดแล้ว",
   "Sorting & Renaming Rules": "กฎการจัดเรียงและเปลี่ยนชื่อไฟล์",
   "The first enabled rule matching the category and media type is used.": "ระบบจะใช้กฎแรกที่เปิดใช้งานซึ่งตรงกับหมวดหมู่และประเภทสื่อ",

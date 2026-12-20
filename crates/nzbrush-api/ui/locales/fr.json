@@ -674,6 +674,7 @@
   "Use all, archive, keep:N or days:N (1 ≤ N ≤ 4294967295).": "Utilisez all, archive, keep:N ou days:N (1 ≤ N ≤ 4294967295)",
   "Preview: Keep all history entries indefinitely (no automatic archive/deletion).": "Aperçu : conserver indéfiniment toutes les entrées d'historique (sans archivage ni suppression automatique).",
   "Preview: Completed entries are marked archived rather than permanently deleted.": "Aperçu : les entrées terminées sont marquées comme archivées au lieu d'être supprimées définitivement.",
+  "NZBGet extensions": "Extensions NZBGet",
   "Switches saved.": "Options enregistrées.",
   "Sorting & Renaming Rules": "Règles de tri et de renommage",
   "The first enabled rule matching the category and media type is used.": "La première règle activée correspondant à la catégorie et au type de média est appliquée.",

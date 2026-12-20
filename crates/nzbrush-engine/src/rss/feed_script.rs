@@ -6,6 +6,7 @@ use tokio::{io::AsyncReadExt, process::Command};
 /// subscription URL, command output or raw feed content to the diagnostics.
 pub(super) async fn transform(cfg: &Config, name: &str, script: &str, xml: &str) -> Result<String> {
     let fail = || NzbError::Storage("RSS feed script failed".into());
+    let env = crate::scripts::extensions::environment(cfg, script);
     let local = cfg.clone();
     let script = script.to_owned();
     let (exe, temp) = tokio::task::spawn_blocking(move || {
@@ -23,7 +24,8 @@ pub(super) async fn transform(cfg: &Config, name: &str, script: &str, xml: &str)
     .ok_or_else(fail)?;
     tokio::fs::write(&temp, xml).await.map_err(|_| fail())?;
     let mut cmd = Command::new(&exe);
-    cmd.current_dir(exe.parent().ok_or_else(fail)?)
+    cmd.envs(env)
+        .current_dir(exe.parent().ok_or_else(fail)?)
         .env("NZBFP_FILENAME", &temp)
         .env("NZBFP_FEEDNAME", name)
         .env("NZBRUSH_FEED_FILE", &temp)

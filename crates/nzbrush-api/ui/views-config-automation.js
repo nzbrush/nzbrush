@@ -15,6 +15,49 @@
     timingBadge,
   } = CFG;
 
+  const optionId = (i, j) => `ext-option-${i}-${j}`;
+  function extensionCard(ext, i) {
+    const fields = ext.options.map((field, j) => {
+      const id = optionId(i, j);
+      const label = field.label;
+      const input = field.choices.length
+        ? uiSelect({ id, label, options: field.choices.map(v => [v, v]), selected: field.value })
+        : uiField({ id, label, value: field.value || "", type: field.secret ? "password" : field.range ? "number" : "text",
+            min: field.range?.[0], max: field.range?.[1], required: !!field.range,
+            autocomplete: field.secret ? "new-password" : "off",
+            placeholder: field.secret && field.configured ? I18N.t("Saved — leave blank to keep") : "" });
+      return `<div class="stack">${input}${field.description ? `<small class="muted">${esc(field.description)}</small>` : ""}
+        ${field.secret && field.configured ? uiCheck({ id: id + "-reset", label: I18N.t("Reset") }) : ""}</div>`;
+    }).join("");
+    return `<form id="cfg-extension-${i}" class="card stack">
+      <h3>${esc(ext.label)} <span class="pill">${esc(ext.kind)}</span></h3>
+      <div class="muted"><code>${esc(ext.script)}</code> ${esc(ext.description)}</div>
+      ${fields ? `<div class="grid-2">${fields}</div><div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>` : ""}
+    </form>`;
+  }
+
+  CFG.extensionCard = extensionCard;
+  CFG.bindExtensions = extensions => {
+    const { bindSave, saveMiscPair, invalidateHash } = CFG;
+    extensions.forEach((ext, i) => {
+      bindSave(document.getElementById(`cfg-extension-${i}`), async form => {
+        const changes = Object.create(null);
+        ext.options.forEach((field, j) => {
+          const id = optionId(i, j);
+          const value = document.getElementById(id).value;
+          if (document.getElementById(id + "-reset")?.checked) changes[field.name] = null;
+          else if (!field.secret || value) changes[field.name] = value;
+        });
+        const res = await saveMiscPair("extension_options", JSON.stringify([ext.script, changes]));
+        if (!res.ok) return form.showSaveError(res);
+        APP.formSaved(form);
+        APP.showToast(I18N.t("Saved"), "ok");
+        invalidateHash();
+        await APP.refreshActiveView(true);
+      });
+    });
+  };
+
   let editingCatName = null;
   let editingRssName = null;
   let editingRssFilters = [];

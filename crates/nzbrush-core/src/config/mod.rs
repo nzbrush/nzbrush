@@ -1298,6 +1298,8 @@ pub struct Config {
     pub bandwidth_max_bps: u64,
     /// Active percentage speed limit (1..=100) when set via percentage `speedlimit`.
     pub speedlimit_percent: Option<u8>,
+    pub extension_options:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// Environment variable prefixes exported to pre-queue, post-processing, and notification scripts.
     pub script_env_prefixes: Vec<String>,
     pub quota_size_bytes: u64,
@@ -1519,6 +1521,7 @@ impl Default for Config {
             bandwidth_limit_bps: 0,
             bandwidth_max_bps: 0,
             speedlimit_percent: None,
+            extension_options: Default::default(),
             script_env_prefixes: vec!["NZBRUSH_".to_string()],
             quota_size_bytes: 0,
             quota_timezone: "UTC".into(),

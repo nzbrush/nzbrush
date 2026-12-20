@@ -765,6 +765,7 @@ impl Config {
         out.speedlimit_percent = None;
         out.bandwidth_limit_bps = 0;
 
+        out.extension_options.clear();
         out.api_key.clear();
         out.scoped_api_keys.clear();
         out.nzb_key.clear();

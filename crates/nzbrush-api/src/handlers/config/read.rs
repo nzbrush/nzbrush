@@ -202,6 +202,7 @@ fn build_misc_config_map(
         "https_proxy": opt_redacted_url(&cfg.proxy.https_proxy),
         "pre_script": cfg.pre_script.as_deref().unwrap_or("None"),
         "end_queue_script": cfg.end_queue_script.as_deref().unwrap_or("None"),
+        "extensions": nzbrush_engine::scripts::extensions::discover(cfg),
         "script_env_prefixes": cfg.script_env_prefixes,
         "inet_exposure": cfg.inet_exposure as u8,
         "api_key": mask_secret(&cfg.api_key),

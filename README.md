@@ -187,6 +187,33 @@ Queue split and merge are for paused, unstarted jobs with independent media or d
 Archives, PAR2, passwords, ranked alternatives and partially downloaded jobs are excluded.
 Merge accepts up to 32 matching jobs with 16 MiB of NZB data in total.
 
+### NZBGet extension scripts
+
+Install trusted executables in `script_dir`. Use a single file with a legacy
+`### NZBGET POST-PROCESSING SCRIPT ###` header or a direct child directory with
+a [manifest.json](https://nzbget.com/documentation/extension-scripts/) and a
+regular executable named by `main`. Keep interpreters and dependencies installed
+locally. Discovery reads metadata without executing scripts. Select the file or
+directory name in the relevant hook settings. The Switches page generates
+fields from declared options, including choices and numeric ranges.
+
+`get_config` includes `misc.extensions`. POST `set_config` with section `misc`,
+keyword `extension_options` and JSON value `["Example",{"Port":"25"}]`.
+Omit keys to keep them or use null to restore defaults. Options are stored
+in local configuration, omitted from configuration backups and passed to
+that extension as both original and normalized `NZBPO_` names. Protect the
+configuration file. Post-processing scripts can access the admin API key.
+
+The pre-queue hook gets a temporary NZB copy and `NZBNP_` metadata. It accepts
+`[NZB]` overrides for NZBNAME, CATEGORY, PRIORITY and PAUSED=1. Changes to the
+copy are discarded. Post-processing provides `NZBPP_`, job parameters
+(`NZBPR_`) and RPC credentials. Legacy PAR/unpack flags reflect requested
+processing and overall outcome. Notifications map added, post-processing start
+and completion events to `NZBNA_`. Scheduled programs receive `NZBSP_TASKID`
+and RSS transformations receive `NZBFP_`. Declared post-process extensions
+can return 93 for success or 95 to skip. Script commands, repeatable sections
+and post-process relocation requests are outside this compatibility subset.
+
 ### NZBGet client compatibility
 
 Use POST at `/jsonrpc` under the configured URL base with the full API key as

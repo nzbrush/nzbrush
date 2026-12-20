@@ -906,6 +906,7 @@
       uiCheck({ id, param, checked: !!m[param], label: I18N.t(label) })
     ).join("");
 
+    const extensions = m.extensions || [];
     host.innerHTML = `
       ${lockBanner}
       <form id="cfg-switches-form" class="stack">
@@ -982,7 +983,10 @@
 
         <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
       </form>
+      ${extensions.length ? `<h2>${esc(I18N.t("NZBGet extensions"))}</h2>${extensions.map(window.NZB_VIEWS_CONFIG_SHARED.extensionCard).join("")}` : ""}
     `;
+
+    if (extensions.length) window.NZB_VIEWS_CONFIG_SHARED.bindExtensions(extensions);
 
     const updateHretPreview = () => {
       const input = document.getElementById("sw-hret");

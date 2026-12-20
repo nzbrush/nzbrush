@@ -1025,6 +1025,18 @@ fn apply_misc_setting(
         "admin_dir" => misc_req_path!(admin_dir),
         "pre_script" => misc_opt_script!(pre_script),
         "end_queue_script" => misc_opt_script!(end_queue_script),
+        "extension_options" => {
+            let Ok((script, changes)) = serde_json::from_str::<(
+                String,
+                std::collections::BTreeMap<String, Option<String>>,
+            )>(value) else {
+                return bad_request("Invalid extension options");
+            };
+            if nzbrush_engine::scripts::extensions::update(c, &script, changes).is_none() {
+                return bad_request("Unknown extension or invalid option");
+            }
+            return misc_ok("extension_options", true);
+        }
         "script_env_prefixes" => misc_csv!(script_env_prefixes),
         "cleanup_list" => misc_csv!(cleanup_list),
         "unwanted_extensions" => misc_csv!(unwanted_extensions),
@@ -1295,6 +1307,45 @@ pub(super) fn list_scripts(cfg: &nzbrush_core::config::Config) -> Vec<String> {
             }
         }
     }
+    out.extend(
+        nzbrush_engine::scripts::extensions::discover(cfg)
+            .into_iter()
+            .map(|e| e.script),
+    );
     out.sort();
+    out.dedup();
     out
+}
+
+#[cfg(test)]
+#[test]
+fn extension_options_api_controls_only_declared_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = nzbrush_core::config::Config {
+        script_dir: Some(tmp.path().into()),
+        ..Default::default()
+    };
+    std::fs::write(
+        tmp.path().join("example.sh"),
+        "### NZBGET SCAN SCRIPT ###\n#Password=\n### NZBGET SCAN SCRIPT ###",
+    )
+    .unwrap();
+    let (status, body) = apply_misc_setting(
+        &mut cfg,
+        "extension_options",
+        r#"["example.sh",{"Password":"secret-input"}]"#,
+    );
+    assert!(status.is_success());
+    assert!(!body.to_string().contains("secret-input"));
+    assert_eq!(
+        cfg.extension_options["example.sh"]["Password"],
+        "secret-input"
+    );
+    assert!(!apply_misc_setting(
+        &mut cfg,
+        "extension_options",
+        r#"["example.sh",{"PATH":"bad"}]"#
+    )
+    .0
+    .is_success());
 }

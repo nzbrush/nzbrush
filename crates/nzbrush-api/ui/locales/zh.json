@@ -674,6 +674,7 @@
   "Use all, archive, keep:N or days:N (1 ≤ N ≤ 4294967295).": "请输入 all、archive、keep:N 或 days:N (1 ≤ N ≤ 4294967295)",
   "Preview: Keep all history entries indefinitely (no automatic archive/deletion).": "预览：永久保留所有历史条目（不会自动归档/删除）。",
   "Preview: Completed entries are marked archived rather than permanently deleted.": "预览：完成的条目标记为归档而非永久删除。",
+  "NZBGet extensions": "NZBGet 扩展脚本",
   "Switches saved.": "开关已保存。",
   "Sorting & Renaming Rules": "整理与重命名规则",
   "The first enabled rule matching the category and media type is used.": "下载完成后，按模板创建目录并重命名文件。系统使用第一条匹配分类和媒体类型的已启用规则。",

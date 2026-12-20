@@ -543,6 +543,8 @@ impl NzbEngine {
                 let pre_res = run_pre_queue_script(
                     &cfg,
                     pre_script,
+                    raw,
+                    &opts,
                     &job_name,
                     pp_level,
                     &category,

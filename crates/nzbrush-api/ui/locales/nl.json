@@ -674,6 +674,7 @@
   "Use all, archive, keep:N or days:N (1 ≤ N ≤ 4294967295).": "Gebruik all, archive, keep:N of days:N (1 ≤ N ≤ 4294967295)",
   "Preview: Keep all history entries indefinitely (no automatic archive/deletion).": "Voorbeeld: bewaar alle geschiedenisvermeldingen voor onbepaalde tijd (niet automatisch archiveren of verwijderen).",
   "Preview: Completed entries are marked archived rather than permanently deleted.": "Voorbeeld: voltooide vermeldingen worden als gearchiveerd gemarkeerd in plaats van permanent verwijderd.",
+  "NZBGet extensions": "NZBGet-extensies",
   "Switches saved.": "Schakelaars opgeslagen.",
   "Sorting & Renaming Rules": "Sorteer- en hernoemregels",
   "The first enabled rule matching the category and media type is used.": "De eerste ingeschakelde regel die overeenkomt met de categorie en het mediatype wordt gebruikt.",

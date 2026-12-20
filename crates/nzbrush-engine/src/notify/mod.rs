@@ -54,6 +54,7 @@ const NOTICE_BACKLOG: usize = 256;
 /// Multi-channel notification dispatcher with per-channel event/category filtering
 /// and fault isolation.
 pub struct Notifier {
+    store: Option<Arc<nzbrush_core::state::StateStore>>,
     deliveries: Mutex<Vec<NotificationDeliveryRecord>>,
     notices: broadcast::Sender<Notice>,
 }
@@ -62,6 +63,7 @@ impl Default for Notifier {
     fn default() -> Self {
         nzbrush_nntp::client::ensure_rustls_crypto_provider();
         Self {
+            store: None,
             deliveries: Mutex::new(Vec::new()),
             notices: broadcast::channel(NOTICE_BACKLOG).0,
         }
@@ -69,6 +71,12 @@ impl Default for Notifier {
 }
 
 impl Notifier {
+    pub(crate) fn with_store(store: Arc<nzbrush_core::state::StateStore>) -> Self {
+        Self {
+            store: Some(store),
+            ..Default::default()
+        }
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -234,6 +242,7 @@ impl Notifier {
                 NotificationChannelKind::Script { script_name } => {
                     match run_notification_script(
                         cfg,
+                        self.store.as_deref(),
                         script_name,
                         wire_event_type(event),
                         title,

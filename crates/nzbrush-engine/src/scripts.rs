@@ -1,3 +1,4 @@
+pub mod extensions;
 use jiff::Timestamp;
 use nzbrush_core::config::{Config, PostProcessLevel, Priority};
 use nzbrush_core::dedup::smart_dedup_key;
@@ -12,6 +13,8 @@ use tokio::process::Command;
 /// Extra runtime context supplied to post-processing scripts.
 #[derive(Debug, Clone, Default)]
 pub struct PostProcScriptContext {
+    pub rpc_id: i32,
+    pub previous_status: Option<&'static str>,
     pub rpc_parameters: Vec<(String, String)>,
     pub download_time: u64,
     pub download_duration_ms: u64,
@@ -89,6 +92,10 @@ pub fn resolve_script_path(cfg: &Config, script_name: &str) -> Result<PathBuf> {
             trimmed,
             dir.display()
         )));
+    }
+    if path.is_dir() {
+        return extensions::entry(&path)
+            .ok_or_else(|| NzbError::Config("Invalid extension manifest or entry point".into()));
     }
     Ok(path)
 }
@@ -193,6 +200,8 @@ fn build_prefixed_env(cfg: &Config, pairs: &[(&str, String)]) -> HashMap<String,
 pub async fn run_pre_queue_script(
     cfg: &Config,
     script_name: &str,
+    raw: &[u8],
+    opts: &crate::engine::AddJobOptions,
     nzb_name: &str,
     pp: PostProcessLevel,
     category: &str,
@@ -204,7 +213,7 @@ pub async fn run_pre_queue_script(
     secrets_to_redact: &[&str],
 ) -> Result<PreQueueDecision> {
     let path = resolve_script_path(cfg, script_name)?;
-    let env_vars = build_prefixed_env(
+    let mut env_vars = build_prefixed_env(
         cfg,
         &[
             ("NZB_NAME", nzb_name.to_string()),
@@ -219,6 +228,40 @@ pub async fn run_pre_queue_script(
         ],
     );
 
+    let temp = tempfile::Builder::new().suffix(".nzb").tempfile()?;
+    tokio::fs::write(temp.path(), raw).await?;
+    env_vars.extend(extensions::environment(cfg, script_name));
+    for (name, value) in [
+        (
+            "DIRECTORY",
+            temp.path()
+                .parent()
+                .unwrap_or(Path::new(""))
+                .display()
+                .to_string(),
+        ),
+        ("FILENAME", temp.path().display().to_string()),
+        ("NZBNAME", format!("{nzb_name}.nzb")),
+        ("CATEGORY", category.into()),
+        ("URL", url.into()),
+        (
+            "PRIORITY",
+            match priority {
+                Priority::Low => "-50",
+                Priority::High => "50",
+                Priority::Force => "900",
+                _ => "0",
+            }
+            .into(),
+        ),
+        ("TOP", "0".into()),
+        ("PAUSED", u8::from(priority == Priority::Paused).to_string()),
+        ("DUPEKEY", opts.dupe_key.clone().unwrap_or_default()),
+        ("DUPESCORE", opts.dupe_score.to_string()),
+        ("DUPEMODE", opts.dupe_mode.as_str().into()),
+    ] {
+        env_vars.insert(format!("NZBNP_{name}"), value);
+    }
     let (exit_code, raw_stdout, raw_stderr, timed_out) = exec_script(
         &path,
         cfg.script_dir.as_deref(),
@@ -228,7 +271,35 @@ pub async fn run_pre_queue_script(
     .await?;
 
     let combined = format_output(&raw_stdout, &raw_stderr, timed_out);
-    let redacted = redact_secrets(&combined, secrets_to_redact);
+    let redacted = extensions::redact(&combined, &env_vars, secrets_to_redact);
+    if !timed_out
+        && matches!(exit_code, 0 | 93 | 95)
+        && raw_stdout.lines().any(|l| l.starts_with("[NZB] "))
+    {
+        let mut decision = PreQueueDecision::accept_default(0, redacted);
+        for line in raw_stdout.lines() {
+            if let Some((key, value)) = line.strip_prefix("[NZB] ").and_then(|s| s.split_once('='))
+            {
+                match key {
+                    "NZBNAME" => {
+                        decision.override_name = Some(value.trim_end_matches(".nzb").into())
+                    }
+                    "CATEGORY" => decision.override_category = Some(value.into()),
+                    "PRIORITY" => {
+                        decision.override_priority = value.parse::<i32>().ok().map(|p| match p {
+                            900.. => Priority::Force,
+                            1.. => Priority::High,
+                            0 => Priority::Normal,
+                            _ => Priority::Low,
+                        })
+                    }
+                    "PAUSED" if value == "1" => decision.override_priority = Some(Priority::Paused),
+                    _ => {}
+                }
+            }
+        }
+        return Ok(decision);
+    }
 
     // Non-zero exit or timeout: default to accept (1) safe fallback unless explicit 0/2
     if exit_code != 0 || timed_out {
@@ -281,7 +352,16 @@ async fn run_logged_script(
     secrets_to_redact: &[&str],
 ) -> Result<ScriptRunResult> {
     let mut env_vars = build_prefixed_env(cfg, env_pairs);
+    env_vars.extend(extensions::environment(cfg, script_name));
+    if stage == "postproc" {
+        extensions::post(cfg, &mut env_vars);
+    } else if stage == "notification" {
+        extensions::queue(&mut env_vars);
+    }
     for (name, value) in rpc_parameters {
+        if !name.contains(['=', '\0']) {
+            env_vars.insert(format!("NZBPR_{name}"), value.clone());
+        }
         let suffix: String = name
             .chars()
             .map(|c| {
@@ -298,11 +378,8 @@ async fn run_logged_script(
         exec_script(path, cwd, &env_vars, cfg.script_timeout_secs).await?;
     let finished_at = Timestamp::now().as_second();
     let combined = format_output(&stdout, &stderr, timed_out);
-    let output = if secrets_to_redact.is_empty() {
-        combined
-    } else {
-        redact_secrets(&combined, secrets_to_redact)
-    };
+    let output = extensions::redact(&combined, &env_vars, secrets_to_redact);
+    let exit_code = extensions::status(cfg, script_name, exit_code);
     let log_record = ScriptLogRecord {
         id: 0,
         nzo_id: nzo_id.to_string(),
@@ -399,6 +476,8 @@ pub async fn run_post_proc_script(
 
     let env_pairs = [
         ("NZO_ID", job.nzo_id.clone()),
+        ("NZBID", ctx.rpc_id.to_string()),
+        ("SCRIPTSTATUS", ctx.previous_status.unwrap_or("NONE").into()),
         ("FINAL_NAME", job.name.clone()),
         ("ORIG_NAME", job.name.clone()),
         ("COMPLETE_DIR", complete_dir.to_string_lossy().into_owned()),
@@ -467,6 +546,7 @@ pub async fn run_post_proc_script(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_notification_script(
     cfg: &Config,
+    store: Option<&nzbrush_core::state::StateStore>,
     script_name: &str,
     event_type: &str,
     title: &str,
@@ -477,7 +557,7 @@ pub async fn run_notification_script(
 ) -> Result<ScriptRunResult> {
     let path = resolve_script_path(cfg, script_name)?;
     let started_at = Timestamp::now().as_second();
-    let env_pairs = [
+    let mut env_pairs = vec![
         ("NOTIFICATION_TYPE", event_type.to_string()),
         ("NOTIFICATION_TITLE", title.to_string()),
         ("NOTIFICATION_MSG", message.to_string()),
@@ -501,6 +581,39 @@ pub async fn run_notification_script(
         ("NZO_ID", nzo_id.unwrap_or("").to_string()),
         ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
     ];
+    let mut parameters = Vec::new();
+    if let (Some(store), Some(id)) = (store, nzo_id) {
+        if let Some(job) = store.get_job(id)? {
+            parameters = store.rpc_pp_params(id)?;
+            env_pairs.extend([
+                ("NZBID", store.rpc_append_id(id, None)?.to_string()),
+                ("NZBNAME", job.name),
+                (
+                    "DIRECTORY",
+                    job.final_dir.unwrap_or(job.work_dir).display().to_string(),
+                ),
+                ("FILENAME", job.source.original_filename.unwrap_or_default()),
+                (
+                    "URL",
+                    if job.source.kind == "url" {
+                        job.source.origin
+                    } else {
+                        String::new()
+                    },
+                ),
+                (
+                    "PRIORITY",
+                    match job.priority {
+                        Priority::Low => "-50",
+                        Priority::High => "50",
+                        Priority::Force => "900",
+                        _ => "0",
+                    }
+                    .into(),
+                ),
+            ]);
+        }
+    }
     run_logged_script(
         cfg,
         &path,
@@ -510,7 +623,7 @@ pub async fn run_notification_script(
         nzo_id.unwrap_or("notification"),
         started_at,
         &env_pairs,
-        &[],
+        &parameters,
         secrets_to_redact,
     )
     .await
@@ -569,7 +682,9 @@ pub async fn run_scheduled_program(cfg: &Config, program: &str, id: &str) -> Res
     if let Some(dir) = path.parent() {
         cmd.current_dir(dir);
     }
-    cmd.env("NZBRUSH_SCHEDULE_ID", id)
+    cmd.envs(extensions::environment(cfg, program))
+        .env("NZBSP_TASKID", id)
+        .env("NZBRUSH_SCHEDULE_ID", id)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -580,7 +695,11 @@ pub async fn run_scheduled_program(cfg: &Config, program: &str, id: &str) -> Res
     )
     .await
     .map_err(|_| NzbError::Config("Scheduled program timed out".into()))??;
-    Ok(status.code().unwrap_or(-1))
+    Ok(extensions::status(
+        cfg,
+        program,
+        status.code().unwrap_or(-1),
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -762,6 +881,8 @@ mod tests {
         };
 
         let ctx = PostProcScriptContext {
+            rpc_id: 42,
+            previous_status: None,
             rpc_parameters: vec![("Sort:Category".into(), "tv".into())],
             download_time: 10,
             download_duration_ms: 0,
@@ -789,6 +910,10 @@ mod tests {
 
         let pp_env = std::fs::read_to_string(&pp_dump).unwrap();
         assert!(pp_env.contains("NZBPR_SORT_CATEGORY=tv"));
+        assert!(pp_env.contains("NZBPP_NZBID=42"));
+        assert!(pp_env.contains("NZBPP_STATUS=SUCCESS/UNPACK"));
+        assert!(pp_env.contains("NZBPP_CATEGORY=tv"));
+        assert!(pp_env.contains("NZBOP_CONTROLPORT=8123"));
         for prefix in ["NZBRUSH_", "CUSTOM_"] {
             for key in [
                 "7ZIP_COMMAND=",
@@ -822,6 +947,7 @@ mod tests {
 
         let nres = run_notification_script(
             &cfg,
+            None,
             "dump_notif.sh",
             "queue_done",
             "Done",
@@ -954,6 +1080,8 @@ mod tests {
         };
 
         let ctx = PostProcScriptContext {
+            rpc_id: 42,
+            previous_status: None,
             rpc_parameters: vec![],
             download_time: 0,
             download_duration_ms: 250,
@@ -1009,6 +1137,7 @@ mod tests {
 
         let nres = run_notification_script(
             &cfg,
+            None,
             "dump_notif_params.sh",
             "startup",
             "NZBrush: Startup/Shutdown",

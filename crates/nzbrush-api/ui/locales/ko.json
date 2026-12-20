@@ -674,6 +674,7 @@
   "Use all, archive, keep:N or days:N (1 ≤ N ≤ 4294967295).": "all, archive, keep:N 또는 days:N을 입력하세요 (1 ≤ N ≤ 4294967295)",
   "Preview: Keep all history entries indefinitely (no automatic archive/deletion).": "미리보기: 모든 이력 항목을 영구적으로 보관 (자동 아카이브/삭제 없음)",
   "Preview: Completed entries are marked archived rather than permanently deleted.": "미리보기: 완료된 항목은 아카이브 상태로 표시하며 영구 삭제되지 않음",
+  "NZBGet extensions": "NZBGet 확장 기능",
   "Switches saved.": "설정이 저장됨",
   "Sorting & Renaming Rules": "정렬 및 리네임 규칙",
   "The first enabled rule matching the category and media type is used.": "카테고리와 미디어 타입에 맞는 첫 번째 활성화된 규칙이 사용됩니다.",

@@ -674,6 +674,7 @@
   "Use all, archive, keep:N or days:N (1 ≤ N ≤ 4294967295).": "all、archive、keep:N、days:N のいずれかを指定してください (1 ≤ N ≤ 4294967295)",
   "Preview: Keep all history entries indefinitely (no automatic archive/deletion).": "プレビュー：履歴項目を常に保持（自動アーカイブまたは削除なし）",
   "Preview: Completed entries are marked archived rather than permanently deleted.": "プレビュー：完了した項目はアーカイブされたとマークする（永久削除しない）",
+  "NZBGet extensions": "NZBGet 拡張機能",
   "Switches saved.": "スイッチは保存されました",
   "Sorting & Renaming Rules": "ソートおよびリネームルール",
   "The first enabled rule matching the category and media type is used.": "カテゴリおよびメディアタイプに一致する最初の有効なルールが使用されます。",
