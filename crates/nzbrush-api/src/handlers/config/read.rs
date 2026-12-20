@@ -276,7 +276,7 @@ fn build_rss_config(cfg: &Config) -> Vec<Value> {
                 "script": f.script.as_deref().unwrap_or(""),
                 "enable": if f.enabled { 1 } else { 0 },
                 "enabled": f.enabled,
-                "dupe_by_media": f.dupe_by_media, "dupe_score": f.dupe_score,
+                "cert_verification": f.cert_verification, "dupe_by_media": f.dupe_by_media, "dupe_score": f.dupe_score,
                 "poll_minutes": f.poll_minutes, "category_source": f.category_source, "download_initial": f.download_initial, "is_cart": f.is_cart,
                 "priority": f.priority.map(|p| p.as_i32()).unwrap_or(-100),
                 "fetch_duplicates": if f.allow_duplicates { 1 } else { 0 },

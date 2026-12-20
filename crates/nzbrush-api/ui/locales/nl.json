@@ -1568,6 +1568,7 @@
   "Rule score (optional)": "Regelscore (optioneel)",
   "Category source": "Categoriebron",
   "Download matching items on first poll": "Bij de eerste controle ook overeenkomsten downloaden",
+  "Verify feed TLS certificate (recommended)": "TLS-certificaat van feed controleren (aanbevolen)",
   "Accept by expression": "Accepteren op basis van expressie",
   "Alternative group (optional, one NZB at a time)": "Alternatievengroep (optioneel, één NZB per keer)",
   "Score (higher first)": "Score (hoogste eerst)",

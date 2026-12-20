@@ -4,12 +4,12 @@ mod proxy;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use client::send_http_get_scheduled_detailed;
 pub use client::{
     build_http_client, build_http_client_no_redirect, ensure_rustls_crypto_provider,
     parse_retry_after_header, read_bounded_response_bytes, read_bounded_response_text,
     send_http_get_scheduled, send_http_get_with_redirects, FIXED_USER_AGENT,
 };
+pub(crate) use client::{feed_client, send_http_get_scheduled_detailed};
 pub use nzb_fetch::{
     fetch_nzb_url, fetch_nzb_url_scheduled, fetch_nzb_url_scheduled_with_check, FetchedNzb,
     MAX_FETCH_NZB_BYTES,

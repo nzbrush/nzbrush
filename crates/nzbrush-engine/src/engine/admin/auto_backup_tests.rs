@@ -977,6 +977,7 @@ async fn slow_rss_sync_download_blocks_auto_and_manual_restore_with_conflict() {
             download_initial: false,
             category_source: Default::default(),
             is_cart: false,
+            cert_verification: true,
             allow_duplicates: false,
         });
     });

@@ -1104,6 +1104,7 @@ mod tests {
             download_initial: false,
             category_source: Default::default(),
             is_cart: false,
+            cert_verification: true,
             allow_duplicates: false,
         });
 
@@ -1188,6 +1189,7 @@ mod tests {
             download_initial: false,
             category_source: Default::default(),
             is_cart: false,
+            cert_verification: true,
             allow_duplicates: false,
         });
 

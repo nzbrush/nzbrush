@@ -1151,6 +1151,7 @@ mod tests {
             download_initial: false,
             category_source: Default::default(),
             is_cart: false,
+            cert_verification: true,
             allow_duplicates: false,
         };
         let rss_items = fetch_rss_feed(&cfg, &feed).await.unwrap();
@@ -1504,6 +1505,7 @@ mod tests {
             download_initial: false,
             category_source: Default::default(),
             is_cart: false,
+            cert_verification: true,
             allow_duplicates: false,
         };
         let rss_err = fetch_rss_feed(&cfg, &remote_rss)

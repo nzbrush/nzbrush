@@ -339,6 +339,7 @@ async fn same_origin_enforces_concurrency_one_and_two_second_spacing_while_disti
         download_initial: false,
         category_source: Default::default(),
         is_cart: false,
+        cert_verification: true,
         allow_duplicates: false,
     };
     let rss_task = tokio::spawn(async move {
@@ -558,6 +559,7 @@ async fn retry_after_429_and_exp_backoff_share_cooldown_without_stalling_other_o
         download_initial: false,
         category_source: Default::default(),
         is_cart: false,
+        cert_verification: true,
         allow_duplicates: false,
     };
     let preview = engine.preview_rss_feed(&feed_a).await.unwrap();
@@ -835,6 +837,7 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
         download_initial: false,
         category_source: Default::default(),
         is_cart: false,
+        cert_verification: true,
         allow_duplicates: false,
     });
     assert!(scheduler.auth_failure_reason(&rss_scope).is_none());
@@ -1218,6 +1221,7 @@ async fn draft_test_and_rss_preview_auth_failures_never_block_saved_indexer_or_f
         download_initial: false,
         category_source: Default::default(),
         is_cart: false,
+        cert_verification: true,
         allow_duplicates: false,
     }];
     let engine = NzbEngine::new_with_http_scheduler(cfg, Arc::clone(&scheduler)).unwrap();
@@ -1277,6 +1281,7 @@ async fn draft_test_and_rss_preview_auth_failures_never_block_saved_indexer_or_f
         download_initial: false,
         category_source: Default::default(),
         is_cart: false,
+        cert_verification: true,
         allow_duplicates: false,
     };
     let preview = engine.preview_rss_feed(&draft_rss).await.unwrap();

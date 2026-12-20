@@ -387,6 +387,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["rss-minutes", "poll_minutes", "Poll interval (minutes, 0 = inherit, minimum 15)"],
       ["rss-category-source", "category_source", "Category source"],
       ["rss-initial", "download_initial", "Download matching items on first poll"],
+      ["rss-cert", "cert_verification", "Verify feed TLS certificate (recommended)"],
       ["rss-cart", "is_cart", "Indexer Cart Feed"],
       ["rss-dupes", "allow_duplicates", "Allow Duplicate / Re-fetch Cart Entries"],
       ["rf-pattern", "filters", "Pattern (e.g. *1080p* or re:S02E)"],

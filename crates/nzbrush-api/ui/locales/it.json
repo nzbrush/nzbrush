@@ -1568,6 +1568,7 @@
   "Rule score (optional)": "Punteggio regola (facoltativo)",
   "Category source": "Origine categoria",
   "Download matching items on first poll": "Scarica le corrispondenze al primo controllo",
+  "Verify feed TLS certificate (recommended)": "Verifica certificato TLS del feed (consigliato)",
   "Accept by expression": "Accetta per espressione",
   "Alternative group (optional, one NZB at a time)": "Gruppo di alternative (facoltativo, un NZB alla volta)",
   "Score (higher first)": "Punteggio (decrescente)",

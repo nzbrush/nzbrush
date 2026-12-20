@@ -519,6 +519,7 @@ async fn test_sentinel_never_leaks_in_api_db_wal_toml_or_backups() {
             download_initial: false,
             category_source: Default::default(),
             is_cart: false,
+            cert_verification: true,
             allow_duplicates: false,
         })
         .unwrap();

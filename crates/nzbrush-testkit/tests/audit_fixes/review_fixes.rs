@@ -329,6 +329,7 @@ async fn test_rss_schedule_gating_apprise_and_queue_partial_migration() {
         pp: None,
         script: None,
         priority: None,
+        cert_verification: true,
         allow_duplicates: false,
         filters: vec![],
     });

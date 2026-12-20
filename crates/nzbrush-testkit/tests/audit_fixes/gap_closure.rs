@@ -185,6 +185,7 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
                 pp: None,
                 script: None,
                 priority: None,
+                cert_verification: true,
                 allow_duplicates: false,
                 filters: vec![],
             });

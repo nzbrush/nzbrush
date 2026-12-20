@@ -1400,6 +1400,7 @@ async fn test_search_indexer_quota_enforced_returns_quota_skipped_and_direct_thu
             download_initial: false,
             category_source: Default::default(),
             is_cart: false,
+            cert_verification: true,
             allow_duplicates: false,
         });
     });

@@ -569,6 +569,7 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
             download_initial: false,
             category_source: Default::default(),
             is_cart: false,
+            cert_verification: true,
             allow_duplicates: false,
         },
         RssFeedConfig {
@@ -587,6 +588,7 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
             download_initial: false,
             category_source: Default::default(),
             is_cart: true,
+            cert_verification: true,
             allow_duplicates: false,
         },
     ];

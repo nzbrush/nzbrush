@@ -1,5 +1,5 @@
 use crate::http_client::{
-    parse_retry_after_header, read_bounded_response_text, send_http_get_scheduled,
+    feed_client, parse_retry_after_header, read_bounded_response_text, FIXED_USER_AGENT,
 };
 use crate::http_redirect::{
     url_has_credentials_or_signature, validate_credentialed_http_scheme, RedirectRequestConfig,
@@ -912,7 +912,7 @@ pub async fn fetch_rss_feed_detailed_scheduled_tracked(
         let auth_scope = track_auth_failures.then(|| AuthScopeKey::for_rss_feed(&feed.name, &url));
         match fetch_single_rss_url_scheduled(
             cfg,
-            &feed.name,
+            feed,
             &url,
             scheduler,
             cancel,
@@ -945,7 +945,7 @@ pub async fn fetch_rss_feed_detailed_scheduled_tracked(
 #[allow(clippy::too_many_arguments)]
 async fn fetch_single_rss_url_scheduled(
     cfg: &Config,
-    feed_name: &str,
+    feed: &RssFeedConfig,
     url: &str,
     scheduler: Option<&OriginHttpScheduler>,
     cancel: Option<&Arc<Notify>>,
@@ -953,6 +953,7 @@ async fn fetch_single_rss_url_scheduled(
     auth_scope: Option<AuthScopeKey>,
     dispatched_flag: Option<Arc<AtomicBool>>,
 ) -> Result<Vec<ParsedRssEntry>> {
+    let feed_name = &feed.name;
     let url = url.trim();
     let safe_url = nzbrush_core::config::redact_url_secrets(url);
     let parsed_url = url::Url::parse(url).map_err(|e| {
@@ -974,15 +975,25 @@ async fn fetch_single_rss_url_scheduled(
             Ok(())
         }));
     }
-    let mut guarded = send_http_get_scheduled(
-        &cfg.proxy,
+    let mut guarded = crate::http_redirect::execute_guarded_get_with_redirects_scheduled(
         url,
         &redirect_cfg,
+        FIXED_USER_AGENT,
         scheduler,
         cancel,
         fail_fast_on_cooldown,
+        |hop, timeout| {
+            feed_client(
+                &cfg.proxy,
+                hop,
+                timeout,
+                &parsed_url,
+                feed.cert_verification,
+            )
+        },
     )
     .await
+    .map_err(NzbError::from)
     .map_err(|e| match e {
         NzbError::Storage(msg) => NzbError::Storage(format!(
             "RSS fetch '{feed_name}' failed: {}",

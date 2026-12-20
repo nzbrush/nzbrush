@@ -700,6 +700,7 @@
           ${uiField({ id: "rss-uris", param: "uris", type: "textarea", label: I18N.t("Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"), value: editFeed ? (editFeed.uri || []).join("\n") : "", placeholder: "https://indexer.example/rss?t=5000&apikey=..." })}
           <div class="row">
             ${uiCheck({ id: "rss-en", param: "enabled", checked: !editFeed || editFeed.enabled, label: I18N.t("Enabled") })}
+            ${uiCheck({ id: "rss-cert", param: "cert_verification", checked: editFeed?.cert_verification !== false, label: I18N.t("Verify feed TLS certificate (recommended)") })}
             ${uiCheck({ id: "rss-cart", param: "is_cart", checked: !!(editFeed && editFeed.is_cart), label: I18N.t("Indexer Cart Feed") })}
             ${uiCheck({ id: "rss-dupes", param: "allow_duplicates", checked: !!(editFeed && editFeed.allow_duplicates), label: I18N.t("Allow Duplicate / Re-fetch Cart Entries") })}
           </div>

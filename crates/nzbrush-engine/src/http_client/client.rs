@@ -35,6 +35,7 @@ pub fn build_http_client(
         target_url,
         timeout_secs,
         reqwest::redirect::Policy::default(),
+        true,
     )
 }
 
@@ -178,6 +179,26 @@ pub fn build_http_client_no_redirect(
         target_url,
         timeout_secs,
         reqwest::redirect::Policy::none(),
+        true,
+    )
+}
+
+/// Certificate exceptions apply only to the selected feed origin.
+pub(crate) fn feed_client(
+    proxy: &ProxyConfig,
+    target: &str,
+    timeout: u64,
+    origin: &url::Url,
+    verify: bool,
+) -> Result<reqwest::Client> {
+    let verify =
+        verify || url::Url::parse(target).map_or(true, |url| url.origin() != origin.origin());
+    build_http_client_with_redirect_policy(
+        proxy,
+        target,
+        timeout,
+        reqwest::redirect::Policy::none(),
+        verify,
     )
 }
 
@@ -186,6 +207,7 @@ fn build_http_client_with_redirect_policy(
     target_url: &str,
     timeout_secs: u64,
     redirect_policy: reqwest::redirect::Policy,
+    verify: bool,
 ) -> Result<reqwest::Client> {
     ensure_rustls_crypto_provider();
     let _ = target_url.trim();
@@ -193,6 +215,7 @@ fn build_http_client_with_redirect_policy(
         .user_agent(FIXED_USER_AGENT)
         .referer(false)
         .redirect(redirect_policy)
+        .danger_accept_invalid_certs(!verify)
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .gzip(true)
         // Disable built-in OS/env discovery; `Proxy::custom` below evaluates every hop uniformly.

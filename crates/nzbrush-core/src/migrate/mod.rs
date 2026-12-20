@@ -991,6 +991,7 @@ pub fn import_legacy_ini_with_context(
             download_initial: false,
             category_source: Default::default(),
             is_cart: ini_bool(map, "cart", false),
+            cert_verification: true,
             allow_duplicates: ini_bool(map, "allow_duplicates", false),
         });
         report.imported_rss_feeds.push(fname);

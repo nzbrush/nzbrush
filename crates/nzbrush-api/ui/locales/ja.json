@@ -1568,6 +1568,7 @@
   "Rule score (optional)": "ルールのスコア（任意）",
   "Category source": "カテゴリの取得元",
   "Download matching items on first poll": "初回取得時に一致した項目もダウンロード",
+  "Verify feed TLS certificate (recommended)": "フィードの TLS 証明書を検証する（推奨）",
   "Accept by expression": "条件式で許可",
   "Alternative group (optional, one NZB at a time)": "候補グループ（任意、NZB 1 件ずつ）",
   "Score (higher first)": "スコア（高い順）",

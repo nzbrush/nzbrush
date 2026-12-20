@@ -734,7 +734,7 @@ pub(super) fn handle_set_rss(
                         "enabled": feed.enabled,
                         "dupe_by_media": feed.dupe_by_media, "dupe_score": feed.dupe_score,
                 "poll_minutes": feed.poll_minutes, "category_source": feed.category_source, "download_initial": feed.download_initial, "is_cart": feed.is_cart,
-                        "allow_duplicates": feed.allow_duplicates,
+                        "cert_verification":feed.cert_verification,"allow_duplicates": feed.allow_duplicates,
                         "filters": feed.filters,
                     }
                 }),
@@ -1092,6 +1092,10 @@ fn parse_rss_feed_from_params(
         },
         is_cart: parse_bool_opt(params.get("is_cart"))
             .unwrap_or_else(|| existing.map(|f| f.is_cart).unwrap_or(false)),
+        cert_verification: match params.get("cert_verification") {
+            Some(v) => parse_bool_opt(Some(v)).ok_or("Invalid cert_verification")?,
+            None => existing.is_none_or(|f| f.cert_verification),
+        },
         allow_duplicates: parse_bool_opt(params.get("allow_duplicates"))
             .unwrap_or_else(|| existing.map(|f| f.allow_duplicates).unwrap_or(false)),
     })
