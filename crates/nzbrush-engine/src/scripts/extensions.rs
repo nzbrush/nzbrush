@@ -1,6 +1,9 @@
 //! Local NZBGet extensions. Discovery reads descriptors only and never starts a process.
 //! https://nzbget.com/documentation/extension-scripts/
 use super::*;
+use nzbrush_core::config::{
+    collect_url_secret_values, is_sensitive_header_name, redact_urls_in_text, url_contains_secrets,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -156,6 +159,14 @@ pub(super) fn entry(path: &Path) -> Option<PathBuf> {
         .then_some(executable)
 }
 
+fn sensitive_name(name: &str) -> bool {
+    let key = normalized(name);
+    is_sensitive_header_name(&key)
+        || ["CREDENTIAL", "SESSION", "JWT", "PWD", "HMAC"]
+            .iter()
+            .any(|part| key.contains(part))
+}
+
 fn parse(cfg: &Config, script: &str) -> Option<Extension> {
     if !leaf(script) {
         return None;
@@ -178,15 +189,13 @@ fn parse(cfg: &Config, script: &str) -> Option<Extension> {
         {
             return None;
         }
-        let key = normalized(name);
-        let secret = ["PASS", "TOKEN", "SECRET", "KEY", "AUTH", "CREDENTIAL"]
-            .iter()
-            .any(|s| key.contains(s));
         let saved = cfg.extension_options.get(script).and_then(|m| m.get(name));
         let value = saved
             .cloned()
             .or_else(|| scalar(&o["value"]))
             .unwrap_or_default();
+        let secret =
+            sensitive_name(name) || (value.contains("://") && url_contains_secrets(&value));
         let select = o["select"]
             .as_array()
             .map(Vec::as_slice)
@@ -317,15 +326,23 @@ pub(super) fn status(cfg: &Config, script: &str, code: i32) -> i32 {
 
 pub(super) fn redact(text: &str, env: &HashMap<String, String>, secrets: &[&str]) -> String {
     let mut all = secrets.to_vec();
-    all.extend(
-        env.iter()
-            .filter(|(k, _)| {
-                k.starts_with("NZBPO_") || k.starts_with("NZBPR_") || *k == "NZBOP_CONTROLPASSWORD"
-            })
-            .map(|(_, v)| v.as_str()),
-    );
-    all.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
-    redact_secrets(text, &all)
+    let mut credentials = Vec::new();
+    for (key, value) in env {
+        let option = key
+            .strip_prefix("NZBPO_")
+            .or_else(|| key.strip_prefix("NZBPR_"));
+        if key == "NZBOP_CONTROLPASSWORD" || option.is_some_and(sensitive_name) {
+            all.push(value);
+        }
+        // Scripts may log a decoded password or query token separately from the URL.
+        if (option.is_some() || key.ends_with("_URL")) && value.contains("://") {
+            credentials.extend(collect_url_secret_values(value));
+        }
+    }
+    all.extend(credentials.iter().map(String::as_str));
+    all.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    all.dedup();
+    redact_secrets(&redact_urls_in_text(text), &all)
 }
 
 pub(super) fn post(cfg: &Config, env: &mut HashMap<String, String>) {
@@ -429,6 +446,43 @@ pub(super) fn queue(env: &mut HashMap<String, String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn redaction_preserves_ordinary_script_output() {
+        let env = HashMap::from([
+            ("NZBPO_Enabled".into(), "yes".into()),
+            ("NZBPO_VERBOSE".into(), "no".into()),
+            ("NZBPO_Mode".into(), "on".into()),
+            ("NZBPO_RETRIES".into(), "10".into()),
+            ("NZBPR_SORT_CATEGORY".into(), "tv".into()),
+            ("NZBPR_drone".into(), "sample".into()),
+            ("NZBPO_Endpoint".into(), "https://example.org/plain".into()),
+        ]);
+        let log = "yesterday no errors on connection 101, sample tv: yes https://example.org/plain";
+        assert_eq!(redact(log, &env, &[]), log);
+    }
+
+    #[test]
+    fn redaction_protects_parameters_and_url_credentials() {
+        let env = HashMap::from([
+            ("NZBPO_Server.Password".into(), "hidden-password".into()),
+            ("NZBPR_My:api-key".into(), "hidden-api".into()),
+            ("NZBPR__COOKIE".into(), "hidden-cookie".into()),
+            ("NZBPR_Bearer".into(), "hidden-bearer".into()),
+            ("NZBOP_CONTROLPASSWORD".into(), "hidden-control".into()),
+            (
+                "NZBPO_Endpoint".into(),
+                "https://user:hidden%2Dpassword2@example.org/api?token=hidden%2Dtoken".into(),
+            ),
+        ]);
+        let log = format!(
+            "{} hidden-password2 hidden-token hidden-manual https://other.org/?apikey=hidden-other",
+            env.values().cloned().collect::<Vec<_>>().join(" ")
+        );
+        let clean = redact(&log, &env, &["hidden-manual"]);
+        assert!(!clean.contains("hidden"), "{clean}");
+        assert!(clean.contains("example.org"));
+    }
+
     #[test]
     fn extension_options_are_validated_and_redacted() {
         let temp = tempfile::tempdir().unwrap();
