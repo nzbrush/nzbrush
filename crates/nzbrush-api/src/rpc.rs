@@ -23,6 +23,7 @@ pub(crate) mod diagnostics;
 mod edit;
 mod inspect;
 mod management;
+pub(crate) mod volumes;
 const MAX_RPC: usize = 32 * 1024 * 1024;
 
 fn rpc_secrets(cfg: &nzbrush_core::config::Config) -> Vec<String> {
@@ -992,6 +993,21 @@ mod tests {
         assert!(rpc("loadextensions", json!([false])).await["result"].is_array());
         let volumes = rpc("servervolumes", json!([])).await;
         assert_eq!(volumes["result"][1]["ServerID"], 1);
+        for row in volumes["result"].as_array().unwrap() {
+            for (slot, key, len) in [
+                ("SecSlot", "BytesPerSeconds", 60),
+                ("MinSlot", "BytesPerMinutes", 60),
+                ("HourSlot", "BytesPerHours", 24),
+            ] {
+                assert_eq!(row[key].as_array().unwrap().len(), len);
+                assert!(row[slot].as_u64().unwrap() < len as u64);
+                assert!(row[key][0]["SizeLo"].is_number());
+            }
+            assert_eq!(
+                row["ArticlesPerDays"].as_array().unwrap().len(),
+                row["DaySlot"].as_u64().unwrap() as usize + 1
+            );
+        }
         assert_eq!(
             rpc("resetservervolume", json!([1, "CUSTOM"])).await["result"],
             true

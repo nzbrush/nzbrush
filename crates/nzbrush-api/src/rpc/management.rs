@@ -158,9 +158,11 @@ pub(super) async fn run(
                 None
             };
             let names = cfg.servers.iter().map(|s| s.name.clone()).collect();
-            tokio::task::spawn_blocking(move || volumes(&engine, names, reset))
-                .await
-                .ok()?
+            tokio::task::spawn_blocking(move || {
+                super::volumes::render(&engine, names, reset, false)
+            })
+            .await
+            .ok()?
         }
         ("viewfeed", [id, Value::Bool(all)]) => {
             let feed = cfg
@@ -203,53 +205,6 @@ pub(super) async fn run(
         }
         _ => None,
     }
-}
-
-fn volumes(engine: &NzbEngine, names: Vec<String>, reset: Option<i64>) -> Option<Value> {
-    let _guard = engine.volume_guard();
-    let stats = engine.server_stats();
-    let now = jiff::Timestamp::now().as_second();
-    let store = engine.state_store();
-    let mut counters = vec![(String::new(), 0u64, 0u64)];
-    for name in names {
-        let stat = stats.iter().find(|s| s.server_name == name);
-        let total = stat.map_or(0, |s| s.bytes_total);
-        let day = stat.map_or(0, |s| s.bytes_day);
-        counters[0].1 = counters[0].1.saturating_add(total);
-        counters[0].2 = counters[0].2.saturating_add(day);
-        counters.push((name, total, day));
-    }
-    if let Some(id) = reset {
-        let values = counters
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| id == -1 || *i as i64 == id)
-            .map(|(_, (name, total, _))| (name, total))
-            .collect::<Vec<_>>();
-        return Some(json!(store.rpc_reset_volumes(&values, now).is_ok()));
-    }
-    let mut rows = vec![];
-    for (id, (name, total, day)) in counters.into_iter().enumerate() {
-        let since = store
-            .get_state_meta_i64(&format!("rpc_reset:{name}"))
-            .ok()?
-            .unwrap_or_default();
-        let base = store
-            .get_state_meta_i64(&format!("rpc_volume:{name}"))
-            .ok()?
-            .unwrap_or_default() as u64;
-        let mut daily = json!({});
-        sizes(&mut daily, "Size", day);
-        let mut row = json!({"ServerID":id,"DataTime":now,"CustomTime":since,"BytesPerDays":[daily],"FirstDay":now/86400,"DaySlot":0,"BytesPerHours":[],"BytesPerMinutes":[],"BytesPerSeconds":[]});
-        sizes(&mut row, "TotalSize", total);
-        sizes(
-            &mut row,
-            "CustomSize",
-            total.checked_sub(base).unwrap_or(total),
-        );
-        rows.push(row);
-    }
-    Some(json!(rows))
 }
 
 fn preview(args: &[Value]) -> Option<(nzbrush_core::config::RssFeedConfig, bool)> {

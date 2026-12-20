@@ -636,7 +636,9 @@ async fn route_api_mode_inner(
         "status" | "fullstatus" => {
             handle_status(engine, mode == "fullstatus", state.uptime().as_secs()).await
         }
-        "server_stats" => handle_server_stats(engine).await,
+        "server_stats" => {
+            handle_server_stats(engine, params.get("series").is_some_and(|v| v == "1")).await
+        }
         "telemetry_history" => handle_telemetry_history(&engine),
         "disconnect" => {
             engine.disconnect_idle_connections().await;

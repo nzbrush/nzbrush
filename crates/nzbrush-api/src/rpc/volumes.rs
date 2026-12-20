@@ -1,0 +1,112 @@
+//! NZBGet circular arrays and the opt-in chronological WebUI projection.
+use super::*;
+use nzbrush_core::state::volumes::{local_second, VolumeSeries, WINDOWS};
+fn size(bytes: u64) -> Value {
+    let mut row = json!({});
+    sizes(&mut row, "Size", bytes);
+    row
+}
+pub(crate) fn render(
+    engine: &NzbEngine,
+    names: Vec<String>,
+    reset: Option<i64>,
+    compact: bool,
+) -> Option<Value> {
+    let _guard = engine.volume_guard();
+    let stats = engine.server_stats();
+    let ts = jiff::Timestamp::now();
+    let now = ts.as_second();
+    let local = local_second(ts, &nzbrush_core::schedule::local_timezone());
+    let store = engine.state_store();
+    let mut counters = vec![(String::new(), 0u64)];
+    for name in names {
+        let stat = stats.iter().find(|s| s.server_name == name);
+        let total = stat.map_or(0, |s| s.bytes_total);
+
+        counters[0].1 = counters[0].1.saturating_add(total);
+
+        counters.push((name, total));
+    }
+    if let Some(id) = reset {
+        let values = counters
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| id == -1 || *i as i64 == id)
+            .map(|(_, (name, total))| (name, total))
+            .collect::<Vec<_>>();
+        return Some(json!(store.rpc_reset_volumes(&values, now).is_ok()));
+    }
+    let today = local.div_euclid(86400);
+    let mut histories: Vec<_> = counters
+        .iter()
+        .skip(1)
+        .map(|(name, _)| {
+            stats.iter().find(|s| &s.server_name == name).map_or_else(
+                || (now, VolumeSeries::empty(today, today)),
+                |s| (s.volumes.since, s.volumes.series(local)),
+            )
+        })
+        .collect();
+    let mut total = VolumeSeries::empty(
+        histories
+            .iter()
+            .map(|(_, s)| s.first)
+            .min()
+            .unwrap_or(today),
+        today,
+    );
+    for (_, s) in &histories {
+        total.add(s);
+    }
+    let started = histories
+        .iter()
+        .map(|(start, _)| *start)
+        .min()
+        .unwrap_or(now);
+    histories.insert(0, (started, total));
+    let mut rows = vec![];
+    for (id, ((name, total), (start, series))) in counters.into_iter().zip(histories).enumerate() {
+        if compact {
+            let mut values = series.rings;
+            for (ring, (step, len)) in values.iter_mut().zip(WINDOWS) {
+                ring.rotate_left(((local.div_euclid(step) + 1).rem_euclid(len as i64)) as usize);
+            }
+            rows.push(json!({"name":name,"rings":values,"days":series.days,"first":series.first}));
+            continue;
+        }
+        let since = store
+            .get_state_meta_i64(&format!("rpc_reset:{name}"))
+            .ok()?
+            .unwrap_or_default();
+        let base = store
+            .get_state_meta_i64(&format!("rpc_volume:{name}"))
+            .ok()?
+            .unwrap_or_default() as u64;
+        let mut row = json!({
+            "ServerID":id,"DataTime":now,"CustomTime":if since>0{since}else{start},"CountersResetTime":start,
+            "FirstDay":series.first,"DaySlot":today-series.first,
+            "BytesPerDays":series.days.iter().map(|d|size(d[0])).collect::<Vec<_>>(),
+            "ArticlesPerDays":series.days.iter().map(|d|json!({"Success":d[1],"Failed":d[2]})).collect::<Vec<_>>()
+        });
+        for ((ring, (step, len)), (slot, key)) in series.rings.into_iter().zip(WINDOWS).zip([
+            ("SecSlot", "BytesPerSeconds"),
+            ("MinSlot", "BytesPerMinutes"),
+            ("HourSlot", "BytesPerHours"),
+        ]) {
+            row[slot] = json!(local.div_euclid(step).rem_euclid(len as i64));
+            row[key] = Value::Array(ring.into_iter().map(size).collect());
+        }
+        sizes(&mut row, "TotalSize", total);
+        sizes(
+            &mut row,
+            "CustomSize",
+            total.checked_sub(base).unwrap_or(total),
+        );
+        rows.push(row);
+    }
+    if compact {
+        Some(json!({"local_second":local,"series":rows}))
+    } else {
+        Some(Value::Array(rows))
+    }
+}

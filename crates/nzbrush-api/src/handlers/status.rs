@@ -245,8 +245,26 @@ pub(super) fn local_today_key() -> String {
 }
 
 /// `server_stats` endpoint exposing per-server byte totals, daily breakdown, and `articles_failed` counters.
-pub(super) async fn handle_server_stats(engine: Arc<NzbEngine>) -> (StatusCode, Value) {
-    run_blocking_api("server_stats", move || handle_server_stats_sync(&engine)).await
+pub(super) async fn handle_server_stats(
+    engine: Arc<NzbEngine>,
+    series: bool,
+) -> (StatusCode, Value) {
+    run_blocking_api("server_stats", move || {
+        if series {
+            let names = engine
+                .config_snapshot()
+                .servers
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            return (
+                StatusCode::OK,
+                crate::rpc::volumes::render(&engine, names, None, true).unwrap_or_default(),
+            );
+        }
+        handle_server_stats_sync(&engine)
+    })
+    .await
 }
 
 fn handle_server_stats_sync(engine: &NzbEngine) -> (StatusCode, Value) {
