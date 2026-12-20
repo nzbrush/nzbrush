@@ -997,3 +997,15 @@ test("structured search excludes accessible labels from full-width mobile contro
   assert.match(css, /#search-structured-row > :not\(\.sr-only\)\s*\{\s*width: 100%/);
   assert.doesNotMatch(css, /#search-structured-row > \*\s*\{[^}]*width:\s*100%/);
 });
+
+test("row hover is reserved for selectable records across all themes", () => {
+  const css = stripCssComments(readUi("styles.css"));
+  const rows = css.match(/[^{}]+\{[^{}]*var\(--row-hover\)[^{}]*\}/g) || [];
+  assert.equal(rows.length, 1);
+  assert.match(rows[0], /:has\(> td > :is\(\.q-select, \.h-select, \.f-select, \.search-sel\):enabled\)/);
+  for (const file of ["styles.css", ...THEME_FILES]) {
+    const sheet = stripCssComments(readUi(file));
+    assert.doesNotMatch(sheet, /\btr:hover\s*\{/, file);
+    assert.doesNotMatch(sheet, /\.dropzone:hover/, file);
+  }
+});

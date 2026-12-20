@@ -1282,7 +1282,7 @@ button:not(.plain) .icon {
   cursor: pointer;
 }
 
-.menu-item:hover,
+.menu-item:where(:not([aria-disabled="true"], :disabled)):hover,
 .menu-item:focus-visible {
   outline: none;
   background: var(--menu-hover-bg, var(--surface-2));
@@ -1412,7 +1412,7 @@ button.job-toggle {
 }
 
 @media (hover: hover) {
-  .job-toggle:hover .job-title {
+  .job-toggle:where(:not(:disabled)):hover .job-title {
     text-decoration: underline;
     text-decoration-color: var(--border-strong);
     text-underline-offset: 3px;
@@ -1632,7 +1632,9 @@ tbody tr:nth-child(even) {
 }
 
 @media (hover: hover) {
-  tbody tr:hover {
+  /* Only selectable records get a row highlight. Controls inside placeholders,
+     detail panels and settings tables own their own hover feedback. */
+  tbody tr:where(:has(> td > :is(.q-select, .h-select, .f-select, .search-sel):enabled)):hover {
     background: var(--row-hover);
   }
 }
@@ -1674,8 +1676,18 @@ tbody tr.selected-row:hover {
   transition: border-color var(--motion), background-color var(--motion);
 }
 
-.dropzone.drag-over,
-.dropzone:hover {
+@media (hover: hover) {
+  .dropzone:not([aria-disabled="true"]):hover {
+    border-style: solid;
+    border-color: var(--accent);
+  }
+}
+
+.dropzone[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.dropzone.drag-over:not([aria-disabled="true"]) {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
@@ -1814,7 +1826,7 @@ details.disclosure > summary .muted {
 }
 
 @media (hover: hover) {
-  .config-link:hover {
+  .config-link:where(:not(:disabled)):hover {
     background: var(--nav-hover-bg);
     color: var(--text);
   }
@@ -2060,7 +2072,7 @@ pre.log-box {
 }
 
 @media (hover: hover) {
-  .segmented .seg-btn:hover {
+  .segmented .seg-btn:where(:not(:disabled)):hover {
     color: var(--text-strong);
   }
 }
@@ -2092,7 +2104,7 @@ pre.log-box {
 }
 
 @media (hover: hover) {
-  .theme-tile:hover {
+  .theme-tile:where(:not(:disabled)):hover {
     border-color: var(--border-strong);
     transform: translateY(-1px);
   }

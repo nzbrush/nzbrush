@@ -385,11 +385,11 @@
 [data-ui="brutal"] .menu-item {
   font-weight: 700;
 }
-[data-ui="brutal"] .menu-item:hover,
+[data-ui="brutal"] .menu-item:where(:not([aria-disabled="true"], :disabled)):hover,
 [data-ui="brutal"] .menu-item:focus-visible {
   color: #000000;
 }
-[data-ui="brutal"][data-mode="dark"] .menu-item:hover,
+[data-ui="brutal"][data-mode="dark"] .menu-item:where(:not([aria-disabled="true"], :disabled)):hover,
 [data-ui="brutal"][data-mode="dark"] .menu-item:focus-visible {
   color: #ffd93d;
 }
@@ -446,8 +446,8 @@
   border: 3px dashed var(--border);
   background: var(--surface-2);
 }
-[data-ui="brutal"] .dropzone:hover,
-[data-ui="brutal"] .dropzone.drag-over {
+[data-ui="brutal"] .dropzone.drag-over:not([aria-disabled="true"]) {
+  --muted: #3d3d3d;
   background: var(--yellow);
   color: #000000;
 }

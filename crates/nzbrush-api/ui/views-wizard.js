@@ -134,9 +134,13 @@
     });
     dropzone.addEventListener("dragover", (ev) => {
       ev.preventDefault();
-      if (!fileInput.disabled) dropzone.classList.add("drag-over");
+      const acceptsFiles = !fileInput.disabled && Array.from(ev.dataTransfer?.types || []).includes("Files");
+      dropzone.classList.toggle("drag-over", acceptsFiles);
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = acceptsFiles ? "copy" : "none";
     });
-    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("drag-over"));
+    dropzone.addEventListener("dragleave", (ev) => {
+      if (!dropzone.contains(ev.relatedTarget)) dropzone.classList.remove("drag-over");
+    });
     dropzone.addEventListener("drop", (ev) => {
       ev.preventDefault();
       dropzone.classList.remove("drag-over");
@@ -189,6 +193,7 @@
           for (const el of form.elements) el.disabled = busy;
           if (form.contains(dropzone)) {
             dropzone.setAttribute("aria-disabled", String(busy));
+            if (busy) dropzone.classList.remove("drag-over");
             dropzone.tabIndex = busy ? -1 : 0;
           }
         };
