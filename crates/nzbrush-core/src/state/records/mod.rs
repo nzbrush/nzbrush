@@ -520,6 +520,25 @@ impl StateStore {
         Ok(())
     }
 
+    /// RPC custom counters are independent of traffic totals and quota baselines.
+    pub fn rpc_reset_volumes(&self, values: &[(String, u64)], now: i64) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        for (name, bytes) in values {
+            tx.execute(
+                "INSERT OR REPLACE INTO state_meta(key,value) VALUES (?1,?2),(?3,?4)",
+                params![
+                    format!("rpc_volume:{name}"),
+                    bytes,
+                    format!("rpc_reset:{name}"),
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
     pub fn upsert_server_stats(&self, stats: &ServerStatsRecord) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(

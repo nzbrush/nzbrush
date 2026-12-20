@@ -264,6 +264,14 @@ Management methods include `pausepost`, `resumepost`, `pausescan`, `resumescan`,
 `loadlog` (retained job messages), `writelog`, `shutdown` and `reload` (restart request).
 `loadconfig` reads the public subset from disk. `saveconfig` accepts only a single
 `DownloadRate` string option in KiB/s and updates the persistent bandwidth ceiling.
+Use `configtemplates` for the built-in compatibility template. `editserver` accepts
+an array of ID and Active pairs. `testserver` uses explicit credentials only.
+`servervolumes` reports totals, the current day and persistent custom counters.
+Sub-day time series are unavailable. `resetservervolume` accepts a server ID
+(0 for the summary or -1 for all) and `CUSTOM`, leaving quota usage intact.
+`viewfeed` lists retained feed entries. `previewfeed` evaluates the supplied
+HTTP(S) feed and filters without adding jobs. It skips caching and rejects
+script requests. Both methods omit download URLs to protect credentials.
 Use file IDs from `listfiles` for file commands and NZBIDs for group commands.
 GroupDelete retains the private work for HistoryReturn. GroupFinalDelete skips
 retention. HistoryDelete hides a record and HistoryFinalDelete removes it.

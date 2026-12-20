@@ -7,7 +7,7 @@ fn priority(raw: &str) -> Option<Priority> {
         _ => Priority::Low,
     })
 }
-fn rule(line: &str) -> Option<RssFilterRule> {
+pub fn parse_nzbget_rule(line: &str) -> Option<RssFilterRule> {
     let mut rule = RssFilterRule {
         action: RssFilterAction::AcceptExpression,
         pattern: String::new(),
@@ -86,13 +86,13 @@ pub(super) fn feed(id: u32, f: &Fields, cfg: &mut Config, r: &mut MigrationRepor
     let filter = get(f, "filter");
     let mut enabled = poll_minutes != 0;
     let filters = if filter.is_empty() {
-        vec![rule("*").unwrap()]
+        vec![parse_nzbget_rule("*").unwrap()]
     } else {
         filter
             .split('%')
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.starts_with('#'))
-            .map(rule)
+            .map(parse_nzbget_rule)
             .collect::<Option<Vec<_>>>()
             .unwrap_or_else(|| {
                 enabled = false;

@@ -21,6 +21,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 mod edit;
 mod inspect;
+mod management;
 const MAX_RPC: usize = 32 * 1024 * 1024;
 
 fn rpc_secrets(cfg: &nzbrush_core::config::Config) -> Vec<String> {
@@ -133,6 +134,18 @@ pub(crate) async fn handle(
         .unwrap_or("")
         .to_owned();
     let method = method.as_str();
+    if let Some(mode) = management::mode(method) {
+        if state.engine.auth_epoch() != epoch
+            || authorize_api_action(&cfg, mode, None, scope, &client).is_err()
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let Some(result) = management::run(state.engine.clone(), &cfg, method, args, epoch).await
+        else {
+            return bad();
+        };
+        return Json(json!({"version":"1.1","id":id,"result":result})).into_response();
+    }
     let inspection =
         matches!(method, "listfiles" | "postqueue" | "log" | "loadlog").then(|| args.to_vec());
     let mut params = HashMap::new();
@@ -406,6 +419,9 @@ pub(crate) async fn handle(
         }
     };
     if matches!(scope, KeyScope::Scoped(_)) {
+        if let Some(status) = result.as_object_mut() {
+            status.remove("NewsServers");
+        }
         if let Some(rows) = result.as_array_mut() {
             for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                 row.retain(|k, _| {
@@ -446,6 +462,15 @@ fn client_config(cfg: &nzbrush_core::config::Config) -> Value {
             "no"
         }
     };
+    for (i, s) in cfg.servers.iter().enumerate() {
+        push(
+            &format!("Server{}.Active", i + 1),
+            if s.enabled { "yes" } else { "no" },
+        );
+    }
+    for (i, f) in cfg.rss_feeds.iter().enumerate() {
+        push(&format!("Feed{}.Name", i + 1), &f.name);
+    }
     let default = cfg.categories.iter().find(|c| c.name == "*");
     let dir = resolve_category_dir(&cfg.complete_dir, default.map_or("", |c| &c.dir)).0;
     push("DownloadRate", &(cfg.bandwidth_max_bps / 1024).to_string());
@@ -689,6 +714,13 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
                         n.saturating_add(j.bytes_total.saturating_sub(j.bytes_downloaded))
                     }),
             );
+            row["NewsServers"] = Value::Array(
+                cfg.servers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| json!({"ID":i+1,"Active":s.enabled}))
+                    .collect(),
+            );
             sizes(&mut row, "DownloadedSize", d.total_bytes_downloaded);
             return Some(row);
         }
@@ -923,6 +955,48 @@ mod tests {
         .await
         .get("error")
         .is_some());
+        let volumes = rpc("servervolumes", json!([])).await;
+        assert_eq!(volumes["result"][1]["ServerID"], 1);
+        assert_eq!(
+            rpc("resetservervolume", json!([1, "CUSTOM"])).await["result"],
+            true
+        );
+        assert_eq!(
+            rpc("servervolumes", json!([])).await["result"][1]["CustomSizeLo"],
+            0
+        );
+        assert!(
+            rpc("configtemplates", json!([true])).await["result"][0]["Template"]
+                .as_str()
+                .unwrap()
+                .contains("DownloadRate")
+        );
+        for active in [false, true] {
+            assert_eq!(
+                rpc("editserver", json!([[{"ID":1,"Active":active}]])).await["result"],
+                true
+            );
+            assert_eq!(api.engine.config_snapshot().servers[0].enabled, active);
+            assert_eq!(
+                rpc("status", json!([])).await["result"]["NewsServers"][0]["Active"],
+                active
+            );
+        }
+        assert!(rpc(
+            "editserver",
+            json!([[{"ID":1,"Active":false},{"ID":9,"Active":false}]])
+        )
+        .await
+        .get("error")
+        .is_some());
+        assert!(api.engine.config_snapshot().servers[0].enabled);
+        assert!(rpc(
+            "testserver",
+            json!(["bad host", 119, "", "", false, "", 10, 2])
+        )
+        .await
+        .get("error")
+        .is_some());
         for limit in [100, 0] {
             assert_eq!(rpc("rate", json!([limit])).await["result"], true);
             assert_eq!(
@@ -943,6 +1017,10 @@ mod tests {
         api.engine.update_config(|c| c.config_lock = true);
         for (cmd, args) in [
             ("rate", json!([50])),
+            ("testserver", json!([])),
+            ("editserver", json!([])),
+            ("resetservervolume", json!([])),
+            ("previewfeed", json!([])),
             ("reload", json!([])),
             ("shutdown", json!([])),
             ("scheduleresume", json!([60])),

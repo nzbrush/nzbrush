@@ -1,6 +1,7 @@
 //! Import flat NZBGet configuration files. No global environment substitution,
 //! no file reads, and no imported programs or access-control credentials.
 mod automation;
+pub use automation::parse_nzbget_rule;
 mod settings;
 #[cfg(test)]
 mod tests;

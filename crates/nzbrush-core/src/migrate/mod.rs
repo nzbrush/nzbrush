@@ -1,5 +1,5 @@
 mod nzbget;
-pub use nzbget::is_nzbget_conf;
+pub use nzbget::{is_nzbget_conf, parse_nzbget_rule};
 mod pickle;
 mod queue;
 #[cfg(test)]
