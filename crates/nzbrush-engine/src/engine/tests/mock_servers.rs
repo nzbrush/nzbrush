@@ -67,6 +67,7 @@ struct MockNntpState {
     connections_accepted: AtomicUsize,
     stat_calls: AtomicUsize,
     body_calls: AtomicUsize,
+    body_transition: Mutex<()>,
     in_flight_bodies: AtomicUsize,
     peak_concurrent_bodies: AtomicUsize,
     req_counts: Mutex<HashMap<String, usize>>,
@@ -151,6 +152,7 @@ impl MockNntpBuilder {
             connections_accepted: AtomicUsize::new(0),
             stat_calls: AtomicUsize::new(0),
             body_calls: AtomicUsize::new(0),
+            body_transition: Mutex::new(()),
             in_flight_bodies: AtomicUsize::new(0),
             peak_concurrent_bodies: AtomicUsize::new(0),
             req_counts: Mutex::new(HashMap::new()),
@@ -195,6 +197,7 @@ struct InFlightBodyGuard {
 
 impl InFlightBodyGuard {
     fn acquire(state: &Arc<MockNntpState>) -> Self {
+        let _sync = state.body_transition.lock();
         let cur = state.in_flight_bodies.fetch_add(1, Ordering::SeqCst) + 1;
         state
             .peak_concurrent_bodies
@@ -203,6 +206,33 @@ impl InFlightBodyGuard {
             state: Arc::clone(state),
         }
     }
+}
+
+// A peer can submit a new BODY as soon as the final response byte reaches TCP.
+// Linearize the counter decrement with that write, before any flush or bookkeeping.
+// Never lock while waiting for socket capacity.
+async fn reply_body(
+    w: &mut tokio::net::tcp::OwnedWriteHalf,
+    mut data: &[u8],
+    mut guard: Option<InFlightBodyGuard>,
+    state: &MockNntpState,
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        w.writable().await?;
+        let _sync = state.body_transition.lock();
+        match w.try_write(data) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                data = &data[n..];
+                if data.is_empty() {
+                    drop(guard.take());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 impl Drop for InFlightBodyGuard {
@@ -261,7 +291,7 @@ async fn handle_mock_nntp_conn(
     });
     let reader_abort = AbortOnDrop(reader_task.abort_handle());
 
-    while let Some((trimmed_owned, _body_guard)) = cmd_rx.recv().await {
+    while let Some((trimmed_owned, body_guard)) = cmd_rx.recv().await {
         let trimmed = trimmed_owned.as_str();
         let upper = trimmed.to_ascii_uppercase();
 
@@ -431,7 +461,7 @@ async fn handle_mock_nntp_conn(
                     format!("222 0 {mid}\r\n").into_bytes()
                 };
                 resp.extend_from_slice(&dot_stuff_body(&raw));
-                if w.write_all(&resp).await.is_err() {
+                if reply_body(&mut w, &resp, body_guard, &state).await.is_err() {
                     break;
                 }
                 let _ = w.flush().await;
@@ -441,7 +471,10 @@ async fn handle_mock_nntp_conn(
                 }
                 state.served_notify.notify_waiters();
             } else {
-                if w.write_all(b"430 No such article\r\n").await.is_err() {
+                if reply_body(&mut w, b"430 No such article\r\n", body_guard, &state)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 let _ = w.flush().await;
