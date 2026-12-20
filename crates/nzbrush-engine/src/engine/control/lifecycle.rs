@@ -313,6 +313,7 @@ impl NzbEngine {
 
         let engine = Arc::new(Self {
             config: Arc::new(Mutex::new(cfg)),
+            volume_lock: Mutex::new(()),
             config_write_lock: Mutex::new(()),
             config_path,
             secret_store,

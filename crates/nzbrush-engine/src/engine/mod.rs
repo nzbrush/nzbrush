@@ -525,6 +525,7 @@ struct ListenerOverrides {
 
 pub struct NzbEngine {
     pub config: Arc<Mutex<Config>>,
+    volume_lock: Mutex<()>,
     /// Serializes all config mutations and disk persistence; never held across `.await`.
     config_write_lock: Mutex<()>,
     config_path: Option<PathBuf>,

@@ -543,8 +543,20 @@ impl StateStore {
 
     /// RPC custom counters are independent of traffic totals and quota baselines.
     pub fn rpc_reset_volumes(&self, values: &[(String, u64)], now: i64) -> Result<()> {
+        self.save_server_reset(&[], values, now)
+    }
+
+    pub fn save_server_reset(
+        &self,
+        stats: &[ServerStatsRecord],
+        values: &[(String, u64)],
+        now: i64,
+    ) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
+        for stat in stats {
+            Self::write_server_stats(&tx, stat)?;
+        }
         for (name, bytes) in values {
             tx.execute(
                 "INSERT OR REPLACE INTO state_meta(key,value) VALUES (?1,?2),(?3,?4)",
@@ -561,7 +573,10 @@ impl StateStore {
     }
 
     pub fn upsert_server_stats(&self, stats: &ServerStatsRecord) -> Result<()> {
-        let conn = self.conn.lock();
+        Self::write_server_stats(&self.conn.lock(), stats)
+    }
+
+    fn write_server_stats(conn: &rusqlite::Connection, stats: &ServerStatsRecord) -> Result<()> {
         conn.execute(
             UPSERT_SERVER_STATS_SQL,
             params![

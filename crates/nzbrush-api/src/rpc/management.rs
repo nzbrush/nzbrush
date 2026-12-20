@@ -206,6 +206,7 @@ pub(super) async fn run(
 }
 
 fn volumes(engine: &NzbEngine, names: Vec<String>, reset: Option<i64>) -> Option<Value> {
+    let _guard = engine.volume_guard();
     let stats = engine.server_stats();
     let now = jiff::Timestamp::now().as_second();
     let store = engine.state_store();
@@ -427,4 +428,45 @@ fn feed_preview_rejects_scripts_and_never_exports_resource_urls() {
     assert_eq!(rows[0]["SizeLo"], 123);
     assert!(!rows.to_string().contains("private"));
     assert!(!rows.to_string().contains("secret"));
+}
+
+#[tokio::test]
+async fn custom_baselines_follow_total_resets_only() {
+    let api = crate::handlers::tests::TestApiHarness::new(false).await;
+    let store = api.engine.state_store();
+    store
+        .rpc_reset_volumes(
+            &[
+                ("sim1".into(), 100),
+                ("other".into(), 20),
+                (String::new(), 120),
+            ],
+            1,
+        )
+        .unwrap();
+    for scope in ["day", "week", "month"] {
+        api.engine.reset_server_stats(Some("sim1"), scope);
+        assert_eq!(
+            store.get_state_meta_i64("rpc_volume:sim1").unwrap(),
+            Some(100)
+        );
+        assert_eq!(store.get_state_meta_i64("rpc_volume:").unwrap(), Some(120));
+    }
+    api.engine.reset_server_stats(Some("sim1"), "all");
+    assert_eq!(
+        store.get_state_meta_i64("rpc_volume:sim1").unwrap(),
+        Some(0)
+    );
+    assert_eq!(store.get_state_meta_i64("rpc_volume:").unwrap(), Some(0));
+    assert_eq!(
+        store.get_state_meta_i64("rpc_volume:other").unwrap(),
+        Some(20)
+    );
+    assert!(store.get_state_meta_i64("rpc_reset:sim1").unwrap().unwrap() > 1);
+    store.rpc_reset_volumes(&[("sim1".into(), 300)], 1).unwrap();
+    api.engine.reset_server_stats(None, "all");
+    assert_eq!(
+        store.get_state_meta_i64("rpc_volume:sim1").unwrap(),
+        Some(0)
+    );
 }

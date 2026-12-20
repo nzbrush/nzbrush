@@ -307,6 +307,11 @@ impl NzbEngine {
         self.telemetry_ring.lock().samples()
     }
 
+    /// Serialize custom snapshots with full counter resets across both APIs.
+    pub fn volume_guard(&self) -> impl Drop + '_ {
+        self.volume_lock.lock()
+    }
+
     /// Reset runtime statistics for one named server or all servers and persist the reset
     /// snapshot into the state store atomically.
     pub fn reset_server_stats(
@@ -314,9 +319,30 @@ impl NzbEngine {
         server_name: Option<&str>,
         scope: &str,
     ) -> Vec<ServerStatsRecord> {
+        let _guard = self.volume_guard();
         let updated = self.pool.reset_server_stats(server_name, scope);
-        for st in &updated {
-            let _ = self.store.upsert_server_stats(st);
+        let mut reset = Vec::new();
+        if !matches!(scope, "day" | "week" | "month") {
+            for stat in &updated {
+                if server_name.is_none_or(|name| name == stat.server_name) {
+                    reset.push((stat.server_name.clone(), 0));
+                }
+            }
+            // The aggregate counter includes the cleared server. Restart that
+            // window too, without touching other servers' individual windows.
+            if !reset.is_empty() {
+                let retained = updated
+                    .iter()
+                    .filter(|s| server_name.is_some_and(|n| n != s.server_name))
+                    .fold(0u64, |n, s| n.saturating_add(s.bytes_total));
+                reset.push((String::new(), retained));
+            }
+        }
+        if let Err(err) =
+            self.store
+                .save_server_reset(&updated, &reset, Timestamp::now().as_second())
+        {
+            tracing::warn!(%err,"Could not persist server counter reset");
         }
         updated
     }
