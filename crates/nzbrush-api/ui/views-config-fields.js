@@ -382,6 +382,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["rss-media", "dupe_by_media", "Group candidates by movie or episode"],
       ["rss-score", "dupe_score", "Candidate score (higher wins)"],
       ["rss-prio", "priority", "Default Priority"],
+      ["rss-transform", "feed_script", "Feed script (before filtering, including preview)"],
       ["rss-uris", "uris", "Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"],
       ["rss-en", "enabled", "Enabled"],
       ["rss-minutes", "poll_minutes", "Poll interval (minutes, 0 = inherit, minimum 15)"],

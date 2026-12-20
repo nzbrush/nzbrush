@@ -378,6 +378,7 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "set_schedule"
             | "del_schedule"
             | "set_rss"
+            | "rss_preview"
             | "del_rss"
             | "set_indexer"
             | "del_indexer"

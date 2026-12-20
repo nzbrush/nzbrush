@@ -1569,6 +1569,7 @@
   "Category source": "Kategoriequelle",
   "Download matching items on first poll": "Beim ersten Abruf passende Einträge herunterladen",
   "Verify feed TLS certificate (recommended)": "TLS-Zertifikat des Feeds prüfen (empfohlen)",
+  "Feed script (before filtering, including preview)": "Feed-Skript (vor dem Filtern, auch bei Vorschau)",
   "Accept by expression": "Per Ausdruck akzeptieren",
   "Alternative group (optional, one NZB at a time)": "Alternativgruppe (optional, je eine NZB)",
   "Score (higher first)": "Punkte (höchste zuerst)",

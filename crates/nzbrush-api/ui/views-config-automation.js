@@ -697,6 +697,7 @@
             ${uiCheck({ id: "rss-media", param: "dupe_by_media", checked: !!editFeed?.dupe_by_media, label: I18N.t("Group candidates by movie or episode") })}
             ${uiField({ id: "rss-score", param: "dupe_score", type: "number", min: -2147483648, max: 2147483647, required: true, label: I18N.t("Candidate score (higher wins)"), value: editFeed?.dupe_score ?? 0 })}
           </div>
+          ${uiSelect({ id: "rss-transform", param: "feed_script", label: I18N.t("Feed script (before filtering, including preview)"), options: I18N.scriptOptions(Array.from(new Set(["None", ...(APP.state.scripts || []), ...(editFeed?.feed_script ? [editFeed.feed_script] : [])]))), selected: editFeed?.feed_script || "None" })}
           ${uiField({ id: "rss-uris", param: "uris", type: "textarea", label: I18N.t("Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"), value: editFeed ? (editFeed.uri || []).join("\n") : "", placeholder: "https://indexer.example/rss?t=5000&apikey=..." })}
           <div class="row">
             ${uiCheck({ id: "rss-en", param: "enabled", checked: !editFeed || editFeed.enabled, label: I18N.t("Enabled") })}

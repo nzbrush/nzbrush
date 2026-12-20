@@ -1569,6 +1569,7 @@
   "Category source": "카테고리 출처",
   "Download matching items on first poll": "첫 조회 시 일치 항목도 다운로드",
   "Verify feed TLS certificate (recommended)": "피드 TLS 인증서 확인(권장)",
+  "Feed script (before filtering, including preview)": "피드 스크립트(미리 보기 포함, 필터 적용 전)",
   "Accept by expression": "조건식으로 허용",
   "Alternative group (optional, one NZB at a time)": "후보 그룹(선택, NZB 한 개씩)",
   "Score (higher first)": "점수(높은 순)",

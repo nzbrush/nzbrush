@@ -166,6 +166,7 @@ async fn test_p1_03_signed_external_urls_and_rss_never_leak_to_db_wal_or_backup(
             category_source: Default::default(),
             is_cart: false,
             cert_verification: true,
+            feed_script: None,
             allow_duplicates: false,
         })
         .unwrap();

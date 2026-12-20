@@ -734,7 +734,7 @@ pub(super) fn handle_set_rss(
                         "enabled": feed.enabled,
                         "dupe_by_media": feed.dupe_by_media, "dupe_score": feed.dupe_score,
                 "poll_minutes": feed.poll_minutes, "category_source": feed.category_source, "download_initial": feed.download_initial, "is_cart": feed.is_cart,
-                        "cert_verification":feed.cert_verification,"allow_duplicates": feed.allow_duplicates,
+                        "cert_verification":feed.cert_verification,"feed_script":feed.feed_script,"allow_duplicates": feed.allow_duplicates,
                         "filters": feed.filters,
                     }
                 }),
@@ -1095,6 +1095,16 @@ fn parse_rss_feed_from_params(
         cert_verification: match params.get("cert_verification") {
             Some(v) => parse_bool_opt(Some(v)).ok_or("Invalid cert_verification")?,
             None => existing.is_none_or(|f| f.cert_verification),
+        },
+        feed_script: match params.get("feed_script") {
+            Some(value) if value.trim().is_empty() || value.eq_ignore_ascii_case("none") => None,
+            Some(value) => {
+                let value = value.trim();
+                nzbrush_engine::scripts::resolve_script_path(&cfg_snap, value)
+                    .map_err(|_| "Invalid feed script")?;
+                Some(value.to_owned())
+            }
+            None => existing.and_then(|f| f.feed_script.clone()),
         },
         allow_duplicates: parse_bool_opt(params.get("allow_duplicates"))
             .unwrap_or_else(|| existing.map(|f| f.allow_duplicates).unwrap_or(false)),

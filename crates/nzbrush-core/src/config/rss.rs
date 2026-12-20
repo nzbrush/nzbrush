@@ -47,6 +47,8 @@ pub enum RssCategorySource {
 /// RSS feed definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RssFeedConfig {
+    #[serde(default)]
+    pub feed_script: Option<String>,
     #[serde(default = "default_true")]
     pub cert_verification: bool,
     #[serde(default)]

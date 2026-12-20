@@ -1569,6 +1569,7 @@
   "Category source": "分類來源",
   "Download matching items on first poll": "首次檢查時下載符合條件的項目",
   "Verify feed TLS certificate (recommended)": "驗證訂閱來源的 TLS 憑證（建議）",
+  "Feed script (before filtering, including preview)": "訂閱來源指令碼（篩選前執行，含預覽）",
   "Accept by expression": "依運算式接受",
   "Alternative group (optional, one NZB at a time)": "候選群組（選填，僅單個 NZB）",
   "Score (higher first)": "評分（高分優先）",

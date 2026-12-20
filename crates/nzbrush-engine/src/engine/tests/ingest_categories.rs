@@ -62,6 +62,7 @@ fn make_accept_all_feed(name: &str, uri: String) -> RssFeedConfig {
         category_source: Default::default(),
         is_cart: false,
         cert_verification: true,
+        feed_script: None,
         allow_duplicates: false,
     }
 }

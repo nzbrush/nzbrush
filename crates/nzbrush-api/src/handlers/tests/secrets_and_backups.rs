@@ -520,6 +520,7 @@ async fn test_sentinel_never_leaks_in_api_db_wal_toml_or_backups() {
             category_source: Default::default(),
             is_cart: false,
             cert_verification: true,
+            feed_script: None,
             allow_duplicates: false,
         })
         .unwrap();

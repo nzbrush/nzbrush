@@ -1224,6 +1224,7 @@ async fn test_error_redaction_masked_url_rehydration_and_validation() {
             category_source: Default::default(),
             is_cart: false,
             cert_verification: true,
+            feed_script: None,
             allow_duplicates: false,
         });
         c.notifications.push(NotificationChannel {
@@ -1829,6 +1830,7 @@ async fn rss_scores_survive_partial_edits_and_reject_invalid_rules() {
     for bad in [
         ("dupe_score", "2147483648"),
         ("cert_verification", "typo"),
+        ("feed_script", "../not-allowed.sh"),
         (
             "filters_json",
             r#"[{"action":"reject","pattern":"1080p","dupe_score":4}]"#,

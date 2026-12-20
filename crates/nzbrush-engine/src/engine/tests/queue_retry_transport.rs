@@ -595,6 +595,7 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
         category_source: Default::default(),
         is_cart: false,
         cert_verification: true,
+        feed_script: None,
         allow_duplicates: false,
     };
     let hits_before_rss = http_hits.load(Ordering::SeqCst);

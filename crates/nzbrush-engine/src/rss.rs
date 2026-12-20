@@ -1,3 +1,4 @@
+mod feed_script;
 use crate::http_client::{
     feed_client, parse_retry_after_header, read_bounded_response_text, FIXED_USER_AGENT,
 };
@@ -1083,10 +1084,16 @@ async fn fetch_single_rss_url_scheduled(
         }
     }
 
-    let entries = parse_rss_xml(&text)?;
+    // Release the HTTP permit before waiting on an extension process.
     if let Some(p) = permit {
         p.finish_success();
     }
+    let text = if let Some(script) = feed.feed_script.as_deref().filter(|s| !s.trim().is_empty()) {
+        feed_script::transform(cfg, feed_name, script, &text).await?
+    } else {
+        text
+    };
+    let entries = parse_rss_xml(&text)?;
     Ok(entries)
 }
 
