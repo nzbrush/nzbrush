@@ -720,8 +720,29 @@ mod candidate_tests {
             drop(guard);
         }
         assert!(e.claim_next_downloadable_job().unwrap().is_none());
-        let late = e.add_nzb_bytes("late.nzb",br#"<nzb><file poster="u" date="1700000000" subject="late.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="32" number="1">late@test</segment></segments></file></nzb>"#,crate::engine::AddJobOptions{dupe_key:Some("one".into()),dupe_score:99,..Default::default()}).await.unwrap();
-        assert!(!late.accepted);
+        for score in [19, 20, 99] {
+            let xml = br#"<nzb><file poster="u" date="1700000000" subject="late.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="32" number="1">late@test</segment></segments></file></nzb>"#;
+            let opts = AddJobOptions {
+                dupe_key: Some("one".into()),
+                dupe_score: score,
+                ..Default::default()
+            };
+            let late = e.add_nzb_bytes("late.nzb", xml, opts).await.unwrap();
+            assert_eq!(late.accepted, score > 20);
+            if late.accepted {
+                let (mut upgrade, guard) = e.claim_next_downloadable_job().unwrap().unwrap();
+                assert_eq!(upgrade.nzo_id, late.nzo_ids[0]);
+                upgrade.status = JobStatus::Failed;
+                e.store.update_job(&upgrade).unwrap();
+                e.record_history_entry(&upgrade, 1, 0).unwrap();
+                drop(guard);
+                assert!(e.select_next_downloadable_job().unwrap().is_none());
+                assert_eq!(
+                    e.store.get_job(&ids[2]).unwrap().unwrap().status,
+                    JobStatus::Completed
+                );
+            }
+        }
         assert!(e.rpc_dupe_edit(&ids[2], "historymarkgood", ""));
         assert!(e.rpc_dupe_edit(&ids[0], "groupsetdupemode", "ALL"));
         assert!(e.select_next_downloadable_job().unwrap().is_none());

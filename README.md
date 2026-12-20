@@ -155,7 +155,8 @@ To keep different releases of the same episode in reserve, submit each NZB separ
 with the same optional `dupekey` and a signed integer `dupescore` (default 0).
 Use a stable identifier such as `series-42-s01e08`. Never put credentials in a group name.
 This uses candidate ranking instead of name-based duplicate checks. Duplicate content
-and new submissions for a group with an accepted winner are ignored. The highest
+is ignored. In SCORE mode a strictly higher score upgrades a successful download
+automatically and retains the earlier output. A GOOD mark blocks upgrades. The highest
 score wins among unstarted alternatives. A started transfer takes precedence.
 Other releases stay on standby until the winner fails or an administrator chooses
 **Reject version** in History (`POST /api?mode=mark_bad&value=<job-id>`).

@@ -12,10 +12,10 @@ pub(super) fn register(
         let redundant:bool=tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM dupe_candidates c JOIN jobs j USING(nzo_id)
              WHERE c.bucket=?1 AND c.rejected=0 AND c.mode!='FORCE'
-             AND (c.mark='GOOD' OR (?3='SCORE' AND (j.status='Completed' OR c.mark='SUCCESS'))))
+             AND (c.mark='GOOD' OR (?3='SCORE' AND c.score>=?4 AND (j.status='Completed' OR c.mark='SUCCESS'))))
              OR EXISTS(SELECT 1 FROM jobs j WHERE j.nzo_id<>?2 AND j.status NOT IN ('Failed','Deleted','Fetching')
              AND j.content_hash<>'' AND j.content_hash=(SELECT content_hash FROM jobs WHERE nzo_id=?2))",
-            params![digest.as_ref(),id,mode.as_str()],|row|row.get(0)).map_err(db_err)?;
+            params![digest.as_ref(),id,mode.as_str(),score],|row|row.get(0)).map_err(db_err)?;
         if redundant && mode != crate::config::DupeMode::Force {
             return Err(NzbError::DuplicateCandidate);
         }
@@ -30,7 +30,7 @@ pub(super) fn register(
 
 impl StateStore {
     /// Reserve the highest score until a job starts. A running, paused, partially
-    /// downloaded or successful release owns its group until failure or rejection.
+    /// downloaded release finishes first. Success blocks only equal or lower scores.
     pub fn standby_candidates(&self) -> Result<std::collections::HashSet<String>> {
         let db = self.read_conn();
         let rows: Vec<String> = query_rows(
@@ -41,7 +41,7 @@ impl StateStore {
             WHERE d.bucket=c.bucket AND d.nzo_id<>c.nzo_id AND d.rejected=0
               AND d.mode!='FORCE' AND (d.mark='GOOD' OR
               (c.mode='SCORE' AND (
-               ((k.status='Completed' OR d.mark='SUCCESS')) OR
+               (d.score>=c.score AND (k.status='Completed' OR d.mark='SUCCESS')) OR
                (k.status NOT IN ('Deleted','Failed','Completed') AND (k.status NOT IN ('Queued','Paused') OR
               (k.bytes_downloaded>0,d.score,-k.queue_order,d.nzo_id)>
               (j.bytes_downloaded>0,c.score,-j.queue_order,c.nzo_id)))))))",
@@ -73,7 +73,8 @@ impl StateStore {
             AND h.status='Deleted' AND h.fail_message='DUPE' AND h.archived=0
             AND NOT EXISTS (SELECT 1 FROM dupe_candidates v JOIN jobs k USING(nzo_id)
               WHERE v.bucket=c.bucket AND v.mode!='FORCE' AND v.rejected=0
-              AND (k.status NOT IN ('Deleted','Failed') OR v.mark IN ('GOOD','SUCCESS')))
+              AND (k.status NOT IN ('Deleted','Failed','Completed') OR v.mark='GOOD'
+                OR ((k.status='Completed' OR v.mark='SUCCESS') AND v.score>=d.score)))
             ORDER BY d.score DESC,j.queue_order,d.nzo_id LIMIT 1",[id],|r|r.get::<_,String>(0)).optional().map_err(db_err)?;
         if let Some(next) = best {
             tx.execute("UPDATE jobs SET status='Queued',paused=0,completed_at=NULL,priority=CASE WHEN priority=-2 THEN 0 ELSE priority END WHERE nzo_id=?",[&next]).map_err(db_err)?;
