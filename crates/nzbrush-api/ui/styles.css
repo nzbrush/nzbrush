@@ -4084,6 +4084,7 @@ tr.q-drop-invalid td {
 .release-panel dt { color: var(--muted); }
 .release-panel dd { margin: 0; }
 
+.volume-pager { display:flex; flex-wrap:wrap; gap:.5rem; }
 .volume-controls { display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 1fr); gap:.5rem; width:min(100%, 26rem); }
 .volume-controls > * { min-width:0; max-width:100%; }
 #st-volumes .row-between { flex-wrap:wrap; gap:.5rem; }

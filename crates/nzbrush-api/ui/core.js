@@ -776,6 +776,9 @@
 
     const businessFailed = data && Object.prototype.hasOwnProperty.call(data, "status") && data.status === false;
     const ok = resp.ok && !businessFailed;
+    if (ok && mode === "reset_server_stats") {
+      document.getElementById("st-volumes")?.invalidateTraffic?.();
+    }
 
     if (resp.status === 401 && mode !== "auth" && mode !== "login" && !allowErrorStatus) {
       handleUnauthorized(data && data.error ? data.error : tr("Authentication required (HTTP 401)"));

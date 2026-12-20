@@ -353,6 +353,20 @@
       const newer = root.querySelector("[data-newer]");
       const summary = root.querySelector(".volume-summary");
       let data, page = 0, selected = null, last = 0, pending = false, optionsKey;
+      let revision = 0;
+      root.invalidateTraffic = () => {
+        revision++;
+        last = 0;
+        data = null;
+        selected = null;
+        page = 0;
+        plot.replaceChildren();
+        plot.onpointerdown = plot.onpointermove = plot.onkeydown = null;
+        plot.removeAttribute("aria-valuetext");
+        summary.textContent = I18N.t("Loading...");
+        readout.textContent = "";
+        older.disabled = newer.disabled = true;
+      };
       function draw() {
         if (!data) return;
         const row = data.series.find(r => r.name === server.value) || data.series[0];
@@ -388,6 +402,7 @@
         plot.onpointerdown = plot.onpointermove = ev => {
           const left = plot.firstElementChild.getBoundingClientRect().left;
           const rect = {left, width:plot.lastElementChild.getBoundingClientRect().right-left};
+          if (!rect.width) return;
           highlight(Math.floor((ev.clientX - rect.left) * points.length / rect.width));
         };
         plot.onkeydown = ev => {
@@ -397,16 +412,22 @@
         };
         highlight(selected == null || selected < first ? points.length-1 : selected-first);
       }
-      server.onchange = period.onchange = () => { page = 0; selected = null; draw(); };
+      server.onchange = period.onchange = () => {
+        page = 0;
+        selected = null;
+        draw();
+        root.refreshTraffic(APP.state.status?.servers || [], true);
+      };
       older.onclick = () => { page++; selected = null; draw(); };
       newer.onclick = () => { page--; selected = null; draw(); };
-      root.refreshTraffic = async current => {
-        if (pending || Date.now()-last < (period.value === "0" ? 1000 : 10000)) return;
+      root.refreshTraffic = async (current, force = false) => {
+        if (pending || (!force && Date.now()-last < (period.value === "0" ? 1000 : 10000))) return;
+        const requested = revision;
         pending = true;
         last = Date.now();
         try {
           const result = await APP.apiRequest("server_stats", {series:1}, {channel:"provider-volumes"});
-          if (!root.isConnected || result.stale) return;
+          if (!root.isConnected || result.stale || requested !== revision) return;
           if (!result.ok || !result.data?.series?.length) {
             summary.textContent = result.error || I18N.t("Connection Error");
             return;
@@ -419,7 +440,12 @@
             server.innerHTML = uiOptions(options, server.value);
           }
           draw();
-        } finally { pending = false; }
+        } finally {
+          pending = false;
+          if (requested !== revision && root.isConnected && !document.getElementById("panel-status")?.hidden) {
+            root.refreshTraffic(APP.state.status?.servers || []);
+          }
+        }
       };
     }
     root.refreshTraffic(servers);
@@ -490,7 +516,7 @@
           </div>
           <div class="row-between">
             <span class="volume-summary mono">${esc(I18N.t("Loading..."))}</span>
-            <div class="btn-grid">
+            <div class="volume-pager">
               <button type="button" class="secondary" data-older disabled>${esc(I18N.t("Prev"))}</button>
               <button type="button" class="secondary" data-newer disabled>${esc(I18N.t("Next"))}</button>
             </div>
