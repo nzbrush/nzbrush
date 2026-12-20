@@ -85,7 +85,7 @@ struct Session {
     dir: PathBuf,
     dir_id: Identity,
     journal: PathBuf,
-    file: File,
+    file: Option<File>,
 }
 
 impl Session {
@@ -111,14 +111,19 @@ impl Session {
             writeln!(&file, "{}", serde_json::to_string(&id)?)?;
             Ok(id)
         };
-        let dir_id = initialize().inspect_err(|_| {
-            let _ = fs::remove_file(&journal);
-        })?;
+        let dir_id = match initialize() {
+            Ok(id) => id,
+            Err(error) => {
+                drop(file);
+                let _ = fs::remove_file(&journal);
+                return Err(error);
+            }
+        };
         Ok(Self {
             dir,
             dir_id,
             journal,
-            file,
+            file: Some(file),
         })
     }
     fn expose(&mut self, src: &Path) -> io::Result<()> {
@@ -134,20 +139,40 @@ impl Session {
             return Ok(());
         }
         // Write ahead so an abrupt process exit cannot leave an untracked link.
-        writeln!(self.file, "{}", serde_json::to_string(&(name, id))?)?;
-        self.file.sync_data()?;
+        let file = self.file.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        writeln!(file, "{}", serde_json::to_string(&(name, id))?)?;
+        file.sync_data()?;
         fs::hard_link(src, dest)
     }
 }
-fn cleanup(dir: &Path, journal: &Path, file: &mut File) -> io::Result<()> {
+fn cleanup(dir: &Path, journal: &Path, mut file: File) -> io::Result<()> {
+    clean_links(dir, &mut file)?;
+    drop(file);
+    fs::remove_file(journal)
+}
+
+fn clean_links(dir: &Path, file: &mut File) -> io::Result<()> {
     file.rewind()?;
     let mut lines = BufReader::new(file).lines();
     let Some(first) = lines.next() else {
         return Ok(());
     };
-    let expected: Identity = serde_json::from_str(&first?)?;
-    if identity(dir, true)? != expected {
+    // No link can have been exposed before the complete header was synced.
+    let Ok(expected) = serde_json::from_str::<Identity>(&first?) else {
         return Ok(());
+    };
+    match identity(dir, true) {
+        Ok(found) if found == expected => {}
+        Ok(_) => return Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return Ok(())
+        }
+        Err(e) => return Err(e),
     }
     for line in lines {
         let Ok((name, id)) = serde_json::from_str::<(String, Identity)>(&line?) else {
@@ -174,11 +199,13 @@ fn cleanup(dir: &Path, journal: &Path, file: &mut File) -> io::Result<()> {
     if identity(dir, true)? == expected {
         let _ = fs::remove_dir(dir);
     }
-    fs::remove_file(journal)
+    Ok(())
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = cleanup(&self.dir, &self.journal, &mut self.file);
+        if let Some(file) = self.file.take() {
+            let _ = cleanup(&self.dir, &self.journal, file);
+        }
     }
 }
 pub(in crate::engine) fn recover(cfg: &Config) {
@@ -197,9 +224,9 @@ pub(in crate::engine) fn recover(cfg: &Config) {
         {
             continue;
         }
-        if let Ok(mut file) = File::options().read(true).write(true).open(e.path()) {
+        if let Ok(file) = File::options().read(true).write(true).open(e.path()) {
             if file.try_lock().is_ok() {
-                let _ = cleanup(&cfg.complete_dir.join(dir), &e.path(), &mut file);
+                let _ = cleanup(&cfg.complete_dir.join(dir), &e.path(), file);
             }
         }
     }
@@ -286,6 +313,29 @@ mod tests {
     }
 
     #[test]
+    fn stale_journals_retire_without_touching_replacements() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = Config::with_base_dir(root.path());
+        cfg.ensure_dirs().unwrap();
+        let s = Session::new(&cfg.complete_dir, &cfg.admin_dir).unwrap();
+        let journal = s.journal.clone();
+        fs::remove_dir(&s.dir).unwrap();
+        drop(s);
+        assert!(!journal.exists());
+        for bytes in ["", "[0", "[0,0]"] {
+            let name = format!("{PREFIX}{}", Uuid::new_v4().simple());
+            let path = cfg.admin_dir.join(format!("{name}.jsonl"));
+            let dir = cfg.complete_dir.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("mine"), b"user").unwrap();
+            fs::write(&path, bytes).unwrap();
+            recover(&cfg);
+            assert!(!path.exists());
+            assert_eq!(fs::read(dir.join("mine")).unwrap(), b"user");
+        }
+    }
+
+    #[test]
     fn preview_tracks_source_preserves_replaced_files_and_recovers_crash() {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = Config::with_base_dir(root.path());
@@ -323,7 +373,7 @@ mod tests {
         recover(&cfg);
         assert!(dir.join("movie.mkv").exists());
         // Simulate an unlocked orphan journal after process death.
-        session.file.unlock().unwrap();
+        session.file.as_ref().unwrap().unlock().unwrap();
         recover(&cfg);
         assert!(!dir.exists());
         assert_eq!(fs::read(src).unwrap(), b"two");
