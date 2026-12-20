@@ -461,13 +461,34 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
         .ok()?;
         for item in entries {
             keys.push(item.nzo_id);
+            let ok = item.status == "Completed";
+            let deleted = item.status == "Deleted";
+            let ran = |stage: &str| item.stage_log.iter().any(|s| s.name == stage);
+            let par = ran("Repair") || ran("Verify");
+            let unpack = ran("Unpack");
+            let stage = |present: bool| if ok && present { "SUCCESS" } else { "NONE" };
             let status = match item.status.as_str() {
+                "Completed" if !par && !unpack && !ran("Script") => "SUCCESS/HEALTH",
                 "Completed" => "SUCCESS/ALL",
-                "CompletedPartial" => "WARNING/DAMAGED",
                 "Deleted" => "DELETED/MANUAL",
-                _ => "FAILURE/INTERNAL_ERROR",
+                _ if unpack => "FAILURE/UNPACK",
+                _ if par => "FAILURE/PAR",
+                _ => "FAILURE/HEALTH",
             };
-            let mut row = json!({"Kind":"NZB","Name":clean(&item.name),"NZBName":clean(&item.name),"Category":clean(&item.category),"HistoryTime":item.completed,"Status":status,"DestDir":clean(&item.storage),"FinalDir":clean(&item.storage)});
+            // Arr also evaluates individual fields, independently of Status.
+            // Never report a failed transfer as a successful, skipped check.
+            let dir = clean(&item.path);
+            let mut row = json!({
+                "Kind":"NZB","Name":clean(&item.name),"NZBName":clean(&item.name),
+                "Category":clean(&item.category),"HistoryTime":item.completed,
+                "Status":status,"DestDir":dir,"FinalDir":dir,
+                "ParStatus":if status=="FAILURE/PAR" {"FAILURE"}else{stage(par)},
+                "UnpackStatus":if status=="FAILURE/UNPACK" {"FAILURE"}else{stage(unpack)},
+                "MoveStatus":if ok {"SUCCESS"}else{"NONE"},
+                "ScriptStatus":stage(ran("Script")),"ScriptStatuses":[],
+                "DeleteStatus":if deleted {"MANUAL"}else{"NONE"},"MarkStatus":"NONE",
+                "UrlStatus":"NONE",
+            });
             sizes(&mut row, "FileSize", item.bytes);
             rows.push(row);
         }
@@ -750,10 +771,16 @@ mod tests {
         assert_eq!(groups[0]["PausedSizeMB"], 4096);
         let mut rec =
             crate::handlers::tests::test_history_record("done", "sample", "Completed", 1700000000);
+        rec.path = "/download/done".into();
+        rec.storage = "/download/done/movie.mkv".into();
         rec.password = Some("synthetic-secret".into());
         engine.upsert_history_record(&rec).unwrap();
         let history = read_rpc(engine, "history", false).unwrap();
         assert_eq!(history[0]["Parameters"], json!([]));
+        assert_eq!(history[0]["FinalDir"], "/download/done");
+        assert_eq!(history[0]["MoveStatus"], "SUCCESS");
+        assert_eq!(history[0]["DeleteStatus"], "NONE");
+        assert_eq!(history[0]["ParStatus"], "NONE");
         assert!(!history.to_string().contains("synthetic-secret"));
     }
 }
