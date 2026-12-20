@@ -1547,7 +1547,7 @@ impl NzbEngine {
     }
 
     /// Execute any schedule rules due at `now`.
-    pub async fn run_schedules_at(&self, now: Timestamp) -> Result<usize> {
+    pub async fn run_schedules_at(self: &Arc<Self>, now: Timestamp) -> Result<usize> {
         let items = self.config.lock().schedules.clone();
         let due = due_schedules_at(&items, now);
         // On the first tick after restart, do not replay this minute over a later user action.
@@ -1644,19 +1644,37 @@ impl NzbEngine {
                 }
                 ScheduleAction::Process { program } => {
                     let cfg = self.config_snapshot();
-                    match crate::scripts::run_scheduled_program(&cfg, program, &item.id).await {
-                        Ok(0) => self.record_log(1, "schedule", "Scheduled program completed"),
-                        Ok(code) => self.record_log(
-                            2,
-                            "schedule",
-                            &format!("Scheduled program exited with code {code}"),
-                        ),
-                        Err(_) => self.record_log(
-                            2,
-                            "schedule",
-                            "Scheduled program failed to run or timed out",
-                        ),
-                    };
+                    let mut running = self.scheduled_programs.lock();
+                    running.retain(|_, task| !task.is_finished());
+                    if running.contains_key(&item.id) || self.is_shutdown_requested() {
+                        continue;
+                    }
+                    let engine = Arc::clone(self);
+                    let program = program.clone();
+                    let id = item.id.clone();
+                    let task = tokio::spawn(async move {
+                        let result = tokio::select! {
+                            biased;
+                            _ = engine.wait_for_shutdown() => return,
+                            result = crate::scripts::run_scheduled_program(&cfg, &program, &id) => result,
+                        };
+                        match result {
+                            Ok(0) => {
+                                engine.record_log(1, "schedule", "Scheduled program completed")
+                            }
+                            Ok(code) => engine.record_log(
+                                0,
+                                "schedule",
+                                &format!("Scheduled program exited with code {code}"),
+                            ),
+                            Err(_) => engine.record_log(
+                                0,
+                                "schedule",
+                                "Scheduled program failed to run or timed out",
+                            ),
+                        }
+                    });
+                    running.insert(item.id.clone(), task.abort_handle());
                 }
                 ScheduleAction::ResetQuota => {
                     self.reset_quota();

@@ -397,6 +397,7 @@ impl NzbEngine {
             restart_notify: Arc::new(tokio::sync::Notify::new()),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+            scheduled_programs: Mutex::default(),
             drain_interrupt_notify: Arc::new(tokio::sync::Notify::new()),
             wake,
             active_download_workers: AtomicUsize::new(0),

@@ -671,6 +671,7 @@ pub struct NzbEngine {
     restart_notify: Arc<tokio::sync::Notify>,
     shutdown_requested: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
+    scheduled_programs: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pub(in crate::engine) drain_interrupt_notify: Arc<tokio::sync::Notify>,
     wake: control::awake::Controller,
     active_download_workers: AtomicUsize,

@@ -471,3 +471,49 @@ fn helpful_warnings_are_opt_in_and_do_not_disclose_password_paths() {
         .iter()
         .all(|w| !w.text.contains("private-passwords")));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scheduled_program_does_not_block_or_reenter() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, engine) = build_test_engine();
+    let path = dir.path().join("slow");
+    std::fs::write(&path, "#!/bin/sh\nexec sleep 10\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let now = Timestamp::now();
+    let when = nzbrush_core::schedule::local_timezone().to_datetime(now);
+    engine.update_config(|cfg| {
+        cfg.script_dir = Some(dir.path().to_owned());
+        cfg.schedules = vec![nzbrush_core::config::ScheduleItem {
+            id: "slow".into(),
+            enabled: true,
+            days: vec![],
+            hour: when.hour() as u8,
+            minute: when.minute() as u8,
+            priority: 0,
+            action: ScheduleAction::Process {
+                program: "slow".into(),
+            },
+        }];
+    });
+    let mut first = None;
+    for _ in 0..2 {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            engine.run_schedules_at(now),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let id = engine.scheduled_programs.lock()["slow"].id();
+        assert_eq!(*first.get_or_insert(id), id);
+    }
+    engine.request_shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !engine.scheduled_programs.lock()["slow"].is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
