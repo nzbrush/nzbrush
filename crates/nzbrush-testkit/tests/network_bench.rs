@@ -453,7 +453,7 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
     tasks.shutdown().await;
     let peak = src.peak_depth.load(Relaxed);
     if inflight.is_some() {
-        // Discard runs with abandoned requests rather than reporting stale
+        // Fail the sweep on abandoned requests rather than reporting stale
         // pending commands as concurrent BODY traffic.
         assert_eq!(src.pending_bodies.load(Relaxed), 0);
     }
@@ -597,7 +597,7 @@ async fn network_matrix() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual release inflight sweep, 512 MiB per run"]
 async fn inflight_sweep() {
-    // BDP ~49 articles at 350 ms and 105 MiB/s. 32 is a bandwidth-limited
+    // BDP ~49 articles at 350 ms and 105 MiB/s. 32 is a window-limited
     // control. 256 vs 512 measures headroom on this link, not a universal cap.
     let sample = |limit| timeout(Duration::from_secs(180), run("inflight", true, Some(limit)));
     sample(256).await.unwrap();
