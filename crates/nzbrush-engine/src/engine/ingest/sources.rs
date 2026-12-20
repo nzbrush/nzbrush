@@ -1638,6 +1638,22 @@ impl NzbEngine {
                         );
                     }
                 }
+                ScheduleAction::Process { program } => {
+                    let cfg = self.config_snapshot();
+                    match crate::scripts::run_scheduled_program(&cfg, program, &item.id).await {
+                        Ok(0) => self.record_log(1, "schedule", "Scheduled program completed"),
+                        Ok(code) => self.record_log(
+                            2,
+                            "schedule",
+                            &format!("Scheduled program exited with code {code}"),
+                        ),
+                        Err(_) => self.record_log(
+                            2,
+                            "schedule",
+                            "Scheduled program failed to run or timed out",
+                        ),
+                    };
+                }
                 ScheduleAction::ResetQuota => {
                     self.reset_quota();
                 }

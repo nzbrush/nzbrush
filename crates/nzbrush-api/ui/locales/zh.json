@@ -1581,5 +1581,6 @@
   "Rule categories take precedence": "优先使用规则指定的分类",
   "Changes apply to new downloads": "从下一个下载任务开始生效",
   "Use global proxy settings for NNTP": "NNTP 使用全局代理设置",
-  "Category aliases (* and ?)": "分类别名（支持 * 和 ?）"
+  "Category aliases (* and ?)": "分类别名（支持 * 和 ?）",
+  "Run a program from the scripts directory": "运行脚本目录中的程序"
 }

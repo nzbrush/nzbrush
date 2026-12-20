@@ -526,6 +526,73 @@ pub async fn run_end_of_queue_script(
     .await
 }
 
+/// Only administrator-installed programs are schedulable. No shell or
+/// caller-supplied command line. Resolve again when the timer fires.
+pub fn scheduled_program(cfg: &Config, name: &str) -> Result<PathBuf> {
+    let path = resolve_script_path(cfg, name)?;
+    if !path.symlink_metadata()?.is_file() {
+        return Err(NzbError::Config(
+            "Expected a regular program in script_dir".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(NzbError::Config("Program is not executable".into()));
+        }
+    }
+    Ok(path.canonicalize()?)
+}
+
+pub async fn run_scheduled_program(cfg: &Config, program: &str, id: &str) -> Result<i32> {
+    let path = scheduled_program(cfg, program)?;
+    let mut cmd = Command::new(&path);
+    if let Some(dir) = path.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.env("NZBRUSH_SCHEDULE_ID", id)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let status = tokio::time::timeout(
+        Duration::from_secs(cfg.script_timeout_secs.max(1)),
+        cmd.status(),
+    )
+    .await
+    .map_err(|_| NzbError::Config("Scheduled program timed out".into()))??;
+    Ok(status.code().unwrap_or(-1))
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn scheduled_program_runs_only_installed_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        script_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let path = dir.path().join("daily job");
+    std::fs::write(
+        &path,
+        b"#!/bin/sh\ntest \"$NZBRUSH_SCHEDULE_ID\" = 42 || exit 3\nexit 7\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&path, dir.path().join("alias")).unwrap();
+    for bad in ["alias", "../daily job", "/bin/sh", "daily job; exit 0"] {
+        assert!(scheduled_program(&cfg, bad).is_err());
+    }
+    assert_eq!(
+        run_scheduled_program(&cfg, "daily job", "42")
+            .await
+            .unwrap(),
+        7
+    );
+}
+
 async fn exec_script(
     path: &Path,
     cwd: Option<&Path>,

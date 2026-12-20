@@ -952,6 +952,9 @@ pub enum ScheduleAction {
     Backup,
     PurgeHistory,
     ResetQuota,
+    Process {
+        program: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

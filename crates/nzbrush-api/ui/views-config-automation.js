@@ -35,6 +35,7 @@
     ["read_rss", I18N.t("Read RSS")],
     ["backup", I18N.t("Backup State DB")],
     ["purge_history", I18N.t("Purge History")],
+    ["process", I18N.t("Run a program from the scripts directory")],
     ["reset_quota", I18N.t("Reset Quota")],
   ];
 
@@ -539,7 +540,7 @@
                 <td data-label="${esc(I18N.t("Days of the week"))}">${esc(daysTxt)}</td>
                 <td data-label="${esc(I18N.t("Action"))}">
                   <code>${esc(optionLabel(actions, act.action) || JSON.stringify(act))}</code>
-                  ${act.bps != null ? ` (${esc(I18N.formatSpeed(act.bps))})` : ""}${act.server ? ` [${esc(serverNames.get(act.server) || act.server)}]` : ""}${act.category ? ` [${esc(act.category)}]` : ""}
+                  ${act.program ? ` [${esc(act.program)}]` : ""}${act.bps != null ? ` (${esc(I18N.formatSpeed(act.bps))})` : ""}${act.server ? ` [${esc(serverNames.get(act.server) || act.server)}]` : ""}${act.category ? ` [${esc(act.category)}]` : ""}
                   ${missingSrv ? `<div class="field-error">${esc(I18N.t("Server “{name}” does not exist.", { name: targetSrv }))}</div>` : ""}
                 </td>
                 <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${s.enabled ? "ok" : ""}">${s.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
@@ -595,7 +596,9 @@
       const renderScheduleArgs = () => {
         const kind = action.value;
         const field = { id: "sch-arg", param: "arg", trim: true, required: true };
-        if (kind === "speed_limit") {
+        if (kind === "process") {
+          args.innerHTML = uiSelect({ ...field, label: I18N.t("Script"), options: (APP.state.scripts || []).filter(s => !["None","Default"].includes(s)).map(s => [s,s]) });
+        } else if (kind === "speed_limit") {
           args.innerHTML = uiField({ ...field, label: I18N.t("Set Speed Limit (bytes/s)"), type: "number", min: 0, placeholder: "10485760" });
         } else if (kind === "enable_server" || kind === "disable_server") {
           if (!serverNames.size) {

@@ -1581,5 +1581,6 @@
   "Rule categories take precedence": "Regelcategorieën hebben voorrang",
   "Changes apply to new downloads": "Wijzigingen gelden voor nieuwe downloads",
   "Use global proxy settings for NNTP": "Algemene proxyinstellingen gebruiken voor NNTP",
-  "Category aliases (* and ?)": "Categorie-aliassen (* en ?)"
+  "Category aliases (* and ?)": "Categorie-aliassen (* en ?)",
+  "Run a program from the scripts directory": "Programma uit de scriptmap uitvoeren"
 }

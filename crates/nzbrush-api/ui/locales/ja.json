@@ -1581,5 +1581,6 @@
   "Rule categories take precedence": "ルールで指定したカテゴリを優先",
   "Changes apply to new downloads": "変更は次のダウンロードから適用",
   "Use global proxy settings for NNTP": "NNTP に全体のプロキシ設定を使用",
-  "Category aliases (* and ?)": "カテゴリの別名（* と ?）"
+  "Category aliases (* and ?)": "カテゴリの別名（* と ?）",
+  "Run a program from the scripts directory": "スクリプトディレクトリのプログラムを実行"
 }

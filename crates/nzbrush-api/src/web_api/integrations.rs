@@ -668,6 +668,17 @@ pub(super) fn handle_set_schedule(
         "read_rss" => ScheduleAction::ReadRss,
         "backup" => ScheduleAction::Backup,
         "purge_history" => ScheduleAction::PurgeHistory,
+        "process" => {
+            if nzbrush_engine::scripts::scheduled_program(&engine.config_snapshot(), arg).is_err() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({"status":false,"error":"Choose an executable file in the scripts directory"}),
+                );
+            }
+            ScheduleAction::Process {
+                program: arg.into(),
+            }
+        }
         "reset_quota" => ScheduleAction::ResetQuota,
         _ => {
             return (

@@ -98,7 +98,13 @@ pub(crate) async fn dispatch_web_api(
         "set_notification" => handle_set_notification(engine, &params),
         "del_notification" => handle_del_notification(engine, &params),
         "test_notification" => handle_test_notification(engine, &params).await,
-        "set_schedule" => handle_set_schedule(engine, &params),
+        "set_schedule" => {
+            let engine = engine.clone();
+            run_blocking_api("set_schedule", move || {
+                handle_set_schedule(&engine, &params)
+            })
+            .await
+        }
         "del_schedule" => handle_del_schedule(engine, &params),
         "set_rss" => handle_set_rss(engine, &params),
         "del_rss" => handle_del_rss(engine, &params),

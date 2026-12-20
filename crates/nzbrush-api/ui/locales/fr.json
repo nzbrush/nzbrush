@@ -1581,5 +1581,6 @@
   "Rule categories take precedence": "Les catégories des règles sont prioritaires",
   "Changes apply to new downloads": "Les modifications s’appliquent aux nouveaux téléchargements",
   "Use global proxy settings for NNTP": "Utiliser les paramètres de proxy globaux pour NNTP",
-  "Category aliases (* and ?)": "Alias de catégorie (* et ?)"
+  "Category aliases (* and ?)": "Alias de catégorie (* et ?)",
+  "Run a program from the scripts directory": "Exécuter un programme du dossier des scripts"
 }
