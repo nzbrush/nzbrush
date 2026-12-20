@@ -1569,7 +1569,7 @@
   "Category source": "แหล่งหมวดหมู่",
   "Download matching items on first poll": "ดาวน์โหลดรายการที่ตรงกันในการตรวจสอบครั้งแรก",
   "Accept by expression": "ยอมรับตามนิพจน์",
-  "Alternative group (optional)": "กลุ่มตัวเลือก (ไม่บังคับ)",
+  "Alternative group (optional, one NZB at a time)": "กลุ่มตัวเลือก (ไม่บังคับ ครั้งละหนึ่ง NZB)",
   "Score (higher first)": "คะแนน (สูงสุดก่อน)",
   "Standby": "รอสำรอง",
   "Reject version": "ปฏิเสธเวอร์ชันนี้",

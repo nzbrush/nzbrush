@@ -1569,7 +1569,7 @@
   "Category source": "分類來源",
   "Download matching items on first poll": "首次檢查時下載符合條件的項目",
   "Accept by expression": "依運算式接受",
-  "Alternative group (optional)": "候選群組（選填）",
+  "Alternative group (optional, one NZB at a time)": "候選群組（選填，僅單個 NZB）",
   "Score (higher first)": "評分（高分優先）",
   "Standby": "候補中",
   "Reject version": "捨棄此版本",

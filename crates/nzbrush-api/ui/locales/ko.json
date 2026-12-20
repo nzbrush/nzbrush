@@ -1569,7 +1569,7 @@
   "Category source": "카테고리 출처",
   "Download matching items on first poll": "첫 조회 시 일치 항목도 다운로드",
   "Accept by expression": "조건식으로 허용",
-  "Alternative group (optional)": "후보 그룹(선택)",
+  "Alternative group (optional, one NZB at a time)": "후보 그룹(선택, NZB 한 개씩)",
   "Score (higher first)": "점수(높은 순)",
   "Standby": "대기 중",
   "Reject version": "이 버전 제외",

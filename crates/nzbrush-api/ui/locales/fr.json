@@ -1569,7 +1569,7 @@
   "Category source": "Source de la catégorie",
   "Download matching items on first poll": "Télécharger les résultats correspondants au premier relevé",
   "Accept by expression": "Accepter selon une expression",
-  "Alternative group (optional)": "Groupe de variantes (facultatif)",
+  "Alternative group (optional, one NZB at a time)": "Groupe de variantes (facultatif, un NZB à la fois)",
   "Score (higher first)": "Score (ordre décroissant)",
   "Standby": "En réserve",
   "Reject version": "Rejeter cette version",

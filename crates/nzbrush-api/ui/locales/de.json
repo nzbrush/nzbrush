@@ -1569,7 +1569,7 @@
   "Category source": "Kategoriequelle",
   "Download matching items on first poll": "Beim ersten Abruf passende Einträge herunterladen",
   "Accept by expression": "Per Ausdruck akzeptieren",
-  "Alternative group (optional)": "Alternativgruppe (optional)",
+  "Alternative group (optional, one NZB at a time)": "Alternativgruppe (optional, je eine NZB)",
   "Score (higher first)": "Punkte (höchste zuerst)",
   "Standby": "In Reserve",
   "Reject version": "Version ablehnen",

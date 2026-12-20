@@ -1569,7 +1569,7 @@
   "Category source": "カテゴリの取得元",
   "Download matching items on first poll": "初回取得時に一致した項目もダウンロード",
   "Accept by expression": "条件式で許可",
-  "Alternative group (optional)": "候補グループ（任意）",
+  "Alternative group (optional, one NZB at a time)": "候補グループ（任意、NZB 1 件ずつ）",
   "Score (higher first)": "スコア（高い順）",
   "Standby": "待機中",
   "Reject version": "この版を却下",

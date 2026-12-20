@@ -54,7 +54,7 @@
             ${uiSelect({ id: "add-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, I18N.t("Default")] }) })}
             ${uiSelect({ id: "add-pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, I18N.t("Default (inherit)")] }) })}
             <label class="field"><span>${esc(I18N.t("Script"))}</span><select id="add-script"></select></label>
-            <label class="field"><span>${esc(I18N.t("Alternative group (optional)"))}</span><input id="add-dupe-key" maxlength="256" autocomplete="off"></label>
+            <label class="field"><span>${esc(I18N.t("Alternative group (optional, one NZB at a time)"))}</span><input id="add-dupe-key" maxlength="256" autocomplete="off"></label>
             <label class="field"><span>${esc(I18N.t("Score (higher first)"))}</span><input id="add-dupe-score" type="number" min="-2147483648" max="2147483647" step="1" placeholder="0"></label>
           </div>
         </details>
@@ -107,6 +107,7 @@
       const pick = (id) => document.getElementById(id);
       const selText = (el) => el.options[el.selectedIndex] ? el.options[el.selectedIndex].textContent : "";
       const parts = [];
+      if (pick("add-dupe-key")?.value?.trim()) parts.push(pick("add-dupe-key").value.trim() + " · " + (pick("add-dupe-score")?.value || "0"));
       if (pick("add-name").value.trim()) parts.push(I18N.t("Job name"));
       if (pick("add-pw").value) parts.push(I18N.t("Password"));
       if (pick("add-cat").value) parts.push(selText(pick("add-cat")));
