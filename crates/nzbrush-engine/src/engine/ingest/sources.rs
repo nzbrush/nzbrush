@@ -11,6 +11,32 @@ use nzbrush_core::config::DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS;
 use nzbrush_core::state::IndexerApiQuotaReservation;
 use std::time::SystemTime;
 
+// The worker may start the first NZB before the next URL is fetched. Order each
+// group's slots before ingest without moving unrelated entries or tied scores.
+fn rank_rss_candidates<T>(items: &mut [T], rank: impl Fn(&T) -> (Option<String>, i32)) {
+    let mut groups: HashMap<String, Vec<(usize, i32)>> = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        if let (Some(key), score) = rank(item) {
+            groups.entry(key).or_default().push((i, score));
+        }
+    }
+    let mut destination: Vec<usize> = (0..items.len()).collect();
+    for slots in groups.values_mut().filter(|slots| slots.len() > 1) {
+        let positions: Vec<_> = slots.iter().map(|&(i, _)| i).collect();
+        slots.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
+        for (&(source, _), target) in slots.iter().zip(positions) {
+            destination[source] = target;
+        }
+    }
+    for i in 0..items.len() {
+        while destination[i] != i {
+            let j = destination[i];
+            items.swap(i, j);
+            destination.swap(i, j);
+        }
+    }
+}
+
 pub(super) fn is_permanent_watch_ingest_error(err: &NzbError) -> bool {
     match err {
         NzbError::Parse(_)
@@ -968,6 +994,7 @@ impl NzbEngine {
                 Ok(Some(self.secret_store.put_secret(entry_url)?))
             };
 
+            let mut accepted = Vec::new();
             for entry in entries {
                 report.items_seen += 1;
                 let mut item_secrets = secrets.clone();
@@ -1083,6 +1110,25 @@ impl NzbEngine {
                     ..Default::default()
                 };
 
+                accepted.push((
+                    entry,
+                    item_secrets,
+                    safe_url,
+                    safe_guid,
+                    safe_category,
+                    safe_title,
+                    eval,
+                    opts,
+                ));
+            }
+            if feed.dupe_by_media && accepted.len() > 1 {
+                rank_rss_candidates(&mut accepted, |(.., opts)| {
+                    (opts.dupe_key.clone(), opts.dupe_score)
+                });
+            }
+            for (entry, item_secrets, safe_url, safe_guid, safe_category, safe_title, eval, opts) in
+                accepted
+            {
                 match self.add_nzb_url(&entry.url, opts).await {
                     Ok(add_out) if add_out.accepted => {
                         feed_enqueued += 1;
@@ -1224,7 +1270,12 @@ impl NzbEngine {
             &self.active_url_fetch_ids,
             format!("rss-recheck-{}", uuid::Uuid::new_v4().simple()),
         );
-        let matched = reevaluate_stored_feed_items(&self.store, &feed)?;
+        let mut matched = reevaluate_stored_feed_items(&self.store, &feed)?;
+        if feed.dupe_by_media && matched.len() > 1 {
+            rank_rss_candidates(&mut matched, |(item, eval)| {
+                crate::rss::media_candidate(&feed, &item.title, eval.matched_rule_index)
+            });
+        }
         let mut added = Vec::new();
         for (mut item, eval) in matched {
             let fetch_url = if let Some(ref sec_ref) = item.url_secret_ref {
@@ -1658,4 +1709,20 @@ mod tests {
         assert!(fname2.ends_with(".NZB.BZ2"), "fname2={fname2}");
         assert!(fname2.len() <= 255, "fname2 len={}", fname2.len());
     }
+}
+
+#[test]
+fn rss_candidates_rank_stably_in_place_before_fetching_any_urls() {
+    let mut items = [
+        ('a', 0, 1),
+        ('b', 1, 2),
+        ('a', 1, 3),
+        ('-', 99, 4),
+        ('b', 2, 5),
+        ('a', 1, 6),
+    ];
+    rank_rss_candidates(&mut items, |&(k, score, _)| {
+        ((k != '-').then(|| k.to_string()), score)
+    });
+    assert_eq!(items.map(|(_, _, id)| id), [3, 5, 6, 4, 2, 1]);
 }
