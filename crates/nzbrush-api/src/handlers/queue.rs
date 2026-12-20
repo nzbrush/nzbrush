@@ -12,6 +12,18 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+// *Arr converts these decimal MiB strings back to bytes, unlike the rounded
+// human-readable size labels. 1/2^20 = 5^20/10^20, so no rounding is needed.
+fn wire_mb(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    let fraction = u128::from(bytes % MIB) * 5u128.pow(20);
+    let mut value = format!("{}.{fraction:020}", bytes / MIB);
+    // Preserve at least two decimal places, including the legacy "0.00".
+    let keep = value.trim_end_matches('0').len().max(value.len() - 18);
+    value.truncate(keep);
+    value
+}
+
 pub(super) fn is_password_failure_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("archive requires a password") || lower.contains("tried password sources:")
@@ -567,7 +579,7 @@ fn handle_queue_sync(
                 slot["status"] = json!("Fetching");
                 slot["activity"] = json!("Fetching");
                 slot["needs_password"] = json!(false);
-                slot["mbmissing"] = json!(format!("{:.2}", p.missing_bytes as f64 / 1_048_576.0));
+                slot["mbmissing"] = json!(wire_mb(p.missing_bytes));
             }
             slot
         })
@@ -642,8 +654,8 @@ fn handle_queue_sync(
         "bytes_left": left_bytes,
         "page_bytes_total": page_bytes_total,
         "page_bytes_left": page_bytes_left,
-        "mb": format!("{:.2}", total_bytes as f64 / 1_048_576.0),
-        "mbleft": format!("{:.2}", left_bytes as f64 / 1_048_576.0),
+        "mb": wire_mb(total_bytes),
+        "mbleft": wire_mb(left_bytes),
         "noofslots": total_slots,
         "noofslots_total": total_unfiltered,
         "start": effective_start,
@@ -709,8 +721,8 @@ fn job_to_queue_slot(
         "bytes_total": j.bytes_total,
         "bytes_downloaded": j.bytes_downloaded,
         "bytes_left": left,
-        "mb": format!("{:.2}", j.bytes_total as f64 / 1_048_576.0),
-        "mbleft": format!("{:.2}", left as f64 / 1_048_576.0),
+        "mb": wire_mb(j.bytes_total),
+        "mbleft": wire_mb(left),
         "mbmissing": "0.00",
         "percentage": pct.to_string(),
         "size": format_mb(j.bytes_total),
@@ -907,10 +919,10 @@ fn handle_get_files_sync(
                 "nzf_id": format!("{}_{}", f.nzo_id, f.file_index),
                 "filename": f.filename,
                 "status": if finished { "finished" } else { "active" },
-                "bytes": format!("{:.2}", f.declared_bytes as f64),
+                "bytes": format!("{}.00", f.declared_bytes),
                 "bytes_left": bytes_left,
-                "mb": format!("{:.2}", f.declared_bytes as f64 / 1_048_576.0),
-                "mbleft": format!("{:.2}", bytes_left as f64 / 1_048_576.0),
+                "mb": wire_mb(f.declared_bytes),
+                "mbleft": wire_mb(bytes_left),
                 "age": job_age,
                 "is_par2": f.is_par2,
             })

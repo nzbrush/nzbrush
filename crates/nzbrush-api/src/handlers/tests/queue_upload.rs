@@ -44,6 +44,31 @@ async fn test_addfile_malformed_returns_200_and_records_warnings() {
 }
 
 #[tokio::test]
+async fn queue_and_files_preserve_sub_mib_byte_counts_for_media_clients() {
+    let api = TestApiHarness::new(false).await;
+    api.engine.pause_global(None).await;
+    let xml = r#"<nzb><file subject="small.mkv yEnc (1/1)" poster="user" date="1700000000">
+        <groups><group>alt.test</group></groups>
+        <segments><segment bytes="65536" number="1">test@example.invalid</segment></segments>
+    </file></nzb>"#;
+    let response = api
+        .upload_nzb("mode=addfile", "name", "small.nzb", xml)
+        .await;
+    let id = response["nzo_ids"][0].as_str().unwrap();
+    let queue = api.get_json("mode=queue").await;
+    let files = api.get_json(&format!("mode=get_files&value={id}")).await;
+    for row in [
+        &queue["queue"],
+        &queue["queue"]["slots"][0],
+        &files["files"][0],
+    ] {
+        for field in ["mb", "mbleft"] {
+            assert_eq!(row[field], "0.0625");
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_incomplete_label_and_queue_schema_fields() {
     let api = TestApiHarness::new(true).await;
     let engine = &api.engine;
@@ -219,7 +244,7 @@ async fn test_history_status_and_server_stats_schema() {
     let mut rec = test_history_record("hist-1", "SampleJob", "Completed", now);
     rec.nzb_name = "sample.nzb".into();
     rec.script = "dump.sh".into();
-    rec.bytes = 1_048_576;
+    rec.bytes = 65_536;
     rec.storage = "/tmp/complete/SampleJob".into();
     rec.path = "/tmp/incomplete/SampleJob".into();
     rec.download_time = 2;
@@ -254,7 +279,8 @@ async fn test_history_status_and_server_stats_schema() {
     let slot = &hist["slots"][0];
     assert_eq!(slot["retry"], false);
     assert_eq!(slot["script_line"], "second line of script output");
-    assert_eq!(slot["downloaded"], 1_048_576);
+    assert_eq!(slot["downloaded"], 65_536);
+    assert_eq!(slot["bytes"], 65_536);
     assert_eq!(slot["loaded"], false);
     assert_eq!(slot["md5sum"], "abcdef0123456789");
 

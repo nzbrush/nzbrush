@@ -956,8 +956,8 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
         assert!(left < *fx.vol_sizes.iter().max().unwrap());
         assert_eq!(total, manifest);
         assert_eq!(
-            slot["mbmissing"],
-            format!("{:.2}", fx.missing_seg.bytes as f64 / 1_048_576.0)
+            slot["mbmissing"].as_str().unwrap().parse::<f64>().unwrap() * 1_048_576.0,
+            fx.missing_seg.bytes as f64
         );
         let hist = get_mode(endpoint, "history").await;
         assert!(
