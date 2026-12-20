@@ -5,7 +5,7 @@
 //! (LZ77 + 1..=4-channel Audio + Canonical Huffman) over [`ChunkedBitReader`] with atomic
 //! LZ checkpoints and bounded PPMd lookahead across volume split boundaries.
 
-use super::super::bitstream::{BitSource, ChunkedBitReader};
+use super::super::bitstream::ChunkedBitReader;
 use super::super::crypto::is_cancelled;
 use super::super::vm::VM_MEMSIZE;
 use super::rar20::Rar20Decoder;
@@ -212,7 +212,6 @@ impl Rar4StreamDecoder {
                 max_decoded_guard,
                 stream_ended,
             } => {
-                dec.window.ensure_allocated();
                 let mut cancel_tick = 0u32;
                 while !*stream_ended {
                     if (cancel_tick & 0x3FFF) == 0 && is_cancelled(cancel) {
@@ -220,19 +219,11 @@ impl Rar4StreamDecoder {
                     }
                     cancel_tick = cancel_tick.wrapping_add(1);
 
-                    if !dec.tables_ready && !dec.ppm_mode {
-                        let mark = self.br.checkpoint();
-                        if let Err(err) = dec.read_tables29(&mut self.br) {
-                            if self.br.needs_more_input() {
-                                self.br.restore(mark);
-                                break;
-                            }
-                            return Err(err);
-                        }
+                    if !dec.prepare_chunk(&mut self.br)? {
+                        break;
                     }
                     if dec.vm.has_pending_filters()
-                        && dec.written_file_size + (dec.window.pending_bytes() as u64)
-                            >= self.unpacked_size
+                        && dec.reached_output_size(self.unpacked_size)
                         && dec.has_ready_pending_filter()
                     {
                         if let Err(e) = dec.flush_output(&mut writer, false) {
@@ -250,18 +241,10 @@ impl Rar4StreamDecoder {
                     }
 
                     let at_expected_no_filters = !dec.vm.has_pending_filters()
-                        && dec.written_file_size + (dec.window.pending_bytes() as u64)
-                            >= self.unpacked_size;
+                        && dec.reached_output_size(self.unpacked_size);
                     if at_expected_no_filters {
                         if self.br.is_eof() {
-                            if !dec.ppm_mode && matches!(dec.main_tbl.decode(&mut self.br), Ok(256))
-                            {
-                                if let Ok(0) = self.br.read_bits(1) {
-                                    if let Ok(bit1) = self.br.read_bits(1) {
-                                        dec.tables_ready = bit1 == 0;
-                                    }
-                                }
-                            }
+                            dec.consume_optional_end(&mut self.br);
                             *stream_ended = true;
                         }
                         break;
@@ -341,7 +324,7 @@ impl Rar4StreamDecoder {
                             return Err(writer.take_err(e));
                         }
                     }
-                    if !dec.vm.has_pending_filters() && dec.window.pending_bytes() > 0 {
+                    if dec.can_flush_unfiltered() {
                         if let Err(e) = dec.flush_output(&mut writer, false) {
                             self.output_failed = true;
                             return Err(writer.take_err(e));
@@ -351,16 +334,8 @@ impl Rar4StreamDecoder {
                 Ok(Rar4StreamStatus::Ok)
             }
             Rar4StreamEngine::Rar20 { dec, produced } => {
-                dec.window.ensure_allocated();
-                if !dec.tables_ready {
-                    let mark = self.br.checkpoint();
-                    if let Err(e) = dec.read_tables20(&mut self.br) {
-                        if self.br.needs_more_input() {
-                            self.br.restore(mark);
-                            return Ok(Rar4StreamStatus::Ok);
-                        }
-                        return Err(e);
-                    }
+                if !dec.prepare_chunk(&mut self.br)? {
+                    return Ok(Rar4StreamStatus::Ok);
                 }
 
                 let mut cancel_tick = 0u32;
@@ -387,11 +362,9 @@ impl Rar4StreamDecoder {
                     }
                 }
 
-                if dec.window.pending_bytes() > 0 {
-                    if let Err(e) = dec.window.flush_to(&mut writer) {
-                        self.output_failed = true;
-                        return Err(writer.take_err(e));
-                    }
+                if let Err(e) = dec.flush_pending(&mut writer) {
+                    self.output_failed = true;
+                    return Err(writer.take_err(e));
                 }
                 if *produced == self.unpacked_size {
                     self.finished = true;
@@ -459,11 +432,9 @@ impl Rar4StreamDecoder {
                 }
             }
             Rar4StreamEngine::Rar20 { dec, produced } => {
-                if dec.window.pending_bytes() > 0 {
-                    if let Err(e) = dec.window.flush_to(&mut writer) {
-                        self.output_failed = true;
-                        return Err(writer.take_err(e));
-                    }
+                if let Err(e) = dec.flush_pending(&mut writer) {
+                    self.output_failed = true;
+                    return Err(writer.take_err(e));
                 }
                 if *produced != self.unpacked_size {
                     return Err(NzbError::Archive(format!(

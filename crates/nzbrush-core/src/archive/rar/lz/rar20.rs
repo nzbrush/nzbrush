@@ -40,7 +40,7 @@ const DBITS20: [usize; 48] = [
 /// Stateful streaming RAR 2.0 / RAR 2.6 (`UnpVer == 20` or `26`) LZ77 + Audio + Canonical Huffman
 /// decoder with a fixed 1 MiB circular sliding window and spec-accurate circular `old_dist` ring buffer.
 pub struct Rar20Decoder {
-    pub(super) window: SlidingWindow,
+    window: SlidingWindow,
     old_table: [u8; MAX_TABLE20_SIZE],
     main_tbl: CanonHuff,
     dist_tbl: CanonHuff,
@@ -65,6 +65,28 @@ impl Default for Rar20Decoder {
 }
 
 impl Rar20Decoder {
+    pub(super) fn prepare_chunk(&mut self, br: &mut ChunkedBitReader) -> Result<bool> {
+        self.window.ensure_allocated();
+        if !self.tables_ready {
+            let mark = br.checkpoint();
+            if let Err(e) = self.read_tables20(br) {
+                if br.needs_more_input() {
+                    br.restore(mark);
+                    return Ok(false);
+                }
+                return Err(e);
+            }
+        }
+
+        Ok(true)
+    }
+    pub(super) fn flush_pending<W: Write>(&mut self, out: &mut W) -> Result<()> {
+        if self.window.pending_bytes() > 0 {
+            self.window.flush_to(out)?;
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self {
             window: SlidingWindow::new(RAR20_WINDOW_SIZE),

@@ -49,11 +49,11 @@ pub struct Rar29Decoder {
     legacy15: Option<Box<super::rar15::Decoder>>,
     pub(super) window: SlidingWindow,
     old_table: [u8; 404],
-    pub(super) main_tbl: CanonHuff,
+    main_tbl: CanonHuff,
     dist_tbl: CanonHuff,
     low_dist_tbl: CanonHuff,
     rep_len_tbl: CanonHuff,
-    pub(super) tables_ready: bool,
+    tables_ready: bool,
     old_dist: [usize; 4],
     last_dist: usize,
     last_length: usize,
@@ -73,6 +73,40 @@ impl Default for Rar29Decoder {
 }
 
 impl Rar29Decoder {
+    pub(super) fn prepare_chunk(&mut self, br: &mut ChunkedBitReader) -> Result<bool> {
+        self.window.ensure_allocated();
+        if !self.tables_ready && !self.ppm_mode {
+            let mark = br.checkpoint();
+            if let Err(err) = self.read_tables29(br) {
+                if br.needs_more_input() {
+                    br.restore(mark);
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+        }
+
+        Ok(true)
+    }
+    pub(super) fn consume_optional_end<B: BitSource>(&mut self, br: &mut B) {
+        if self.ppm_mode {
+            return;
+        }
+        if let Ok(256) = self.main_tbl.decode(br) {
+            if let Ok(0) = br.read_bits(1) {
+                if let Ok(bit1) = br.read_bits(1) {
+                    self.tables_ready = bit1 == 0;
+                }
+            }
+        }
+    }
+    pub(super) fn reached_output_size(&self, expected: u64) -> bool {
+        self.written_file_size + self.window.pending_bytes() as u64 >= expected
+    }
+    pub(super) fn can_flush_unfiltered(&self) -> bool {
+        !self.vm.has_pending_filters() && self.window.pending_bytes() > 0
+    }
+
     pub(crate) fn decode_legacy15<R: Read, W: Write>(
         &mut self,
         reader: R,
@@ -574,13 +608,7 @@ impl Rar29Decoder {
                 // Consume an optional trailing `sym == 256` end-of-block marker (preserving
                 // `tables_ready` for solid archives), but stop cleanly on EOF, trailing zero
                 // bits in the final byte, or AES-128-CBC padding bytes.
-                if let Ok(256) = self.main_tbl.decode(br) {
-                    if let Ok(0) = br.read_bits(1) {
-                        if let Ok(bit1) = br.read_bits(1) {
-                            self.tables_ready = bit1 == 0;
-                        }
-                    }
-                }
+                self.consume_optional_end(br);
                 break;
             }
             let mut sym = self.main_tbl.decode(br)? as usize;
