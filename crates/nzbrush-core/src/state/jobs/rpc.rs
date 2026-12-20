@@ -100,7 +100,16 @@ impl StateStore {
         let dupe = command == "groupdupedelete";
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        let changed=tx.execute("UPDATE jobs SET status='Deleted',paused=0,completed_at=unixepoch() WHERE nzo_id=?1 AND ((?2 AND status='Verifying') OR (NOT ?2 AND status IN ('Queued','Paused'))) AND published=0",params![id,command=="postdelete"]).map_err(db_err)?;
+        let changed = tx
+            .execute(
+                "UPDATE jobs SET status='Deleted',paused=0,completed_at=unixepoch()
+             WHERE nzo_id=?1 AND published=0 AND
+                ((?2 AND status='Verifying') OR
+                 (NOT ?2 AND (status IN ('Queued','Paused') OR
+                  (status='Fetching' AND EXISTS(SELECT 1 FROM pending_fetches WHERE nzo_id=?1)))))",
+                params![id, command == "postdelete"],
+            )
+            .map_err(db_err)?;
         if changed != 1 {
             return Ok(false);
         }
@@ -109,10 +118,38 @@ impl StateStore {
         tx.commit().map_err(db_err)?;
         Ok(true)
     }
-    pub fn rpc_return_deleted(&self, id: &str) -> Result<bool> {
+    pub fn rpc_fetch_tombstone(&self, id: &str) -> Result<Option<PendingFetch>> {
+        self.read_conn().query_row("SELECT p.raw_url,p.opts_json FROM pending_fetches p JOIN jobs j USING(nzo_id)
+            JOIN history h USING(nzo_id) WHERE p.nzo_id=? AND j.status='Deleted' AND h.status='Deleted'",[id],
+            |r|Ok(PendingFetch{raw_url:r.get(0)?,opts_json:r.get(1)?})).optional().map_err(db_err)
+    }
+    pub fn is_pending_fetch(&self, id: &str) -> Result<bool> {
+        self.read_conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE nzo_id=? AND status='Fetching')",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
+
+    pub fn rpc_return_deleted(&self, id: &str, fetching: bool) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        if tx.execute("UPDATE jobs SET status='Queued',paused=0,completed_at=NULL,priority=CASE WHEN priority=-2 THEN 0 ELSE priority END WHERE nzo_id=?1 AND status='Deleted' AND published=0 AND EXISTS(SELECT 1 FROM job_payloads WHERE nzo_id=?1)",[id]).map_err(db_err)?!=1{return Ok(false)}
+        if tx
+            .execute(
+                "UPDATE jobs SET status=CASE WHEN ?2 THEN 'Fetching' ELSE 'Queued' END,
+            paused=0,completed_at=NULL,priority=CASE WHEN priority=-2 THEN 0 ELSE priority END
+            WHERE nzo_id=?1 AND status='Deleted' AND published=0
+            AND ((?2 AND EXISTS(SELECT 1 FROM pending_fetches WHERE nzo_id=?1))
+                OR (NOT ?2 AND EXISTS(SELECT 1 FROM job_payloads WHERE nzo_id=?1)))",
+                params![id, fetching],
+            )
+            .map_err(db_err)?
+            != 1
+        {
+            return Ok(false);
+        }
         if tx
             .execute(
                 "DELETE FROM history WHERE nzo_id=? AND status='Deleted'",

@@ -274,6 +274,9 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
                 .ok()?
                 .started()
                 .is_some(),
+            "historyredownload" if e.state_store().rpc_fetch_tombstone(key).ok()?.is_some() => {
+                e.rpc_return_deleted(key).ok()?
+            }
             "historyredownload" => {
                 tokio::runtime::Handle::current()
                     .block_on(e.rpc_redownload(key))

@@ -397,6 +397,7 @@ impl NzbEngine {
             restart_requested: AtomicBool::new(false),
             restart_notify: Arc::new(tokio::sync::Notify::new()),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
+            rpc_fetch_changed: tokio::sync::Notify::new(),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             scheduled_programs: Mutex::default(),
             drain_interrupt_notify: Arc::new(tokio::sync::Notify::new()),

@@ -866,6 +866,11 @@ impl StateStore {
                 raw_url TEXT NOT NULL,
                 opts_json TEXT NOT NULL
             );
+            CREATE TRIGGER IF NOT EXISTS trg_rpc_deleted_fetch_cleanup AFTER DELETE ON history
+            WHEN OLD.status='Deleted' AND EXISTS(SELECT 1 FROM jobs WHERE nzo_id=OLD.nzo_id AND status='Deleted')
+            BEGIN
+                DELETE FROM pending_fetches WHERE nzo_id = OLD.nzo_id;
+            END;
             CREATE TRIGGER IF NOT EXISTS trg_retry_sources_history_del AFTER DELETE ON history
             BEGIN
                 DELETE FROM retry_sources WHERE nzo_id = OLD.nzo_id;

@@ -60,10 +60,17 @@ impl NzbEngine {
             {
                 return Ok(false);
             }
-            return self.delete_job(id, true);
+            let removed = self.delete_job(id, true)?;
+            if removed && job.status == JobStatus::Fetching {
+                self.rpc_fetch_changed.notify_waiters();
+            }
+            return Ok(removed);
         }
         let done = self.store.rpc_soft_delete(id, cmd)?;
         if done {
+            if job.status == JobStatus::Fetching {
+                self.rpc_fetch_changed.notify_waiters();
+            }
             self.clear_resume_pause_state(id);
             self.clear_clean_resume_cache_for_job(id);
             self.notify_queue();
@@ -110,9 +117,15 @@ impl NzbEngine {
         Ok(())
     }
 
-    pub fn rpc_return_deleted(&self, id: &str) -> Result<bool> {
+    pub fn rpc_return_deleted(self: &Arc<Self>, id: &str) -> Result<bool> {
+        let Some(_drain) = self.rpc_drain(id) else {
+            return Ok(false);
+        };
         let _gate = self.restore_gate.read();
-        let done = self.store.rpc_return_deleted(id)?;
+        if let Some(pf) = self.store.rpc_fetch_tombstone(id)? {
+            return self.rpc_resume_fetch(id, pf);
+        }
+        let done = self.store.rpc_return_deleted(id, false)?;
         if done {
             self.clear_resume_pause_state(id);
             self.notify_queue()

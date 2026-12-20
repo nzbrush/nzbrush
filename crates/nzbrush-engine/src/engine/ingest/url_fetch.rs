@@ -401,38 +401,7 @@ impl NzbEngine {
         let cfg = self.config_snapshot();
         for (job, pending) in fetching_jobs {
             if let Some(pf) = pending {
-                let source = PersistedFetchSource::from_db_string(&pf.raw_url);
-                let safe_url = source.display_url();
-                let mut opts: AddJobOptions =
-                    serde_json::from_str(&pf.opts_json).unwrap_or_default();
-                resolve_fetch_opts_fields(
-                    &mut opts.password,
-                    &mut opts.indexer_header_pw,
-                    &self.secret_store,
-                );
-                let (mut initial_defaults, _, _) =
-                    PlaceholderInitialDefaults::compute(&cfg, &safe_url, &opts);
-                initial_defaults.failure_url = job.failure_url.clone();
-                // Only promote placeholder row values into `opts` when the user actually modified
-                // them away from the initial placeholder defaults, keeping `opts_json`'s `None`s
-                // intact so `X-DNZB-Category` still inherits category `pp`, `priority`, and `script`.
-                initial_defaults.apply_user_edits(&mut opts, &job);
-                let current_defaults = PlaceholderInitialDefaults {
-                    name: job.name.clone(),
-                    category: job.category.clone(),
-                    priority: job.priority,
-                    pp_level: job.pp_level,
-                    script: job.script.clone(),
-                    password: job.password.clone(),
-                    failure_url: job.failure_url.clone(),
-                };
-                tracing::info!(
-                    component = "ingest",
-                    nzo_id = %job.nzo_id,
-                    url = %redact_braced_passwords(&safe_url),
-                    "Resuming pending async URL fetch after restart"
-                );
-                self.spawn_url_fetch_task(job.nzo_id, source, opts, current_defaults);
+                self.resume_fetching_job(&cfg, job, pf);
             } else {
                 let eng = Arc::clone(self);
                 let nzo_id = job.nzo_id;
@@ -462,6 +431,82 @@ impl NzbEngine {
         }
     }
 
+    pub(in crate::engine) fn rpc_resume_fetch(
+        self: &Arc<Self>,
+        id: &str,
+        pf: nzbrush_core::state::PendingFetch,
+    ) -> Result<bool> {
+        // Called on the blocking RPC pool with restore_gate.read and a per-ID
+        // admission guard. Never re-use an ID while an older fetch can commit.
+        let start = std::time::Instant::now();
+        while self.active_url_fetch_ids.lock().contains(id) {
+            if start.elapsed() >= Duration::from_secs(5) {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let cfg = self.config_snapshot();
+        // Scrubbed backups contain only a display URL. They cannot be replayed.
+        let Ok(source) = serde_json::from_str::<PersistedFetchSource>(&pf.raw_url) else {
+            return Ok(false);
+        };
+        if source
+            .resolve_for_outbound(&cfg, &self.secret_store)
+            .is_err()
+            || serde_json::from_str::<AddJobOptions>(&pf.opts_json).is_err()
+            || self.is_shutdown_requested()
+            || !self.store.rpc_return_deleted(id, true)?
+        {
+            return Ok(false);
+        }
+        let Some(job) = self.store.get_job(id)? else {
+            return Ok(false);
+        };
+        self.clear_resume_pause_state(id);
+        self.resume_fetching_job(&cfg, job, pf);
+        self.notify_queue();
+        Ok(true)
+    }
+
+    fn resume_fetching_job(
+        self: &Arc<Self>,
+        cfg: &Config,
+        job: JobRecord,
+        pf: nzbrush_core::state::PendingFetch,
+    ) {
+        let source = PersistedFetchSource::from_db_string(&pf.raw_url);
+        let safe_url = source.display_url();
+        let mut opts: AddJobOptions = serde_json::from_str(&pf.opts_json).unwrap_or_default();
+        resolve_fetch_opts_fields(
+            &mut opts.password,
+            &mut opts.indexer_header_pw,
+            &self.secret_store,
+        );
+        let (mut initial_defaults, _, _) =
+            PlaceholderInitialDefaults::compute(cfg, &safe_url, &opts);
+        initial_defaults.failure_url = job.failure_url.clone();
+        // Only promote placeholder row values into `opts` when the user actually modified
+        // them away from the initial placeholder defaults, keeping `opts_json`'s `None`s
+        // intact so `X-DNZB-Category` still inherits category `pp`, `priority`, and `script`.
+        initial_defaults.apply_user_edits(&mut opts, &job);
+        let current_defaults = PlaceholderInitialDefaults {
+            name: job.name.clone(),
+            category: job.category.clone(),
+            priority: job.priority,
+            pp_level: job.pp_level,
+            script: job.script.clone(),
+            password: job.password.clone(),
+            failure_url: job.failure_url.clone(),
+        };
+        tracing::info!(
+            component = "ingest",
+            nzo_id = %job.nzo_id,
+            url = %redact_braced_passwords(&safe_url),
+            "Resuming pending async URL fetch from persisted request"
+        );
+        self.spawn_url_fetch_task(job.nzo_id, source, opts, current_defaults);
+    }
+
     fn spawn_url_fetch_task(
         self: &Arc<Self>,
         bg_nzo_id: String,
@@ -472,8 +517,13 @@ impl NzbEngine {
         let eng = Arc::clone(self);
         let safe_url = source.display_url();
         let log_url = redact_braced_passwords(&safe_url);
-        let fetch_guard =
-            ActiveUrlFetchGuard::enter(Arc::clone(&eng.active_url_fetch_ids), bg_nzo_id.clone());
+        if !eng.active_url_fetch_ids.lock().insert(bg_nzo_id.clone()) {
+            return;
+        }
+        let fetch_guard = ActiveUrlFetchGuard {
+            active_ids: Arc::clone(&eng.active_url_fetch_ids),
+            nzo_id: bg_nzo_id.clone(),
+        };
         tokio::spawn(async move {
             let _fetch_guard = fetch_guard;
             if eng.is_shutdown_requested() || eng.cancelled_jobs.lock().contains(&bg_nzo_id) {
@@ -523,6 +573,10 @@ impl NzbEngine {
                 Arc::new(move || {
                     if eng_check.is_shutdown_requested()
                         || eng_check.cancelled_jobs.lock().contains(&nzo_id_check)
+                        || !eng_check
+                            .store
+                            .is_pending_fetch(&nzo_id_check)
+                            .unwrap_or(false)
                     {
                         return Err("Download cancelled".to_string());
                     }
@@ -555,7 +609,20 @@ impl NzbEngine {
                 if eng.is_shutdown_requested() {
                     return;
                 }
+                let retired = async {
+                    loop {
+                        let changed = eng.rpc_fetch_changed.notified();
+                        tokio::pin!(changed);
+                        changed.as_mut().enable();
+                        if !eng.store.is_pending_fetch(&bg_nzo_id).unwrap_or(false) {
+                            return;
+                        }
+                        changed.await;
+                    }
+                };
                 tokio::select! {
+                    biased;
+                    _=retired=>return,
                     res = fetch_nzb_url_scheduled_with_check(
                         &url,
                         &proxy,
@@ -926,6 +993,100 @@ mod tests {
             }
         });
         (port, hits, handle)
+    }
+
+    #[tokio::test]
+    async fn rpc_fetching_delete_stops_inflight_and_only_explicit_return_replays_secret() {
+        const SAMPLE: &[u8] = br#"<nzb><file poster="p" date="1700000000" subject="test.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="100" number="1">seg@test</segment></segments></file></nzb>"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/download?apikey=rpc-sentinel-58",
+            listener.local_addr().unwrap()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.proxy.no_proxy = vec!["*".into()];
+        let eng = NzbEngine::new(cfg).unwrap();
+        let add = || {
+            eng.enqueue_add_url_async(url.clone(), Default::default())
+                .unwrap()
+        };
+        let accept = || async {
+            let (mut s, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("rpc-sentinel-58"));
+            s
+        };
+        let id = add();
+        let mut first = accept().await;
+        assert!(eng.rpc_delete_group(&id, "groupdelete").unwrap());
+        let pf = eng.store.rpc_fetch_tombstone(&id).unwrap().unwrap();
+        assert!(!pf.raw_url.contains("rpc-sentinel-58"));
+        let source = PersistedFetchSource::from_db_string(&pf.raw_url);
+        let reference = source.secret_ref().unwrap();
+        assert!(eng.secret_store.get_secret(reference).unwrap().is_some());
+        eng.recover_pending_fetches();
+        assert!(eng.list_active_jobs().unwrap().is_empty());
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), first.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap_or(0),
+            0
+        );
+        let path = dir.path().join("snapshot.db");
+        eng.backup_state_db(&path).unwrap();
+        let db = std::fs::read(path).unwrap();
+        for needle in ["rpc-sentinel-58", reference] {
+            assert!(!db.windows(needle.len()).any(|w| w == needle.as_bytes()));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(eng.rpc_return_deleted(&id).unwrap());
+        assert!(!eng.rpc_return_deleted(&id).unwrap());
+        eng.recover_pending_fetches();
+        let mut second = accept().await;
+        let reply=format!("HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",SAMPLE.len());
+        second.write_all(reply.as_bytes()).await.unwrap();
+        second.write_all(SAMPLE).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while eng.active_url_fetch_ids.lock().contains(&id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(eng.get_job(&id).unwrap().unwrap().status, JobStatus::Queued);
+        assert!(eng.get_history_item(&id).unwrap().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(eng.secret_store.get_secret(reference).unwrap().is_none());
+        let other = add();
+        let _third = accept().await;
+        assert!(eng.rpc_delete_group(&other, "groupdelete").unwrap());
+        let source = PersistedFetchSource::from_db_string(
+            &eng.store
+                .rpc_fetch_tombstone(&other)
+                .unwrap()
+                .unwrap()
+                .raw_url,
+        );
+        let reference = source.secret_ref().unwrap();
+        assert!(eng.rpc_final_history_delete(&other).unwrap());
+        assert!(eng.get_job(&other).unwrap().is_none());
+        assert!(eng.secret_store.get_secret(reference).unwrap().is_none());
+        assert!(!eng.rpc_return_deleted(&other).unwrap());
     }
 
     #[tokio::test]
