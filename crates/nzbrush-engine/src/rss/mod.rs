@@ -808,6 +808,29 @@ fn evaluate(
     RssEvalOutcome::rejected(None, warnings)
 }
 
+/// Use the same runtime parser for the CLI and WebUI migration pathways.
+/// A skipped reject/require rule could turn a narrow feed into an unrestricted
+/// one, so reject the entire filter set and require deliberate reconfiguration.
+pub fn validate_imported_feeds(
+    cfg: &mut Config,
+    report: &mut nzbrush_core::migrate::MigrationReport,
+) {
+    for (index, feed) in cfg.rss_feeds.iter_mut().enumerate() {
+        if feed
+            .filters
+            .iter()
+            .any(|rule| validate_rss_rule(&rule.pattern, rule.action).is_err())
+        {
+            feed.filters.clear();
+            feed.enabled = false;
+            report.warnings.push(format!(
+                "RSS feed #{} disabled: invalid or unsupported NZBGet expression, rules cleared",
+                index + 1
+            ));
+        }
+    }
+}
+
 /// Expressions use OR of AND clauses. Text predicates retain the existing
 /// wildcard and regex syntax. Do not allow querying signed URL fields.
 pub fn validate_rss_rule(

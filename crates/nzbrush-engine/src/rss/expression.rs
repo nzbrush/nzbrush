@@ -1,5 +1,5 @@
-//! NZBGet-style RSS search terms. Operators and parentheses are separate
-//! whitespace-delimited tokens, so regex operators within a term stay intact.
+//! NZBGet-style RSS search terms. Keep regex terms intact when splitting
+//! compact groups and alternations in ordinary word queries.
 use super::{parse_age_spec, parse_size_spec, ParsedRssEntry};
 use regex::{Regex, RegexBuilder};
 use std::{cell::RefCell, collections::VecDeque, sync::OnceLock};
@@ -17,7 +17,32 @@ pub(super) fn matching(
     now: i64,
     groups: &mut Vec<String>,
 ) -> Result<bool, String> {
-    let tokens: Vec<_> = source.split_whitespace().collect();
+    let mut tokens = Vec::new();
+    for word in source.split_whitespace() {
+        let term = word.strip_prefix(['-', '+']).unwrap_or(word);
+        if term.starts_with(['$', '@'])
+            || term
+                .split_once(':')
+                .is_some_and(|(_, body)| body.starts_with(['$', '@']))
+        {
+            tokens.push(word);
+            continue;
+        }
+        let mut start = 0;
+        for (at, _) in word.match_indices(['(', ')', '|']) {
+            if at < start {
+                continue;
+            }
+            if at > start {
+                tokens.push(&word[start..at]);
+            }
+            start = at + if word[at..].starts_with("||") { 2 } else { 1 };
+            tokens.push(&word[at..start]);
+        }
+        if start < word.len() {
+            tokens.push(&word[start..]);
+        }
+    }
     if tokens.len() > 96 {
         return Err("Too many RSS tokens".into());
     }
@@ -337,6 +362,10 @@ mod tests {
             |p: &str| rss_expression(Some(&entry), &format!("nzbget:{p}"), 100 + 3600 * 5).unwrap();
         for s in [
             "Orbit Trav* S02E## -sample ( 2160p | 1080p )",
+            "Orbit (2160p|1080p) -sample",
+            "Orbit ((720p|1080p)|480p) web-dl",
+            "title:$(720p|1080p)",
+            "$(720p|1080p)",
             "category:*HD* age:>=3h age:<1d size:>1GB size:<=1.5G",
             r"$orbit.*\.s02e[0-9]+ season:=2 episode:>4",
             "imdbid:=1234567 rating:>8.2 rating:<85",

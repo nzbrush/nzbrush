@@ -211,6 +211,23 @@ mod tests {
     use super::*;
     use crate::rss::{evaluate_feed, parse_rss_xml, validate_rss_rule};
     #[test]
+    fn imported_rss_drops_whole_invalid_set_without_reporting_private_filter_text() {
+        let config="Feed1.URL=https://example.test/rss\nFeed1.Filter=R: unknown:secret % A: *\nFeed2.URL=https://example.test/rss2\nFeed2.Filter=Q: (1080p|720p) % A: title:$(720p|1080p)\nFeed3.URL=https://example.test/rss3\nFeed3.Filter=A: $[";
+        let (mut cfg, mut report) =
+            nzbrush_core::migrate::import_legacy_ini(config, std::path::PathBuf::from("/test"))
+                .unwrap();
+        crate::rss::validate_imported_feeds(&mut cfg, &mut report);
+        assert_eq!(cfg.rss_feeds.len(), 3);
+        for i in [0, 2] {
+            assert!(!cfg.rss_feeds[i].enabled);
+            assert!(cfg.rss_feeds[i].filters.is_empty())
+        }
+        assert!(cfg.rss_feeds[1].enabled);
+        assert_eq!(cfg.rss_feeds[1].filters.len(), 2);
+        assert_eq!(report.warnings.len(), 2);
+        assert!(!report.warnings.join(" ").contains("secret"));
+    }
+    #[test]
     fn rss_templates_import_rank_and_recheck() {
         let config="Feed1.URL=https://example.test/rss\nFeed1.Filter=Options(dupekey:orbit-${1}-${2},pr:40): ( bad* | Orbit ) S##E## % O(ds+:30,r+:-100,k+:-HD): 1080p % A(c:TV-${season},ds+=5,m:a): *";
         let (cfg, _) =

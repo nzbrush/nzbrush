@@ -607,7 +607,7 @@ fn parse_upload(
     text: &str,
 ) -> Result<(Config, MigrationReport, bool), (StatusCode, Value)> {
     let nzbget = nzbrush_core::migrate::is_nzbget_conf(text);
-    let (mut cfg, report) =
+    let (mut cfg, mut report) =
         import_legacy_ini_with_context(text, preview_base_dir(live), None, None).map_err(|e| {
             let message = if nzbget {
                 "Invalid NZBGet configuration".to_owned()
@@ -623,6 +623,7 @@ fn parse_upload(
             )
         })?;
     if nzbget {
+        nzbrush_engine::rss::validate_imported_feeds(&mut cfg, &mut report);
         cfg.categories
             .retain(|c| report.imported_categories.contains(&c.name));
         for cat in &mut cfg.categories {

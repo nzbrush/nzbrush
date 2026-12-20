@@ -151,12 +151,15 @@ async fn main() -> Result<()> {
                 None,
             );
             let raw = std::fs::read_to_string(&ini)?;
-            let (cfg, report) = import_legacy_ini_with_context(
+            let (mut cfg, mut report) = import_legacy_ini_with_context(
                 &raw,
                 data_dir,
                 Some(&ini),
                 legacy_download_dir.as_deref(),
             )?;
+            if nzbrush_core::migrate::is_nzbget_conf(&raw) {
+                nzbrush_engine::rss::validate_imported_feeds(&mut cfg, &mut report);
+            }
             cfg.ensure_dirs()?;
             cfg.save_toml(&output)?;
             let mut imported_history = 0usize;
