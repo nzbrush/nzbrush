@@ -528,6 +528,8 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
                 other => other,
             };
             let mut row = json!({"Kind":"NZB","NZBName":clean(&job.name),"NZBNicename":clean(&job.name),"Category":clean(&job.category),"Status":status.to_ascii_uppercase(),"Priority":match job.priority.as_i32(){2=>900,1=>50,-1=>-50,_=>0}});
+            // Report the active download for this group, not pool-wide sockets.
+            row["ActiveDownloads"] = json!(u8::from(status == "Downloading"));
             sizes(&mut row, "FileSize", job.bytes_total);
             let remaining = job.bytes_total.saturating_sub(job.bytes_downloaded);
             sizes(&mut row, "RemainingSize", remaining);
@@ -778,6 +780,18 @@ mod tests {
         job.paused = true;
         engine.update_job_record(&job).unwrap();
         let groups = read_rpc(engine, "listgroups", false).unwrap();
+        assert_eq!(groups[0]["ActiveDownloads"], 0);
+        let id = groups[0]["NZBID"].as_i64().unwrap();
+        assert_eq!(
+            i64::from(engine.rpc_append_id(&job.nzo_id, Some("abc123")).unwrap()),
+            id
+        );
+        job.status = nzbrush_core::state::JobStatus::Downloading;
+        job.paused = false;
+        engine.update_job_record(&job).unwrap();
+        let active = read_rpc(engine, "listgroups", false).unwrap();
+        assert_eq!(active[0]["ActiveDownloads"], 1);
+        assert_eq!(active[0]["Parameters"][0]["Value"], "abc123");
         assert_eq!(groups[0]["PausedSizeHi"], 1);
         assert_eq!(groups[0]["PausedSizeLo"], 64512);
         assert_eq!(groups[0]["PausedSizeMB"], 4096);
@@ -794,9 +808,13 @@ mod tests {
         assert_eq!(history[0]["DeleteStatus"], "NONE");
         assert_eq!(history[0]["ParStatus"], "NONE");
         assert!(!history.to_string().contains("synthetic-secret"));
+        rec.nzo_id = job.nzo_id.clone();
+        rec.completed += 1;
         rec.status = "Failed".into();
         engine.upsert_history_record(&rec).unwrap();
         let history = read_rpc(engine, "history", false).unwrap();
+        assert_eq!(history[0]["Parameters"], active[0]["Parameters"]);
+        assert_eq!(history[0]["NZBID"], id);
         assert_eq!(history[0]["Status"], "FAILURE/HEALTH");
         assert_eq!(history[0]["ParStatus"], "FAILURE");
     }
