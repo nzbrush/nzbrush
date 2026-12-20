@@ -917,6 +917,7 @@ pub(super) fn handle_unrepairable_par2_set(
     index_file: &str,
     vrep: &Par2VerifyReport,
     check_unsafe_paths: bool,
+    timed_out: bool,
     set_label: &str,
     actions: &mut Vec<String>,
     stages: &mut Vec<StageLogEntry>,
@@ -968,7 +969,13 @@ pub(super) fn handle_unrepairable_par2_set(
             "PAR2 set unrepairable"
         );
     }
-    let msg = if !unsafe_names.is_empty() {
+    let msg = if timed_out {
+        format!(
+            "{set_label} repair exceeded time limit ({} s) for set {}",
+            cfg.par2_time_limit_secs,
+            &vrep.set_id[..8]
+        )
+    } else if !unsafe_names.is_empty() {
         format!(
             "{set_label} verification failed for set {}: unrepresentable filename(s): {:?}",
             &vrep.set_id[..8],
@@ -1019,18 +1026,20 @@ pub(super) fn format_par2_repair_action(
     }
 }
 
+/// Only a cooperative deadline expiration yields Ok(None). User cancellation,
+/// disk and worker errors must retain their separate recovery paths.
 /// A private cancellation flag lets a timeout stop only the repair. Joining
 /// before returning ensures no writer outlives the repair's staging guards.
 pub(super) fn timed_repair<T>(
     limit: std::time::Duration,
     user: &std::sync::atomic::AtomicBool,
     run: impl FnOnce(&std::sync::atomic::AtomicBool) -> nzbrush_core::error::Result<T>,
-) -> nzbrush_core::error::Result<T> {
+) -> nzbrush_core::error::Result<Option<T>> {
     use nzbrush_core::error::NzbError;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     if limit.is_zero() || user.load(Ordering::Acquire) {
-        return run(user);
+        return run(user).map(Some);
     }
     let stop = AtomicBool::new(false);
     let expired = AtomicBool::new(false);
@@ -1062,12 +1071,9 @@ pub(super) fn timed_repair<T>(
         Err(NzbError::Cancelled)
             if expired.load(Ordering::Acquire) && !user.load(Ordering::Acquire) =>
         {
-            Err(NzbError::Par2(format!(
-                "PAR2 repair exceeded time limit ({} s)",
-                limit.as_secs()
-            )))
+            Ok(None)
         }
-        other => other,
+        other => other.map(Some),
     }
 }
 
@@ -1083,10 +1089,80 @@ fn deadline_does_not_cancel_job_or_discard_completed_repair() {
         }
         Err::<(), _>(NzbError::Cancelled)
     });
-    assert!(matches!(res, Err(NzbError::Par2(_))));
+    assert!(matches!(res, Ok(None)));
     assert!(!user.load(Ordering::Acquire));
     assert_eq!(
         timed_repair(Duration::from_secs(10), &user, |_| Ok(42)).unwrap(),
-        42
+        Some(42)
     );
+    user.store(true, Ordering::Release);
+    assert!(matches!(
+        timed_repair(Duration::from_secs(10), &user, |_| Err::<(), _>(
+            NzbError::Cancelled
+        )),
+        Err(NzbError::Cancelled)
+    ));
+}
+
+#[test]
+fn expired_repairs_follow_broken_archive_policy_in_both_scopes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(StateStore::open(tmp.path().join("state.sqlite")).unwrap());
+    let report = Par2VerifyReport {
+        set_id: "123456789abcdef0".into(),
+        total_slices: 2,
+        valid_slices: 1,
+        missing_or_damaged_slices: 1,
+        available_recovery_slices: 1,
+        repairable: true,
+        needs_repair: true,
+        disk_reread_bytes: 0,
+        files: vec![],
+        full_md5_verified: false,
+    };
+    for (scope, label, dir) in [
+        ("outer", "PAR2", None),
+        ("nested", "Nested PAR2", Some("sub")),
+    ] {
+        for keep in [false, true] {
+            let cfg = Config {
+                keep_broken_archives: keep,
+                par2_time_limit_secs: 7,
+                ..Default::default()
+            };
+            let mut stages = Vec::new();
+            let mut reasons = Vec::new();
+            let mut status = 0;
+            let decision = handle_unrepairable_par2_set(
+                &cfg,
+                &store,
+                "job",
+                scope,
+                dir,
+                tmp.path(),
+                "index.par2",
+                &report,
+                dir.is_none(),
+                true,
+                label,
+                &mut Vec::new(),
+                &mut stages,
+                &mut reasons,
+                &mut status,
+                &mut HashSet::new(),
+            );
+            let reason = format!("{label} repair exceeded time limit (7 s) for set 12345678");
+            if keep {
+                assert!(matches!(
+                    decision,
+                    UnrepairablePar2Decision::ContinueKeepBroken
+                ));
+                assert_eq!(reasons, [reason]);
+                assert_eq!(status, 1);
+            } else {
+                assert!(matches!(decision,UnrepairablePar2Decision::Abort(msg) if msg==reason));
+                assert_eq!(stages[0].actions, [reason]);
+            }
+        }
+    }
 }

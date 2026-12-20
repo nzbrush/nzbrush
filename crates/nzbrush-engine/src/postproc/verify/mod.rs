@@ -623,67 +623,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                         }
                     }
 
-                    if vrep.needs_repair && !vrep.repairable {
-                        match handle_unrepairable_par2_set(
-                            cfg,
-                            store,
-                            &job.nzo_id,
-                            "outer",
-                            None,
-                            &job.work_dir,
-                            &index_file,
-                            &vrep,
-                            true,
-                            "PAR2",
-                            &mut verify_actions,
-                            stages,
-                            &mut state.partial_broken_reasons,
-                            &mut state.partial_broken_pp_status,
-                            &mut state.broken_output_files,
-                        ) {
-                            UnrepairablePar2Decision::ContinueKeepBroken => {
-                                record_claimed_protected_paths(
-                                    &job.work_dir,
-                                    &vrep,
-                                    None,
-                                    &mut state.claimed_protected_paths,
-                                );
-                                let mut ignored_scratch = Vec::new();
-                                let mut ignored_missing_scratch = Vec::new();
-                                record_par2_covered_paths(
-                                    &job.work_dir,
-                                    &set,
-                                    &vrep,
-                                    None,
-                                    &mut state.par2_broken_covered_paths,
-                                    &mut ignored_scratch,
-                                    &mut ignored_missing_scratch,
-                                );
-                                state.par2_verify_reports.push(vrep);
-                                all_sets_ok = false;
-                                any_par2_set_failed = true;
-                                continue;
-                            }
-                            UnrepairablePar2Decision::Abort(msg) => {
-                                state.par2_verify_reports.push(vrep);
-                                return Ok(VerifyStageOutcome::Finish(Box::new(
-                                    fail_postproc_with_script(
-                                        cfg,
-                                        job,
-                                        1,
-                                        primary_group,
-                                        script_ctx,
-                                        faults,
-                                        msg,
-                                        std::mem::take(stages),
-                                    )
-                                    .await,
-                                )));
-                            }
-                        }
-                    }
-
-                    if vrep.needs_repair {
+                    let repair = if vrep.needs_repair && vrep.repairable {
                         if job.status != JobStatus::Repairing {
                             job.status = JobStatus::Repairing;
                             let t_db = Instant::now();
@@ -743,6 +683,72 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                         let repair_elapsed_ms = repair_d.as_millis() as u64;
                         set = repaired_set;
                         vrep = repaired_vrep;
+                        rrep.map(|report| (report, repair_elapsed_ms))
+                    } else {
+                        None
+                    };
+                    if vrep.needs_repair && repair.is_none() {
+                        match handle_unrepairable_par2_set(
+                            cfg,
+                            store,
+                            &job.nzo_id,
+                            "outer",
+                            None,
+                            &job.work_dir,
+                            &index_file,
+                            &vrep,
+                            true,
+                            vrep.repairable,
+                            "PAR2",
+                            &mut verify_actions,
+                            stages,
+                            &mut state.partial_broken_reasons,
+                            &mut state.partial_broken_pp_status,
+                            &mut state.broken_output_files,
+                        ) {
+                            UnrepairablePar2Decision::ContinueKeepBroken => {
+                                record_claimed_protected_paths(
+                                    &job.work_dir,
+                                    &vrep,
+                                    None,
+                                    &mut state.claimed_protected_paths,
+                                );
+                                let mut ignored_scratch = Vec::new();
+                                let mut ignored_missing_scratch = Vec::new();
+                                record_par2_covered_paths(
+                                    &job.work_dir,
+                                    &set,
+                                    &vrep,
+                                    None,
+                                    &mut state.par2_broken_covered_paths,
+                                    &mut ignored_scratch,
+                                    &mut ignored_missing_scratch,
+                                );
+                                state.par2_verify_reports.push(vrep);
+                                all_sets_ok = false;
+                                any_par2_set_failed = true;
+                                continue;
+                            }
+                            UnrepairablePar2Decision::Abort(msg) => {
+                                state.par2_verify_reports.push(vrep);
+                                return Ok(VerifyStageOutcome::Finish(Box::new(
+                                    fail_postproc_with_script(
+                                        cfg,
+                                        job,
+                                        1,
+                                        primary_group,
+                                        script_ctx,
+                                        faults,
+                                        msg,
+                                        std::mem::take(stages),
+                                    )
+                                    .await,
+                                )));
+                            }
+                        }
+                    }
+
+                    if let Some((rrep, repair_elapsed_ms)) = repair {
                         tracing::info!(
                             component = "par2",
                             nzo_id = %job.nzo_id,

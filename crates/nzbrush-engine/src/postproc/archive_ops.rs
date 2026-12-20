@@ -365,37 +365,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     }
                 }
 
-                if vrep.needs_repair && !vrep.repairable {
-                    match handle_unrepairable_par2_set(
-                        cfg,
-                        store,
-                        &job.nzo_id,
-                        "nested",
-                        Some(&dir_rel),
-                        &dir,
-                        &index_file,
-                        &vrep,
-                        false,
-                        "Nested PAR2",
-                        &mut nested_actions,
-                        stages,
-                        partial_broken_reasons,
-                        partial_broken_pp_status,
-                        broken_output_files,
-                    ) {
-                        UnrepairablePar2Decision::ContinueKeepBroken => {
-                            par2_verify_reports.push(vrep);
-                            all_dir_sets_ok = false;
-                            continue;
-                        }
-                        UnrepairablePar2Decision::Abort(msg) => {
-                            par2_verify_reports.push(vrep);
-                            return Ok(NestedPar2Outcome::Failed(msg));
-                        }
-                    }
-                }
-
-                if vrep.needs_repair {
+                let repair = if vrep.needs_repair && vrep.repairable {
                     if job.status != JobStatus::Repairing {
                         job.status = JobStatus::Repairing;
                         let _ = store.update_job_progress(job);
@@ -454,6 +424,42 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     }
                     set = repaired_set;
                     vrep = repaired_vrep;
+                    rrep.map(|report| (report, repair_elapsed_ms))
+                } else {
+                    None
+                };
+                if vrep.needs_repair && repair.is_none() {
+                    match handle_unrepairable_par2_set(
+                        cfg,
+                        store,
+                        &job.nzo_id,
+                        "nested",
+                        Some(&dir_rel),
+                        &dir,
+                        &index_file,
+                        &vrep,
+                        false,
+                        vrep.repairable,
+                        "Nested PAR2",
+                        &mut nested_actions,
+                        stages,
+                        partial_broken_reasons,
+                        partial_broken_pp_status,
+                        broken_output_files,
+                    ) {
+                        UnrepairablePar2Decision::ContinueKeepBroken => {
+                            par2_verify_reports.push(vrep);
+                            all_dir_sets_ok = false;
+                            continue;
+                        }
+                        UnrepairablePar2Decision::Abort(msg) => {
+                            par2_verify_reports.push(vrep);
+                            return Ok(NestedPar2Outcome::Failed(msg));
+                        }
+                    }
+                }
+
+                if let Some((rrep, repair_elapsed_ms)) = repair {
                     tracing::info!(
                         component = "par2",
                         nzo_id = %job.nzo_id,
