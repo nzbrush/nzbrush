@@ -162,6 +162,15 @@ Review the result before using it as a live configuration.
   wrapper there for arguments. The scheduler passes `NZBRUSH_SCHEDULE_ID`,
   applies `script_timeout_secs` and skips overlapping runs of the same schedule.
 
+### Embedding the WebUI
+
+Local administrators can configure embedding under **Config → General**.
+Leave `x_frame_options = true` and list any trusted HTTPS dashboard origins
+in `frame_ancestors`. With an empty list only same-origin framing is allowed.
+Setting `x_frame_options = false` disables both framing restrictions and allows
+any site to embed the UI, even if a list was saved. Reload the page after
+changing the policy. A legacy import warns before any manual relaxation.
+
 ### Provider proxy selection
 
 In **Proxy → Named NNTP proxies**, save a name and a `socks5://`, `socks5h://`
@@ -266,8 +275,14 @@ Management methods include `pausepost`, `resumepost`, `pausescan`, `resumescan`,
 `DownloadRate` string option in KiB/s and updates the persistent bandwidth ceiling.
 Use `configtemplates` for the built-in compatibility template. `editserver` accepts
 an array of ID and Active pairs. `testserver` uses explicit credentials only.
-`servervolumes` reports totals, the current day and persistent custom counters.
-Sub-day time series are unavailable. `resetservervolume` accepts a server ID
+`servervolumes` reports aggregate (ID 0) and per-server totals, persistent custom
+counters, 60 second slots, 60 minute slots, 24 hour slots and daily byte and
+article counts. Read each ring from its current slot backwards. Daily entries
+start at `FirstDay` and include idle dates. Slots use the server clock.
+Use **Status → Provider traffic** or `mode=server_stats&series=1` for chronological
+data. After upgrading, existing lifetime totals remain available. New time
+series begin when tracking starts, with no reconstruction of earlier traffic.
+`resetservervolume` accepts a server ID
 (0 for the summary or -1 for all) and `CUSTOM`, leaving quota usage intact.
 `viewfeed` lists retained feed entries. `previewfeed` evaluates the supplied
 HTTP(S) feed and filters without adding jobs. It skips caching and rejects
