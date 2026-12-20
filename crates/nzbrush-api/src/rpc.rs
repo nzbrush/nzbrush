@@ -383,7 +383,11 @@ fn parse_append(params: &Value) -> Option<Append> {
         let mode = value.as_str()?.trim();
         if !mode.is_empty() {
             let mode = nzbrush_core::config::DupeMode::parse(mode)?;
-            params.insert("dupemode".into(), mode.as_str().into());
+            // Arr clients routinely send ALL without a group. Keep local
+            // duplicate policy for that legacy form, including Off and Pause.
+            if !key.is_empty() || mode != nzbrush_core::config::DupeMode::All {
+                params.insert("dupemode".into(), mode.as_str().into());
+            }
         }
     }
     // Newer NZBGet adds AutoCategory before the PPParameters array.
@@ -616,7 +620,13 @@ mod tests {
         assert_eq!(opts.params["name"], "https://example.invalid/get");
         assert_eq!(opts.params["cat"], "test");
         assert_eq!(opts.params["priority"], "-2");
-        assert_eq!(opts.params["dupemode"], "ALL");
+        assert!(!opts.params.contains_key("dupemode"));
+        let mut grouped = args.clone();
+        grouped[6] = json!("episode");
+        assert_eq!(parse_append(&grouped).unwrap().params["dupemode"], "ALL");
+        grouped[6] = json!("");
+        grouped[8] = json!("FORCE");
+        assert_eq!(parse_append(&grouped).unwrap().params["dupemode"], "FORCE");
         for pp in [json!([]), json!([{"Name":"drone","Value":"abc"}])] {
             args[9] = pp;
             assert!(parse_append(&args).is_some());
