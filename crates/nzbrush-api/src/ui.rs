@@ -318,14 +318,19 @@ pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Response 
         ancestors.push(' ');
         ancestors.push_str(origin);
     }
+    let framing = if cfg.x_frame_options {
+        format!("frame-ancestors {ancestors}; ")
+    } else {
+        String::new()
+    };
     let csp = format!(
-        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; frame-ancestors {ancestors}; base-uri 'self'; form-action 'self'"
+        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; {framing}base-uri 'self'; form-action 'self'"
     );
     let mut headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(&csp) {
         headers.insert(HeaderName::from_static("content-security-policy"), val);
     }
-    if origins.is_empty() {
+    if cfg.x_frame_options && origins.is_empty() {
         headers.insert(
             HeaderName::from_static("x-frame-options"),
             HeaderValue::from_static("SAMEORIGIN"),
@@ -583,6 +588,12 @@ mod tests {
                 .unwrap()
                 .contains("frame-ancestors 'self';"));
         }
+        engine.update_config(|cfg| cfg.x_frame_options = false);
+        let resp = ui_index_handler(State(engine.clone())).await;
+        assert!(!resp.headers().contains_key("x-frame-options"));
+        let csp = resp.headers()["content-security-policy"].to_str().unwrap();
+        assert!(!csp.contains("frame-ancestors"));
+        assert!(csp.contains("base-uri 'self'"));
     }
 
     #[tokio::test]

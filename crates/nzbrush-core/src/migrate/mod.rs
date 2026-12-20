@@ -178,7 +178,7 @@ pub fn import_legacy_ini_with_context(
         (
             "x_frame_options",
             false,
-            "Embedding stays restricted. Specify trusted HTTPS origins locally",
+            "Embedding stays restricted. Configure trusted origins or explicitly disable x_frame_options locally",
         ),
         (
             "verify_xff_header",

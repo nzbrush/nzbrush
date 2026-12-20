@@ -757,6 +757,7 @@ pub struct Config {
     pub config_lock: bool,
     pub inet_exposure: InetExposure,
     pub verify_xff_header: bool,
+    pub x_frame_options: bool,
     pub frame_ancestors: Vec<String>,
     /// Client IPs/CIDRs considered local in addition to loopback. Empty uses private ranges.
     #[serde(default, deserialize_with = "deserialize_local_ranges")]
@@ -1006,6 +1007,7 @@ impl Default for Config {
             config_lock: false,
             inet_exposure: InetExposure::FullWeb,
             verify_xff_header: true,
+            x_frame_options: true,
             frame_ancestors: Vec::new(),
             local_ranges: Vec::new(),
             host_whitelist: Vec::new(),

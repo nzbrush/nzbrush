@@ -210,6 +210,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-enable_broadcast", "enable_broadcast", "Announce the Web UI over SSDP / Bonjour (bind a private IPv4 address)"],
       ["g-keep_awake", "keep_awake", "Prevent automatic sleep during downloads and post-processing (macOS and Windows)"],
       ["g-verify_xff_header", "verify_xff_header", "Use client IPs forwarded by trusted proxies"],
+      ["g-x_frame_options", "x_frame_options", "Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI."],
       ["g-ipv6_staging", "ipv6_staging", "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"],
       ["g-tray_icon", "tray_icon", "Show desktop tray icon after restart (Linux requires yad)"],
       ["g-lock", "config_lock", "Prevent configuration changes via the API or Web UI"],

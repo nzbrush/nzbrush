@@ -946,6 +946,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
         ("auto_sort", "remaining asc"),
         ("ssdp_broadcast_interval", "38"),
         ("verify_xff_header", "0"),
+        ("x_frame_options", "0"),
         ("frame_ancestors", "https://ui.example:443/"),
         ("quota_timezone", "Asia/Singapore"),
         ("nice", "10"),
@@ -985,6 +986,7 @@ async fn extended_settings_round_trip_through_the_api_and_disk() {
         assert_eq!(after["config"]["misc"][k], disk[k], "{k}");
     }
     assert!(!saved.verify_xff_header);
+    assert!(!saved.x_frame_options);
     assert_eq!(saved.frame_ancestors, ["https://ui.example"]);
     assert_eq!(
         saved.publish_conflict,

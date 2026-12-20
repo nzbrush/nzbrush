@@ -72,7 +72,17 @@ pub(crate) async fn enforce_host(
     if !allowed_host(req.uri(), req.headers(), &engine.host_whitelist()) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    next.run(req).await
+    let mut response = next.run(req).await;
+    // HTML already applies its own coherent CSP + XFO policy.
+    if !response.headers().contains_key("content-security-policy")
+        && engine.same_origin_frames_only()
+    {
+        response.headers_mut().insert(
+            "x-frame-options",
+            axum::http::HeaderValue::from_static("SAMEORIGIN"),
+        );
+    }
+    response
 }
 
 /// Authenticated key scope.

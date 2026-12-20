@@ -670,6 +670,9 @@ pub(in super::super) fn handle_get_config(
             if matches_kw("verify_xff_header") {
                 misc.insert("verify_xff_header".into(), json!(cfg.verify_xff_header));
             }
+            if matches_kw("x_frame_options") {
+                misc.insert("x_frame_options".into(), json!(cfg.x_frame_options));
+            }
             if matches_kw("frame_ancestors") {
                 misc.insert("frame_ancestors".into(), json!(cfg.frame_ancestors));
             }

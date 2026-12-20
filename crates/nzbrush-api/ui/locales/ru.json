@@ -1,4 +1,5 @@
 {
+  "Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI.": "Разрешить встраивание только этому сайту и доверенным источникам. Если отключить, любой сайт сможет встроить интерфейс.",
   "Client API keys": "Ключи API клиентов",
   "Create client key": "Создать ключ клиента",
   "NZBrush": "NZBrush",

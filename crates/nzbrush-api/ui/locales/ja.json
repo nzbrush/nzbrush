@@ -1,4 +1,5 @@
 {
+  "Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI.": "このサイトと信頼済みのオリジンにのみ埋め込みを許可する。オフにするとすべてのサイトで埋め込みが可能になります。",
   "Client API keys": "クライアント API キー",
   "Create client key": "クライアントキーを作成",
   "NZBrush": "NZBrush",

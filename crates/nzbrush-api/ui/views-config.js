@@ -264,6 +264,7 @@
           ${m.enable_broadcast != null ? uiCheck({ checked:!!m.enable_broadcast, id:"g-enable_broadcast", param:"enable_broadcast", label:I18N.t("Announce the Web UI over SSDP / Bonjour (bind a private IPv4 address)") }) : ""}
           ${m.keep_awake_supported ? uiCheck({ id: "g-keep_awake", param: "keep_awake", checked: !!m.keep_awake, label: I18N.t("Prevent automatic sleep during downloads and post-processing (macOS and Windows)") }) : ""}
           ${m.verify_xff_header != null ? uiCheck({ id: "g-verify_xff_header", param: "verify_xff_header", label: I18N.t("Use client IPs forwarded by trusted proxies"), checked: !!m.verify_xff_header }) : ""}
+          ${m.x_frame_options != null ? uiCheck({ id: "g-x_frame_options", param: "x_frame_options", label: I18N.t("Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI."), checked: !!m.x_frame_options }) : ""}
           ${m.ipv6_staging != null ? uiCheck({ id: "g-ipv6_staging", param: "ipv6_staging", label: I18N.t("Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"), checked:!!m.ipv6_staging }) : ""}
           ${uiCheck({ id: "g-tray_icon", param: "tray_icon", checked: !!m.tray_icon, label: I18N.t("Show desktop tray icon after restart (Linux requires yad)") })}
           ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}

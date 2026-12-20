@@ -1,4 +1,5 @@
 {
+  "Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI.": "仅允许本站和受信任的来源嵌入界面。关闭后，任何网站都能嵌入。",
   "Client API keys": "客户端 API 密钥",
   "Create client key": "创建客户端密钥",
   "NZBrush": "NZBrush",

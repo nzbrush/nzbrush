@@ -267,6 +267,7 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str, local: bool) -> (St
                 "enable_broadcast",
                 "ssdp_broadcast_interval",
                 "verify_xff_header",
+                "x_frame_options",
                 "frame_ancestors",
                 "ipv6_staging",
                 "selftest_path",
@@ -524,6 +525,7 @@ fn apply_misc_setting(
             return misc_ok("ssdp_broadcast_interval", v);
         }
         "verify_xff_header" => misc_bool!(verify_xff_header),
+        "x_frame_options" => misc_bool!(x_frame_options),
         "frame_ancestors" => {
             let entries = value
                 .split(',')
