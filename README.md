@@ -212,6 +212,15 @@ Queue split and merge are for paused, unstarted jobs with independent media or d
 Archives, PAR2, passwords, ranked alternatives and partially downloaded jobs are excluded.
 Merge accepts up to 32 matching jobs with 16 MiB of NZB data in total.
 
+### Desktop tray
+
+Enable the tray icon under General and restart NZBrush in an interactive
+desktop session with HTTP enabled. Use the macOS menu bar icon or right-click
+the Windows or Linux tray icon to pause or resume downloads and post-processing
+independently, or pause downloads for 15 minutes. Hover for live throughput,
+active downloads and post-processing status. The helper uses private process
+pipes and receives no API key. Linux requires YAD and xdg-open.
+
 ### NZBGet extension scripts
 
 Install trusted executables in `script_dir`. Use a single file with a legacy

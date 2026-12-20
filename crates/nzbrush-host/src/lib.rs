@@ -243,7 +243,7 @@ pub async fn serve(
         // withdraws its announcement before shutdown or a listener restart.
         let should_restart = tokio::select! {
             _ = discovery::run(&engine, http_addr) => unreachable!(),
-            _ = tray::run(tray, http_addr) => unreachable!(),
+            _ = tray::run(tray, http_addr, &engine) => unreachable!(),
             _ = &mut stop => {
                 tracing::info!("Shutting down NZBrush gracefully...");
                 false
