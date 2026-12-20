@@ -504,6 +504,7 @@ async fn test_sentinel_never_leaks_in_api_db_wal_toml_or_backups() {
             script: None,
             priority: None,
             filters: vec![RssFilterRule {
+                dupe_score: None,
                 action: RssFilterAction::Accept,
                 pattern: "Show".into(),
                 category: None,
@@ -512,6 +513,8 @@ async fn test_sentinel_never_leaks_in_api_db_wal_toml_or_backups() {
                 priority: None,
                 enabled: true,
             }],
+            dupe_by_media: false,
+            dupe_score: 0,
             poll_minutes: 0,
             download_initial: false,
             category_source: Default::default(),

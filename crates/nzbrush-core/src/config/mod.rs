@@ -375,6 +375,8 @@ pub enum DupAction {
 /// RSS filter rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RssFilterRule {
+    #[serde(default)]
+    pub dupe_score: Option<i32>,
     pub action: RssFilterAction,
     pub pattern: String,
     #[serde(default)]
@@ -416,6 +418,10 @@ pub enum RssCategorySource {
 /// RSS feed definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RssFeedConfig {
+    #[serde(default)]
+    pub dupe_by_media: bool,
+    #[serde(default)]
+    pub dupe_score: i32,
     pub name: String,
     pub uri: String,
     /// Optional additional URLs for the same RSS feed (multi-URL feed support).
@@ -449,6 +455,22 @@ pub struct RssFeedConfig {
 }
 
 impl RssFeedConfig {
+    /// Apply only the accepting rule, preserving explicit zero and negative scores.
+    pub fn media_candidate(&self, title: &str, matched: Option<usize>) -> (Option<String>, i32) {
+        let Some(key) = self
+            .dupe_by_media
+            .then(|| crate::dedup::smart_dedup_key(title))
+            .flatten()
+        else {
+            return (None, 0);
+        };
+        let score = matched
+            .and_then(|i| self.filters.get(i))
+            .and_then(|rule| rule.dupe_score)
+            .unwrap_or(self.dupe_score);
+        (Some(key), score)
+    }
+
     pub fn interval_secs(&self, global: u64) -> u64 {
         if self.poll_minutes == 0 {
             global.max(1)

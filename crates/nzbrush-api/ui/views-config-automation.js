@@ -689,6 +689,10 @@
             ${uiSelect({ id: "rss-category-source", param: "category_source", label: I18N.t("Category source"), selected: editFeed?.category_source || "feed_first", options: [["feed_first","RSS → NZB"],["nzb_first","NZB → RSS"],["feed_only","RSS"],["nzb_only","NZB"]] })}
             ${uiCheck({id: "rss-initial", param: "download_initial", checked: !!editFeed?.download_initial, label: I18N.t("Download matching items on first poll")})}
           </div>
+          <div class="grid-2">
+            ${uiCheck({ id: "rss-media", param: "dupe_by_media", checked: !!editFeed?.dupe_by_media, label: I18N.t("Group candidates by movie or episode") })}
+            ${uiField({ id: "rss-score", param: "dupe_score", type: "number", min: -2147483648, max: 2147483647, required: true, label: I18N.t("Candidate score (higher wins)"), value: editFeed?.dupe_score ?? 0 })}
+          </div>
           ${uiField({ id: "rss-uris", param: "uris", type: "textarea", label: I18N.t("Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"), value: editFeed ? (editFeed.uri || []).join("\n") : "", placeholder: "https://indexer.example/rss?t=5000&apikey=..." })}
           <div class="row">
             ${uiCheck({ id: "rss-en", param: "enabled", checked: !editFeed || editFeed.enabled, label: I18N.t("Enabled") })}
@@ -702,6 +706,7 @@
           <div class="row">
             <select id="rf-action">${uiOptions(rssRuleActions())}</select>
             <input id="rf-pattern" type="text" placeholder="${esc(I18N.t("Pattern (e.g. *1080p* or re:S02E)"))}" style="flex:1;min-width:180px;" />
+            <input id="rf-score" type="number" min="-2147483648" max="2147483647" aria-label="${esc(I18N.t("Rule score (optional)"))}" placeholder="${esc(I18N.t("Rule score (optional)"))}" />
             <input id="rf-cat" type="text" placeholder="${esc(I18N.t("Map cat (opt)"))}" style="width:120px;" />
             <button type="button" class="secondary" id="btn-rf-add">${esc(I18N.t("Add Rule"))}</button>
           </div>
@@ -730,7 +735,7 @@
             .map(
               (rl, idx) => `
           <div class="row detail-box" style="justify-content:space-between;">
-            <span><strong>#${idx + 1}</strong> <span class="pill">${esc(optionLabel(rssRuleActions(), rl.action))}</span> <code>${esc(rl.pattern)}</code> ${rl.category ? `→ ${esc(I18N.t("Category"))} · ${esc(rl.category)}` : ""}</span>
+            <span><strong>#${idx + 1}</strong> <span class="pill">${esc(optionLabel(rssRuleActions(), rl.action))}</span> <code>${esc(rl.pattern)}</code> ${rl.dupe_score != null ? esc(I18N.t("Candidate score (higher wins)")) + " · " + esc(rl.dupe_score) : ""} ${rl.category ? `→ ${esc(I18N.t("Category"))} · ${esc(rl.category)}` : ""}</span>
             <div class="action-group">
               <button type="button" class="secondary sm" data-rf-move="up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
               <button type="button" class="secondary sm" data-rf-move="down" data-idx="${idx}" ${idx === editingRssFilters.length - 1 ? "disabled" : ""}>↓</button>
@@ -746,7 +751,19 @@
       ]);
     }
     const rssForm = document.getElementById("cfg-rss-form");
-    if (showRssForm) renderRssRulesList();
+    if (showRssForm) {
+      renderRssRulesList();
+      const media = document.getElementById("rss-media");
+      const action = document.getElementById("rf-action");
+      const ruleScore = document.getElementById("rf-score");
+      const updateScore = () => {
+        document.getElementById("rss-score").disabled = !media.checked;
+        ruleScore.disabled = !media.checked || !["accept", "accept_expression"].includes(action.value);
+      };
+      media.addEventListener("change", updateScore);
+      action.addEventListener("change", updateScore);
+      updateScore();
+    }
     const collectRssParams = () => Object.assign(APP.collectFormParams(rssForm), { filters_json: JSON.stringify(editingRssFilters) });
 
     const runRssPreview = async (params) => {
@@ -798,7 +815,11 @@
           const patEl = document.getElementById("rf-pattern");
           const pattern = patEl.value.trim();
           if (!pattern) return;
-          editingRssFilters.push({ action: document.getElementById("rf-action").value, pattern, category: document.getElementById("rf-cat").value.trim() || null, enabled: true });
+          const score = document.getElementById("rf-score");
+          if (!score.disabled && !score.checkValidity()) { score.focus(); return; }
+          const dupe_score = score.disabled || !score.value ? null : Number(score.value);
+          score.value = "";
+          editingRssFilters.push({ dupe_score, action: document.getElementById("rf-action").value, pattern, category: document.getElementById("rf-cat").value.trim() || null, enabled: true });
           patEl.value = "";
           renderRssRulesList();
         },

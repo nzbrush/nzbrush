@@ -150,6 +150,7 @@ async fn test_p1_03_signed_external_urls_and_rss_never_leak_to_db_wal_or_backup(
             script: None,
             priority: None,
             filters: vec![RssFilterRule {
+                dupe_score: None,
                 action: RssFilterAction::Accept,
                 pattern: "SignedRssRelease".into(),
                 category: None,
@@ -158,6 +159,8 @@ async fn test_p1_03_signed_external_urls_and_rss_never_leak_to_db_wal_or_backup(
                 priority: None,
                 enabled: true,
             }],
+            dupe_by_media: false,
+            dupe_score: 0,
             poll_minutes: 0,
             download_initial: false,
             category_source: Default::default(),

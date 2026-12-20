@@ -984,6 +984,8 @@ pub fn import_legacy_ini_with_context(
                 .filter(|s| !s.is_empty() && s != "Default"),
             priority: ini_i32_enum(map, "priority", Priority::from_i32),
             filters,
+            dupe_by_media: false,
+            dupe_score: 0,
             poll_minutes: 0,
             download_initial: false,
             category_source: Default::default(),
@@ -1227,6 +1229,7 @@ fn parse_legacy_rss_filter(line: &str) -> Option<RssFilterRule> {
                       pattern: &str,
                       script_tok: &str,
                       prio_tok: Option<&str>| RssFilterRule {
+        dupe_score: None,
         action,
         pattern: pattern.to_string(),
         category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),

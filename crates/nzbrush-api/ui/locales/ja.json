@@ -1560,6 +1560,9 @@
   "Selected archived records will be permanently deleted.": "選択したアーカイブ済みの履歴を完全に削除します。",
   "Shared article group (skip peers on 430, 0 = off)": "記事共有グループ（430 で同グループをスキップ、0 で無効）",
   "Poll interval (minutes, 0 = inherit, minimum 15)": "取得間隔（分、0 は既定、最小 15）",
+  "Group candidates by movie or episode": "映画またはエピソードごとに候補をまとめる",
+  "Candidate score (higher wins)": "候補のスコア（高い順に優先）",
+  "Rule score (optional)": "ルールのスコア（任意）",
   "Category source": "カテゴリの取得元",
   "Download matching items on first poll": "初回取得時に一致した項目もダウンロード",
   "Accept by expression": "条件式で許可"

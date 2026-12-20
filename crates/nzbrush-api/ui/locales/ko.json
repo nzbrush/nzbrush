@@ -1560,6 +1560,9 @@
   "Selected archived records will be permanently deleted.": "선택한 보관 기록이 영구 삭제됩니다.",
   "Shared article group (skip peers on 430, 0 = off)": "글 공유 그룹 (430이면 같은 그룹 건너뛰기, 0 = 끔)",
   "Poll interval (minutes, 0 = inherit, minimum 15)": "조회 간격(분, 0 = 기본값, 최소 15)",
+  "Group candidates by movie or episode": "영화 또는 에피소드별 후보 그룹화",
+  "Candidate score (higher wins)": "후보 점수(높은 점수 우선)",
+  "Rule score (optional)": "규칙 점수(선택 사항)",
   "Category source": "카테고리 출처",
   "Download matching items on first poll": "첫 조회 시 일치 항목도 다운로드",
   "Accept by expression": "조건식으로 허용"

@@ -1064,7 +1064,11 @@ impl NzbEngine {
                     continue;
                 }
 
+                let (dupe_key, dupe_score) =
+                    feed.media_candidate(&safe_title, eval.matched_rule_index);
                 let opts = AddJobOptions {
+                    dupe_key,
+                    dupe_score,
                     name: Some(safe_title.clone()),
                     rss_rule_cat: eval.category.clone(),
                     rss_feed_cat: feed.category.clone(),
@@ -1247,7 +1251,10 @@ impl NzbEngine {
             } else {
                 item.url.clone()
             };
+            let (dupe_key, dupe_score) = feed.media_candidate(&item.title, eval.matched_rule_index);
             let opts = AddJobOptions {
+                dupe_key,
+                dupe_score,
                 name: Some(item.title.clone()),
                 rss_rule_cat: eval.category.clone(),
                 rss_feed_cat: feed.category.clone(),

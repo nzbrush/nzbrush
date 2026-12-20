@@ -377,6 +377,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     rss: [
       ["rss-name", "name", "Feed Name"],
       ["rss-cat", "category", "Default Category"],
+      ["rss-media", "dupe_by_media", "Group candidates by movie or episode"],
+      ["rss-score", "dupe_score", "Candidate score (higher wins)"],
       ["rss-prio", "priority", "Default Priority"],
       ["rss-uris", "uris", "Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"],
       ["rss-en", "enabled", "Enabled"],

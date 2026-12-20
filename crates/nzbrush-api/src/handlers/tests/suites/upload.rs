@@ -1217,6 +1217,8 @@ async fn test_error_redaction_masked_url_rehydration_and_validation() {
             script: None,
             priority: None,
             filters: vec![],
+            dupe_by_media: false,
+            dupe_score: 0,
             poll_minutes: 0,
             download_initial: false,
             category_source: Default::default(),

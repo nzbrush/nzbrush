@@ -1283,6 +1283,7 @@ async fn slow_rss_poll_returns_409_for_both_manual_and_auto_restore_api() {
             script: None,
             priority: None,
             filters: vec![RssFilterRule {
+                dupe_score: None,
                 action: RssFilterAction::Accept,
                 pattern: "SlowApiItem".into(),
                 category: None,
@@ -1291,6 +1292,8 @@ async fn slow_rss_poll_returns_409_for_both_manual_and_auto_restore_api() {
                 priority: None,
                 enabled: true,
             }],
+            dupe_by_media: false,
+            dupe_score: 0,
             poll_minutes: 0,
             download_initial: false,
             category_source: Default::default(),

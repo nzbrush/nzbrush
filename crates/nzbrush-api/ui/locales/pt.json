@@ -1560,6 +1560,9 @@
   "Selected archived records will be permanently deleted.": "Os registos arquivados selecionados serão eliminados permanentemente.",
   "Shared article group (skip peers on 430, 0 = off)": "Grupo de artigos (ignorar grupo em caso de 430, 0 = não)",
   "Poll interval (minutes, 0 = inherit, minimum 15)": "Intervalo (minutos, 0 = herdar, mínimo 15)",
+  "Group candidates by movie or episode": "Agrupar candidatos por filme ou episódio",
+  "Candidate score (higher wins)": "Pontuação do candidato (a maior vence)",
+  "Rule score (optional)": "Pontuação da regra (opcional)",
   "Category source": "Origem da categoria",
   "Download matching items on first poll": "Baixar itens correspondentes na primeira consulta",
   "Accept by expression": "Aceitar por expressão"

@@ -46,6 +46,7 @@ fn make_accept_all_feed(name: &str, uri: String) -> RssFeedConfig {
         script: None,
         priority: None,
         filters: vec![RssFilterRule {
+            dupe_score: None,
             action: RssFilterAction::Accept,
             pattern: "*".into(),
             category: None,
@@ -54,6 +55,8 @@ fn make_accept_all_feed(name: &str, uri: String) -> RssFeedConfig {
             priority: None,
             enabled: true,
         }],
+        dupe_by_media: false,
+        dupe_score: 0,
         poll_minutes: 0,
         download_initial: false,
         category_source: Default::default(),
@@ -1409,4 +1412,19 @@ async fn rss_source_override_prioritizes_feed_or_nzb() {
             .await;
         assert_eq!(engine.job(&id).category, expected);
     }
+}
+
+#[test]
+fn rss_media_candidate_scores_respect_zero_and_disabled_grouping() {
+    let mut feed = make_accept_all_feed("tv", "https://example.org/rss".into());
+    let title = "Show.S01E02.1080p";
+    feed.dupe_score = -10;
+    assert_eq!(feed.media_candidate(title, Some(0)), (None, 0));
+    feed.dupe_by_media = true;
+    let (key, score) = feed.media_candidate(title, Some(0));
+    assert!(key.is_some());
+    assert_eq!(score, -10);
+    feed.filters[0].dupe_score = Some(0);
+    assert_eq!(feed.media_candidate("Show.S01E02.720p", Some(0)), (key, 0));
+    assert_eq!(feed.media_candidate("", Some(0)), (None, 0));
 }

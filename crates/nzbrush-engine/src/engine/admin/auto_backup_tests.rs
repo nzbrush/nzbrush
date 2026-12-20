@@ -962,6 +962,7 @@ async fn slow_rss_sync_download_blocks_auto_and_manual_restore_with_conflict() {
             script: None,
             priority: None,
             filters: vec![RssFilterRule {
+                dupe_score: None,
                 action: RssFilterAction::Accept,
                 pattern: "SlowRssRelease".into(),
                 category: None,
@@ -970,6 +971,8 @@ async fn slow_rss_sync_download_blocks_auto_and_manual_restore_with_conflict() {
                 priority: None,
                 enabled: true,
             }],
+            dupe_by_media: false,
+            dupe_score: 0,
             poll_minutes: 0,
             download_initial: false,
             category_source: Default::default(),

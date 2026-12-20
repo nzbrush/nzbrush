@@ -721,7 +721,8 @@ pub(super) fn handle_set_rss(
                         "uri": redact_url_secrets(&feed.uri),
                         "uris": feed.uris.iter().map(|u| redact_url_secrets(u)).collect::<Vec<_>>(),
                         "enabled": feed.enabled,
-                        "poll_minutes": feed.poll_minutes, "category_source": feed.category_source, "download_initial": feed.download_initial, "is_cart": feed.is_cart,
+                        "dupe_by_media": feed.dupe_by_media, "dupe_score": feed.dupe_score,
+                "poll_minutes": feed.poll_minutes, "category_source": feed.category_source, "download_initial": feed.download_initial, "is_cart": feed.is_cart,
                         "allow_duplicates": feed.allow_duplicates,
                         "filters": feed.filters,
                     }
@@ -1055,6 +1056,14 @@ fn parse_rss_feed_from_params(
                 }
             }),
         filters,
+        dupe_by_media: parse_optional_bool_strict(params, "dupe_by_media")?
+            .unwrap_or_else(|| existing.is_some_and(|f| f.dupe_by_media)),
+        dupe_score: params
+            .get("dupe_score")
+            .map(|v| v.trim().parse::<i32>())
+            .transpose()
+            .map_err(|_| "Invalid dupe_score")?
+            .unwrap_or_else(|| existing.map_or(0, |f| f.dupe_score)),
         poll_minutes: match params.get("poll_minutes").map(|s| s.trim()) {
             None => existing.map_or(0, |f| f.poll_minutes),
             Some("" | "0") => 0,
@@ -1108,7 +1117,25 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
     if matches!(action, RssFilterAction::AcceptExpression) {
         nzbrush_engine::rss::validate_rss_expression(&pattern)?;
     }
+    let dupe_score = v
+        .get("dupe_score")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_i64()
+                .and_then(|x| i32::try_from(x).ok())
+                .ok_or("Invalid rule dupe_score")
+        })
+        .transpose()?;
+    if dupe_score.is_some()
+        && !matches!(
+            action,
+            RssFilterAction::Accept | RssFilterAction::AcceptExpression
+        )
+    {
+        return Err("Only accept rules support dupe_score".into());
+    }
     Ok(RssFilterRule {
+        dupe_score,
         action,
         pattern,
         category: v

@@ -175,6 +175,8 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
                 uri: rss_url,
                 uris: Vec::new(),
                 enabled: true,
+                dupe_by_media: false,
+                dupe_score: 0,
                 poll_minutes: 0,
                 download_initial: false,
                 category_source: Default::default(),

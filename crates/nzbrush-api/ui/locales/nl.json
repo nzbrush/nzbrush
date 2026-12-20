@@ -1560,6 +1560,9 @@
   "Selected archived records will be permanently deleted.": "De geselecteerde gearchiveerde items worden definitief verwijderd.",
   "Shared article group (skip peers on 430, 0 = off)": "Artikelgroep (groep overslaan bij 430, 0 = uit)",
   "Poll interval (minutes, 0 = inherit, minimum 15)": "Interval (minuten, 0 = standaard, minimaal 15)",
+  "Group candidates by movie or episode": "Kandidaten groeperen per film of aflevering",
+  "Candidate score (higher wins)": "Kandidaatscore (hoogste eerst)",
+  "Rule score (optional)": "Regelscore (optioneel)",
   "Category source": "Categoriebron",
   "Download matching items on first poll": "Bij de eerste controle ook overeenkomsten downloaden",
   "Accept by expression": "Accepteren op basis van expressie"

@@ -579,6 +579,7 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
         script: None,
         priority: None,
         filters: vec![RssFilterRule {
+            dupe_score: None,
             enabled: true,
             action: RssFilterAction::Accept,
             pattern: "*".into(),
@@ -587,6 +588,8 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
             script: None,
             priority: None,
         }],
+        dupe_by_media: false,
+        dupe_score: 0,
         poll_minutes: 0,
         download_initial: false,
         category_source: Default::default(),

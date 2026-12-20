@@ -30,6 +30,7 @@ use tempfile::tempdir;
 
 fn rss_rule(action: RssFilterAction, pattern: &str, category: Option<&str>) -> RssFilterRule {
     RssFilterRule {
+        dupe_score: None,
         action,
         pattern: pattern.into(),
         category: category.map(Into::into),
@@ -561,6 +562,8 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
                 ),
                 rss_rule(RssFilterAction::Accept, "*Alpha*", Some("tv")),
             ],
+            dupe_by_media: false,
+            dupe_score: 0,
             poll_minutes: 0,
             download_initial: false,
             category_source: Default::default(),
@@ -577,6 +580,8 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
             script: None,
             priority: None,
             filters: vec![],
+            dupe_by_media: false,
+            dupe_score: 0,
             poll_minutes: 0,
             download_initial: false,
             category_source: Default::default(),
