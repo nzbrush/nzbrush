@@ -19,6 +19,7 @@ use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
+mod inspect;
 const MAX_RPC: usize = 32 * 1024 * 1024;
 
 fn credential(headers: &HeaderMap) -> Option<String> {
@@ -120,10 +121,13 @@ pub(crate) async fn handle(
         .unwrap_or("")
         .to_owned();
     let method = method.as_str();
+    let inspection = matches!(method, "listfiles" | "postqueue" | "log").then(|| args.to_vec());
     let mut params = HashMap::new();
     let mut uploaded = None;
     let mut drone = None;
     let mode = match method {
+        "listfiles" | "postqueue" if inspect::valid(method, args) => "queue",
+        "log" if inspect::valid(method, args) => "get_logs",
         "version" | "status" if args.is_empty() => "status",
         "config" if args.is_empty() => "get_config",
         "pausedownload" | "resumedownload" if args.is_empty() => {
@@ -202,6 +206,16 @@ pub(crate) async fn handle(
         // Download clients negotiate the NZBGet dialect with a numeric version.
         // Keep the application version separate from this compatibility level.
         "version" => json!("21.1"),
+        "listfiles" | "postqueue" | "log" => {
+            let op = method.to_owned();
+            let params = inspection.unwrap_or_default();
+            let Ok(Some(v)) =
+                tokio::task::spawn_blocking(move || inspect::read(&engine, &op, &params)).await
+            else {
+                return failed();
+            };
+            v
+        }
         "config" => client_config(&cfg),
         "listgroups" | "history" | "status" => {
             let operation = method.to_owned();
@@ -724,6 +738,9 @@ mod tests {
                 body
             }
         };
+        assert_eq!(rpc("postqueue", json!([0])).await["result"], json!([]));
+        assert!(rpc("log", json!([0, 10])).await["result"].is_array());
+        assert!(rpc("log", json!([1, 1])).await.get("error").is_some());
         let config = rpc("config", json!([])).await;
         assert!(config["result"]
             .as_array()
@@ -763,6 +780,8 @@ mod tests {
                 rpc("editqueue", json!([cmd, "", [id]])).await["result"],
                 true
             );
+            let files = rpc("listfiles", json!([0, 0, 0])).await;
+            assert!(files["result"][0]["ID"].as_i64().unwrap() > 0);
             let groups = rpc("listgroups", json!([])).await;
             let group = &groups["result"][0];
             assert_eq!(

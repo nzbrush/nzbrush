@@ -149,6 +149,7 @@ impl Default for LogQuery {
 /// Bounded in-memory log buffer maintaining both a global ring and per-`nzo_id` job rings.
 #[derive(Debug)]
 pub struct LogRing {
+    sequence: u64,
     global_cap: usize,
     per_job_cap: usize,
     max_jobs: usize,
@@ -176,6 +177,7 @@ impl LogRing {
             global_cap,
             per_job_cap,
             max_jobs,
+            sequence: 0,
             global: VecDeque::with_capacity(global_cap.min(512)),
             per_job: HashMap::new(),
             job_lru: VecDeque::new(),
@@ -213,7 +215,23 @@ impl LogRing {
         if self.global.len() >= self.global_cap {
             self.global.pop_front();
         }
+        self.sequence += 1;
         self.global.push_back(entry);
+    }
+
+    pub fn numbered_logs(&self, from: u64, count: usize) -> Vec<(u64, RuntimeLogEntry)> {
+        let first = self.sequence - self.global.len() as u64 + 1;
+        let skip = if count > 0 {
+            self.global.len().saturating_sub(count)
+        } else {
+            from.saturating_sub(first).min(self.global.len() as u64) as usize
+        };
+        self.global
+            .iter()
+            .enumerate()
+            .skip(skip)
+            .map(|(i, e)| (first + i as u64, e.clone()))
+            .collect()
     }
 
     /// Query matching entries newest-first.
@@ -872,6 +890,9 @@ impl LoggingRuntime {
     }
 
     /// Query global or per-`nzo_id` in-memory logs newest-first.
+    pub fn numbered_logs(&self, from: u64, count: usize) -> Vec<(u64, RuntimeLogEntry)> {
+        self.ring.lock().numbered_logs(from, count)
+    }
     pub fn query_logs(&self, query: &LogQuery) -> Vec<RuntimeLogEntry> {
         self.ring.lock().query(query)
     }

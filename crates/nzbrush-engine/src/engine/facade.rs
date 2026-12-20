@@ -71,6 +71,10 @@ impl NzbEngine {
         self.store.update_job(job)
     }
 
+    pub fn rpc_file_ids(&self, key: &str) -> Result<Vec<(i32, usize, bool)>> {
+        self.store.rpc_file_ids(key)
+    }
+
     pub fn get_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
         self.store.get_job_files(nzo_id)
     }

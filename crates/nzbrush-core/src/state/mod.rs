@@ -789,6 +789,13 @@ impl StateStore {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS rpc_file_ids (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nzo_id TEXT NOT NULL,file_index INTEGER NOT NULL,
+                paused INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(nzo_id,file_index),
+                FOREIGN KEY(nzo_id,file_index) REFERENCES job_files(nzo_id,file_index) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS rpc_job_ids (
                 rpc_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 nzo_id TEXT NOT NULL UNIQUE

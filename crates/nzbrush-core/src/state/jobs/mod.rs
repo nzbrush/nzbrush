@@ -890,6 +890,21 @@ impl StateStore {
             .filter(|s| !s.is_empty()))
     }
 
+    pub fn rpc_file_ids(&self, key: &str) -> Result<Vec<(i32, usize, bool)>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute("INSERT INTO rpc_file_ids(nzo_id,file_index) SELECT nzo_id,file_index FROM job_files f
+        WHERE nzo_id=?1 AND deleted=0 AND NOT EXISTS(SELECT 1 FROM rpc_file_ids r WHERE r.nzo_id=f.nzo_id AND r.file_index=f.file_index)", [key]).map_err(db_err)?;
+        let out = query_rows(
+            &tx,
+            "SELECT id,file_index,paused FROM rpc_file_ids WHERE nzo_id=?1",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        tx.commit().map_err(db_err)?;
+        Ok(out)
+    }
+
     pub fn get_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
         let conn = self.read_conn();
         let sql = format!(

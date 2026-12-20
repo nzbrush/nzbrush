@@ -200,6 +200,13 @@ impl NzbEngine {
         );
     }
 
+    pub fn numbered_logs(&self, from: u64, count: usize) -> Vec<(u64, RuntimeLogEntry)> {
+        if let Some(rt) = self.logging_runtime.lock().clone() {
+            rt.numbered_logs(from, count)
+        } else {
+            self.local_logs.lock().numbered_logs(from, count)
+        }
+    }
     pub fn query_logs(&self, query: &LogQuery) -> Vec<RuntimeLogEntry> {
         if let Some(rt) = self.logging_runtime.lock().clone() {
             rt.query_logs(query)
