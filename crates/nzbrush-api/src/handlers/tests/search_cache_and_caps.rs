@@ -1294,6 +1294,7 @@ async fn release_metadata_binds_origin_charges_quota_and_preserves_download_toke
                 }
                 assert!(q.contains("id=9ca52909ba9b9e5e6758d815fef4ecda"));
                 if q.contains("t=info"){
+                    assert!(q.contains("raw=1") && q.contains("o=file"));
                     return "  Demo <b>text</b>\nMockSecret1234 test-api-key".into()
                 }
                 if q.contains("t=details"){

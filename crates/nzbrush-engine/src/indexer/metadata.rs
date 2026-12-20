@@ -48,6 +48,11 @@ pub(crate) async fn lookup(
         pairs
             .append_pair("t", kind.operation())
             .append_pair("id", id);
+        if matches!(kind, ReleaseLookup::Nfo) {
+            // Request the plain document in one quota-counted lookup. Different
+            // indexers recognize one or the other of these output selectors.
+            pairs.append_pair("raw", "1").append_pair("o", "file");
+        }
         if matches!(kind, ReleaseLookup::MediaInfo) {
             pairs.append_pair("o", "json");
         }
