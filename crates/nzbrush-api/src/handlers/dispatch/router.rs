@@ -951,6 +951,11 @@ fn project_client_response(body: &mut Value) {
             if let Some(slots) = obj.get_mut("slots").and_then(Value::as_array_mut) {
                 for slot in slots {
                     if let Some(row) = slot.as_object_mut() {
+                        for field in ["name", "filename"] {
+                            if let Some(Value::String(title)) = row.get_mut(field) {
+                                *title = nzbrush_core::logging::redact_braced_passwords(title);
+                            }
+                        }
                         row.retain(|k, _| {
                             matches!(
                                 k.as_str(),
@@ -977,7 +982,7 @@ fn project_client_response(body: &mut Value) {
 
 #[test]
 fn restricted_slots_do_not_expose_secrets() {
-    let mut v = json!({"queue":{"slots":[{"password":"private","nzo_id":"id","work_dir":"private"}]},"history":{"slots":[{"stage_log":"private","url":"private"}]}});
+    let mut v = json!({"queue":{"slots":[{"password":"private","filename":"Movie {{private}}","nzo_id":"id","work_dir":"private"}]},"history":{"slots":[{"stage_log":"private","url":"private"}]}});
     project_client_response(&mut v);
     assert!(!v.to_string().contains("private"));
     assert_eq!(v["queue"]["slots"][0]["nzo_id"], "id");

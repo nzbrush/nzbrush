@@ -268,10 +268,22 @@ fn parse_append(params: &Value) -> Option<Append> {
         priority.signum()
     };
     params.insert("priority".into(), mapped.to_string());
+    let key = match args.get(6) {
+        None => "",
+        Some(v) => v.as_str()?.trim(),
+    };
+    let score = match args.get(7) {
+        None => 0,
+        Some(v) => i32::try_from(v.as_i64()?).ok()?,
+    };
+    if !key.is_empty() {
+        params.insert("dupekey".into(), key.into());
+        params.insert("dupescore".into(), score.to_string());
+    } else if score != 0 {
+        return None;
+    }
     // Reject options whose semantics cannot be honoured.
     if args.get(4).is_some_and(|v| v != false)
-        || args.get(6).is_some_and(|v| v != "")
-        || args.get(7).is_some_and(|v| v.as_i64() != Some(0))
         || args.get(8).is_some_and(|v| v != "" && v != "SCORE")
         || args.get(9).is_some_and(|v| v != false)
         || args
@@ -332,7 +344,9 @@ fn sizes(row: &mut Value, key: &str, bytes: u64) {
 
 fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value> {
     let secrets = collect_config_secrets(&engine.config_snapshot());
-    let clean = |s: &str| scrub_secrets_in_text(s, &secrets);
+    let clean = |s: &str| {
+        nzbrush_core::logging::redact_braced_passwords(&scrub_secrets_in_text(s, &secrets))
+    };
     let mut keys = vec![];
     let mut rows = vec![];
     if method == "history" {
@@ -356,22 +370,27 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
         }
     } else {
         let jobs = engine.list_active_jobs().ok()?;
+        let standby = engine.standby_candidates().ok()?;
         if method == "status" {
             let d = engine.diagnostics();
             let mut row = json!({"DownloadPaused":d.global_paused,"PostPaused":d.pp_paused,"DownloadRate":d.current_bytes_per_sec as u64,"DownloadLimit":d.bandwidth_limit_bps,"PostJobCount":jobs.iter().filter(|j|j.status.is_postproc()).count()});
             sizes(
                 &mut row,
                 "RemainingSize",
-                jobs.iter().fold(0u64, |n, j| {
-                    n.saturating_add(j.bytes_total.saturating_sub(j.bytes_downloaded))
-                }),
+                jobs.iter()
+                    .filter(|j| !standby.contains(&j.nzo_id) && !j.status.is_postproc())
+                    .fold(0u64, |n, j| {
+                        n.saturating_add(j.bytes_total.saturating_sub(j.bytes_downloaded))
+                    }),
             );
             sizes(&mut row, "DownloadedSize", d.total_bytes_downloaded);
             return Some(row);
         }
         for job in jobs {
+            let waiting = standby.contains(&job.nzo_id);
             keys.push(job.nzo_id);
             let status = match job.status.as_str() {
+                _ if waiting => "PAUSED",
                 "Fetching" => "FETCHING",
                 "Verifying" => "VERIFYING_SOURCES",
                 "RunningScript" => "EXECUTING_SCRIPT",
@@ -398,6 +417,16 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
 mod tests {
     use super::*;
     use crate::handlers::tests::{sample_nzb, TestApiHarness};
+
+    #[test]
+    fn append_score_routes_to_the_same_candidate_group() {
+        let mut args = json!(["file.nzb", "YQ==", "", 0, false, false, "episode", -5, "SCORE"]);
+        let opts = parse_append(&args).unwrap().params;
+        assert_eq!(opts["dupekey"], "episode");
+        assert_eq!(opts["dupescore"], "-5");
+        args[8] = json!("FORCE");
+        assert!(parse_append(&args).is_none());
+    }
 
     #[tokio::test]
     async fn authenticated_rpc_queue_roundtrip() {
