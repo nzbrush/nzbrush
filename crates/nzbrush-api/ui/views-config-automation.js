@@ -123,6 +123,7 @@
             ${uiSelect({ id: "c-pp", param: "pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: editCat && editCat.pp != null ? editCat.pp : "inherit", prefix: ["inherit", `${I18N.t("Inherit global default")} (${m.default_pp ?? 3})`] }) })}
             ${uiSelect({ id: "c-script", param: "script", label: I18N.t("Script"), options: scriptOpts, selected: editCat && editCat.script != null ? editCat.script : "inherit" })}
           </div>
+          ${uiField({ id: "c-aliases", param: "aliases", label: listLabel(I18N.t("Category aliases (* and ?)")), value: (editCat?.aliases || []).join(", "), placeholder: "TV - HD, Series*" })}
           ${uiField({ id: "c-groups", param: "groups", label: listLabel(I18N.t("Indexer categories and newsgroups")), value: editCat ? (editCat.groups || []).join(", ") : "", placeholder: "tv, alt.binaries.tv*" })}
           <div class="muted">${esc(I18N.t("Effective path preview:"))} <code class="mono" id="c-dir-preview">${esc(effectiveDirPreview(editCat ? editCat.dir : ""))}</code></div>
           <div class="row form-actions">

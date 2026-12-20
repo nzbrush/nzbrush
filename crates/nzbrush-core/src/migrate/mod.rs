@@ -855,6 +855,7 @@ pub fn import_legacy_ini_with_context(
                 .map(|s| split_comma_trimmed(s))
                 .unwrap_or_default();
             cfg.categories.push(CategoryConfig {
+                aliases: Vec::new(),
                 name: cname.clone(),
                 order: ini_parsed(map, "order", 0),
                 pp: ini_i32_enum(map, "pp", PostProcessLevel::from_i32),

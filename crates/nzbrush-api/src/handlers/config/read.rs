@@ -64,7 +64,7 @@ pub(super) fn category_to_config_json(c: &CategoryConfig) -> Value {
         "script": c.script,
         "dir": c.dir,
         "priority": c.priority.map(|p| p.as_i32()),
-        "groups": c.groups,
+        "groups": c.groups,"aliases":c.aliases,
     })
 }
 

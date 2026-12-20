@@ -1580,5 +1580,6 @@
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "選択を確認してください。設定が同じで未開始・一時停止中の独立したメディアや文書のみ対応します。パスワード、アーカイブ、PAR2 は非対応です。",
   "Rule categories take precedence": "ルールで指定したカテゴリを優先",
   "Changes apply to new downloads": "変更は次のダウンロードから適用",
-  "Use global proxy settings for NNTP": "NNTP に全体のプロキシ設定を使用"
+  "Use global proxy settings for NNTP": "NNTP に全体のプロキシ設定を使用",
+  "Category aliases (* and ?)": "カテゴリの別名（* と ?）"
 }

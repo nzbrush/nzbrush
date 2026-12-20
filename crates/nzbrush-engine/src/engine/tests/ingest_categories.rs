@@ -825,6 +825,7 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
             cfg.categories = vec![
                 CategoryConfig::default(),
                 CategoryConfig {
+                    aliases: Vec::new(),
                     name: "movie".into(),
                     order: 0,
                     dir: "MOVIE".into(),

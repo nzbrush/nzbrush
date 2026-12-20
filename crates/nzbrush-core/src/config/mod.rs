@@ -277,6 +277,8 @@ pub struct CategoryConfig {
     /// Prefix/wildcard matching patterns for NZB tags or newsgroups.
     #[serde(default)]
     pub groups: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 impl Default for CategoryConfig {
@@ -289,6 +291,7 @@ impl Default for CategoryConfig {
             dir: String::new(),
             priority: None,
             groups: Vec::new(),
+            aliases: Vec::new(),
         }
     }
 }

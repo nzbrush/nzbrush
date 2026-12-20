@@ -270,6 +270,9 @@ pub fn match_auto_category<'a>(
         }
     }
 
+    if let Some(alias) = match_alias(&ordered, &text_chars) {
+        return Some(alias);
+    }
     // Tier 3: Case-insensitive category name prefix match in configured order (excluding default `*`)
     for &cat in &ordered {
         let cname = cat.name.trim();
@@ -284,6 +287,15 @@ pub fn match_auto_category<'a>(
 
     // Tier 4: Per-category legacy `groups` fallback (`globset::Glob` + non-wildcard plain-prefix)
     match_groups_legacy_auto_fallback(&ordered, &lower)
+}
+
+fn match_alias<'a>(categories: &[&'a CategoryConfig], text: &[char]) -> Option<&'a CategoryConfig> {
+    categories.iter().copied().find(|cat| {
+        cat.aliases.iter().any(|pat| {
+            let pattern = pat.trim().to_lowercase();
+            !pattern.is_empty() && wildcard_match_chars(&pattern.chars().collect::<Vec<_>>(), text)
+        })
+    })
 }
 
 /// Match an explicit user/API/RSS-rule/watch/`{{cat}}` category selection:
@@ -315,6 +327,9 @@ fn find_explicit_category_config<'a>(
     }
 
     let text_chars: Vec<char> = lower.chars().collect();
+    if let Some(alias) = match_alias(&ordered, &text_chars) {
+        return Some(alias);
+    }
     for &cat in &ordered {
         for pat in &cat.groups {
             let p = pat.trim().to_lowercase();
@@ -577,6 +592,30 @@ mod tests {
     use super::*;
     use crate::nzb::{NzbDocument, NzbFile, NzbMeta};
 
+    #[test]
+    fn aliases_match_full_category_and_preserve_exact_names() {
+        let mut cfg = make_cfg();
+        cfg.categories[1].aliases = vec!["TV*".into(), "Film ?".into()];
+        for name in ["Tv - HD", "FILM 1"] {
+            assert_eq!(
+                find_explicit_category_config(&cfg.categories, name)
+                    .unwrap()
+                    .name,
+                "movies"
+            );
+            assert_eq!(
+                match_auto_category(&cfg.categories, name).unwrap().name,
+                "movies"
+            );
+        }
+        assert_eq!(
+            find_explicit_category_config(&cfg.categories, "tv")
+                .unwrap()
+                .name,
+            "tv"
+        );
+        assert!(find_explicit_category_config(&cfg.categories, "Film 12").is_none());
+    }
     fn make_cfg() -> Config {
         let mut cfg = Config::with_base_dir("/tmp/nzbrush-cat-test");
         cfg.categories = vec![

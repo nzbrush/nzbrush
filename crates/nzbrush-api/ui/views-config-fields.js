@@ -299,6 +299,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["c-prio", "priority", "Priority"],
       ["c-pp", "pp", "postProcessing"],
       ["c-script", "script", "Script"],
+      ["c-aliases", "aliases", "Category aliases (* and ?)"],
       ["c-groups", "groups", "Indexer categories and newsgroups"],
     ],
     switches: [

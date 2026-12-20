@@ -279,6 +279,14 @@ fn upsert_category_from_params(
             cat.priority = Some(p);
         }
     }
+    if let Some(aliases) = params.get("aliases") {
+        cat.aliases = aliases
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+    }
     let groups_val = params
         .get("groups")
         .or_else(|| (!native_mode).then(|| params.get("newzbin")).flatten());

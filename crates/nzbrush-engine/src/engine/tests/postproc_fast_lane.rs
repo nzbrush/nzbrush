@@ -425,6 +425,7 @@ async fn concurrent_postproc_identical_names_publish_safely_without_clobber() {
         .configure(|c| {
             c.no_dupes = DupAction::Off;
             c.categories.push(CategoryConfig {
+                aliases: Vec::new(),
                 name: "flatcat".into(),
                 order: 1,
                 dir: "flat_out/*".into(),

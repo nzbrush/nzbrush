@@ -1580,5 +1580,6 @@
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "Verifica la selezione. Solo attività in pausa prima di iniziare, con impostazioni uguali e documenti o media indipendenti. Niente password, archivi o PAR2.",
   "Rule categories take precedence": "Le categorie delle regole hanno la precedenza",
   "Changes apply to new downloads": "Le modifiche si applicano ai nuovi download",
-  "Use global proxy settings for NNTP": "Usa le impostazioni proxy globali per NNTP"
+  "Use global proxy settings for NNTP": "Usa le impostazioni proxy globali per NNTP",
+  "Category aliases (* and ?)": "Alias della categoria (* e ?)"
 }

@@ -1580,5 +1580,6 @@
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "請檢查選取範圍。僅支援設定相同、開始前已暫停的獨立媒體或文件任務，不支援密碼、壓縮檔或 PAR2。",
   "Rule categories take precedence": "優先使用規則指定的分類",
   "Changes apply to new downloads": "從下一個下載任務開始生效",
-  "Use global proxy settings for NNTP": "NNTP 使用全域代理設定"
+  "Use global proxy settings for NNTP": "NNTP 使用全域代理設定",
+  "Category aliases (* and ?)": "分類別名（支援 * 和 ?）"
 }

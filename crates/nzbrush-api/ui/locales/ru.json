@@ -1580,5 +1580,6 @@
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "Проверьте выбор. Только задания с одинаковыми настройками, приостановленные до запуска, с независимыми медиафайлами или документами. Без паролей, архивов и PAR2.",
   "Rule categories take precedence": "Категории из правил имеют приоритет",
   "Changes apply to new downloads": "Изменения действуют для новых загрузок",
-  "Use global proxy settings for NNTP": "Использовать общие настройки прокси для NNTP"
+  "Use global proxy settings for NNTP": "Использовать общие настройки прокси для NNTP",
+  "Category aliases (* and ?)": "Псевдонимы категории (* и ?)"
 }

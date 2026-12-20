@@ -348,6 +348,7 @@ exit 0
             cfg.end_queue_script = Some("eoq.sh".into());
             cfg.script_can_fail = true;
             cfg.categories.push(CategoryConfig {
+                aliases: Vec::new(),
                 name: "special".into(),
                 order: 1,
                 pp: Some(PostProcessLevel::Download),

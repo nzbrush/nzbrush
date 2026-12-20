@@ -424,6 +424,7 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
     cfg.categories = vec![
         CategoryConfig::default(),
         CategoryConfig {
+            aliases: Vec::new(),
             name: "movies".into(),
             order: 1,
             pp: Some(PostProcessLevel::Delete),
@@ -433,6 +434,7 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
             groups: vec!["alt.binaries.movies*".into()],
         },
         CategoryConfig {
+            aliases: Vec::new(),
             name: "tv".into(),
             order: 2,
             pp: Some(PostProcessLevel::Unpack),
@@ -442,6 +444,7 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
             groups: vec!["alt.binaries.tv*".into()],
         },
         CategoryConfig {
+            aliases: Vec::new(),
             name: "books".into(),
             order: 3,
             pp: Some(PostProcessLevel::Download),

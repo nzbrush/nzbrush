@@ -53,6 +53,7 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
     let movies_dir = tmp.path().join("live_edits/movies_complete");
     std::fs::create_dir_all(&movies_dir).unwrap();
     h.cfg.categories.push(CategoryConfig {
+        aliases: Vec::new(),
         name: "movies".into(),
         dir: movies_dir.to_string_lossy().into_owned(),
         pp: None,
