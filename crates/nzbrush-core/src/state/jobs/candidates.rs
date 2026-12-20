@@ -52,9 +52,40 @@ impl StateStore {
     }
 
     pub fn mark_candidate_bad(&self, id: &str) -> Result<bool> {
-        let db = self.conn.lock();
-        Ok(db.execute("UPDATE dupe_candidates SET rejected=1,mark='BAD' WHERE nzo_id=?1 AND rejected=0
-          AND EXISTS (SELECT 1 FROM jobs j JOIN history h USING(nzo_id) WHERE j.nzo_id=?1 AND j.status='Completed')",[id]).map_err(db_err)?==1)
+        let mut db = self.conn.lock();
+        let tx = db.transaction().map_err(db_err)?;
+        let changed = tx.execute("UPDATE dupe_candidates SET rejected=1,mark='BAD' WHERE nzo_id=?1 AND rejected=0
+          AND EXISTS (SELECT 1 FROM jobs j JOIN history h USING(nzo_id) WHERE j.nzo_id=?1 AND j.status='Completed')",[id]).map_err(db_err)?==1;
+        if changed {
+            Self::promote_dupe_backup(&tx, id)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(changed)
+    }
+
+    /// Release one retained backup only after the last live alternative fails.
+    /// A normal delete or an archived backup must never repopulate the queue.
+    pub(in crate::state) fn promote_dupe_backup(tx: &Connection, id: &str) -> Result<()> {
+        let best=tx.query_row("SELECT d.nzo_id FROM dupe_candidates c JOIN dupe_candidates d USING(bucket)
+            JOIN history h ON h.nzo_id=d.nzo_id JOIN jobs j ON j.nzo_id=d.nzo_id
+            JOIN job_payloads p ON p.nzo_id=d.nzo_id
+            WHERE c.nzo_id=? AND c.mode!='FORCE' AND d.rejected=0 AND j.status='Deleted' AND j.published=0
+            AND h.status='Deleted' AND h.fail_message='DUPE' AND h.archived=0
+            AND NOT EXISTS (SELECT 1 FROM dupe_candidates v JOIN jobs k USING(nzo_id)
+              WHERE v.bucket=c.bucket AND v.mode!='FORCE' AND v.rejected=0
+              AND (k.status NOT IN ('Deleted','Failed') OR v.mark IN ('GOOD','SUCCESS')))
+            ORDER BY d.score DESC,j.queue_order,d.nzo_id LIMIT 1",[id],|r|r.get::<_,String>(0)).optional().map_err(db_err)?;
+        if let Some(next) = best {
+            tx.execute("UPDATE jobs SET status='Queued',paused=0,completed_at=NULL,priority=CASE WHEN priority=-2 THEN 0 ELSE priority END WHERE nzo_id=?",[&next]).map_err(db_err)?;
+            tx.execute(
+                "UPDATE dupe_candidates SET backup=0 WHERE nzo_id=?",
+                [&next],
+            )
+            .map_err(db_err)?;
+            tx.execute("DELETE FROM history WHERE nzo_id=?", [&next])
+                .map_err(db_err)?;
+        }
+        Ok(())
     }
 
     pub fn ranked_siblings(&self, id: &str) -> Result<Vec<String>> {
@@ -179,18 +210,7 @@ impl StateStore {
                 )
                 .map_err(db_err)?;
                 if mark == "BAD" {
-                    // Soft-deleted backups retain their original payload and queue order.
-                    let best=tx.query_row("SELECT d.nzo_id FROM dupe_candidates c JOIN dupe_candidates d USING(bucket)
-                        JOIN history h ON h.nzo_id=d.nzo_id JOIN jobs j ON j.nzo_id=d.nzo_id
-                        JOIN job_payloads p ON p.nzo_id=d.nzo_id
-                        WHERE c.nzo_id=? AND d.rejected=0 AND j.status='Deleted' AND j.published=0
-                        AND h.status='Deleted' AND h.fail_message='DUPE'
-                        ORDER BY d.score DESC,j.queue_order,d.nzo_id LIMIT 1",[id],|r|r.get::<_,String>(0)).optional().map_err(db_err)?;
-                    if let Some(next) = best {
-                        tx.execute("UPDATE jobs SET status='Queued',paused=0,completed_at=NULL,priority=CASE WHEN priority=-2 THEN 0 ELSE priority END WHERE nzo_id=?",[&next]).map_err(db_err)?;
-                        tx.execute("DELETE FROM history WHERE nzo_id=?", [&next])
-                            .map_err(db_err)?;
-                    }
+                    Self::promote_dupe_backup(&tx, id)?;
                 }
             }
             _ => return Ok(false),

@@ -175,6 +175,9 @@ impl StateStore {
             )
             .map_err(db_err)?;
             timelines::replace(&conn, &rec.nzo_id, trace)?;
+            if rec.status == "Failed" {
+                Self::promote_dupe_backup(&conn, &rec.nzo_id)?;
+            }
             conn.commit().map_err(db_err)?;
         }
         self.reclaim_unreferenced_secret_refs(&reclaim_candidates);

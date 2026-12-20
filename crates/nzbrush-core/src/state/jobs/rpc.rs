@@ -109,6 +109,8 @@ impl StateStore {
         {
             return Ok(false);
         }
+        tx.execute("UPDATE dupe_candidates SET backup=0 WHERE nzo_id=?", [id])
+            .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(true)
     }

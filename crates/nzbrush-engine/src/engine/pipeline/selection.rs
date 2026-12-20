@@ -618,6 +618,55 @@ mod candidate_tests {
     }
 
     #[tokio::test]
+    async fn retained_backup_released_on_failure_and_bad_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::with_base_dir(tmp.path());
+        let engine = NzbEngine::new(cfg.clone()).unwrap();
+        let mut ids = Vec::new();
+        for score in [10, 30, 20] {
+            let xml = format!(
+                r#"<nzb><file poster="u" date="1700000000" subject="a{score}.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="32" number="1">{score}@test</segment></segments></file></nzb>"#
+            );
+            let opts = crate::engine::AddJobOptions {
+                dupe_key: Some("one".into()),
+                dupe_score: score,
+                ..Default::default()
+            };
+            ids.push(
+                engine
+                    .add_nzb_bytes(&format!("{score}.nzb"), xml.as_bytes(), opts)
+                    .await
+                    .unwrap()
+                    .nzo_ids[0]
+                    .clone(),
+            );
+        }
+        for idx in [0, 2] {
+            assert!(engine
+                .rpc_delete_group(&ids[idx], "groupdupedelete")
+                .unwrap());
+        }
+        for (idx, status) in [(1, JobStatus::Failed), (2, JobStatus::Completed)] {
+            let (mut j, guard) = engine.claim_next_downloadable_job().unwrap().unwrap();
+            assert_eq!(j.nzo_id, ids[idx]);
+            j.status = status;
+            engine.store.update_job(&j).unwrap();
+            engine.record_history_entry(&j, 1, 0).unwrap();
+            drop(guard);
+        }
+        assert!(engine.select_next_downloadable_job().unwrap().is_none());
+        assert!(engine.reject_candidate(&ids[2]).unwrap());
+        assert_eq!(
+            engine
+                .select_next_downloadable_job()
+                .unwrap()
+                .unwrap()
+                .nzo_id,
+            ids[0]
+        );
+    }
+
+    #[tokio::test]
     async fn candidate_choice_survives_restart_and_releases_on_failure_or_rejection() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config::with_base_dir(tmp.path());
