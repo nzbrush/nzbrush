@@ -1578,5 +1578,6 @@
   "Split out selected files": "Separar archivos seleccionados",
   "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "¿Reemplazar la selección por tareas pausadas con nuevos ID? Solo se admiten tareas en pausa sin iniciar con los mismos ajustes y archivos multimedia o documentos independientes.",
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "Revisa la selección. Solo tareas pausadas antes de empezar con ajustes idénticos y documentos o medios independientes. Sin contraseñas, archivos comprimidos ni PAR2.",
-  "Rule categories take precedence": "Las categorías de las reglas tienen prioridad"
+  "Rule categories take precedence": "Las categorías de las reglas tienen prioridad",
+  "Changes apply to new downloads": "Los cambios se aplican a nuevas descargas"
 }

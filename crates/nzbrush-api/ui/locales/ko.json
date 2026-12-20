@@ -1578,5 +1578,6 @@
   "Split out selected files": "선택한 파일 분리",
   "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "새 ID의 일시 중지된 작업으로 바꿀까요? 설정이 같고 시작 전 일시 중지된 작업의 독립 미디어나 문서만 지원합니다.",
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "선택을 확인하세요. 설정이 같고 시작 전 일시 중지된 독립 미디어나 문서만 지원합니다. 암호, 압축 파일 및 PAR2는 지원하지 않습니다.",
-  "Rule categories take precedence": "규칙에 지정한 카테고리 우선"
+  "Rule categories take precedence": "규칙에 지정한 카테고리 우선",
+  "Changes apply to new downloads": "새 다운로드부터 적용"
 }

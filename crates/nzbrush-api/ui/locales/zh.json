@@ -1578,5 +1578,6 @@
   "Split out selected files": "拆出所选文件",
   "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "将原任务替换为新的暂停任务？任务 ID 会改变。仅支持设置相同、尚未开始且已暂停的任务，文件须为独立媒体或文档。",
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "请检查选择范围。仅支持设置相同、开始前已暂停的独立媒体或文档任务，不支持密码、压缩包或 PAR2。",
-  "Rule categories take precedence": "优先使用规则指定的分类"
+  "Rule categories take precedence": "优先使用规则指定的分类",
+  "Changes apply to new downloads": "从下一个下载任务开始生效"
 }

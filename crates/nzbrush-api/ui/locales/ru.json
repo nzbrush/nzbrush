@@ -1578,5 +1578,6 @@
   "Split out selected files": "Отделить выбранные файлы",
   "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "Заменить выбранное новыми приостановленными заданиями с новыми ID? Только для приостановленных до запуска заданий с одинаковыми настройками и независимыми медиафайлами или документами.",
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "Проверьте выбор. Только задания с одинаковыми настройками, приостановленные до запуска, с независимыми медиафайлами или документами. Без паролей, архивов и PAR2.",
-  "Rule categories take precedence": "Категории из правил имеют приоритет"
+  "Rule categories take precedence": "Категории из правил имеют приоритет",
+  "Changes apply to new downloads": "Изменения действуют для новых загрузок"
 }
