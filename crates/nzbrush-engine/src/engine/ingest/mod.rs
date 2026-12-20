@@ -544,7 +544,11 @@ impl NzbEngine {
                     &cfg,
                     pre_script,
                     raw,
-                    &opts,
+                    crate::scripts::ScanDuplicate {
+                        key: opts.dupe_key.as_deref(),
+                        score: opts.dupe_score,
+                        mode: opts.dupe_mode,
+                    },
                     &job_name,
                     pp_level,
                     &category,

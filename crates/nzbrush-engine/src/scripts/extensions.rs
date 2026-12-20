@@ -510,7 +510,7 @@ exit 93
             &cfg,
             "test.sh",
             b"<nzb/>",
-            &Default::default(),
+            Default::default(),
             "sample",
             PostProcessLevel::Repair,
             "movies",

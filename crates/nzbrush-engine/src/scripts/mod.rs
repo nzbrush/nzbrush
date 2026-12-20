@@ -195,13 +195,21 @@ fn build_prefixed_env(cfg: &Config, pairs: &[(&str, String)]) -> HashMap<String,
     env_vars
 }
 
+/// Duplicate metadata available to scan extensions before the job is admitted.
+#[derive(Default)]
+pub struct ScanDuplicate<'a> {
+    pub key: Option<&'a str>,
+    pub score: i32,
+    pub mode: nzbrush_core::config::DupeMode,
+}
+
 /// Execute a Pre-Queue script using `NZBRUSH_*` (and any configured `script_env_prefixes`) env vars.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pre_queue_script(
     cfg: &Config,
     script_name: &str,
     raw: &[u8],
-    opts: &crate::engine::AddJobOptions,
+    duplicate: ScanDuplicate<'_>,
     nzb_name: &str,
     pp: PostProcessLevel,
     category: &str,
@@ -256,9 +264,9 @@ pub async fn run_pre_queue_script(
         ),
         ("TOP", "0".into()),
         ("PAUSED", u8::from(priority == Priority::Paused).to_string()),
-        ("DUPEKEY", opts.dupe_key.clone().unwrap_or_default()),
-        ("DUPESCORE", opts.dupe_score.to_string()),
-        ("DUPEMODE", opts.dupe_mode.as_str().into()),
+        ("DUPEKEY", duplicate.key.unwrap_or_default().to_owned()),
+        ("DUPESCORE", duplicate.score.to_string()),
+        ("DUPEMODE", duplicate.mode.as_str().into()),
     ] {
         env_vars.insert(format!("NZBNP_{name}"), value);
     }
