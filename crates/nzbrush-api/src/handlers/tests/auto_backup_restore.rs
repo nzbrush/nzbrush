@@ -1283,6 +1283,7 @@ async fn slow_rss_poll_returns_409_for_both_manual_and_auto_restore_api() {
             script: None,
             priority: None,
             filters: vec![RssFilterRule {
+                dupe_mode: None,
                 dupe_score: None,
                 action: RssFilterAction::Accept,
                 pattern: "SlowApiItem".into(),

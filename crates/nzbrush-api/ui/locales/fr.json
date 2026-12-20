@@ -1573,6 +1573,7 @@
   "Reject by expression": "Rejeter par expression",
   "Require expression match": "Exiger que l’expression corresponde",
   "Apply options on match and continue": "En cas de correspondance, appliquer les options et continuer",
+  "Duplicate mode": "Gestion des doublons",
   "Accept by expression": "Accepter selon une expression",
   "Alternative group (optional, one NZB at a time)": "Groupe de variantes (facultatif, un NZB à la fois)",
   "Score (higher first)": "Score (ordre décroissant)",

@@ -1573,6 +1573,7 @@
   "Reject by expression": "Weigeren op expressie",
   "Require expression match": "Overeenkomst met expressie vereisen",
   "Apply options on match and continue": "Bij overeenkomst opties toepassen en doorgaan",
+  "Duplicate mode": "Duplicatenmodus",
   "Accept by expression": "Accepteren op basis van expressie",
   "Alternative group (optional, one NZB at a time)": "Alternatievengroep (optioneel, één NZB per keer)",
   "Score (higher first)": "Score (hoogste eerst)",

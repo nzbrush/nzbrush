@@ -962,6 +962,7 @@ async fn slow_rss_sync_download_blocks_auto_and_manual_restore_with_conflict() {
             script: None,
             priority: None,
             filters: vec![RssFilterRule {
+                dupe_mode: None,
                 dupe_score: None,
                 action: RssFilterAction::Accept,
                 pattern: "SlowRssRelease".into(),

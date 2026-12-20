@@ -1573,6 +1573,7 @@
   "Reject by expression": "표현식 일치 시 거부",
   "Require expression match": "표현식 일치 필수",
   "Apply options on match and continue": "일치 시 옵션 적용 후 계속",
+  "Duplicate mode": "중복 처리 모드",
   "Accept by expression": "조건식으로 허용",
   "Alternative group (optional, one NZB at a time)": "후보 그룹(선택, NZB 한 개씩)",
   "Score (higher first)": "점수(높은 순)",

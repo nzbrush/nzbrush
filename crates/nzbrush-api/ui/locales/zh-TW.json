@@ -1573,6 +1573,7 @@
   "Reject by expression": "符合運算式則拒絕",
   "Require expression match": "必須符合運算式",
   "Apply options on match and continue": "符合則套用選項並繼續",
+  "Duplicate mode": "重複處理模式",
   "Accept by expression": "依運算式接受",
   "Alternative group (optional, one NZB at a time)": "候選群組（選填，僅單個 NZB）",
   "Score (higher first)": "評分（高分優先）",

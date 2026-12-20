@@ -504,6 +504,7 @@ async fn test_sentinel_never_leaks_in_api_db_wal_toml_or_backups() {
             script: None,
             priority: None,
             filters: vec![RssFilterRule {
+                dupe_mode: None,
                 dupe_score: None,
                 action: RssFilterAction::Accept,
                 pattern: "Show".into(),

@@ -1232,6 +1232,7 @@ fn parse_legacy_rss_filter(line: &str) -> Option<RssFilterRule> {
                       pattern: &str,
                       script_tok: &str,
                       prio_tok: Option<&str>| RssFilterRule {
+        dupe_mode: None,
         dupe_score: None,
         action,
         pattern: pattern.to_string(),

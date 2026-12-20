@@ -1573,6 +1573,7 @@
   "Reject by expression": "Per Ausdruck ausschließen",
   "Require expression match": "Übereinstimmung mit Ausdruck erforderlich",
   "Apply options on match and continue": "Bei Treffer Optionen anwenden und fortfahren",
+  "Duplicate mode": "Duplikatmodus",
   "Accept by expression": "Per Ausdruck akzeptieren",
   "Alternative group (optional, one NZB at a time)": "Alternativgruppe (optional, je eine NZB)",
   "Score (higher first)": "Punkte (höchste zuerst)",

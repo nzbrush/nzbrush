@@ -150,6 +150,7 @@ async fn test_p1_03_signed_external_urls_and_rss_never_leak_to_db_wal_or_backup(
             script: None,
             priority: None,
             filters: vec![RssFilterRule {
+                dupe_mode: None,
                 dupe_score: None,
                 action: RssFilterAction::Accept,
                 pattern: "SignedRssRelease".into(),

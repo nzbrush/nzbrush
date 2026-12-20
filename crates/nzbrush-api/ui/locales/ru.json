@@ -1573,6 +1573,7 @@
   "Reject by expression": "Отклонять по выражению",
   "Require expression match": "Требовать соответствия выражению",
   "Apply options on match and continue": "При совпадении применить параметры и продолжить",
+  "Duplicate mode": "Обработка дубликатов",
   "Accept by expression": "Принять по выражению",
   "Alternative group (optional, one NZB at a time)": "Группа вариантов (необязательно, по одному NZB)",
   "Score (higher first)": "Оценка (по убыванию)",

@@ -1573,6 +1573,7 @@
   "Reject by expression": "Rejeitar por expressão",
   "Require expression match": "Exigir correspondência com a expressão",
   "Apply options on match and continue": "Aplicar opções se corresponder e continuar",
+  "Duplicate mode": "Modo de duplicados",
   "Accept by expression": "Aceitar por expressão",
   "Alternative group (optional, one NZB at a time)": "Grupo de alternativas (opcional, um NZB por vez)",
   "Score (higher first)": "Pontuação (ordem decrescente)",

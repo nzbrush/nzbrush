@@ -46,6 +46,7 @@ fn make_accept_all_feed(name: &str, uri: String) -> RssFeedConfig {
         script: None,
         priority: None,
         filters: vec![RssFilterRule {
+            dupe_mode: None,
             dupe_score: None,
             action: RssFilterAction::Accept,
             pattern: "*".into(),

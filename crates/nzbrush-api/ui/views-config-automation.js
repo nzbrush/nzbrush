@@ -716,6 +716,7 @@
           <div class="row">
             <select id="rf-action">${uiOptions(rssRuleActions())}</select>
             <input id="rf-pattern" type="text" placeholder="${esc(I18N.t("Pattern (e.g. *1080p* or re:S02E)"))}" style="flex:1;min-width:180px;" />
+            <select id="rf-dupe-mode" aria-label="${esc(I18N.t("Duplicate mode"))}">${uiOptions([["", I18N.t("Duplicate mode")], ["score","SCORE"], ["all","ALL"], ["force","FORCE"]])}</select>
             <input id="rf-score" type="number" min="-2147483648" max="2147483647" aria-label="${esc(I18N.t("Rule score (optional)"))}" placeholder="${esc(I18N.t("Rule score (optional)"))}" />
             <input id="rf-cat" type="text" placeholder="${esc(I18N.t("Map cat (opt)"))}" style="width:120px;" />
             <button type="button" class="secondary" id="btn-rf-add">${esc(I18N.t("Add Rule"))}</button>
@@ -745,7 +746,7 @@
             .map(
               (rl, idx) => `
           <div class="row detail-box" style="justify-content:space-between;">
-            <span><strong>#${idx + 1}</strong> <span class="pill">${esc(optionLabel(rssRuleActions(), rl.action))}</span> <code>${esc(rl.pattern)}</code> ${rl.dupe_score != null ? esc(I18N.t("Candidate score (higher wins)")) + " · " + esc(rl.dupe_score) : ""} ${rl.category ? `→ ${esc(I18N.t("Category"))} · ${esc(rl.category)}` : ""}</span>
+            <span><strong>#${idx + 1}</strong> <span class="pill">${esc(optionLabel(rssRuleActions(), rl.action))}</span> <code>${esc(rl.pattern)}</code> ${rl.dupe_mode ? esc(rl.dupe_mode.toUpperCase()) : ""} ${rl.dupe_score != null ? esc(I18N.t("Candidate score (higher wins)")) + " · " + esc(rl.dupe_score) : ""} ${rl.category ? `→ ${esc(I18N.t("Category"))} · ${esc(rl.category)}` : ""}</span>
             <div class="action-group">
               <button type="button" class="secondary sm" data-rf-move="up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
               <button type="button" class="secondary sm" data-rf-move="down" data-idx="${idx}" ${idx === editingRssFilters.length - 1 ? "disabled" : ""}>↓</button>
@@ -768,7 +769,9 @@
       const ruleScore = document.getElementById("rf-score");
       const updateScore = () => {
         document.getElementById("rss-score").disabled = !media.checked;
-        ruleScore.disabled = !media.checked || !["accept", "accept_expression", "options_expression"].includes(action.value);
+        const supportsOptions = ["accept", "accept_expression", "options_expression"].includes(action.value);
+        ruleScore.disabled = !media.checked || !supportsOptions;
+        document.getElementById("rf-dupe-mode").disabled = !supportsOptions;
       };
       media.addEventListener("change", updateScore);
       action.addEventListener("change", updateScore);
@@ -829,7 +832,10 @@
           if (!score.disabled && !score.checkValidity()) { score.focus(); return; }
           const dupe_score = score.disabled || !score.value ? null : Number(score.value);
           score.value = "";
-          editingRssFilters.push({ dupe_score, action: document.getElementById("rf-action").value, pattern, category: document.getElementById("rf-cat").value.trim() || null, enabled: true });
+          const mode = document.getElementById("rf-dupe-mode");
+          const dupe_mode = mode.disabled || !mode.value ? null : mode.value;
+          mode.value = "";
+          editingRssFilters.push({ dupe_mode, dupe_score, action: document.getElementById("rf-action").value, pattern, category: document.getElementById("rf-cat").value.trim() || null, enabled: true });
           patEl.value = "";
           renderRssRulesList();
         },

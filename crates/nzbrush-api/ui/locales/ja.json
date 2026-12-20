@@ -1573,6 +1573,7 @@
   "Reject by expression": "式に一致したら拒否",
   "Require expression match": "式への一致を必須にする",
   "Apply options on match and continue": "一致したら設定を適用して続行",
+  "Duplicate mode": "重複処理モード",
   "Accept by expression": "条件式で許可",
   "Alternative group (optional, one NZB at a time)": "候補グループ（任意、NZB 1 件ずつ）",
   "Score (higher first)": "スコア（高い順）",

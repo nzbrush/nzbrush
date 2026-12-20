@@ -1170,7 +1170,28 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
     {
         return Err("Only accept and options rules support dupe_score".into());
     }
+    let dupe_mode = v
+        .get("dupe_mode")
+        .or_else(|| v.get("dupemode"))
+        .filter(|x| !x.is_null())
+        .map(|x| {
+            x.as_str()
+                .and_then(nzbrush_core::config::DupeMode::parse)
+                .ok_or("Invalid dupemode")
+        })
+        .transpose()?;
+    if dupe_mode.is_some()
+        && !matches!(
+            action,
+            RssFilterAction::Accept
+                | RssFilterAction::AcceptExpression
+                | RssFilterAction::OptionsExpression
+        )
+    {
+        return Err("Only accept and options rules support dupemode".into());
+    }
     Ok(RssFilterRule {
+        dupe_mode,
         dupe_score,
         action,
         pattern,

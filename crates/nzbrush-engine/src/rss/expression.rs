@@ -269,7 +269,7 @@ mod tests {
             r#"[
         {"action":"reject_expression","pattern":"nzbget:sample"},
         {"action":"requires_expression","pattern":"nzbget:category:*hd*"},
-        {"action":"options_expression","pattern":"nzbget:1080p","category":"tv","dupe_score":30},
+        {"action":"options_expression","pattern":"nzbget:1080p","category":"tv","dupe_mode":"all","dupe_score":30},
         {"action":"accept_expression","pattern":"nzbget:orbit"}
         ]"#,
         )
@@ -278,6 +278,7 @@ mod tests {
         assert!(out.accepted);
         assert_eq!(out.category.as_deref(), Some("tv"));
         assert_eq!(out.score_rule, Some(2));
+        assert_eq!(out.dupe_mode, Some(nzbrush_core::config::DupeMode::All));
         assert_eq!(out.matched_rule_index, Some(3));
         entry.title.push_str(".sample");
         assert!(!evaluate_rss_rules(&entry, &rules, 1000).accepted);

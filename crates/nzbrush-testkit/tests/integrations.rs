@@ -30,6 +30,7 @@ use tempfile::tempdir;
 
 fn rss_rule(action: RssFilterAction, pattern: &str, category: Option<&str>) -> RssFilterRule {
     RssFilterRule {
+        dupe_mode: None,
         dupe_score: None,
         action,
         pattern: pattern.into(),

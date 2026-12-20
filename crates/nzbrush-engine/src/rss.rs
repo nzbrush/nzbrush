@@ -61,6 +61,7 @@ impl std::fmt::Debug for ParsedRssEntry {
 /// Evaluation outcome of ordered RSS filter rules.
 #[derive(Debug, Clone)]
 pub struct RssEvalOutcome {
+    pub dupe_mode: Option<nzbrush_core::config::DupeMode>,
     pub score_rule: Option<usize>,
     pub accepted: bool,
     pub matched_rule_index: Option<usize>,
@@ -94,6 +95,7 @@ pub(crate) fn media_candidate(
 impl RssEvalOutcome {
     fn rejected(matched_rule_index: Option<usize>, warnings: Vec<String>) -> Self {
         Self {
+            dupe_mode: None,
             score_rule: None,
             accepted: false,
             matched_rule_index,
@@ -687,6 +689,7 @@ pub fn evaluate_rss_rules(
                         defaults.pp = rule.pp.or(defaults.pp);
                         defaults.script = rule.script.clone().or(defaults.script);
                         defaults.priority = rule.priority.or(defaults.priority);
+                        defaults.dupe_mode = rule.dupe_mode.or(defaults.dupe_mode);
                         if rule.dupe_score.is_some() {
                             defaults.score_rule = Some(idx)
                         }
@@ -705,6 +708,7 @@ pub fn evaluate_rss_rules(
                         return RssEvalOutcome {
                             accepted: true,
                             matched_rule_index: Some(idx),
+                            dupe_mode: rule.dupe_mode.or(defaults.dupe_mode),
                             score_rule: if rule.dupe_score.is_some() {
                                 Some(idx)
                             } else {

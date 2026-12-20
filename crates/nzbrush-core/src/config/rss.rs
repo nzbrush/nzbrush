@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RssFilterRule {
     #[serde(default)]
+    pub dupe_mode: Option<super::DupeMode>,
+    #[serde(default)]
     pub dupe_score: Option<i32>,
     pub action: RssFilterAction,
     pub pattern: String,

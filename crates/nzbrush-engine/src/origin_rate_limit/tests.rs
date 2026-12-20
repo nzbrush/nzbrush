@@ -824,6 +824,7 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
         script: None,
         priority: None,
         filters: vec![RssFilterRule {
+            dupe_mode: None,
             dupe_score: None,
             enabled: true,
             action: RssFilterAction::Accept,

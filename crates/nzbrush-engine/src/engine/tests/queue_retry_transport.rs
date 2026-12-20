@@ -579,6 +579,7 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
         script: None,
         priority: None,
         filters: vec![RssFilterRule {
+            dupe_mode: None,
             dupe_score: None,
             enabled: true,
             action: RssFilterAction::Accept,
