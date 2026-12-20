@@ -796,6 +796,7 @@ impl StateStore {
                 nzo_id TEXT PRIMARY KEY REFERENCES jobs(nzo_id) ON DELETE CASCADE ON UPDATE CASCADE,
                 bucket BLOB NOT NULL, score INTEGER NOT NULL, rejected INTEGER NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS idx_job_content_hash ON jobs(content_hash);
             CREATE INDEX IF NOT EXISTS idx_dupe_bucket ON dupe_candidates(bucket);
             CREATE TABLE IF NOT EXISTS state_meta (
                 key TEXT PRIMARY KEY,

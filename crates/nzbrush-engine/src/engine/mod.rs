@@ -1302,6 +1302,7 @@ impl NzbEngine {
             )
             .await;
 
+        self.notify_queue();
         // If `new_nzb_on_failure` is enabled and `X-DNZB-Failure` URL exists, enqueue replacement NZB!
         if cfg.new_nzb_on_failure
             && fetch_replacement

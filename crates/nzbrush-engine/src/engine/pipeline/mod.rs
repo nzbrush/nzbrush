@@ -669,7 +669,12 @@ impl NzbEngine {
             // Only the existing recovery checks can declare terminal data loss.
             // Never stop a job on the estimated percentage alone.
             DownloadPhaseOutcome::Failed(reason)
-                if cfg.pause_on_missing_data && reason == super::download::ARTICLES_MISSING =>
+                if cfg.pause_on_missing_data
+                    && reason == super::download::ARTICLES_MISSING
+                    && !self
+                        .store
+                        .has_ranked_alternative(&job.nzo_id)
+                        .unwrap_or(false) =>
             {
                 if !is_job_removed() {
                     job.paused = true;

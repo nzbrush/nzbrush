@@ -678,6 +678,13 @@ impl NzbEngine {
             || report.recovered_incomplete
             || priority == Priority::Paused
             || placeholder.map(|ph| ph.paused).unwrap_or(false);
+        let duplicate_candidate = || AddJobOutcome {
+            pre_queue_block: None,
+            accepted: false,
+            nzo_ids: Vec::new(),
+            warnings: report.warnings.clone(),
+            rejected_reason: Some(NzbError::DuplicateCandidate.to_string()),
+        };
         let rank = opts
             .dupe_key
             .as_deref()
@@ -946,13 +953,16 @@ impl NzbEngine {
             }
             let safe_job_name = sanitize_log_filename(&job.name);
             let candidate = job.password.clone();
-            let replaced = self.store.replace_fetched_placeholder_sorted_ranked(
+            let replaced = match self.store.replace_fetched_placeholder_sorted_ranked(
                 &mut job,
                 &nzb,
                 Some(ph),
                 &cfg.auto_sort,
                 rank,
-            )?;
+            ) {
+                Err(NzbError::DuplicateCandidate) => return Ok(duplicate_candidate()),
+                other => other?,
+            };
             if job.password != candidate {
                 password_source = if job.password.is_some() {
                     "manual"
@@ -993,6 +1003,19 @@ impl NzbEngine {
             if !inserted? {
                 return Ok(Self::rerun_conflict());
             }
+        } else if rank.is_some() && placeholder.is_none() {
+            std::fs::create_dir_all(&cfg.download_dir)?;
+            std::fs::create_dir(&work_dir)?;
+            let outcome = self
+                .store
+                .enqueue_sorted_ranked(&job, &nzb, None, &cfg.auto_sort, rank);
+            if let Err(e) = outcome {
+                let _ = std::fs::remove_dir(&work_dir);
+                if matches!(e, NzbError::DuplicateCandidate) {
+                    return Ok(duplicate_candidate());
+                }
+                return Err(e);
+            }
         } else {
             std::fs::create_dir_all(&work_dir)?;
         }
@@ -1000,7 +1023,7 @@ impl NzbEngine {
         let nzb_xml = nzb.to_xml();
         let _ = std::fs::write(work_dir.join("__nzbrush_job.nzb"), &nzb_xml);
         backup_names::write(&cfg, entry_name, &nzo_id, &nzb_xml);
-        if placeholder.is_none() && rerun_from.is_none() {
+        if placeholder.is_none() && rerun_from.is_none() && rank.is_none() {
             self.store
                 .enqueue_sorted_ranked(&job, &nzb, None, &cfg.auto_sort, rank)?;
         }

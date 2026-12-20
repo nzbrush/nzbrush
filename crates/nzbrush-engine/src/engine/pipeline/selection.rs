@@ -606,6 +606,23 @@ mod candidate_tests {
                     .clone(),
             );
         }
+        let duplicate = engine
+            .add_nzb_bytes(
+                "copy.nzb",
+                engine
+                    .store
+                    .get_job_nzb_xml(&ids[0])
+                    .unwrap()
+                    .unwrap()
+                    .as_bytes(),
+                crate::engine::AddJobOptions {
+                    dupe_key: Some("different".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!duplicate.accepted);
         drop(engine);
         let e = NzbEngine::new(cfg).unwrap();
         for (index, status) in [(1, JobStatus::Failed), (2, JobStatus::Completed)] {
@@ -618,6 +635,8 @@ mod candidate_tests {
             drop(guard);
         }
         assert!(e.claim_next_downloadable_job().unwrap().is_none());
+        let late = e.add_nzb_bytes("late.nzb",br#"<nzb><file poster="u" date="1700000000" subject="late.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="32" number="1">late@test</segment></segments></file></nzb>"#,crate::engine::AddJobOptions{dupe_key:Some("one".into()),dupe_score:99,..Default::default()}).await.unwrap();
+        assert!(!late.accepted);
         assert!(e.reject_candidate(&ids[2]).unwrap());
         assert!(!e.reject_candidate(&ids[2]).unwrap());
         assert_eq!(

@@ -3,6 +3,17 @@ use super::*;
 pub(super) fn register(tx: &Connection, id: &str, rank: Option<(&str, i32)>) -> Result<()> {
     if let Some((key, score)) = rank.filter(|(k, _)| !k.trim().is_empty()) {
         let digest = ring::digest::digest(&ring::digest::SHA256, key.trim().as_bytes());
+        // Both uploads and URL placeholders have their real hash by this
+        // point. Check and register in the same writer transaction.
+        let redundant:bool=tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dupe_candidates c JOIN jobs j USING(nzo_id)
+             WHERE c.bucket=?1 AND c.rejected=0 AND j.status='Completed')
+             OR EXISTS(SELECT 1 FROM jobs j WHERE j.nzo_id<>?2 AND j.status NOT IN ('Failed','Deleted','Fetching')
+             AND j.content_hash<>'' AND j.content_hash=(SELECT content_hash FROM jobs WHERE nzo_id=?2))",
+            params![digest.as_ref(),id],|row|row.get(0)).map_err(db_err)?;
+        if redundant {
+            return Err(NzbError::DuplicateCandidate);
+        }
         tx.execute(
             "INSERT INTO dupe_candidates(nzo_id,bucket,score) VALUES (?1,?2,?3)",
             params![id, digest.as_ref(), score],

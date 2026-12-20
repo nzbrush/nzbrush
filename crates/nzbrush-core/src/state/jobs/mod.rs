@@ -277,7 +277,7 @@ impl StateStore {
                 secret_lifecycle::collect_pending_fetch_refs_on_conn(&tx, &job.nzo_id, reclaim)?;
             }
             replace_fetching_job_row(&tx, &enc)?;
-        candidates::register(&tx,&job.nzo_id,rank)?;
+            candidates::register(&tx, &job.nzo_id, rank)?;
             sql::store_encoded_payload(&tx, &job.nzo_id, &nzb_xml, encoded)?;
             for tbl in ["pending_fetches", "job_segments", "job_files"] {
                 tx.execute(&format!("DELETE FROM {tbl} WHERE nzo_id = ?1"), params![job.nzo_id])
