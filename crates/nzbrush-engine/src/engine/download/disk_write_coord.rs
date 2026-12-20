@@ -133,6 +133,7 @@ pub(super) struct DiskWriteCoordinator {
     bp_low_bytes: usize,
     downstream_bp_active: bool,
     slow_writer: bool,
+    hold_unpack_limit: bool,
     gate: Arc<crate::unpack_io::Gate>,
     saw_downstream_backpressure: bool,
     deferred_flushes: VecDeque<DeferredFileFlush>,
@@ -197,6 +198,7 @@ impl DiskWriteCoordinator {
             bp_low_bytes,
             downstream_bp_active: false,
             slow_writer: false,
+            hold_unpack_limit: false,
             gate: crate::unpack_io::Gate::for_config(cfg),
             saw_downstream_backpressure: false,
             deferred_flushes: VecDeque::new(),
@@ -269,7 +271,17 @@ impl DiskWriteCoordinator {
         let ready_to_finalize = self.ready_finalize_files.drain(..).collect();
         let completed_finalizations = self.completed_finalize_files.drain(..).collect();
         let mut admission_policy = self.admission_policy(cfg, open_handles_capacity);
-        if self.downstream_bp_active && self.slow_writer {
+        // A deep DirectUnpack queue outlives the disk writer's short high/low
+        // watermark cycles. Don't immediately refill two more files on each
+        // low-water edge. This holds *admission* only, never NNTP pressure,
+        // and only while large volumes are actually waiting for a slow HDD.
+        let (volumes, bytes) = unpack_backlog;
+        if self.slow_writer && volumes >= 4 && bytes >= 768 << 20 {
+            self.hold_unpack_limit = true;
+        } else if volumes <= 2 || bytes <= 512 << 20 {
+            self.hold_unpack_limit = false;
+        }
+        if self.slow_writer || self.hold_unpack_limit {
             admission_policy.limit_for_unpack(unpack_backlog);
         }
         Ok(DiskPollStep {
@@ -337,20 +349,21 @@ impl DiskWriteCoordinator {
     }
 
     fn refresh_writer_pressure(&mut self) {
-        self.slow_writer = self.downstream_bp_active
-            && self.write_latency_monitor.current_profile()
-                == nzbrush_core::storage::ResolvedStorageProfile::Hdd
+        let slow_hdd = self.write_latency_monitor.current_profile()
+            == nzbrush_core::storage::ResolvedStorageProfile::Hdd
             && self
                 .write_latency_monitor
                 .p95_latency()
                 .is_some_and(|p| p >= Duration::from_millis(25));
+        self.slow_writer = self.downstream_bp_active && slow_hdd;
+        self.hold_unpack_limit &= slow_hdd;
     }
 
     fn observe_write_completion(&mut self, elapsed: Duration, bytes: usize) {
         self.write_latency_monitor.observe_batch(elapsed, bytes);
         // The first high-water transition can precede the first slow sample
         // or an Auto -> HDD promotion. No waiting for a second transition.
-        if self.downstream_bp_active {
+        if self.downstream_bp_active || self.hold_unpack_limit {
             self.refresh_writer_pressure();
         }
     }
@@ -1260,15 +1273,43 @@ async fn sustained_pressure_updates_admission_after_auto_promotion() {
     for _ in 0..32 {
         writer.observe_write_completion(Duration::from_millis(100), 1 << 20);
     }
-    let policy = |w: &mut DiskWriteCoordinator| {
-        w.poll_step(&mut HashMap::new(), &cfg, 32, (3, 750_000_000))
-            .unwrap_or_else(|_| panic!("unexpected disk error"))
-            .admission_policy
-            .max_active_files
+    let policy = |w: &mut DiskWriteCoordinator, vols| {
+        w.poll_step(
+            &mut HashMap::new(),
+            &cfg,
+            32,
+            (vols, vols as u64 * 250_000_000),
+        )
+        .unwrap_or_else(|_| panic!("unexpected disk error"))
+        .admission_policy
+        .max_active_files
     };
-    assert_eq!(policy(&mut writer), 4);
+    assert_eq!(policy(&mut writer, 3), 4);
     writer.queued_bytes = 0;
     writer.update_backpressure_after_drain();
     assert!(!writer.slow_writer);
-    assert_eq!(policy(&mut writer), 6);
+    assert_eq!(policy(&mut writer, 3), 6);
+    // Backlog alone cannot trigger a reduction. Once both signals are
+    // present, keep four slots across repeated writer watermark cycles.
+    assert_eq!(policy(&mut writer, 8), 6);
+    for _ in 0..3 {
+        writer.queued_bytes = writer.bp_high_bytes;
+        writer.update_backpressure_after_enqueue();
+        assert_eq!(policy(&mut writer, 8), 4);
+        writer.queued_bytes = 0;
+        writer.update_backpressure_after_drain();
+        assert!(!writer.queue_budget(false).disk_backpressured);
+        assert_eq!(policy(&mut writer, 3), 4);
+    }
+    assert_eq!(policy(&mut writer, 2), 6);
+    assert_eq!(policy(&mut writer, 4), 6);
+    writer.queued_bytes = writer.bp_high_bytes;
+    writer.update_backpressure_after_enqueue();
+    assert_eq!(policy(&mut writer, 4), 4);
+    writer.queued_bytes = 0;
+    writer.update_backpressure_after_drain();
+    for _ in 0..32 {
+        writer.observe_write_completion(Duration::from_millis(1), 1 << 20);
+    }
+    assert_eq!(policy(&mut writer, 8), 32);
 }
