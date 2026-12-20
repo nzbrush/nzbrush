@@ -3533,7 +3533,7 @@ tr.q-drop-invalid td {
     width: 100%;
   }
 
-  #search-structured-row > * {
+  #search-structured-row > :not(.sr-only) {
     min-width: 0;
     flex: 1 1 130px;
   }
@@ -3566,7 +3566,7 @@ tr.q-drop-invalid td {
     width: 100%;
   }
 
-  #search-structured-row > * {
+  #search-structured-row > :not(.sr-only) {
     width: 100% !important;
     min-width: 0 !important;
     max-width: 100%;

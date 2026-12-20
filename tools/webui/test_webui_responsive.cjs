@@ -991,3 +991,9 @@ test("modal alternatives are distinct from final destructive confirmations", () 
   assert.match(readUi("views-main.js"), /I18N.t\("Pause Indefinitely"\), intent: "alternate"/);
   assert.match(readUi("styles.css"), /\[data-alternative="discard"\]\s*\{[^}]*var\(--danger-text\)/);
 });
+
+test("structured search excludes accessible labels from full-width mobile controls", () => {
+  const css = readUi("styles.css");
+  assert.match(css, /#search-structured-row > :not\(\.sr-only\)\s*\{\s*width: 100%/);
+  assert.doesNotMatch(css, /#search-structured-row > \*\s*\{[^}]*width:\s*100%/);
+});
