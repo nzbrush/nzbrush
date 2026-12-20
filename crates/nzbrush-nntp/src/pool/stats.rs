@@ -1,6 +1,9 @@
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
-use nzbrush_core::state::ServerStatsRecord;
+use nzbrush_core::state::{
+    volumes::{local_second, Volumes},
+    ServerStatsRecord,
+};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
@@ -312,6 +315,8 @@ impl LockFreeSpeedWindow {
 
 /// Traffic counters, article tallies, and lock-free rolling throughput window for one NNTP provider.
 pub(super) struct ProviderStats {
+    zone: TimeZone,
+    volumes: Mutex<Volumes>,
     bytes_total: AtomicU64,
     quota_baseline_bytes: AtomicU64,
     bytes_day: AtomicU64,
@@ -341,7 +346,14 @@ impl ProviderStats {
         let init_month = initial.map(|s| s.bytes_month).unwrap_or(0);
         let tracker = PeriodBytesTracker::new(now, init_day, init_week, init_month);
         let (day_start_sec, next_rollover_sec) = tracker.day_bounds();
+        let zone = nzbrush_core::schedule::local_timezone();
+        let volumes = initial
+            .filter(|s| s.volumes.since > 0)
+            .map(|s| s.volumes.clone())
+            .unwrap_or_else(|| Volumes::new(now, &zone));
         Self {
+            zone,
+            volumes: Mutex::new(volumes),
             bytes_total: AtomicU64::new(bytes_total),
             quota_baseline_bytes: AtomicU64::new(quota_baseline_bytes),
             bytes_day: AtomicU64::new(init_day),
@@ -406,6 +418,9 @@ impl ProviderStats {
     }
 
     pub(super) fn record_bytes_at(&self, bytes: u64, ts: Timestamp) {
+        self.volumes
+            .lock()
+            .record(local_second(ts, &self.zone), bytes, 0, 0);
         self.bytes_total.fetch_add(bytes, Ordering::Relaxed);
         self.speed_window.record(bytes);
         let sec = ts.as_second();
@@ -447,14 +462,23 @@ impl ProviderStats {
     }
 
     pub(super) fn record_article_success(&self) {
+        self.volumes
+            .lock()
+            .record(local_second(Timestamp::now(), &self.zone), 0, 1, 0);
         self.articles_success.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_article_failed(&self) {
+        self.volumes
+            .lock()
+            .record(local_second(Timestamp::now(), &self.zone), 0, 0, 1);
         self.articles_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_article_missing(&self) {
+        self.volumes
+            .lock()
+            .record(local_second(Timestamp::now(), &self.zone), 0, 0, 1);
         self.articles_failed.fetch_add(1, Ordering::Relaxed);
         self.articles_missing.fetch_add(1, Ordering::Relaxed);
     }
@@ -496,6 +520,7 @@ impl ProviderStats {
                 self.bytes_day.store(0, Ordering::Relaxed);
                 self.bytes_week.store(0, Ordering::Relaxed);
                 self.bytes_month.store(0, Ordering::Relaxed);
+                *self.volumes.lock() = Volumes::new(now, &self.zone);
                 self.bytes_total.store(0, Ordering::Relaxed);
                 self.quota_baseline_bytes.store(0, Ordering::Relaxed);
                 self.articles_tried.store(0, Ordering::Relaxed);
@@ -519,6 +544,7 @@ impl ProviderStats {
         self.ensure_period_current(ts);
         let bytes = self.bytes_total.load(Ordering::Relaxed);
         ServerStatsRecord {
+            volumes: self.volumes.lock().clone(),
             server_name,
             bytes_total: bytes,
             bytes_day: self.bytes_day.load(Ordering::Relaxed),
@@ -765,6 +791,7 @@ mod tests {
             articles_unclassified: 1,
             last_error: None,
             quota_baseline_bytes: 0,
+            volumes: Default::default(),
         };
         let stats = ProviderStats::new(Some(&initial));
         let ts = Timestamp::now();
@@ -810,6 +837,15 @@ mod tests {
         assert!(!rehydrated.reset("week"));
         assert!(!rehydrated.reset("month"));
         let after_period = rehydrated.snapshot_at("primary".to_string(), None, ts);
+        assert_eq!(
+            after_period
+                .volumes
+                .series(local_second(ts, &rehydrated.zone))
+                .rings[0]
+                .iter()
+                .sum::<u64>(),
+            1024
+        );
         assert_eq!(after_period.articles_missing, 4);
         assert_eq!(after_period.articles_unclassified, 1);
         assert_eq!(after_period.articles_failed, 7);
@@ -820,6 +856,15 @@ mod tests {
         assert_eq!(after_all.articles_tried, 0);
         assert_eq!(after_all.articles_success, 0);
         assert_eq!(after_all.articles_failed, 0);
+        assert_eq!(
+            after_all
+                .volumes
+                .series(local_second(ts, &rehydrated.zone))
+                .rings[0]
+                .iter()
+                .sum::<u64>(),
+            0
+        );
         assert_eq!(after_all.articles_missing, 0);
         assert_eq!(after_all.articles_unclassified, 0);
 

@@ -10,6 +10,7 @@ mod secret_lifecycle;
 mod segment_cleanup;
 mod segments;
 mod sql;
+pub mod volumes;
 
 pub use batch::{
     DownloadDbFlushBatch, FileDbFlushUpdate, SqliteMaintenanceReport, SqliteStorageMetrics,
@@ -313,6 +314,8 @@ pub struct ScriptLogRecord {
 /// Server statistics tracking tried/succeeded/failed/missing/unclassified articles and byte totals.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerStatsRecord {
+    #[serde(skip)]
+    pub volumes: volumes::Volumes,
     pub server_name: String,
     pub bytes_total: u64,
     pub bytes_day: u64,
@@ -941,6 +944,7 @@ impl StateStore {
             ("quota_baseline_bytes", "INTEGER NOT NULL DEFAULT 0"),
             ("articles_missing", "INTEGER NOT NULL DEFAULT 0"),
             ("articles_unclassified", "INTEGER NOT NULL DEFAULT 0"),
+            ("volume_json", "TEXT"),
         ];
         if had_articles_unclassified {
             ensure_columns(conn, "server_stats", server_stats_cols)?;

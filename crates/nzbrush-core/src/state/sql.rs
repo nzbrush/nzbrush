@@ -331,6 +331,10 @@ pub(super) fn row_to_warning(r: &Row<'_>) -> rusqlite::Result<WarningEntry> {
 
 pub(super) fn row_to_server_stats(r: &Row<'_>) -> rusqlite::Result<ServerStatsRecord> {
     Ok(ServerStatsRecord {
+        volumes: r
+            .get::<_, Option<String>>(12)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
         server_name: r.get(0)?,
         bytes_total: r.get::<_, i64>(1)? as u64,
         bytes_day: r.get::<_, i64>(2)? as u64,
@@ -652,8 +656,8 @@ pub(super) const UPSERT_SERVER_STATS_SQL: &str = r#"
     INSERT OR REPLACE INTO server_stats (
         server_name, bytes_total, bytes_day, bytes_week, bytes_month,
         articles_tried, articles_success, articles_failed, last_error,
-        quota_baseline_bytes, articles_missing, articles_unclassified
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        quota_baseline_bytes, articles_missing, articles_unclassified, volume_json
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
 "#;
 
 pub(super) fn update_job_row(conn: &Connection, enc: &EncodedJobProgress<'_>) -> Result<()> {
