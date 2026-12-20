@@ -232,6 +232,23 @@ fn parse(cfg: &Config, script: &str) -> Option<Extension> {
     })
 }
 
+/// Return the declared hooks for one validated directory extension, without
+/// exporting option values or any other manifest-provided text.
+pub fn manifest_kind(cfg: &Config, script: &str) -> Option<String> {
+    if !leaf(script)
+        || !cfg
+            .script_dir
+            .as_ref()?
+            .join(script)
+            .symlink_metadata()
+            .ok()?
+            .is_dir()
+    {
+        return None;
+    }
+    Some(parse(cfg, script)?.kind)
+}
+
 pub fn discover(cfg: &Config) -> Vec<Extension> {
     let mut result = Vec::new();
     if let Some(entries) = cfg.script_dir.as_ref().and_then(|d| fs::read_dir(d).ok()) {

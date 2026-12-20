@@ -103,40 +103,64 @@ pub(crate) fn extensions(cfg: &Config) -> Value {
         if name.starts_with('.')
             || name.trim() != name
             || name.chars().any(char::is_control)
-            || !entry.file_type().is_ok_and(|kind| kind.is_file())
-            || nzbrush_engine::scripts::resolve_script_path(cfg, &name).is_err()
+            || !entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_file() || kind.is_dir())
             || scrub_secrets_in_text(&name, &secrets) != name
         {
             continue;
         }
+        let Ok(path) = nzbrush_engine::scripts::resolve_script_path(cfg, &name) else {
+            continue;
+        };
+        let Some(main) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if main.chars().any(char::is_control) || scrub_secrets_in_text(main, &secrets) != main {
+            continue;
+        }
+        let kind = if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            let Some(k) = nzbrush_engine::scripts::extensions::manifest_kind(cfg, &name) else {
+                continue;
+            };
+            Some(k.to_ascii_uppercase())
+        } else {
+            None
+        };
+        let declares = |hook: &str| {
+            kind.as_ref()
+                .is_some_and(|k| k.split([',', ';', ' ']).any(|h| h == hook))
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if !entry
-                .metadata()
+            if !path
+                .symlink_metadata()
                 .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
             {
                 continue;
             }
         }
-        let feed = cfg
-            .rss_feeds
-            .iter()
-            .any(|f| f.feed_script.as_ref() == Some(&name));
-        let scheduled = cfg
-            .schedules
-            .iter()
-            .any(|task| matches!(&task.action,ScheduleAction::Process{program} if program==&name));
-        let queue = cfg.end_queue_script.as_ref() == Some(&name);
-        let scan = cfg.pre_script.as_ref() == Some(&name);
-        let post = (!feed && !scheduled && !queue && !scan)
+        let feed = declares("FEED")
+            || cfg
+                .rss_feeds
+                .iter()
+                .any(|f| f.feed_script.as_ref() == Some(&name));
+        let scheduled = declares("SCHEDULER")
+            || cfg.schedules.iter().any(
+                |task| matches!(&task.action,ScheduleAction::Process{program} if program==&name),
+            );
+        let queue = declares("QUEUE") || cfg.end_queue_script.as_ref() == Some(&name);
+        let scan = declares("SCAN") || cfg.pre_script.as_ref() == Some(&name);
+        let post = declares("POST-PROCESSING")
+            || (kind.is_none() && !feed && !scheduled && !queue && !scan)
             || cfg
                 .categories
                 .iter()
                 .any(|c| c.script.as_ref() == Some(&name))
             || cfg.postproc_success_scripts.contains(&name)
             || cfg.postproc_failure_scripts.contains(&name);
-        rows.insert(name.clone(),json!({"Entry":name,"Location":"","RootDir":"","Name":name,"DisplayName":name,
+        rows.insert(name.clone(),json!({"Entry":main,"Location":"","RootDir":"","Name":name,"DisplayName":name,
             "About":"","Author":"","Homepage":"","License":"","Version":"","NZBGetMinVersion":"",
             "PostScript":post,"FeedScript":feed,"ScanScript":scan,"QueueScript":queue,"SchedulerScript":scheduled,
             "QueueEvents":"","TaskTime":"","Description":[],"Requirements":[],"Options":[],"Commands":[],"Sections":[]}));
@@ -162,6 +186,22 @@ fn local_inventory_hides_secrets_and_never_executes_files() {
     assert_eq!(result.as_array().unwrap().len(), 1);
     assert_eq!(result[0]["Entry"], "visible.sh");
     assert_eq!(result[0]["RootDir"], "");
+    let dir = tmp.path().join("example");
+    std::fs::create_dir(&dir).unwrap();
+    let main = dir.join("main.sh");
+    std::fs::write(&main, b"#!/bin/sh\nexit 1").unwrap();
+    std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let manifest = dir.join("manifest.json");
+    std::fs::write(&manifest,r#"{"main":"main.sh","kind":"FEED","displayName":"/private/path","options":[{"name":"Password","value":"password-secret"}]}"#).unwrap();
+    let inventory = extensions(&cfg);
+    assert_eq!(inventory[0]["Name"], "example");
+    assert_eq!(inventory[0]["Entry"], "main.sh");
+    assert_eq!(inventory[0]["FeedScript"], true);
+    assert_eq!(inventory[0]["PostScript"], false);
+    assert!(!inventory.to_string().contains("/private/path"));
+    assert!(!inventory.to_string().contains("password-secret"));
+    std::fs::write(&manifest, r#"{"main":"../visible.sh","kind":"SCAN"}"#).unwrap();
+    assert_eq!(extensions(&cfg), result);
     cfg.servers.clear();
     assert!(health(&cfg)["Alerts"]
         .as_array()
