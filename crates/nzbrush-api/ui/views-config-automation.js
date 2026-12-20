@@ -686,7 +686,7 @@
           </div>
           <div class="grid-3">
             ${uiField({ id: "rss-minutes", param: "poll_minutes", type: "number", min: 0, max: 65535, value: editFeed?.poll_minutes ?? 0, label: I18N.t("Poll interval (minutes, 0 = inherit, minimum 15)") })}
-            ${uiSelect({ id: "rss-category-source", param: "category_source", label: I18N.t("Category source"), selected: editFeed?.category_source || "feed_first", options: [["feed_first","RSS → NZB"],["nzb_first","NZB → RSS"],["feed_only","RSS"],["nzb_only","NZB"]] })}
+            ${uiSelect({ id: "rss-category-source", param: "category_source", label: I18N.t("Category source") + " · " + I18N.t("Rule categories take precedence"), selected: editFeed?.category_source || "feed_first", options: [["feed_first","RSS → NZB"],["nzb_first","NZB → RSS"],["feed_only","RSS"],["nzb_only","NZB"]] })}
             ${uiCheck({id: "rss-initial", param: "download_initial", checked: !!editFeed?.download_initial, label: I18N.t("Download matching items on first poll")})}
           </div>
           <div class="grid-2">

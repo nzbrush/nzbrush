@@ -1577,5 +1577,6 @@
   "Merge jobs": "รวมงาน",
   "Split out selected files": "แยกไฟล์ที่เลือก",
   "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "แทนที่รายการที่เลือกด้วยงานที่หยุดชั่วคราวและมี ID ใหม่หรือไม่ รองรับเฉพาะงานที่พักก่อนเริ่ม ใช้การตั้งค่าเดียวกัน และมีไฟล์สื่อหรือเอกสารแยกกัน",
-  "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "ตรวจสอบรายการที่เลือก ต้องพักงานก่อนเริ่ม ใช้การตั้งค่าเดียวกัน และมีไฟล์สื่อหรือเอกสารแยกกัน ไม่รองรับรหัสผ่าน ไฟล์บีบอัด หรือ PAR2"
+  "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "ตรวจสอบรายการที่เลือก ต้องพักงานก่อนเริ่ม ใช้การตั้งค่าเดียวกัน และมีไฟล์สื่อหรือเอกสารแยกกัน ไม่รองรับรหัสผ่าน ไฟล์บีบอัด หรือ PAR2",
+  "Rule categories take precedence": "ใช้หมวดหมู่ที่ระบุในกฎก่อน"
 }

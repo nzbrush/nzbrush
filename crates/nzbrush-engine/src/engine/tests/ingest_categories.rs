@@ -857,6 +857,15 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
     assert_eq!(preview.items[1].effective_priority, None);
     assert_eq!(preview.items[1].effective_script, None);
 
+    let mut nzb_first = feed.clone();
+    nzb_first.category_source = nzbrush_core::config::RssCategorySource::NzbFirst;
+    let fallback = engine.preview_rss_feed(&nzb_first).await.unwrap();
+    assert_eq!(fallback.items[0].effective_category.as_deref(), Some("movie"));
+    nzb_first.category_source = nzbrush_core::config::RssCategorySource::NzbOnly;
+    nzb_first.category = Some("movie".into());
+    let no_feed = engine.preview_rss_feed(&nzb_first).await.unwrap();
+    assert_eq!(no_feed.items[0].effective_category, None);
+
     let poll = engine.poll_rss(true).await.unwrap();
     assert_eq!(poll.items_enqueued.len(), 2, "poll report: {poll:?}");
     let job1 = engine.job(&poll.items_enqueued[0].2);
@@ -1404,6 +1413,7 @@ async fn rss_source_override_prioritizes_feed_or_nzb() {
                 &format!("item{i}.nzb"),
                 &xml,
                 AddJobOptions {
+                    rss_feed_cat: Some("film".into()),
                     rss_entry_cat: Some("film".into()),
                     rss_category_source: source,
                     ..Default::default()
@@ -1475,4 +1485,61 @@ async fn reshape_paused_queue_preserves_all_files_and_rejects_unsafe_edits() {
         .reshape_queue(std::slice::from_ref(&id), Some(&[0]))
         .is_err());
     assert!(engine.job(&id).work_dir.join("__nzbrush_job.nzb").exists());
+}
+
+#[tokio::test]
+async fn rss_source_override_matches_tags_and_groups_before_feed_and_preserves_rule() {
+    use nzbrush_core::config::RssCategorySource::*;
+    for (source, tag, group, rule, expected) in [
+        (NzbFirst, true, true, None, "show"),
+        (NzbOnly, false, true, None, "news"),
+        (NzbFirst, false, true, None, "news"),
+        (NzbOnly, false, false, None, "*"),
+        (NzbFirst, false, false, None, "film"),
+        (NzbOnly, true, true, Some("chosen"), "chosen"),
+        (NzbFirst, true, true, Some("chosen"), "chosen"),
+        (FeedOnly, true, true, None, "film"),
+    ] {
+        let engine = TestEngine::builder()
+            .configure(|cfg| {
+                cfg.categories = ["film", "show", "news", "chosen"]
+                    .into_iter()
+                    .map(|name| CategoryConfig {
+                        name: name.into(),
+                        groups: if group && name == "news" {
+                            vec!["alt.binaries.test".into()]
+                        } else {
+                            vec![]
+                        },
+                        ..Default::default()
+                    })
+                    .collect();
+            })
+            .build();
+        let xml = NzbFixtureBuilder::new("rss")
+            .meta("category", "unmatched")
+            .meta("tag", if tag { "show" } else { "unmatched" })
+            .file("sample.mp4", &[1u8; 512], 512)
+            .build()
+            .into_xml_and_bodies()
+            .0;
+        let id = engine
+            .add_nzb(
+                "item.nzb",
+                xml.as_bytes(),
+                AddJobOptions {
+                    rss_rule_cat: rule.map(Into::into),
+                    rss_feed_cat: Some("film".into()),
+                    rss_entry_cat: Some("film".into()),
+                    rss_category_source: source,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(
+            engine.job(&id).category,
+            expected,
+            "{source:?} tag={tag} group={group} rule={rule:?}"
+        );
+    }
 }

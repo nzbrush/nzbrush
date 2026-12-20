@@ -1577,5 +1577,6 @@
   "Merge jobs": "ジョブを結合",
   "Split out selected files": "選択ファイルを分離",
   "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "新しい ID の一時停止ジョブで置き換えますか？同じ設定で未開始・一時停止中のジョブに含まれる独立したメディアや文書のみ対応します。",
-  "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "選択を確認してください。設定が同じで未開始・一時停止中の独立したメディアや文書のみ対応します。パスワード、アーカイブ、PAR2 は非対応です。"
+  "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "選択を確認してください。設定が同じで未開始・一時停止中の独立したメディアや文書のみ対応します。パスワード、アーカイブ、PAR2 は非対応です。",
+  "Rule categories take precedence": "ルールで指定したカテゴリを優先"
 }

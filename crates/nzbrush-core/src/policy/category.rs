@@ -1,4 +1,4 @@
-use crate::config::{CategoryConfig, Config, PostProcessLevel, Priority};
+use crate::config::{CategoryConfig, Config, PostProcessLevel, Priority, RssCategorySource};
 use crate::nzb::NzbDocument;
 use globset::Glob;
 use regex::Regex;
@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Default)]
 pub struct CategoryInputs<'a> {
     pub explicit_api_cat: Option<&'a str>,
+    pub rss_category_source: RssCategorySource,
     pub rss_rule_cat: Option<&'a str>,
     pub rss_feed_cat: Option<&'a str>,
     pub rss_entry_cat: Option<&'a str>,
@@ -333,6 +334,32 @@ fn find_explicit_category_config<'a>(
     match_groups_globset(&ordered, &lower)
 }
 
+fn match_nzb_category<'a>(
+    cfg: &'a Config,
+    nzb: Option<&NzbDocument>,
+) -> Option<(&'a CategoryConfig, String)> {
+    let nzb = nzb?;
+    nzb.meta
+        .all_categories()
+        .into_iter()
+        .map(|name| (name, "nzb_meta_category"))
+        .chain(
+            nzb.meta
+                .tags
+                .iter()
+                .map(|name| (name.as_str(), "nzb_meta_tag")),
+        )
+        .chain(
+            nzb.files
+                .iter()
+                .flat_map(|file| &file.groups)
+                .map(|name| (name.as_str(), "nzb_newsgroup")),
+        )
+        .find_map(|(name, source)| {
+            match_auto_category(&cfg.categories, name).map(|cat| (cat, source.into()))
+        })
+}
+
 /// Resolve category and effective defaults according to precedence rules.
 ///
 /// Precedence:
@@ -347,7 +374,9 @@ fn find_explicit_category_config<'a>(
 ///      metadata.
 ///    - Explicit non-default category: matches via `find_explicit_category_config` (`"api"`),
 ///      otherwise preserves the label as `"api_unknown"`.
-/// 2. RSS accept rule category -> RSS feed default category (RSS rule > feed default > auto)
+/// 2. Explicit RSS accept rule always wins over source selection. NZB-first/only
+///    check stage 7 here. Only NZB-only skips both the feed default and stage 4.
+///    When previewing without an NZB, NZB-first shows the RSS fallback.
 /// 3. Watch-dir subdirectory
 /// 4. Automatic RSS entry category (via `match_auto_category`, unmatched falls through)
 /// 5. Automatic HTTP URL headers `X-DNZB-Category` / `Category_ID` (via `match_auto_category`,
@@ -365,6 +394,10 @@ pub fn resolve_category(
 ) -> ResolvedCategory {
     let mut chosen: Option<(&CategoryConfig, String)> = None;
     let mut fallback_cat_name: Option<(String, String)> = None;
+
+    let source = inputs.rss_category_source;
+    let allow_feed = source != RssCategorySource::NzbOnly;
+    let legacy = source == RssCategorySource::FeedFirst;
 
     // 1. Explicit API / UI category
     if let Some(api_cat) = inputs.explicit_api_cat {
@@ -390,7 +423,7 @@ pub fn resolve_category(
         }
     }
 
-    // 2. RSS rule -> RSS feed default
+    // 2. Explicit rule, then selected source and optional fallback.
     if chosen.is_none() && fallback_cat_name.is_none() {
         if let Some(rc) = inputs.rss_rule_cat {
             let t = rc.trim();
@@ -403,7 +436,16 @@ pub fn resolve_category(
             }
         }
     }
-    if chosen.is_none() && fallback_cat_name.is_none() {
+    if chosen.is_none()
+        && fallback_cat_name.is_none()
+        && matches!(
+            source,
+            RssCategorySource::NzbFirst | RssCategorySource::NzbOnly
+        )
+    {
+        chosen = match_nzb_category(cfg, inputs.nzb);
+    }
+    if allow_feed && chosen.is_none() && fallback_cat_name.is_none() {
         if let Some(fc) = inputs.rss_feed_cat {
             let t = fc.trim();
             if !is_explicit_unspecified(&cfg.categories, t) {
@@ -431,7 +473,7 @@ pub fn resolve_category(
     }
 
     // 4. RSS entry category (auto-match only; unmatched falls through cleanly)
-    if chosen.is_none() && fallback_cat_name.is_none() {
+    if allow_feed && chosen.is_none() && fallback_cat_name.is_none() {
         if let Some(ec) = inputs.rss_entry_cat {
             if let Some(c) = match_auto_category(&cfg.categories, ec) {
                 chosen = Some((c, "rss_entry".into()));
@@ -440,7 +482,7 @@ pub fn resolve_category(
     }
 
     // 5. HTTP URL indexer headers (`X-DNZB-Category`, `Category_ID`) — auto-match only
-    if chosen.is_none() && fallback_cat_name.is_none() {
+    if legacy && chosen.is_none() && fallback_cat_name.is_none() {
         for hdr_cat in inputs.indexer_header_cats {
             if let Some(c) = match_auto_category(&cfg.categories, hdr_cat) {
                 chosen = Some((c, "indexer_header".into()));
@@ -450,7 +492,7 @@ pub fn resolve_category(
     }
 
     // 6. `{{cat}}` filename prefix
-    if chosen.is_none() && fallback_cat_name.is_none() {
+    if legacy && chosen.is_none() && fallback_cat_name.is_none() {
         if let Some(fname) = inputs.filename {
             if let Some((pref_cat, _)) = extract_filename_category_prefix(fname) {
                 if !is_explicit_unspecified(&cfg.categories, &pref_cat) {
@@ -464,34 +506,9 @@ pub fn resolve_category(
         }
     }
 
-    // 7. NZB metadata categories (all tags in document order) / tags / newsgroups
-    if chosen.is_none() && fallback_cat_name.is_none() {
-        if let Some(nzb) = inputs.nzb {
-            for meta_cat in nzb.meta.all_categories() {
-                if let Some(c) = match_auto_category(&cfg.categories, meta_cat) {
-                    chosen = Some((c, "nzb_meta_category".into()));
-                    break;
-                }
-            }
-            if chosen.is_none() {
-                for tag in &nzb.meta.tags {
-                    if let Some(c) = match_auto_category(&cfg.categories, tag) {
-                        chosen = Some((c, "nzb_meta_tag".into()));
-                        break;
-                    }
-                }
-            }
-            if chosen.is_none() {
-                'outer: for f in &nzb.files {
-                    for g in &f.groups {
-                        if let Some(c) = match_auto_category(&cfg.categories, g) {
-                            chosen = Some((c, "nzb_newsgroup".into()));
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
+    // 7. With RSS-first (also the non-RSS default), try metadata last.
+    if legacy && chosen.is_none() && fallback_cat_name.is_none() {
+        chosen = match_nzb_category(cfg, inputs.nzb);
     }
 
     // 8. Fallback to default `*` category config

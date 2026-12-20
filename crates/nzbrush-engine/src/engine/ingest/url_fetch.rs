@@ -40,6 +40,7 @@ impl PlaceholderInitialDefaults {
             cfg,
             &CategoryInputs {
                 explicit_api_cat: opts.category.as_deref(),
+                rss_category_source: opts.rss_category_source,
                 rss_rule_cat: opts.rss_rule_cat.as_deref(),
                 rss_feed_cat: opts.rss_feed_cat.as_deref(),
                 rss_entry_cat: opts.rss_entry_cat.as_deref(),

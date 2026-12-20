@@ -573,13 +573,9 @@ impl NzbEngine {
                 &CategoryInputs {
                     rss_rule_cat: eval.category.as_deref(),
                     rss_feed_cat: feed.category.as_deref(),
-                    rss_entry_cat: (!safe_category.trim().is_empty()
-                        && !matches!(
-                            feed.category_source,
-                            nzbrush_core::config::RssCategorySource::NzbOnly
-                                | nzbrush_core::config::RssCategorySource::NzbFirst
-                        ))
-                    .then_some(safe_category.as_str()),
+                    rss_category_source: feed.category_source,
+                    rss_entry_cat: (!safe_category.trim().is_empty())
+                        .then_some(safe_category.as_str()),
                     ..Default::default()
                 },
                 eval.pp.or(feed.pp),
