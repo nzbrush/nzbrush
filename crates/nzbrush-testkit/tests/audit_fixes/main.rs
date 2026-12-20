@@ -450,19 +450,27 @@ async fn test_global_pause_stops_mid_download_after_inflight_article() {
         .remove(0);
 
     let mut arrived = false;
-    for _ in 0..100 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(2000));
+    while !wait.expired() {
         if nntp_st.requested_ids.lock().len() == 1 {
             arrived = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait.retry().await;
     }
     assert!(arrived, "First BODY request should reach server");
 
     assert_eq!(api.get_json("mode=pause").await["status"], true);
     gate.notify_one();
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !nzbrush_test_support::until(Duration::from_millis(500), || nntp_st
+            .requested_ids
+            .lock()
+            .len()
+            != 1)
+        .await
+    );
     let count_while_paused = nntp_st.requested_ids.lock().len();
     assert_eq!(
         count_while_paused, 1,
@@ -1172,13 +1180,14 @@ async fn test_provider_auth_death_during_inflight_disconnect_does_not_hang_downl
     let run_handle = tokio::spawn(async move { run_engine.run_until_idle().await });
 
     let mut ready = false;
-    for _ in 0..250 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(5000));
+    while !wait.expired() {
         if backup_st.requested_ids.lock().len() >= 4 && !primary_st.requested_ids.lock().is_empty()
         {
             ready = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait.retry().await;
     }
     assert!(
         ready,
@@ -1187,7 +1196,7 @@ async fn test_provider_auth_death_during_inflight_disconnect_does_not_hang_downl
         primary_st.requested_ids.lock().len()
     );
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
     barrier.notify_waiters();
 
     tokio::time::timeout(Duration::from_secs(15), run_handle)

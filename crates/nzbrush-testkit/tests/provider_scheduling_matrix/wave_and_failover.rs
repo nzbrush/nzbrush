@@ -29,7 +29,8 @@ async fn test_default_backoff_oneshot_481_completes_job_b_subsecond_and_recovers
 
     let (id_a, id_b) = fx.enqueue_both(&h, "DefaultWave1").await;
 
-    let t0 = std::time::Instant::now();
+    let t0 = nzbrush_test_support::Stopwatch::start();
+
     h.run_until_idle().await;
     let elapsed_b = t0.elapsed();
 
@@ -45,12 +46,14 @@ async fn test_default_backoff_oneshot_481_completes_job_b_subsecond_and_recovers
     assert!(engine.is_job_provider_deferred(&id_a));
 
     let mut expired = false;
+    let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
     while t0.elapsed() < Duration::from_secs(5) {
         if engine.check_timed_pause_expiry() {
             expired = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!polling.expired(), "condition did not settle");
+        polling.retry().await;
     }
     assert!(
         expired,

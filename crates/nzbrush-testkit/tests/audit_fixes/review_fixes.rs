@@ -356,7 +356,14 @@ async fn test_rss_schedule_gating_apprise_and_queue_partial_migration() {
     let engine = NzbEngine::new(cfg.clone()).unwrap();
     let loops = engine.spawn_background_loops();
 
-    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(
+        !nzbrush_test_support::until(Duration::from_millis(2200), || http_state
+            .requests_log
+            .lock()
+            .iter()
+            .any(|p| p.starts_with("/rss/gated")))
+        .await
+    );
     assert_eq!(
         http_state
             .requests_log
@@ -369,8 +376,9 @@ async fn test_rss_schedule_gating_apprise_and_queue_partial_migration() {
 
     engine.update_config(|c| c.schedules[0].enabled = false);
     let mut polled = false;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(3000));
+    while !wait.expired() {
+        wait.retry().await;
         if http_state
             .requests_log
             .lock()

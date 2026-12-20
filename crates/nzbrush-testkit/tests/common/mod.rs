@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
@@ -298,8 +298,12 @@ impl EngineTestHarness {
     }
 
     pub async fn expire_timed_pause_and_run(&self) {
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(self.engine.check_timed_pause_expiry());
+        assert!(
+            nzbrush_test_support::until(std::time::Duration::from_secs(4), || self
+                .engine
+                .check_timed_pause_expiry())
+            .await
+        );
         self.run_until_idle().await;
     }
 
@@ -438,16 +442,16 @@ pub async fn await_engine_history(
     nzo_id: &str,
     timeout: Duration,
 ) -> HistoryRecord {
-    let deadline = Instant::now() + timeout;
+    let deadline = nzbrush_test_support::Poll::within(timeout);
     loop {
         if let Some(h) = engine.get_history_item(nzo_id).unwrap() {
             return h;
         }
         assert!(
-            Instant::now() < deadline,
+            !deadline.expired(),
             "timed out waiting for history item {nzo_id}"
         );
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        deadline.retry().await;
     }
 }
 

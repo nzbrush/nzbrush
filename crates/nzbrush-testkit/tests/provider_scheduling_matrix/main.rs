@@ -805,7 +805,8 @@ async fn test_healthy_job_b_completes_promptly_behind_degraded_backup_jobs_with_
         )
         .await;
 
-    let t0 = std::time::Instant::now();
+    let t0 = nzbrush_test_support::Stopwatch::start();
+
     h.run_until_idle().await;
     let elapsed = t0.elapsed();
 

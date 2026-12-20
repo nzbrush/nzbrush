@@ -132,12 +132,14 @@ impl OwnedChild {
         )
     }
     async fn finish(mut self) {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 assert!(status.success(), "restart exited {status}");
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     }
 }
@@ -181,6 +183,7 @@ async fn exercise(phase: &str, seed: u64) {
         .unwrap()
     };
     let mut child = OwnedChild::start(root, phase);
+    let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
     loop {
         assert!(
             child.0.try_wait().unwrap().is_none(),
@@ -204,7 +207,8 @@ async fn exercise(phase: &str, seed: u64) {
         } else if root.join("ready").exists() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!polling.expired(), "condition did not settle");
+        polling.retry().await;
     }
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
@@ -367,7 +371,7 @@ impl DaemonProcess {
             .spawn()
             .unwrap();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(15));
         let addr = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!("daemon child exited early before binding: {status}");
@@ -379,10 +383,10 @@ impl DaemonProcess {
                 }
             }
             assert!(
-                tokio::time::Instant::now() < deadline,
+                !deadline.expired(),
                 "timed out waiting for daemon child to publish listen address"
             );
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            deadline.retry().await;
         };
 
         nzbrush_engine::http_client::ensure_rustls_crypto_provider();
@@ -402,7 +406,7 @@ impl DaemonProcess {
     }
 
     async fn wait_healthy(&self) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(10));
         let url = format!("{}/healthz", self.base_url);
         loop {
             if let Ok(resp) = self.client.get(&url).send().await {
@@ -414,10 +418,10 @@ impl DaemonProcess {
                 }
             }
             assert!(
-                tokio::time::Instant::now() < deadline,
+                !deadline.expired(),
                 "daemon /healthz did not become healthy at {url}"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            deadline.retry().await;
         }
     }
 
@@ -544,17 +548,17 @@ impl DaemonProcess {
     async fn shutdown_gracefully(mut self) {
         let body = self.post_api_form_json(&[("mode", "shutdown")], &[]).await;
         assert_eq!(body["status"], true, "shutdown failed: {body}");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(10));
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 assert!(status.success(), "graceful shutdown exited {status}");
                 return;
             }
             assert!(
-                tokio::time::Instant::now() < deadline,
+                !deadline.expired(),
                 "timed out waiting for graceful daemon shutdown"
             );
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            deadline.retry().await;
         }
     }
 }

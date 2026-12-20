@@ -18,7 +18,6 @@ use nzbrush_testkit::mock_nntp::{generate_test_tls_certs, MockNntpServer, MockNn
 use nzbrush_testkit::mock_smtp::{MockSmtpServer, MockSmtpState};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -212,8 +211,9 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
 
     let mut rss_hit = false;
     let mut sched_fired = false;
-    for _ in 0..70 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(3500));
+    while !wait.expired() {
+        wait.retry().await;
         if http_state
             .requests_log
             .lock()
@@ -446,8 +446,9 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
     let loops = h.engine.spawn_background_loops();
 
     let mut job2_downloaded_while_job1_in_pp = false;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(2500));
+    while !wait.expired() {
+        wait.retry().await;
         if marker_started.exists()
             && !marker_finished.exists()
             && h.engine

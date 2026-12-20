@@ -9,7 +9,6 @@ use nzbrush_testkit::fixtures::{
 };
 use nzbrush_testkit::mock_nntp::MockNntpState;
 use std::sync::Arc;
-use std::time::Instant;
 use tempfile::tempdir;
 
 #[derive(Debug)]
@@ -96,7 +95,8 @@ async fn run_bench_scenario(
 
     h.add_nzb("bench.nzb", &nzb_xml).await;
 
-    let t0 = Instant::now();
+    let t0 = nzbrush_test_support::Stopwatch::start();
+
     h.run_until_idle().await;
     let elapsed = t0.elapsed();
 

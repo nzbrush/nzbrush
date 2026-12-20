@@ -397,13 +397,15 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
             let st_poll = state.clone();
             let gate_rel = tail_gate.clone();
             tokio::spawn(async move {
-                for _ in 0..300 {
+                let wait =
+                    nzbrush_test_support::Poll::within(std::time::Duration::from_millis(3000));
+                while !wait.expired() {
                     if st_poll.bodies_completed.load(Ordering::SeqCst) >= 2 {
                         let _ = eng_pause.pause_job(&id_pause);
                         gate_rel.notify_waiters();
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    wait.retry().await;
                 }
                 let _ = eng_pause.pause_job(&id_pause);
                 gate_rel.notify_waiters();
@@ -537,18 +539,20 @@ async fn out_of_order_and_late_par2_arrival_direct_write_on_and_off() {
 
         let st_poll = state.clone();
         tokio::spawn(async move {
-            for _ in 0..300 {
+            let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(3000));
+            while !wait.expired() {
                 if st_poll.bodies_completed.load(Ordering::SeqCst) >= 4 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                wait.retry().await;
             }
             par2_gate.notify_waiters();
-            for _ in 0..300 {
+            let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(3000));
+            while !wait.expired() {
                 if st_poll.bodies_completed.load(Ordering::SeqCst) >= 5 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                wait.retry().await;
             }
             head_gate.notify_waiters();
         });

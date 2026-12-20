@@ -421,8 +421,11 @@ async fn test_retention_promoted_backup_persistent_auth_transitions_to_manual_pa
         "round 1 reason must clarify single auto-retry: {reason1:?}"
     );
 
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert!(engine.check_timed_pause_expiry());
+    assert!(
+        nzbrush_test_support::until(std::time::Duration::from_secs(4), || engine
+            .check_timed_pause_expiry())
+        .await
+    );
     engine.download_next_job().await.unwrap();
 
     let diag2 = engine.diagnostics();
@@ -687,8 +690,10 @@ async fn test_sole_optional_server_transient_limit_and_temp_auth_recover_without
 
         h.run_until_idle().await;
         if h.engine.is_global_paused() {
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            let _ = h.engine.check_timed_pause_expiry();
+            let _ = nzbrush_test_support::until(std::time::Duration::from_secs(4), || {
+                h.engine.check_timed_pause_expiry()
+            })
+            .await;
             h.run_until_idle().await;
         }
 

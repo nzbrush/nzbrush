@@ -292,13 +292,14 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         let observed_early = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let obs_clone = observed_early.clone();
         tokio::spawn(async move {
-            for _ in 0..200 {
+            let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(1000));
+            while !wait.expired() {
                 if unpack_probe.exists() {
                     obs_clone.store(true, std::sync::atomic::Ordering::SeqCst);
                     b_rel.notify_one();
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                wait.retry().await;
             }
             b_rel.notify_one();
         });
@@ -677,12 +678,13 @@ async fn direct_unpack_progress_is_reported_while_downloading() {
         tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
     };
     let mut seen = None;
-    for _ in 0..400 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(4000));
+    while !wait.expired() {
         seen = h.engine.direct_unpack_progress(&nzo_id);
         if seen.as_deref() == Some("03/04") {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        wait.retry().await;
     }
     assert_eq!(seen.as_deref(), Some("03/04"));
     assert_eq!(h.job(&nzo_id).status, JobStatus::Downloading);
@@ -705,11 +707,12 @@ async fn direct_unpack_progress_is_reported_while_downloading() {
 }
 
 async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
-    for _ in 0..1000 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(10000));
+    while !wait.expired() {
         if cond() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        wait.retry().await;
     }
     panic!("timed out waiting for {what}");
 }
@@ -785,7 +788,8 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     assert!(row.time_added > 0);
     assert!(!engine.pause_job(&nzo_id).unwrap());
     assert!(!h.job(&nzo_id).paused);
-    let t0 = std::time::Instant::now();
+    let t0 = nzbrush_test_support::Stopwatch::start();
+
     assert!(engine.cancel_postproc(&nzo_id));
     tokio::time::timeout(Duration::from_secs(10), runner)
         .await

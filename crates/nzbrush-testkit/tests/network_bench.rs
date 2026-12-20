@@ -33,7 +33,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task::JoinSet,
-    time::{sleep_until, timeout, Instant},
+    time::{timeout, Instant},
 };
 
 #[derive(Default)]
@@ -47,7 +47,7 @@ struct Origin {
     peak_bodies: AtomicUsize,
     backup_hits: AtomicUsize,
     missing_hits: AtomicUsize,
-    link: Option<parking_lot::Mutex<Instant>>,
+    link: Option<parking_lot::Mutex<nzbrush_test_support::Pacer>>,
     connections: AtomicUsize,
     link_bps: usize,
     rtt: u64,
@@ -68,7 +68,8 @@ async fn serve(socket: TcpStream, src: Arc<Origin>, backup: bool) -> std::io::Re
     let reader = async {
         let mut seq = 0;
         while let Some(cmd) = lines.next_line().await? {
-            let arrival = Instant::now();
+            let mut arrival = nzbrush_test_support::Pacer::start();
+
             let mut delay = 0;
             if let Some(mid) = cmd.strip_prefix("BODY ") {
                 let mid = mid.trim_matches(['<', '>']);
@@ -91,7 +92,7 @@ async fn serve(socket: TcpStream, src: Arc<Origin>, backup: bool) -> std::io::Re
                     .fetch_max(pending.fetch_add(1, Relaxed) + 1, Relaxed);
             }
             if tx
-                .send((arrival + Duration::from_millis(delay), cmd))
+                .send((arrival.reserve(Duration::from_millis(delay)), cmd))
                 .await
                 .is_err()
             {
@@ -103,7 +104,7 @@ async fn serve(socket: TcpStream, src: Arc<Origin>, backup: bool) -> std::io::Re
     };
     let writer = async {
         while let Some((due, cmd)) = rx.recv().await {
-            sleep_until(due).await;
+            nzbrush_test_support::Pacer::deliver_at(due).await;
             if let Some(mid) = cmd.strip_prefix("BODY ") {
                 let mid = mid.trim_matches(['<', '>']);
                 if backup {
@@ -122,11 +123,11 @@ async fn serve(socket: TcpStream, src: Arc<Origin>, backup: bool) -> std::io::Re
                         // Never hold the clock lock over an await or a socket write.
                         let due = {
                             let mut next = link.lock();
-                            *next = Instant::now().max(*next)
-                                + Duration::from_secs_f64(body.len() as f64 / src.link_bps as f64);
-                            *next
+                            next.reserve(Duration::from_secs_f64(
+                                body.len() as f64 / src.link_bps as f64,
+                            ))
                         };
-                        sleep_until(due).await;
+                        nzbrush_test_support::Pacer::deliver_at(due).await;
                     }
                     write.write_all(body).await?;
                 } else {
@@ -320,7 +321,8 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
     let mut src = Origin {
         rtt,
         link_bps,
-        link: high_bdp.then(|| parking_lot::Mutex::new(Instant::now())),
+        link: high_bdp.then(|| parking_lot::Mutex::new(nzbrush_test_support::Pacer::start())),
+
         slow: case == "slow-sockets",
         jitter: case == "jitter",
         ..Default::default()
@@ -424,7 +426,8 @@ async fn run(case: &str, full: bool, inflight: Option<usize>) -> Value {
     for (i, w) in jobs.iter().enumerate() {
         ids.push(h.add_nzb(&format!("job{i}.nzb"), &w.xml).await.nzo_ids[0].clone());
     }
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     if case == "repair-overlap" {
         assert!(Box::pin(h.engine.download_next_job()).await.unwrap());
         let (pp, download) = tokio::join!(

@@ -1093,12 +1093,18 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
         observed_pauses.push(diag.pause_remaining_secs);
         match observed_pauses.len() {
             1 => {
-                tokio::time::sleep(Duration::from_millis(1100)).await;
-                assert!(engine.check_timed_pause_expiry());
+                assert!(
+                    nzbrush_test_support::until(std::time::Duration::from_secs(4), || engine
+                        .check_timed_pause_expiry())
+                    .await
+                );
             }
             2 => {
-                tokio::time::sleep(Duration::from_millis(2100)).await;
-                assert!(engine.check_timed_pause_expiry());
+                assert!(
+                    nzbrush_test_support::until(std::time::Duration::from_secs(4), || engine
+                        .check_timed_pause_expiry())
+                    .await
+                );
             }
             _ => break,
         }
@@ -1331,8 +1337,10 @@ async fn downloading_job_keeps_password_edited_during_body_fetch() {
     let worker = engine.clone();
     let download = tokio::spawn(async move { worker.download_next_job().await.unwrap() });
     tokio::time::timeout(Duration::from_secs(5), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         while state.requested_ids.lock().is_empty() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await

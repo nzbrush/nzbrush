@@ -78,11 +78,12 @@ async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks()
 
         let st_poll = Arc::clone(&state);
         tokio::spawn(async move {
-            for _ in 0..100 {
+            let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(1000));
+            while !wait.expired() {
                 if st_poll.bodies_completed.load(Ordering::SeqCst) >= 2 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                wait.retry().await;
             }
             barrier.notify_one();
         });
@@ -653,7 +654,8 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
         .unwrap()
         .to_owned();
     assert_ne!(third, second);
-    for _ in 0..400 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(10000));
+    while !wait.expired() {
         if !h
             .engine
             .get_job(&third)
@@ -662,7 +664,7 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
         {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        wait.retry().await;
     }
     h.run_until_idle().await;
     assert_eq!(
