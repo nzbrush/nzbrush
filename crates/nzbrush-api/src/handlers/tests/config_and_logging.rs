@@ -1353,6 +1353,7 @@ async fn pending_restart_tracks_listener_and_open_handle_changes_and_clears_on_r
     let st_body = api.get_json("mode=status").await;
     assert_eq!(st_body["status"]["pending_restart"], false);
     assert_eq!(st_body["status"]["pending_restart_fields"], json!([]));
+    assert_eq!(cfg_body["restart_requested"], false);
 }
 
 #[tokio::test]

@@ -2387,7 +2387,9 @@ test("config edits survive a forced redraw, save independently and clear on iden
   const { app, form, field } = trackDraft(h, "cfg-general-form");
   const host = h.getEl("config-content");
   app.state.route = { tab: "config", configSection: "general" };
-  app.state.config = { misc: {} };
+  app.state.config = { misc: { pending_restart: true, pending_restart_fields: ["ipv6_hosting"] } };
+  let removed = false;
+  h.getEl("cfg-pending-restart-banner").remove = () => { removed = true; };
   app.state.dirtyForms.clear();
   h.window.NZB_VIEWS_CONFIG.renderConfig();
   form.dispatch("input");
@@ -2395,6 +2397,10 @@ test("config edits survive a forced redraw, save independently and clear on iden
   host.innerHTML = "draft";
   app.state.config.misc.port = 23123;
   h.window.NZB_VIEWS_CONFIG.renderConfig();
+  assert.equal(removed, false);
+  app.state.config.misc.pending_restart = false;
+  h.window.NZB_VIEWS_CONFIG.renderConfig();
+  assert.equal(removed, true);
   assert.equal(host.innerHTML, "draft");
   field.value = "";
   form.dispatch("change");

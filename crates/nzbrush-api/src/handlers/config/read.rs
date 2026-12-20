@@ -695,6 +695,7 @@ pub(in super::super) fn handle_get_config(
         StatusCode::OK,
         json!({
             "config": root,
+            "restart_requested": engine.restart_requested(),
             "pending_restart": !pending_restart_fields.is_empty(),
             "pending_restart_fields": pending_restart_fields,
         }),

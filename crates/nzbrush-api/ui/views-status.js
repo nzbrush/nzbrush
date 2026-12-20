@@ -695,23 +695,7 @@
                 {
                   label: I18N.t("Restart Now"),
                   className: "secondary caution",
-                  onClick: async () => {
-                    const r = await APP.apiRequest("restart", {}, { method: "POST" });
-                    if (!r.ok) {
-                      APP.showToast(r.error, "danger", true);
-                      return true;
-                    }
-                    APP.showToast(I18N.t("Restart requested; polling for daemon reconnect..."), "warn", true);
-                    for (let i = 0; i < 20; i++) {
-                      await new Promise((res) => setTimeout(res, 600));
-                      const probe = await APP.apiRequest("version", {}, { allowErrorStatus: true });
-                      if (probe.ok) {
-                        APP.showToast(I18N.t("Reconnected to NZBrush (v{version}).", { version: probe.data.version }), "ok");
-                        await APP.refreshActiveView(true);
-                        break;
-                      }
-                    }
-                  },
+                  onClick: (button, dialog) => APP.restartDaemon("", button, dialog),
                 },
               ],
             }),

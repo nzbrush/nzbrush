@@ -1376,7 +1376,13 @@
     const creatingFlag = creatingSection === sec ? "1" : "0";
     const secExtra = SECTION_EXTRA[sec] ? SECTION_EXTRA[sec](st, creatingFlag) : "";
     const curHash = `${I18N.renderKey()}|${sec}|${lockBanner ? 1 : 0}|${pendingRestart ? 1 : 0}|${pendingRestartFields.join(",")}|${configLocked ? 1 : 0}|${canWriteConfig ? 1 : 0}|${JSON.stringify(cfg)}|${secExtra}`;
-    if (lastRenderedSection === sec && (APP.state.dirtyForms?.size || lastConfigHash === curHash)) return;
+    // Reconcile a finished restart even while preserving an unsaved form.
+    if (lastRenderedSection === sec && APP.state.dirtyForms?.size) {
+      if (!pendingRestart) document.getElementById("cfg-pending-restart-banner")?.remove();
+      lastConfigHash = null;
+      return;
+    }
+    if (lastRenderedSection === sec && lastConfigHash === curHash) return;
     APP.state.dirtyForms?.clear();
     lastRenderedSection = sec;
     lastConfigHash = curHash;
@@ -1426,32 +1432,7 @@
             {
               label: I18N.t("Restart Now"),
               className: "secondary caution",
-              onClick: async (button, dialog) => {
-                const r = await APP.apiRequest("restart", {}, { method: "POST" });
-                if (!r.ok) {
-                  APP.showToast(r.error, "danger", true);
-                  return true;
-                }
-                APP.showToast(I18N.t("Daemon restart requested."), "warn", true);
-                if (nextAddress) {
-                  // Let the user reconnect without forwarding credentials to a different origin.
-                  const link = document.createElement("a");
-                  link.href = link.textContent = nextAddress;
-                  link.rel = "noreferrer";
-                  dialog.querySelector(".modal-body").replaceChildren(I18N.t("Daemon restart requested.") + " ", link);
-                  button.hidden = true;
-                  return true;
-                }
-                for (let i = 0; i < 20; i++) {
-                  await new Promise((res) => setTimeout(res, 600));
-                  const probe = await APP.apiRequest("version", {}, { allowErrorStatus: true });
-                  if (probe.ok) {
-                    APP.showToast(I18N.t("Reconnected to NZBrush (v{version}).", { version: probe.data.version }), "ok");
-                    await APP.refreshActiveView(true);
-                    break;
-                  }
-                }
-              },
+              onClick: (button, dialog) => APP.restartDaemon(nextAddress, button, dialog),
             },
           ],
         });

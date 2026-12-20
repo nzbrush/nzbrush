@@ -608,6 +608,58 @@
         if (div.parentNode) div.remove();
       }, 4500);
     }
+    return div;
+  }
+
+  let restartIdentity = null;
+  async function restartDaemon(nextAddress = "", button = null, dialog = null) {
+    const identity = state.identitySeq;
+    if (restartIdentity === identity) return true;
+    restartIdentity = identity;
+    let notice;
+    try {
+      const result = await apiRequest("restart", {}, { method: "POST" });
+      if (identity !== state.identitySeq || result.stale) return true;
+      if (!result.ok) {
+        showToast(result.error, "danger", true);
+        return true;
+      }
+      if (nextAddress) {
+        // Never forward credentials to a changed origin.
+        const link = document.createElement("a");
+        link.href = link.textContent = nextAddress;
+        link.rel = "noreferrer";
+        dialog.querySelector(".modal-body").replaceChildren(tr("Daemon restart requested.") + " ", link);
+        button.hidden = true;
+        return true;
+      }
+
+      notice = showToast(tr("Restart requested; polling for daemon reconnect..."), "warn", true);
+      for (let i = 0; i < 50; i++) {
+        await new Promise(resolve => setTimeout(resolve, 600));
+        if (identity !== state.identitySeq) return true;
+        // PID and uptime survive an in-process restart. A version response alone
+        // cannot distinguish the draining listener from its replacement.
+        // Shutdown may also interrupt a response after its headers arrived.
+        const config = await apiRequest("get_config", {}, { channel: "config" }).catch(() => null);
+        if (!config) continue;
+        if (identity !== state.identitySeq || config.httpStatus === 401) return true;
+        if (!config.ok || !config.data?.config?.misc || config.data.restart_requested !== false) continue;
+        state.config = config.data.config;
+        if (state.route.tab === "config") window.NZB_VIEWS_CONFIG?.renderConfig();
+        const probe = await apiRequest("version").catch(() => null);
+        if (identity !== state.identitySeq) return true;
+        if (!probe?.ok || !probe.data?.version) continue;
+        showToast(tr("Reconnected to NZBrush (v{version}).", { version: probe.data.version }), "ok");
+        await refreshActiveView(true);
+        return !dialog?.isConnected;
+      }
+      showToast(tr("Timeout"), "danger");
+      return true;
+    } finally {
+      notice?.remove();
+      if (restartIdentity === identity) restartIdentity = null;
+    }
   }
 
   function setGlobalError(msg) {
@@ -2831,6 +2883,7 @@
     openDeleteConfirmModal,
     announce,
     showToast,
+    restartDaemon,
     setGlobalError,
     buildUrl,
     apiRequest,
