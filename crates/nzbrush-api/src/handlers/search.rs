@@ -234,7 +234,7 @@ async fn search_response(
                         &item.indexer_id,
                         item.credential_version,
                         item.resource,
-                        &item.guid,
+                        item.release_id,
                         now_ts,
                     );
                     safe_items.push(json!({
@@ -357,6 +357,9 @@ async fn search_response(
             let resource = TokenResourceRef::from_download_url(live_idx, &it.download_url);
             let mut item_secrets = all_secrets.clone();
             item_secrets.extend(collect_url_secret_values(&it.download_url));
+            item_secrets.extend(collect_url_secret_values(&it.guid));
+            let release_id =
+                crate::search_tokens::release_id(live_idx, &resource, &it.guid, &item_secrets);
             if !resource.is_cache_safe(&item_secrets) {
                 all_items_cache_safe = false;
             }
@@ -364,7 +367,7 @@ async fn search_response(
                 &live_idx.id,
                 live_idx.credential_version,
                 resource.clone(),
-                &sanitize_search_guid(&it.guid, &item_secrets),
+                release_id.clone(),
                 now_ts,
             );
             let safe_indexer = sanitize_upstream_field(&it.indexer, &item_secrets);
@@ -400,6 +403,7 @@ async fn search_response(
                     resource,
                     indexer: safe_indexer,
                     guid: safe_guid,
+                    release_id,
                     title: safe_title,
                     download_url: safe_url,
                     thumbnail_url: thumb,

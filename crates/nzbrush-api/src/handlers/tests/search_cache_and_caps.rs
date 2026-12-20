@@ -1281,9 +1281,9 @@ async fn release_metadata_binds_origin_charges_quota_and_preserves_download_toke
                 let q=uri.query().unwrap();
                 assert!(q.contains("apikey=MockSecret1234"));
                 if q.contains("t=search"){
-                    return format!(r#"<rss version="2.0"><channel><item><title>Demo</title><guid>different</guid><enclosure url="{origin}/api?t=get&amp;id=item123&amp;apikey=MockSecret1234" length="8192" type="application/x-nzb"/></item></channel></rss>"#);
+                    return format!(r#"<rss version="2.0"><channel><item><title>Demo</title><guid>{origin}/details/9ca52909ba9b9e5e6758d815fef4ecda</guid><enclosure url="{origin}/api?t=get&amp;apikey=MockSecret1234" length="8192" type="application/x-nzb"/></item></channel></rss>"#);
                 }
-                assert!(q.contains("id=item123"));
+                assert!(q.contains("id=9ca52909ba9b9e5e6758d815fef4ecda"));
                 if q.contains("t=details"){
                     return r#"<rss><channel><item><title>Release MockSecret1234</title><link>private-url</link><newznab:attr name="grabs" value="101"/></item></channel></rss>"#.into()
                 }

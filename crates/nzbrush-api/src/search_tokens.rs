@@ -208,13 +208,22 @@ impl TokenResourceRef {
 }
 
 /// Version-bound, single-use search download token entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SearchTokenEntry {
     pub indexer_id: String,
     pub credential_version: u64,
     pub resource: TokenResourceRef,
     pub release_id: Option<String>,
     pub created_at: i64,
+}
+
+impl std::fmt::Debug for SearchTokenEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchTokenEntry")
+            .field("resource", &self.resource)
+            .field("has_release_id", &self.release_id.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Bounded, TTL-enforced, single-use store for search download tokens.
@@ -231,30 +240,69 @@ impl Default for SearchTokenStore {
     }
 }
 
-fn release_id(resource: &TokenResourceRef, guid: &str) -> Option<String> {
-    fn valid(id: &str) -> Option<String> {
+// Extract before display redaction, which also masks opaque public GUIDs.
+// Never dereference a GUID or treat arbitrary last path components as IDs.
+pub(crate) fn release_id(
+    indexer: &IndexerConfig,
+    resource: &TokenResourceRef,
+    guid: &str,
+    secrets: &[String],
+) -> Option<String> {
+    let valid = |id: &str| {
         (!id.is_empty()
+            && !matches!(id, "." | "..")
             && id.len() <= 128
             && id
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            && !secrets.iter().any(|s| !s.is_empty() && id.contains(s))
+            && (indexer.api_key.is_empty() || !id.contains(&indexer.api_key)))
         .then(|| id.to_owned())
-    }
+    };
+    let origin = Url::parse(indexer.url.trim()).ok()?.origin();
+    let path_id = |url: &Url| {
+        if !matches!(url.scheme(), "http" | "https")
+            || url.origin() != origin
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url
+                .query_pairs()
+                .any(|(k, _)| is_sensitive_or_signed_query_key(&k))
+        {
+            return None;
+        }
+        let path = url.path().strip_suffix('/').unwrap_or(url.path());
+        if let Some(id) = path.strip_prefix("/details/") {
+            return valid(id);
+        }
+        valid(path.strip_prefix("/getnzb/")?.strip_suffix(".nzb")?)
+    };
     let source = match resource {
         TokenResourceRef::KeylessIndexerResource {
             base_url_without_key,
             ..
         } => base_url_without_key,
-        TokenResourceRef::ExternalUrl(_) => return valid(guid),
+        TokenResourceRef::ExternalUrl(raw) => raw,
     };
     Url::parse(source)
         .ok()
-        .and_then(|u| {
-            u.query_pairs()
-                .find(|(k, _)| k.eq_ignore_ascii_case("id"))
-                .and_then(|(_, id)| valid(&id))
+        .and_then(|url| {
+            if matches!(resource, TokenResourceRef::KeylessIndexerResource { .. })
+                && url.origin() == origin
+            {
+                if let Some(id) = url
+                    .query_pairs()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("id"))
+                    .and_then(|(_, id)| valid(&id))
+                {
+                    return Some(id);
+                }
+            }
+            path_id(&url)
         })
-        .or_else(|| valid(guid))
+        .or_else(|| valid(guid.trim()))
+        .or_else(|| path_id(&Url::parse(guid.trim()).ok()?))
 }
 
 impl SearchTokenStore {
@@ -309,14 +357,14 @@ impl SearchTokenStore {
         indexer_id: &str,
         credential_version: u64,
         resource: TokenResourceRef,
-        guid: &str,
+        release_id: Option<String>,
         now_ts: i64,
     ) -> String {
         let token = format!("st_{}", Uuid::new_v4().simple());
         let entry = SearchTokenEntry {
             indexer_id: indexer_id.to_string(),
             credential_version,
-            release_id: release_id(&resource, guid),
+            release_id,
             resource,
             created_at: now_ts,
         };
@@ -327,11 +375,17 @@ impl SearchTokenStore {
     /// Mint a fresh random token bound to `indexer.id` and `indexer.credential_version`.
     pub fn mint(&mut self, indexer: &IndexerConfig, download_url: &str, now_ts: i64) -> String {
         let resource = TokenResourceRef::from_download_url(indexer, download_url);
+        let id = release_id(
+            indexer,
+            &resource,
+            "",
+            &nzbrush_core::config::collect_url_secret_values(download_url),
+        );
         self.mint_from_resource(
             &indexer.id,
             indexer.credential_version,
             resource,
-            "",
+            id,
             now_ts,
         )
     }
@@ -535,6 +589,48 @@ mod tests {
             api_key: key.into(),
             enabled: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn release_id_accepts_only_clean_same_origin_newznab_paths() {
+        let idx = sample_indexer("https://news.example/api", "SecretAPI", 3);
+        let extract = |download: &str, guid: &str| {
+            let resource = TokenResourceRef::from_download_url(&idx, download);
+            release_id(&idx, &resource, guid, &["signedSecret".into()])
+        };
+        let generic = "https://cdn.example/other.nzb";
+        let id = "9ca52909ba9b9e5e6758d815fef4ecda";
+        assert_eq!(
+            extract(generic, &format!("https://news.example/details/{id}")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            extract("https://news.example/getnzb/abc-42.nzb", "").as_deref(),
+            Some("abc-42")
+        );
+        assert_eq!(
+            extract(
+                "https://news.example/getnzb/abc-42.nzb?apikey=SecretAPI",
+                ""
+            )
+            .as_deref(),
+            Some("abc-42")
+        );
+        for invalid in [
+            "https://other.example/details/42",
+            "http://news.example/details/42",
+            "https://news.example:8443/details/42",
+            "https://user@news.example/details/42",
+            "https://news.example/details/42?%73ign=s",
+            "https://news.example/details/signedSecret",
+            "https://news.example/details/SecretAPI",
+            "https://news.example/details/42/more",
+            "https://news.example/getnzb/42",
+            "https://news.example/files/42.nzb",
+        ] {
+            assert_eq!(extract(generic, invalid), None);
+            assert_eq!(extract(invalid, ""), None);
         }
     }
 
