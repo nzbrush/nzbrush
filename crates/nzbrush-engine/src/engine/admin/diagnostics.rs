@@ -727,13 +727,28 @@ impl NzbEngine {
     ) -> serde_json::Value {
         let cfg = self.config_snapshot();
         let http_route = explain_http_proxy_route(&cfg.proxy, target_url);
-        let nntp_bypassed = !nntp_host.is_empty() && is_no_proxy(nntp_host, &cfg.proxy.no_proxy);
         let mut targets = cfg
             .servers
             .iter()
             .filter(|s| s.host.eq_ignore_ascii_case(nntp_host) && s.port == nntp_port);
-        let direct = targets.next().is_some_and(|s| !s.use_proxy) && targets.all(|s| !s.use_proxy);
-        let nntp_route = if direct || nntp_bypassed {
+        let first = targets.next();
+        let route = first.map_or(Ok(None), |server| {
+            if targets.any(|s| s.use_proxy != server.use_proxy || s.proxy_name != server.proxy_name)
+            {
+                return Err("Servers at this address have different proxy settings");
+            }
+            cfg.proxy.nntp_override(server)
+        });
+        let proxy = route
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .unwrap_or(&cfg.proxy);
+        let direct = first.is_some_and(|s| !s.use_proxy);
+        let nntp_bypassed = !nntp_host.is_empty() && is_no_proxy(nntp_host, &proxy.no_proxy);
+        let nntp_route = if let Err(reason) = &route {
+            serde_json::json!({"target":format!("{nntp_host}:{nntp_port}"),"mode":"error","proxy_url":null,"bypassed":false,"reason":reason})
+        } else if direct || nntp_bypassed {
             serde_json::json!({
                 "target": format!("{nntp_host}:{nntp_port}"),
                 "mode": "direct",
@@ -741,8 +756,7 @@ impl NzbEngine {
                 "bypassed": true,
                 "reason": if direct {"Proxy disabled for this server"}else{"Matched configured no_proxy bypass rule"}
             })
-        } else if let Some(socks) = cfg
-            .proxy
+        } else if let Some(socks) = proxy
             .socks5_url
             .as_deref()
             .map(str::trim)
@@ -769,11 +783,11 @@ impl NzbEngine {
                 validate_nntp_http_connect_proxy_url, NntpHttpConnectMode,
                 NntpHttpConnectResolution,
             };
-            match cfg.proxy.resolve_nntp_http_connect() {
+            match proxy.resolve_nntp_http_connect() {
                 NntpHttpConnectResolution::UseProxy(pu) => {
                     match validate_nntp_http_connect_proxy_url(pu) {
                         Ok(_) => {
-                            let reason = match cfg.proxy.nntp_over_http_connect {
+                            let reason = match proxy.nntp_over_http_connect {
                                 NntpHttpConnectMode::Auto => {
                                     "Auto mode: routing NNTP over configured http:// proxy via HTTP CONNECT"
                                 }
@@ -810,7 +824,7 @@ impl NzbEngine {
                     )
                 }),
                 NntpHttpConnectResolution::Direct => {
-                    let reason = match cfg.proxy.nntp_over_http_connect {
+                    let reason = match proxy.nntp_over_http_connect {
                         NntpHttpConnectMode::Disabled => {
                             "Direct NNTP TCP/TLS (SOCKS5 unset and nntp_over_http_connect disabled)"
                         }

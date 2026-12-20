@@ -1750,6 +1750,18 @@ async fn named_nntp_proxy_binding_and_redaction() {
         cfg["config"]["proxy"]["named_proxies"],
         json!(["primary", "secondary"])
     );
+    let route = api.engine.explain_proxy_routes(
+        "https://example.test",
+        "news.invalid",
+        snapshot
+            .servers
+            .iter()
+            .find(|s| s.name == "bound")
+            .unwrap()
+            .port,
+    );
+    assert_eq!(route["routes"]["nntp"]["mode"], "socks5");
+    assert!(!route.to_string().contains("proxyPassword"));
     let delete = "mode=set_proxy&proxy_name=primary&delete_named=1";
     assert_eq!(api.authed_post(delete).send().await.unwrap().status(), 409);
     assert_eq!(

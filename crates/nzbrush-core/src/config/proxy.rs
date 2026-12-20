@@ -105,6 +105,10 @@ impl std::fmt::Debug for ProxyConfig {
     }
 }
 
+fn normalized_url(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_owned()))
+}
+
 impl<'de> Deserialize<'de> for ProxyConfig {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -112,13 +116,10 @@ impl<'de> Deserialize<'de> for ProxyConfig {
         let raw = ProxyConfigWire::deserialize(deserializer)?;
         // Expired anchors must not prevent a daemon restart.
         super::https_ca_roots(&raw.https_ca_pem).map_err(serde::de::Error::custom)?;
-        let norm = |opt: Option<String>| {
-            opt.and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()))
-        };
         let (socks5_url, http_proxy, https_proxy) = (
-            norm(raw.socks5_url),
-            norm(raw.http_proxy),
-            norm(raw.https_proxy),
+            normalized_url(raw.socks5_url),
+            normalized_url(raw.http_proxy),
+            normalized_url(raw.https_proxy),
         );
         let has_http = http_proxy.is_some() || https_proxy.is_some();
         let mode = match raw.nntp_over_http_connect {
@@ -245,15 +246,42 @@ pub fn validate_nntp_http_connect_proxy_url(
 }
 
 impl ProxyConfig {
-    pub fn valid_named_endpoint(raw: &str) -> bool {
-        validate_socks5_proxy_url(raw)
+    fn named_endpoint(raw: &str) -> Option<url::Url> {
+        if raw.len() > 4096 || raw.contains(super::SECRET_MASK) || raw.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let url = validate_socks5_proxy_url(raw)
             .or_else(|_| validate_nntp_http_connect_proxy_url(raw).map(|(url, _, _)| url))
-            .is_ok_and(|url| {
-                matches!(url.path(), "" | "/")
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && !raw.contains(super::SECRET_MASK)
-            })
+            .ok()?;
+        (matches!(url.path(), "" | "/") && url.query().is_none() && url.fragment().is_none())
+            .then_some(url)
+    }
+
+    pub fn valid_named_endpoint(raw: &str) -> bool {
+        Self::named_endpoint(raw).is_some()
+    }
+
+    fn socket_policy(&self) -> Self {
+        Self {
+            nntp_ipv4_only: self.nntp_ipv4_only,
+            article_read_kib: self.article_read_kib,
+            outgoing_nntp_ip: self.outgoing_nntp_ip.clone(),
+            ..Self::default()
+        }
+    }
+
+    fn named_route(&self, name: &str) -> Option<Self> {
+        let raw = self.named_proxies.get(name)?;
+        let parsed = Self::named_endpoint(raw)?;
+        let mut route = self.socket_policy();
+        if parsed.scheme() == "http" {
+            route.http_proxy = Some(raw.clone());
+            route.nntp_over_http_connect = NntpHttpConnectMode::Enabled;
+        } else {
+            route.socks5_url = Some(raw.clone());
+        }
+        Some(route)
     }
 
     /// Return an explicit override, or None to inherit the global route.
@@ -261,31 +289,17 @@ impl ProxyConfig {
         &self,
         server: &super::ServerConfig,
     ) -> Result<Option<Self>, &'static str> {
-        if server.use_proxy && server.proxy_name.is_empty() {
-            return Ok(None);
-        }
-        let mut route = self.clone();
-        route.named_proxies.clear();
-        route.socks5_url = None;
-        route.http_proxy = None;
-        route.https_proxy = None;
-        route.no_proxy.clear();
         if !server.use_proxy {
+            let mut route = self.socket_policy();
             route.no_proxy.push("*".into());
+            Ok(Some(route))
+        } else if server.proxy_name.is_empty() {
+            Ok(None)
         } else {
-            let url = self
-                .named_proxies
-                .get(&server.proxy_name)
-                .filter(|raw| Self::valid_named_endpoint(raw))
-                .ok_or("Missing or invalid named NNTP proxy")?;
-            if validate_socks5_proxy_url(url).is_ok() {
-                route.socks5_url = Some(url.clone());
-            } else {
-                route.http_proxy = Some(url.clone());
-                route.nntp_over_http_connect = NntpHttpConnectMode::Enabled;
-            }
+            self.named_route(&server.proxy_name)
+                .map(Some)
+                .ok_or("Missing or invalid named NNTP proxy")
         }
-        Ok(Some(route))
     }
 
     /// Bypass both configured and environment proxies without changing TLS trust.
