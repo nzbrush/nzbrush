@@ -139,3 +139,30 @@ fn publish_conflict_legacy_defaults_and_explicit_policy() {
     assert_eq!(cfg.publish_conflict, PublishConflict::Overwrite);
     assert!(toml::from_str::<Config>("publish_conflict = 'unknown'").is_err());
 }
+
+#[test]
+fn apprise_gateway_id_is_never_exported() {
+    for scheme in ["apprise", "Apprises"] {
+        let url =
+            format!("{scheme}://user:private-pass@example.test/subdir/private-id/?tag=internal");
+        let mut cfg = Config::default();
+        cfg.notifications.push(NotificationChannel {
+            name: "gateway".into(),
+            enabled: true,
+            events: vec![NotifyEvent::Complete],
+            categories: vec![],
+            kind: NotificationChannelKind::Apprise {
+                urls: vec![url.clone()],
+            },
+        });
+        let mut backup = cfg.redacted_for_backup();
+        for safe in [
+            redact_urls_in_text(&format!("test {url}")),
+            serde_json::to_string(&backup).unwrap(),
+        ] {
+            assert!(!safe.contains("private-") && !safe.contains("internal"));
+        }
+        backup.sanitize_restored_credentials(false);
+        assert!(!backup.notifications.last().unwrap().enabled);
+    }
+}

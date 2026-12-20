@@ -696,6 +696,14 @@ pub fn redact_url_secrets(raw: &str) -> String {
     };
 
     match scheme_lower.as_str() {
+        // Apprise API embeds its configuration key in the last path segment.
+        // Hide the entire path and parameters even for malformed gateway URLs.
+        "apprise" | "apprises" => {
+            push_redacted_authority(&mut out, authority);
+            out.push('/');
+            out.push_str(SECRET_MASK);
+            return out;
+        }
         // String-level authority scrubbing avoids `url::Url::parse` failures on `tgram://`
         // bot tokens containing `:` (which otherwise fail with `InvalidPort`).
         "tgram" | "pbul" => {
