@@ -248,7 +248,16 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
     for key in keys.iter().map(String::as_str) {
         let ok = match cmd {
             "grouppause" => e.pause_job(key).ok()?,
-            "groupresume" => e.resume_job(key).ok()?,
+            "groupresume" => {
+                let indices: Vec<usize> = e
+                    .state_store()
+                    .rpc_paused_files(key)
+                    .ok()?
+                    .into_iter()
+                    .collect();
+                (indices.is_empty() || e.rpc_edit_files(key, &indices, "fileresume", 0).ok()?)
+                    && e.resume_job(key).ok()?
+            }
             "groupdelete" | "groupdupedelete" | "groupfinaldelete" => {
                 if e.rpc_busy(key) && !drain(e, key) {
                     return Some(false);
@@ -259,11 +268,16 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
                 if e.active_postproc_jobs().contains(key) {
                     e.cancel_postproc(key)
                 } else {
-                    e.delete_job(key, true).ok()?
+                    e.delete_job(key, false).ok()?
                 }
             }
             "grouppauseallpars" | "grouppauseextrapars" => {
-                pause_pars(e, key, None, cmd == "grouppauseextrapars")
+                let active = e.rpc_busy(key);
+                if active && !drain(e, key) {
+                    return Some(false);
+                }
+                let applied = pause_pars(e, key, None, cmd == "grouppauseextrapars");
+                (!active || e.resume_job(key).ok()?) && applied
             }
             "groupsetpriority" => priority(e, key, param),
             "groupapplycategory" => e.change_job_category(key, param).ok()?,
@@ -279,7 +293,7 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
             }
             "groupsetparameter" | "historysetparameter" => parameter(e, key, param),
             "historydelete" => e.archive_history_item(key, true).ok()?,
-            "historyfinaldelete" => e.state_store().delete_history_item(key).ok()?,
+            "historyfinaldelete" => e.rpc_final_history_delete(key).ok()?,
             "historyreturn" => {
                 if e.get_history_item(key).ok()??.status == "Deleted" {
                     e.rpc_return_deleted(key).ok()?

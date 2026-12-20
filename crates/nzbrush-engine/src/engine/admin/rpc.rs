@@ -20,6 +20,13 @@ impl NzbEngine {
             return Ok(false);
         }
         if cmd == "groupfinaldelete" {
+            if job.published
+                || job.work_dir.is_symlink()
+                || job.work_dir != self.config_snapshot().download_dir.join(id)
+                || Path::new(id).file_name() != Some(id.as_ref())
+            {
+                return Ok(false);
+            }
             return self.delete_job(id, true);
         }
         let done = self.store.rpc_soft_delete(id, cmd == "groupdupedelete")?;
@@ -31,6 +38,32 @@ impl NzbEngine {
         }
         Ok(done)
     }
+    pub fn rpc_final_history_delete(&self, id: &str) -> Result<bool> {
+        let _gate = self.restore_gate.read();
+        let Some(record) = self.store.get_history_item(id)? else {
+            return Ok(false);
+        };
+        if !self.store.delete_history_item(id)? {
+            return Ok(false);
+        }
+        // Only soft-deleted groups retain a temporary directory. The published
+        // output of successful or failed jobs always belongs to the user.
+        if record.status == "Deleted" {
+            let cfg = self.config_snapshot();
+            if let Some(job) = self.store.get_job(id)? {
+                if job.status == JobStatus::Deleted
+                    && !job.published
+                    && job.work_dir == cfg.download_dir.join(id)
+                    && !job.work_dir.is_symlink()
+                    && Path::new(id).file_name() == Some(id.as_ref())
+                {
+                    let _ = self.delete_record_target_fs(&cfg, id, Some(&job.work_dir), None);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub fn rpc_return_deleted(&self, id: &str) -> Result<bool> {
         let _gate = self.restore_gate.read();
         let done = self.store.rpc_return_deleted(id)?;
@@ -67,7 +100,9 @@ impl NzbEngine {
             "filedelete" => {
                 let cfg = self.config_snapshot();
                 let dir = canonical_or_normalized(&job.work_dir);
-                if !dir.starts_with(canonical_or_normalized(&cfg.download_dir))
+                if job.work_dir != cfg.download_dir.join(id)
+                    || job.published
+                    || !dir.starts_with(canonical_or_normalized(&cfg.download_dir))
                     || is_protected_root_dir(&dir, &cfg)
                     || dir.starts_with(canonical_or_normalized(&cfg.admin_dir))
                     || self.is_dir_shared_with_other_records(&dir, id)

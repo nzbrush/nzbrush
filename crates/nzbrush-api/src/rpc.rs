@@ -788,6 +788,7 @@ mod tests {
         assert_eq!(rpc("listgroups", json!([])).await["result"], json!([]));
         let h = rpc("history", json!([false])).await;
         assert_eq!(h["result"][0]["Status"], "DELETED/MANUAL");
+        assert!(api.engine.list_orphans().unwrap().is_empty());
         assert_eq!(h["result"][0]["Name"], "changed");
         for cmd in ["HistoryReturn", "GroupDupeDelete", "HistoryDelete"] {
             assert_eq!(
