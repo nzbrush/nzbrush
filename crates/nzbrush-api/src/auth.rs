@@ -772,6 +772,8 @@ pub(crate) fn authorize_api_action(
         KeyScope::Scoped(role) => {
             let p = role.permissions();
             let allowed = match (mode, name) {
+                ("pause" | "resume", _) => p.pause,
+                ("change_cat", _) => p.category,
                 ("queue", None) => p.queue,
                 ("history", None) => p.history,
                 ("addfile", _) => p.addfile,
@@ -939,6 +941,10 @@ mod tests {
             assert_eq!(can("queue", None), role != Submit);
             assert_eq!(can("addfile", None), role != Read);
             assert_eq!(can("queue", Some("pause")), role == Operator);
+            for mode in ["pause", "resume", "change_cat"] {
+                assert_eq!(can(mode, None), role == Operator);
+            }
+            assert!(!can("pause_all", None));
             assert!(!can("queue", Some("delete")));
             assert!(!can("history", Some("delete")));
             assert!(!can("get_config", None));

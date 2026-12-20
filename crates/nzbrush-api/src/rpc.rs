@@ -359,7 +359,10 @@ pub(crate) async fn handle(
         }
         "editqueue" => {
             let Some(request) = edit else { return bad() };
-            let Ok(ok) = tokio::task::spawn_blocking(move || edit::apply(&engine, request)).await
+            let Ok(ok) = tokio::task::spawn_blocking(move || {
+                edit::apply(&engine, request, matches!(scope, KeyScope::ApiKey))
+            })
+            .await
             else {
                 return failed();
             };
@@ -1285,6 +1288,17 @@ mod tests {
         .await["result"]
             .clone();
         let retired = api.engine.list_active_jobs().unwrap().pop().unwrap();
+        let mut post = retired.clone();
+        post.status = nzbrush_core::state::JobStatus::Verifying;
+        post.paused = false;
+        api.engine.state_store().update_job_progress(&post).unwrap();
+        let request =
+            edit::parse(json!(["GroupMoveTop", "", [third]]).as_array().unwrap()).unwrap();
+        assert!(!edit::apply(&api.engine, request, false).unwrap_or(false));
+        api.engine
+            .state_store()
+            .update_job_progress(&retired)
+            .unwrap();
         assert_eq!(
             rpc("editqueue", json!(["GroupDelete", "", [third]])).await["result"],
             true

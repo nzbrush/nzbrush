@@ -166,7 +166,7 @@ fn parameter(e: &NzbEngine, key: &str, p: &str) -> bool {
     }
 }
 
-pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
+pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit, allow_post: bool) -> Option<bool> {
     let _editing = e.rpc_edit_guard();
     let cmd = edit.cmd.as_str();
     let param = edit.param.as_str();
@@ -202,7 +202,8 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
             .ok()?
             .into_iter()
             .filter(|j| {
-                cmd.starts_with("groupmove") || j.status.is_postproc() == cmd.starts_with("post")
+                (allow_post && cmd.starts_with("groupmove"))
+                    || j.status.is_postproc() == cmd.starts_with("post")
             })
             .map(|j| j.nzo_id)
             .collect()
@@ -222,6 +223,9 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
     if cmd.starts_with("postmove")
         || (cmd.starts_with("groupmove") && e.get_job(keys.first()?).ok()??.status.is_postproc())
     {
+        if !allow_post {
+            return Some(false);
+        }
         return e.rpc_post_order(&keys, cmd, param).ok();
     }
     match cmd {
@@ -354,7 +358,7 @@ mod tests {
         ] {
             let params = json!([method, param, [refs[idx].id]]);
             assert_eq!(
-                apply(engine, parse(params.as_array().unwrap()).unwrap()),
+                apply(engine, parse(params.as_array().unwrap()).unwrap(), true),
                 Some(true),
                 "{method}"
             );
