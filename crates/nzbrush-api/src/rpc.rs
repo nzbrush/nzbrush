@@ -297,6 +297,29 @@ struct Append {
     params: HashMap<String, String>,
     file: Option<(String, Vec<u8>)>,
 }
+// Some *Arr clients attach an opaque "drone" correlation marker. Recognize
+// only this metadata; never turn arbitrary PPParameters into script settings.
+fn supported_pp_parameters(value: &Value) -> bool {
+    let Some(fields) = value.as_array() else {
+        return false;
+    };
+    let marker = |name: &Value, value: &Value| {
+        name.as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case("drone"))
+            && value.as_str().is_some_and(|v| {
+                !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control)
+            })
+    };
+    match fields.as_slice() {
+        [] => true,
+        [name, value] => marker(name, value),
+        [Value::Object(field)] if field.len() == 2 => {
+            matches!((field.get("Name"),field.get("Value")), (Some(n),Some(v)) if marker(n,v))
+        }
+        _ => false,
+    }
+}
+
 fn parse_append(params: &Value) -> Option<Append> {
     let args = params.as_array()?;
     if !(2..=11).contains(&args.len()) {
@@ -353,15 +376,24 @@ fn parse_append(params: &Value) -> Option<Append> {
     } else if score != 0 {
         return None;
     }
-    // Reject options whose semantics cannot be honoured.
+    // With no explicit key, "all" leaves duplicate handling to the local
+    // policy. Never silently change the requested semantics for ranked jobs.
+    let mode = match args.get(8) {
+        None => "",
+        Some(mode) => mode.as_str()?,
+    };
     if args.get(4).is_some_and(|v| v != false)
-        || args.get(8).is_some_and(|v| v != "" && v != "SCORE")
-        || args.get(9).is_some_and(|v| v != false)
-        || args
-            .get(10)
-            .is_some_and(|v| !matches!(v,Value::Array(a) if a.is_empty()))
+        || !(mode.is_empty()
+            || mode.eq_ignore_ascii_case("score")
+            || (key.is_empty() && mode.eq_ignore_ascii_case("all")))
     {
         return None;
+    }
+    // Newer NZBGet adds AutoCategory before the PPParameters array.
+    match args.get(9..) {
+        None | Some([]) | Some([Value::Bool(false)]) => {}
+        Some([pp] | [Value::Bool(false), pp]) if supported_pp_parameters(pp) => {}
+        _ => return None,
     }
     let file = if content.starts_with("http://") || content.starts_with("https://") {
         if content.len() > crate::MAX_FORM_TEXT_BYTES {
@@ -520,6 +552,51 @@ mod tests {
             cfg.complete_dir.join("shows")
         );
         assert!(!rows.to_string().contains("private-sentinel"));
+    }
+
+    #[test]
+    fn append_accepts_arr_metadata_but_never_executes_pp_options() {
+        let mut args = json!([
+            "",
+            "https://example.invalid/get",
+            "test",
+            0,
+            false,
+            true,
+            "",
+            0,
+            "all",
+            ["drone", "15826e57e5684df69e91dcb82504374c"]
+        ]);
+        let opts = parse_append(&args).unwrap();
+        assert!(opts.file.is_none());
+        assert_eq!(opts.params["name"], "https://example.invalid/get");
+        assert_eq!(opts.params["cat"], "test");
+        assert_eq!(opts.params["priority"], "-2");
+        assert_eq!(opts.params.len(), 3);
+        for pp in [json!([]), json!([{"Name":"drone","Value":"abc"}])] {
+            args[9] = pp;
+            assert!(parse_append(&args).is_some());
+        }
+        for invalid in [
+            json!(true),
+            json!(["*Unpack:", "yes"]),
+            json!(["drone", "a\nb"]),
+            json!(["drone", "ok", "other", "no"]),
+            json!([{"Name":"script","Value":"bad"}]),
+        ] {
+            args[9] = invalid;
+            assert!(parse_append(&args).is_none());
+        }
+        args[9] = json!(false);
+        args.as_array_mut().unwrap().push(json!(["drone", "abc"]));
+        assert!(parse_append(&args).is_some());
+        args[6] = json!("ranked");
+        assert!(parse_append(&args).is_none());
+        args[8] = json!("score");
+        assert!(parse_append(&args).is_some());
+        args[9] = json!(true);
+        assert!(parse_append(&args).is_none());
     }
 
     #[test]
