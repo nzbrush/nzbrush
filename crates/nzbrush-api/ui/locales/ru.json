@@ -1607,5 +1607,6 @@
   "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "Предпросмотр через жёсткие ссылки в папке завершённых загрузок (прямая запись, один диск). Правки изменяют скачиваемый файл.",
   "Skip preview links for these extensions (comma-separated, # matches a digit)": "Расширения без предпросмотра (через запятую, # означает одну цифру)",
   "Allow different releases": "Разрешить разные релизы",
-  "Skip duplicate checks": "Не проверять дубликаты"
+  "Skip duplicate checks": "Не проверять дубликаты",
+  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "Отключение проверки действует только для ленты. При загрузке NZB и переходе на другие сайты сертификаты по-прежнему проверяются."
 }

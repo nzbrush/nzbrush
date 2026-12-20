@@ -1607,5 +1607,6 @@
   "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "在完成目录中通过硬链接预览下载中的文件（需开启直接写入且位于同一文件系统）。编辑预览文件会改动下载内容。",
   "Skip preview links for these extensions (comma-separated, # matches a digit)": "不创建预览硬链接的扩展名（逗号分隔，# 匹配一位数字）",
   "Allow different releases": "允许不同版本",
-  "Skip duplicate checks": "跳过重复检查"
+  "Skip duplicate checks": "跳过重复检查",
+  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "关闭验证仅对获取订阅源生效。下载 NZB 或重定向到其他网站时仍会验证证书。"
 }

@@ -709,6 +709,7 @@
             ${uiCheck({ id: "rss-dupes", param: "allow_duplicates", checked: !!(editFeed && editFeed.allow_duplicates), label: I18N.t("Allow Duplicate / Re-fetch Cart Entries") })}
           </div>
 
+          <p class="muted">${esc(I18N.t("Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates."))}</p>
           <h3>${esc(I18N.t("Ordered Filter Rules ("))}<span id="rss-rules-count">${editingRssFilters.length}</span>)</h3>
           <p class="muted">${esc(I18N.t("Accept by expression"))}: <code>category:TV &amp;&amp; title:1080p &amp;&amp; !title:CAM || min_size:1G &amp;&amp; max_size:4G &amp;&amp; max_age:7d</code></p>
           <p class="muted">NZBGet · <code>nzbget:series ( 1080p | 2160p ) -sample age:&lt;7d size:&gt;1GB</code></p>

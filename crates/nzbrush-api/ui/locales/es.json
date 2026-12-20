@@ -1607,5 +1607,6 @@
   "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "Previsualizar descargas con enlaces físicos en la carpeta de destino (escritura directa, mismo disco). Editar la vista previa modifica la descarga.",
   "Skip preview links for these extensions (comma-separated, # matches a digit)": "Extensiones sin vista previa (separadas por comas, # equivale a un dígito)",
   "Allow different releases": "Permitir versiones distintas",
-  "Skip duplicate checks": "Omitir la detección de duplicados"
+  "Skip duplicate checks": "Omitir la detección de duplicados",
+  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "La desactivación solo afecta a la fuente. Las descargas NZB y las redirecciones a otros sitios siguen verificando los certificados."
 }
