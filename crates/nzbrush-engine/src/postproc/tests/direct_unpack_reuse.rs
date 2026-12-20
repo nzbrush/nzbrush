@@ -730,3 +730,37 @@ async fn disabled_quick_verify_discards_completed_download_cache_before_postproc
         }
     }
 }
+
+#[test]
+fn reuse_entrypoint_inputs_keep_siblings_and_fall_back_on_ambiguous_sets() {
+    use super::super::du_reuse::reuse_entrypoint_inputs;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = |s: &str| tmp.path().join(s);
+    let mut vols = vec![path("video.rar")];
+    for i in 0..609 {
+        vols.push(path(&format!(
+            "video.{}{:02}",
+            (b'r' + (i / 100) as u8) as char,
+            i % 100
+        )));
+    }
+    let mut files = vols.clone();
+    files.reverse();
+    files.push(path("later.zip"));
+    assert_eq!(
+        reuse_entrypoint_inputs(&files, &vols).unwrap(),
+        vec![path("video.rar"), path("later.zip")]
+    );
+    assert!(reuse_entrypoint_inputs(&files[1..], &vols).is_none());
+    files.push(path("video.x09"));
+    assert!(reuse_entrypoint_inputs(&files, &vols).is_none());
+    files.pop();
+    let hidden = path("random.bin");
+    std::fs::write(&hidden, b"Rar!\x1a\x07\x00\x00").unwrap();
+    files.push(hidden);
+    assert!(reuse_entrypoint_inputs(&files, &vols).is_none());
+    let parts = [path("a.part01.rar"), path("a.part02.rar")];
+    assert_eq!(reuse_entrypoint_inputs(&parts, &parts).unwrap(), parts[..1]);
+    let gap = [parts[0].clone(), path("a.part03.rar")];
+    assert!(reuse_entrypoint_inputs(&gap, &gap).is_none());
+}

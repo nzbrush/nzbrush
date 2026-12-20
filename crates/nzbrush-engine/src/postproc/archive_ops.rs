@@ -873,8 +873,12 @@ pub(super) fn needs_pre_unpack_rar_recovery_excluding(
             && (parse_rar_volume_name(&lower).is_some()
                 || strip_dedup_numeric_suffix(&lower)
                     .is_some_and(|(b, _)| parse_rar_volume_name(&b).is_some()));
-        let fmt = detect_archive_format(p);
-        if is_extracted_rar || matches!(fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)) {
+        if is_extracted_rar
+            || matches!(
+                detect_archive_format(p),
+                Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
+            )
+        {
             let parent = p.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
             if let Some((base_lower, _)) = strip_dedup_numeric_suffix(&lower) {
                 valid_rar_stripped_bases.insert((parent.clone(), base_lower));
@@ -949,7 +953,11 @@ pub(super) fn needs_pre_unpack_rar_recovery_excluding(
         return true;
     }
 
-    // 2. Any `.rev` volume whose archive set is missing its first `.rar` entrypoint.
+    // 2. Do not open every extracted RAR header to build the stem index
+    // when there are no recovery volumes to look up.
+    if !files.iter().any(|p| is_rar_rev_file(p)) {
+        return false;
+    }
     let mut ep_stems: HashSet<String> = entrypoints
         .iter()
         // An orphan continuation selected to report a missing first volume

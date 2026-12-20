@@ -612,6 +612,56 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets_ex(
     )
 }
 
+/// Keep the real first volume (including its header and package checks) and
+/// every sidecar. Only omit the exact continuations consumed by one intact,
+/// contiguous named set. A second RAR may affect grouping, even when obfuscated.
+pub(super) fn reuse_entrypoint_inputs(
+    files: &[PathBuf],
+    sources: &[PathBuf],
+) -> Option<Vec<PathBuf>> {
+    use nzbrush_core::archive::{parse_rar_volume_name, RarVolumeScheme};
+    if sources.len() < 2 {
+        return None;
+    }
+    let first = &sources[0];
+    let name = first.file_name()?.to_str()?;
+    let key = effective_rar_set_key(name)?;
+    let start = usize::from(key.0 == RarVolumeScheme::NewPart);
+    let mut pending = HashSet::with_capacity(sources.len());
+    for (idx, src) in sources.iter().enumerate() {
+        let leaf = src.file_name()?.to_str()?;
+        let parsed = parse_rar_volume_name(leaf)?;
+        if src.parent() != first.parent()
+            || parsed.order != idx + start
+            || effective_rar_set_key(leaf).as_ref() != Some(&key)
+            || !pending.insert(src)
+        {
+            return None;
+        }
+    }
+    let mut inputs = Vec::new();
+    for f in files {
+        if pending.remove(f) {
+            if f != first {
+                continue;
+            }
+        } else if f
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(effective_rar_set_key)
+            .is_some()
+            || matches!(
+                detect_archive_format(f),
+                Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
+            )
+        {
+            return None;
+        }
+        inputs.push(f.clone());
+    }
+    pending.is_empty().then_some(inputs)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_multiset_direct_unpack_reuse(
     work_dir: &Path,
@@ -718,6 +768,10 @@ fn evaluate_multiset_direct_unpack_reuse(
 
     let du_cache = du_rep.nested_par2_cache.as_ref();
 
+    // Negative lookup avoids two stat calls per pair. Positive hits retain
+    // the full collision check (including aliases and invalidated sets).
+    #[cfg(unix)]
+    let (mut seen_keys, mut seen_files) = (HashSet::new(), HashSet::new());
     for set in meta.completed_sets {
         if set.source_volumes.is_empty() {
             if dry_run_on_non_full_reuse {
@@ -782,24 +836,34 @@ fn evaluate_multiset_direct_unpack_reuse(
                 set_invalid = Some("par2_byte_repair_occurred");
                 break;
             }
-            if !cur_path.is_file() {
+            let Some(_metadata) = cur_path.metadata().ok().filter(|m| m.is_file()) else {
                 set_invalid = Some("direct_unpack_source_missing");
                 break;
-            }
-
+            };
+            #[cfg(unix)]
+            let check = {
+                use std::os::unix::fs::MetadataExt;
+                let new_key = seen_keys.insert(cur_key.clone());
+                let new_file = seen_files.insert((_metadata.dev(), _metadata.ino()));
+                !new_key || !new_file
+            };
+            #[cfg(not(unix))]
+            let check = true;
             let mut duplicate_exact_orig = false;
-            for (prev_orig_key, prev_cur_key, prev_cur_path) in
-                global_remapped_entries.iter().chain(set_entries.iter())
-            {
-                let same_remapped =
-                    cur_key == *prev_cur_key || paths_refer_to_same_file(&cur_path, prev_cur_path);
-                if same_remapped {
-                    if orig_key != *prev_orig_key {
-                        set_invalid = Some("direct_unpack_source_collision");
-                    } else {
-                        duplicate_exact_orig = true;
+            if check {
+                for (prev_orig_key, prev_cur_key, prev_cur_path) in
+                    global_remapped_entries.iter().chain(set_entries.iter())
+                {
+                    let same_remapped = cur_key == *prev_cur_key
+                        || paths_refer_to_same_file(&cur_path, prev_cur_path);
+                    if same_remapped {
+                        if orig_key != *prev_orig_key {
+                            set_invalid = Some("direct_unpack_source_collision");
+                        } else {
+                            duplicate_exact_orig = true;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
             if set_invalid.is_some() {
@@ -840,9 +904,33 @@ fn evaluate_multiset_direct_unpack_reuse(
     }
 
     let post_rename_work_files = list_non_meta_files(work_dir)?;
-    let post_rename_entrypoints =
-        find_archive_entrypoints_for_job(&post_rename_work_files, passwords, job_name);
+    let need_volume_completeness_probe =
+        !par2_repair_reports.is_empty() || had_rar_repair || meta.had_partial_set_abort;
+    let discovery_start = std::time::Instant::now();
+    let reduced = match valid_candidates.as_slice() {
+        [Some(c)]
+            if !need_volume_completeness_probe
+                && invalidated_sets == 0
+                && matches!(c.set.format, ArchiveFormat::Rar4 | ArchiveFormat::Rar5) =>
+        {
+            reuse_entrypoint_inputs(&post_rename_work_files, &c.remapped_sources)
+        }
+        _ => None,
+    };
+    let post_rename_entrypoints = find_archive_entrypoints_for_job(
+        reduced.as_deref().unwrap_or(&post_rename_work_files),
+        passwords,
+        job_name,
+    );
 
+    tracing::info!(
+        entrypoint_ms = discovery_start.elapsed().as_millis() as u64,
+        skipped_volume_probes = reduced
+            .as_ref()
+            .map_or(0, |v| post_rename_work_files.len() - v.len()),
+        entrypoints = post_rename_entrypoints.len(),
+        "DirectUnpack archive entrypoint discovery"
+    );
     if post_rename_entrypoints.is_empty() {
         if !dry_run_on_non_full_reuse {
             for cand in valid_candidates.into_iter().flatten() {
@@ -864,8 +952,6 @@ fn evaluate_multiset_direct_unpack_reuse(
     // Match each post-PAR2 archive entrypoint in deterministic extraction order to at most one
     // validated Direct Unpack set, verifying that every post-PAR2 volume of that RAR set was
     // part of the Direct Unpack set and untouched by repair.
-    let need_volume_completeness_probe =
-        !par2_repair_reports.is_empty() || had_rar_repair || meta.had_partial_set_abort;
     let mut matched_by_ep_idx: Vec<Option<ValidatedCandidate>> =
         (0..post_rename_entrypoints.len()).map(|_| None).collect();
 
@@ -905,8 +991,15 @@ fn evaluate_multiset_direct_unpack_reuse(
             }
         }
         if volume_set_intact && need_volume_completeness_probe {
-            match discover_rar_volumes_with_passwords(ep, &post_rename_work_files, passwords, None)
-            {
+            let started = std::time::Instant::now();
+            let discovered =
+                discover_rar_volumes_with_passwords(ep, &post_rename_work_files, passwords, None);
+            tracing::info!(
+                volume_discovery_ms = started.elapsed().as_millis() as u64,
+                volumes = discovered.as_ref().map_or(0, Vec::len),
+                "DirectUnpack RAR volume rediscovery"
+            );
+            match discovered {
                 Ok(discovered) => {
                     if discovered.is_empty()
                         || discovered.iter().any(|v| {
@@ -1287,8 +1380,15 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job(
     }
 
     let post_rename_work_files = list_non_meta_files(work_dir)?;
+    let started = std::time::Instant::now();
     let post_rename_entrypoints =
         find_archive_entrypoints_for_job(&post_rename_work_files, passwords, job_name);
+    tracing::info!(
+        entrypoint_ms = started.elapsed().as_millis() as u64,
+        skipped_volume_probes = 0,
+        entrypoints = post_rename_entrypoints.len(),
+        "DirectUnpack legacy archive entrypoint discovery"
+    );
     let mut remapped_set: HashSet<PathBuf> = HashSet::with_capacity(remapped_sources.len() * 2);
     for src in &remapped_sources {
         insert_normalized_path(&mut remapped_set, src.clone());
