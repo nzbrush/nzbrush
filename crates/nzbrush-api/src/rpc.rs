@@ -122,6 +122,7 @@ pub(crate) async fn handle(
     let method = method.as_str();
     let mut params = HashMap::new();
     let mut uploaded = None;
+    let mut drone = None;
     let mode = match method {
         "version" | "status" if args.is_empty() => "status",
         "config" if args.is_empty() => "get_config",
@@ -142,6 +143,7 @@ pub(crate) async fn handle(
             };
             params = append.params;
             uploaded = append.file;
+            drone = append.drone;
             if uploaded.is_some() {
                 "addfile"
             } else {
@@ -227,12 +229,14 @@ pub(crate) async fn handle(
                     let Some(key) = result["nzo_ids"][0].as_str().map(str::to_owned) else {
                         return failed();
                     };
-                    let Ok(Ok(ids)) =
-                        tokio::task::spawn_blocking(move || engine.rpc_job_ids(&[key])).await
+                    let Ok(Ok(id)) = tokio::task::spawn_blocking(move || {
+                        engine.rpc_append_id(&key, drone.as_deref())
+                    })
+                    .await
                     else {
                         return failed();
                     };
-                    json!(ids[0])
+                    json!(id)
                 } else {
                     json!(0)
                 }
@@ -294,30 +298,27 @@ fn client_config(cfg: &nzbrush_core::config::Config) -> Value {
 }
 
 struct Append {
+    drone: Option<String>,
     params: HashMap<String, String>,
     file: Option<(String, Vec<u8>)>,
 }
 // Some *Arr clients attach an opaque "drone" correlation marker. Recognize
 // only this metadata; never turn arbitrary PPParameters into script settings.
-fn supported_pp_parameters(value: &Value) -> bool {
-    let Some(fields) = value.as_array() else {
-        return false;
+fn parse_drone(value: &Value) -> Option<Option<String>> {
+    let (name, tag) = match value.as_array()?.as_slice() {
+        [] => return Some(None),
+        [name, tag] => (name, tag),
+        [Value::Object(field)] if field.len() == 2 => (field.get("Name")?, field.get("Value")?),
+        _ => return None,
     };
-    let marker = |name: &Value, value: &Value| {
-        name.as_str()
-            .is_some_and(|n| n.eq_ignore_ascii_case("drone"))
-            && value.as_str().is_some_and(|v| {
-                !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control)
-            })
-    };
-    match fields.as_slice() {
-        [] => true,
-        [name, value] => marker(name, value),
-        [Value::Object(field)] if field.len() == 2 => {
-            matches!((field.get("Name"),field.get("Value")), (Some(n),Some(v)) if marker(n,v))
-        }
-        _ => false,
-    }
+    let tag = tag.as_str()?;
+    (name.as_str()?.eq_ignore_ascii_case("drone")
+        && !tag.is_empty()
+        && tag.len() <= 128
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+    .then(|| Some(tag.to_owned()))
 }
 
 fn parse_append(params: &Value) -> Option<Append> {
@@ -390,11 +391,11 @@ fn parse_append(params: &Value) -> Option<Append> {
         return None;
     }
     // Newer NZBGet adds AutoCategory before the PPParameters array.
-    match args.get(9..) {
-        None | Some([]) | Some([Value::Bool(false)]) => {}
-        Some([pp] | [Value::Bool(false), pp]) if supported_pp_parameters(pp) => {}
+    let drone = match args.get(9..) {
+        None | Some([]) | Some([Value::Bool(false)]) => None,
+        Some([pp] | [Value::Bool(false), pp]) => parse_drone(pp)?,
         _ => return None,
-    }
+    };
     let file = if content.starts_with("http://") || content.starts_with("https://") {
         if content.len() > crate::MAX_FORM_TEXT_BYTES {
             return None;
@@ -410,7 +411,11 @@ fn parse_append(params: &Value) -> Option<Append> {
         }
         Some((name.to_owned(), STANDARD.decode(content).ok()?))
     };
-    Some(Append { params, file })
+    Some(Append {
+        params,
+        file,
+        drone,
+    })
 }
 
 fn active_ids(engine: &NzbEngine, ids: &[i32]) -> Option<String> {
@@ -422,9 +427,10 @@ fn active_ids(engine: &NzbEngine, ids: &[i32]) -> Option<String> {
         .map(|j| j.nzo_id)
         .collect();
     let by_id: HashMap<_, _> = engine
-        .rpc_job_ids(&keys)
+        .rpc_job_refs(&keys)
         .ok()?
         .into_iter()
+        .map(|(id, _)| id)
         .zip(keys)
         .collect();
     let targets = ids
@@ -531,10 +537,13 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             rows.push(row);
         }
     }
-    for (row, id) in rows.iter_mut().zip(engine.rpc_job_ids(&keys).ok()?) {
+    for (row, (id, marker)) in rows.iter_mut().zip(engine.rpc_job_refs(&keys).ok()?) {
         // Both group and history readers enumerate Parameters. Do not project
         // job passwords, URLs or arbitrary submission metadata into this array.
-        row["Parameters"] = json!([]);
+        row["Parameters"] = marker.map_or_else(
+            || json!([]),
+            |tag| json!([{"Name":"drone","Value":clean(&tag)}]),
+        );
         row["NZBID"] = json!(id);
         row["ID"] = json!(id);
     }
@@ -714,7 +723,7 @@ mod tests {
                 0,
                 "SCORE",
                 false,
-                []
+                ["drone", "test123"]
             ]),
         )
         .await;
@@ -732,7 +741,10 @@ mod tests {
             );
             let groups = rpc("listgroups", json!([])).await;
             let group = &groups["result"][0];
-            assert_eq!(group["Parameters"], json!([]));
+            assert_eq!(
+                group["Parameters"],
+                json!([{"Name":"drone","Value":"test123"}])
+            );
             assert_eq!(
                 group["PausedSizeLo"],
                 if status == "PAUSED" { 61440 } else { 0 }

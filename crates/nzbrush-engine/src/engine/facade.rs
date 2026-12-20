@@ -3,8 +3,11 @@ use super::*;
 impl NzbEngine {
     // ── StateStore facade ──────────────────────────────────────────────────────
 
-    pub fn rpc_job_ids(&self, jobs: &[String]) -> Result<Vec<i32>> {
-        self.store.rpc_job_ids(jobs)
+    pub fn rpc_job_refs(&self, jobs: &[String]) -> Result<Vec<(i32, Option<String>)>> {
+        self.store.rpc_job_refs(jobs)
+    }
+    pub fn rpc_append_id(&self, job: &str, drone: Option<&str>) -> Result<i32> {
+        self.store.rpc_append_id(job, drone)
     }
 
     pub fn get_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {

@@ -663,7 +663,20 @@ impl StateStore {
 impl StateStore {
     /// Numeric identifiers for external clients. Keep the same identity through
     /// queue/history transitions. Never recycle identifiers when history is purged.
-    pub fn rpc_job_ids(&self, jobs: &[String]) -> Result<Vec<i32>> {
+    pub fn rpc_append_id(&self, job: &str, drone: Option<&str>) -> Result<i32> {
+        // A poll may have allocated the ID before append returned.
+        self.conn
+            .lock()
+            .query_row(
+                "INSERT INTO rpc_job_ids(nzo_id,drone) VALUES (?1,?2)
+             ON CONFLICT(nzo_id) DO UPDATE SET drone=COALESCE(rpc_job_ids.drone,excluded.drone)
+             RETURNING rpc_id",
+                rusqlite::params![job, drone],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
+    pub fn rpc_job_refs(&self, jobs: &[String]) -> Result<Vec<(i32, Option<String>)>> {
         if jobs.is_empty() {
             return Ok(vec![]);
         }
@@ -671,7 +684,7 @@ impl StateStore {
         let tx = conn.transaction().map_err(db_err)?;
         let ids = {
             let mut lookup = tx
-                .prepare_cached("SELECT rpc_id FROM rpc_job_ids WHERE nzo_id=?1")
+                .prepare_cached("SELECT rpc_id,drone FROM rpc_job_ids WHERE nzo_id=?1")
                 .map_err(db_err)?;
             let mut assign = tx
                 .prepare_cached("INSERT INTO rpc_job_ids(nzo_id) VALUES (?1) RETURNING rpc_id")
@@ -679,16 +692,18 @@ impl StateStore {
             jobs.iter()
                 .map(|job| {
                     if let Some(id) = lookup
-                        .query_row([job], |r| r.get(0))
+                        .query_row([job], |r| Ok((r.get(0)?, r.get(1)?)))
                         .optional()
                         .map_err(db_err)?
                     {
                         Ok(id)
                     } else {
-                        assign.query_row([job], |r| r.get(0)).map_err(db_err)
+                        assign
+                            .query_row([job], |r| Ok((r.get(0)?, None)))
+                            .map_err(db_err)
                     }
                 })
-                .collect::<Result<Vec<i32>>>()?
+                .collect::<Result<Vec<_>>>()?
         };
         tx.commit().map_err(db_err)?;
         Ok(ids)

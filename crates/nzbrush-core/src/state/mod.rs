@@ -875,6 +875,7 @@ impl StateStore {
             ],
         )?;
         ensure_columns(conn, "jobs", &[("indexer_password", "TEXT")])?;
+        ensure_columns(conn, "rpc_job_ids", &[("drone", "TEXT")])?;
         let had_articles_unclassified =
             table_has_column(conn, "server_stats", "articles_unclassified")?;
         let server_stats_cols = &[
