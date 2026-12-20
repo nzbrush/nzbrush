@@ -102,6 +102,75 @@ pub(super) async fn run_unpack_stage(
     .await
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    Setup,
+    Password,
+    Reuse,
+    Outer,
+    NestedPar2,
+    Recursive,
+}
+
+struct UnpackTimings {
+    id: String,
+    fast_lane: bool,
+    used_direct_unpack: bool,
+    phase: Phase,
+    started: Instant,
+    elapsed_ms: [u64; 6],
+    outcome: &'static str,
+}
+
+impl UnpackTimings {
+    fn finish(&mut self, result: &Result<UnpackStageOutcome>) {
+        self.outcome = match result {
+            Ok(UnpackStageOutcome::Continue(output)) => {
+                self.used_direct_unpack = output.used_direct_unpack;
+                if matches!(self.phase, Phase::Setup) {
+                    "skipped"
+                } else {
+                    "success"
+                }
+            }
+            Ok(UnpackStageOutcome::Finish(reason)) => match reason {
+                PostProcResult::DeferToStandardLane { .. } => "deferred",
+                PostProcResult::Failed { .. } => "failed",
+                PostProcResult::Paused { .. } => "paused",
+                PostProcResult::Completed { .. } => "completed",
+                PostProcResult::CompletedPartial { .. } => "partial",
+            },
+            Err(NzbError::Cancelled) => "cancelled",
+            Err(_) => "error",
+        };
+    }
+
+    fn advance(&mut self, next: Phase) {
+        let now = Instant::now();
+        self.elapsed_ms[self.phase as usize] = (now - self.started).as_millis() as u64;
+        self.started = now;
+        self.phase = next;
+    }
+}
+
+impl Drop for UnpackTimings {
+    fn drop(&mut self) {
+        self.advance(self.phase);
+        if std::thread::panicking() {
+            self.outcome = "panic";
+        }
+        let [setup_ms, password_lookup_ms, reuse_stage_ms, outer_stage_ms, initial_nested_par2_ms, recursive_stage_ms] =
+            self.elapsed_ms;
+        tracing::info!(
+            component = "unpack", nzo_id = %self.id,
+            fast_lane = self.fast_lane, used_direct_unpack = self.used_direct_unpack,
+            phase = ?self.phase, outcome = self.outcome, setup_ms, password_lookup_ms,
+            reuse_stage_ms, outer_stage_ms, initial_nested_par2_ms, recursive_stage_ms,
+            "Unpack stage timings"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_unpack_stage_for_lane(
     cfg: &Config,
@@ -125,6 +194,70 @@ pub(super) async fn run_unpack_stage_for_lane(
     broken_output_files: &mut HashSet<PathBuf>,
     rar_repaired_paths: &mut HashSet<PathBuf>,
     script_ctx: &mut PostProcScriptContext,
+) -> Result<UnpackStageOutcome> {
+    let mut timing = UnpackTimings {
+        id: job.nzo_id.clone(),
+        fast_lane,
+        used_direct_unpack: false,
+        phase: Phase::Setup,
+        started: Instant::now(),
+        elapsed_ms: [0; 6],
+        // A dropped future never reaches the result classification below.
+        outcome: "cancelled",
+    };
+    let result = run_timed_unpack(
+        cfg,
+        store,
+        job,
+        verifying_baseline,
+        primary_group,
+        direct_unpack_report,
+        indexer_header_pw,
+        faults,
+        cancel,
+        fast_lane,
+        verified_ok,
+        had_rar_repair,
+        outer_rar_recovery_attempted,
+        par2_verify_reports,
+        par2_repair_reports,
+        stages,
+        partial_broken_reasons,
+        partial_broken_pp_status,
+        broken_output_files,
+        rar_repaired_paths,
+        script_ctx,
+        &mut timing,
+    )
+    .await;
+    timing.finish(&result);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_timed_unpack(
+    cfg: &Config,
+    store: &Arc<StateStore>,
+    job: &mut JobRecord,
+    verifying_baseline: Option<&JobRecord>,
+    primary_group: &str,
+    direct_unpack_report: Option<ExtractReport>,
+    indexer_header_pw: Option<&str>,
+    faults: &FaultInjector,
+    cancel: &Arc<AtomicBool>,
+    fast_lane: bool,
+    verified_ok: bool,
+    had_rar_repair: bool,
+    outer_rar_recovery_attempted: &mut bool,
+    par2_verify_reports: &mut Vec<Par2VerifyReport>,
+    par2_repair_reports: &mut Vec<Par2RepairReport>,
+    stages: &mut Vec<StageLogEntry>,
+    partial_broken_reasons: &mut Vec<String>,
+    partial_broken_pp_status: &mut i32,
+    broken_output_files: &mut HashSet<PathBuf>,
+    rar_repaired_paths: &mut HashSet<PathBuf>,
+    script_ctx: &mut PostProcScriptContext,
+    timing: &mut UnpackTimings,
 ) -> Result<UnpackStageOutcome> {
     super::sync_live_user_edits_with_baseline(store, job, verifying_baseline);
 
@@ -175,7 +308,7 @@ pub(super) async fn run_unpack_stage_for_lane(
             .unwrap_or_else(|| Arc::new(Mutex::new(NestedPar2Cache::new())));
         let mut _unpack_cache_guard: Option<ScopedUnpackPar2CacheGuard> = None;
         let mut unpack_actions = Vec::new();
-        let password_start = Instant::now();
+        timing.advance(Phase::Password);
         let name_pw = unpack_filename_password(job);
         let nzb_meta_pws = load_job_nzb_meta_passwords(store, job);
         let mut passwords = resolve_password_candidates(
@@ -189,8 +322,7 @@ pub(super) async fn run_unpack_stage_for_lane(
             append_extra_nzb_meta_passwords(&mut passwords, &nzb_meta_pws[1..]);
         }
 
-        let password_lookup_ms = password_start.elapsed().as_millis() as u64;
-        let reuse_start = Instant::now();
+        timing.advance(Phase::Reuse);
         // Reuse Direct Unpack results when no byte-level repair occurred on a set (including pure
         // zero-copy PAR2 atomic renames and selective per-set PartialReuse across multi-set jobs).
         let mut partial_reuse_sets: Vec<DirectUnpackReusableSet> = Vec::new();
@@ -214,8 +346,8 @@ pub(super) async fn run_unpack_stage_for_lane(
             // Emit before branching: the fast lane can defer or fail here.
             tracing::info!(
                 component = "unpack", nzo_id = %job.nzo_id,
-                fast_lane, password_lookup_ms,
-                reuse_check_ms = reuse_start.elapsed().as_millis() as u64,
+                fast_lane, password_lookup_ms = timing.elapsed_ms[Phase::Password as usize],
+                reuse_check_ms = timing.started.elapsed().as_millis() as u64,
                 "Direct Unpack reuse evaluation"
             );
             match decision? {
@@ -256,6 +388,7 @@ pub(super) async fn run_unpack_stage_for_lane(
                         }
                     }
                     used_direct_unpack = true;
+                    timing.used_direct_unpack = true;
                     if cfg.process_unpacked_par2 && !had_du_par2_cache {
                         nested_par2_cache
                             .lock()
@@ -356,8 +489,7 @@ pub(super) async fn run_unpack_stage_for_lane(
             }
         }
 
-        let reuse_stage_ms = reuse_start.elapsed().as_millis() as u64;
-        let outer_start = Instant::now();
+        timing.advance(Phase::Outer);
         if !used_direct_unpack {
             let _partial_slot_guard = PartialReuseSlotsGuard::new(&partial_reuse_sets);
             // Clear any stale `_UNPACK_` staging directory left behind by a prior crashed or
@@ -566,8 +698,7 @@ pub(super) async fn run_unpack_stage_for_lane(
         }
 
         // Nested PAR2 verification & repair inside `_UNPACK_` (before recursive unpack or publish).
-        let outer_stage_ms = outer_start.elapsed().as_millis() as u64;
-        let nested_par2_start = Instant::now();
+        timing.advance(Phase::NestedPar2);
         let mut processed_inner_par2_sets: HashSet<(PathBuf, [u8; 16])> = HashSet::new();
         if extracted_any && unpack_staging.exists() {
             if let Some(failed) = verify_and_repair_nested_par2_stage(
@@ -597,8 +728,7 @@ pub(super) async fn run_unpack_stage_for_lane(
         }
 
         // Recursive unpack of nested archives inside `_UNPACK_`
-        let initial_nested_par2_ms = nested_par2_start.elapsed().as_millis() as u64;
-        let recursive_start = Instant::now();
+        timing.advance(Phase::Recursive);
         if extracted_any && cfg.recursive_unpack && unpack_staging.exists() {
             let mut attempted_nested: HashSet<PathBuf> = HashSet::new();
             let mut rar_recovery_attempted_dirs: HashSet<PathBuf> = HashSet::new();
@@ -777,13 +907,6 @@ pub(super) async fn run_unpack_stage_for_lane(
             }
         }
 
-        tracing::info!(
-            component = "unpack", nzo_id = %job.nzo_id,
-            fast_lane, used_direct_unpack, password_lookup_ms,
-            reuse_stage_ms, outer_stage_ms, initial_nested_par2_ms,
-            recursive_stage_ms = recursive_start.elapsed().as_millis() as u64,
-            "Unpack stage timings"
-        );
         if !unpack_actions.is_empty() {
             stages.push(StageLogEntry {
                 name: "Unpack".into(),
@@ -801,4 +924,32 @@ pub(super) async fn run_unpack_stage_for_lane(
         expected_extracted_files,
         extracted_any,
     }))
+}
+
+#[test]
+fn unpack_timing_preserves_phase_on_defer_and_error() {
+    let mut t = UnpackTimings {
+        id: "test".into(),
+        fast_lane: true,
+        used_direct_unpack: false,
+        phase: Phase::Setup,
+        started: Instant::now() - std::time::Duration::from_millis(40),
+        elapsed_ms: [0; 6],
+        outcome: "cancelled",
+    };
+    t.advance(Phase::Reuse);
+    t.finish(&Ok(UnpackStageOutcome::Finish(
+        PostProcResult::DeferToStandardLane {
+            reason: String::new(),
+            updated_direct_unpack_report: None,
+        },
+    )));
+    assert_eq!(t.outcome, "deferred");
+    assert!(t.elapsed_ms[0] >= 40);
+    assert_eq!(t.elapsed_ms[1], 0);
+    t.finish(&Err(NzbError::Storage(String::new())));
+    assert_eq!(t.outcome, "error");
+    t.finish(&Err(NzbError::Cancelled));
+    assert_eq!(t.outcome, "cancelled");
+    assert!(matches!(t.phase, Phase::Reuse));
 }
