@@ -143,6 +143,7 @@ pub(super) fn build_shared_runtime_fields(
         0
     };
     let map = json_map! {
+        "system_health": system_health(cfg, (free1_gb,total1_gb), (free2_gb,total2_gb)),
         "version": API_VERSION,
         "paused": diag.global_paused,
         "pause_int": format_pause_int(diag.pause_remaining_secs),
@@ -371,4 +372,54 @@ fn query_disk_space_gb(path: &Path) -> (f64, f64) {
     let (avail_bytes, total_bytes) = query_disk_space_bytes(path);
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     (avail_bytes as f64 / GIB, total_bytes as f64 / GIB)
+}
+
+// Use existing unrounded samples; no synchronous filesystem probes in polling.
+fn system_health(cfg: &Config, download: (f64, f64), complete: (f64, f64)) -> Vec<&'static str> {
+    let mut findings = Vec::new();
+    if !cfg
+        .servers
+        .iter()
+        .any(|s| s.enabled && s.connections > 0 && !s.host.trim().is_empty())
+    {
+        findings.push("no_enabled_server");
+    }
+    for ((free, total), floor, unknown, low) in [
+        (
+            download,
+            cfg.min_free_space_bytes,
+            "download_unknown",
+            "download_low",
+        ),
+        (
+            complete,
+            cfg.complete_free,
+            "complete_unknown",
+            "complete_low",
+        ),
+    ] {
+        if total <= 0. {
+            findings.push(unknown);
+        } else if free <= 0. || free * 1073741824. < floor as f64 {
+            findings.push(low);
+        }
+    }
+    findings
+}
+
+#[test]
+fn health_checks_distinguish_unavailable_and_low_storage() {
+    let cfg = Config {
+        servers: Vec::new(),
+        min_free_space_bytes: 1 << 30,
+        ..Config::default()
+    };
+    assert_eq!(
+        system_health(&cfg, (0.999, 4.), (0., 0.)),
+        ["no_enabled_server", "download_low", "complete_unknown"]
+    );
+    assert_eq!(
+        system_health(&cfg, (1., 4.), (0., 8.)),
+        ["no_enabled_server", "complete_low"]
+    );
 }

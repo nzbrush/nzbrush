@@ -696,7 +696,18 @@
     }
 
     const commit = s.commit_id ? ` <span title="${esc(s.commit_id)}">(${esc(s.commit_id.slice(0, 7))})</span>` : "";
+    const healthLabels = {
+      no_enabled_server: I18N.t("Enable a server with at least one connection"),
+      download_unknown: I18N.t("Temp Folder Free") + " · " + I18N.t("Unknown"),
+      complete_unknown: I18N.t("Complete Folder Free") + " · " + I18N.t("Unknown"),
+      download_low: I18N.t("Temp Folder Free") + " · " + I18N.t("Low disk space"),
+      complete_low: I18N.t("Complete Folder Free") + " · " + I18N.t("Low disk space"),
+    };
+    const findings = (Array.isArray(s.system_health) ? s.system_health : [])
+      .filter(code => Object.hasOwn(healthLabels, code))
+      .map(code => '<div class="field-error">' + esc(healthLabels[code]) + '</div>').join("");
     const diagHtml = `
+      ${findings ? '<tr><th>' + esc(I18N.t("System checks")) + '</th><td>' + findings + '</td></tr>' : ""}
       <tr><th>${esc(I18N.t("Version / PID"))}</th><td class="mono">v${esc(s.version)}${commit} · PID ${esc(s.pid)} · ${esc(I18N.t("Uptime"))} ${esc(s.uptime)}</td></tr>
       <tr><th>${esc(I18N.t("Timezone"))}</th><td class="mono">${esc(s.timezone || "Local")}</td></tr>
       <tr><th>${esc(I18N.t("Active Config File"))}</th><td class="mono">${esc(s.configfn)} ${s.configfn_explicit ? `<span class="pill">${esc(I18N.t("CLI / explicit"))}</span>` : `<span class="pill">${esc(I18N.t("default admin_dir"))}</span>`}</td></tr>
