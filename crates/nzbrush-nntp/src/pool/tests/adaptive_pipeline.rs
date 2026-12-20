@@ -559,11 +559,18 @@ async fn explicit_max_pipeline_depth_below_base_caps_wire_burst_and_live_update_
             .await
             .expect("first BODY command must arrive at mock server");
 
-        let wait_deadline = Instant::now() + Duration::from_secs(1);
-        while st.in_flight_on_arrival.lock().len() < max_cap && Instant::now() < wait_deadline {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        let wait_deadline = nzbrush_test_support::Poll::within(Duration::from_secs(1));
+        while st.in_flight_on_arrival.lock().len() < max_cap && !wait_deadline.expired() {
+            wait_deadline.retry().await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !nzbrush_test_support::until(Duration::from_millis(25), || st
+                .in_flight_on_arrival
+                .lock()
+                .len()
+                > max_cap)
+            .await
+        );
 
         let initial_burst = st.in_flight_on_arrival.lock().clone();
         let expected_priors: Vec<usize> = (0..max_cap).collect();
@@ -657,9 +664,9 @@ async fn explicit_max_pipeline_depth_below_base_caps_wire_burst_and_live_update_
         tokio::time::timeout(Duration::from_secs(5), arrived0_fut)
             .await
             .expect("article 0 must arrive");
-        let wait_deadline = Instant::now() + Duration::from_secs(1);
-        while st.in_flight_on_arrival.lock().len() < 4 && Instant::now() < wait_deadline {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        let wait_deadline = nzbrush_test_support::Poll::within(Duration::from_secs(1));
+        while st.in_flight_on_arrival.lock().len() < 4 && !wait_deadline.expired() {
+            wait_deadline.retry().await;
         }
         assert_eq!(
             st.in_flight_on_arrival.lock().as_slice(),
@@ -808,7 +815,8 @@ fn adaptive_pipeline_separates_first_byte_rtt_sojourn_cap_and_per_conn_vs_aggreg
     );
     assert_eq!(multi.bytes_per_sec_ewma(), 0);
 
-    std::thread::sleep(Duration::from_millis(10));
+    nzbrush_test_support::blocking_latency(Duration::from_millis(10));
+
     for _ in 0..12 {
         multi.record_command_metrics(
             1,
@@ -955,7 +963,13 @@ async fn pool_pipeline_telemetry_tracks_depth_rtt_sojourn_starved_wait_and_backp
     // Keep `work_tx` open with an empty queue so the connected worker accumulates starved wait time,
     // while exercising live downstream backpressure wall-time accounting.
     pool.set_downstream_backpressure(true);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        nzbrush_test_support::until(Duration::from_secs(3), || pool
+            .pipeline_telemetry_snapshot()
+            .backpressure_active_us
+            >= 25_000)
+        .await
+    );
     let mid_snap = pool.pipeline_telemetry_snapshot();
     assert!(
         mid_snap.backpressure_active_us >= 20_000,
@@ -1154,7 +1168,8 @@ async fn throughput_metrics_stay_invariant_across_pipeline_depth_without_fencepo
     // partial window rather than dividing 4 articles by the 600 ms idle pause.
     let gap_ctrl = AdaptivePipelineController::new(2, true, 4);
     for _ in 0..2 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_millis(20)).await;
+
         gap_ctrl.record_command_sample(crate::pool::CommandMetricsSample {
             batch_len: 1,
             wire_bytes: 65_536,
@@ -1166,9 +1181,11 @@ async fn throughput_metrics_stay_invariant_across_pipeline_depth_without_fencepo
         });
     }
     assert_eq!(gap_ctrl.bytes_per_sec_ewma(), 0);
-    tokio::time::sleep(Duration::from_millis(560)).await;
+    nzbrush_test_support::Pacer::latency(Duration::from_millis(560)).await;
+
     for _ in 0..4 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_millis(20)).await;
+
         gap_ctrl.record_command_sample(crate::pool::CommandMetricsSample {
             batch_len: 1,
             wire_bytes: 65_536,
@@ -1274,7 +1291,8 @@ fn high_bdp_fast_start_ramps_faster_than_low_rtt_within_bounds() {
     let post_err = AdaptivePipelineController::new(2, true, 12);
     post_err.set_cooldown_policy(Duration::from_millis(1), 1);
     post_err.record_error_with_workers(16);
-    std::thread::sleep(Duration::from_millis(5));
+    nzbrush_test_support::blocking_latency(Duration::from_millis(5));
+
     let mut recovery_steps = vec![post_err.target_depth()];
     for _ in 0..256 {
         post_err.record_command_sample(crate::pool::CommandMetricsSample {
@@ -1309,7 +1327,8 @@ fn adaptive_pipeline_diminishing_returns_plateau_holds_depth() {
         sojourn_ms: u64,
     ) {
         for _ in 0..articles {
-            std::thread::sleep(Duration::from_millis(sleep_ms));
+            nzbrush_test_support::blocking_latency(Duration::from_millis(sleep_ms));
+
             ctrl.record_command_sample(crate::pool::CommandMetricsSample {
                 batch_len: 1,
                 wire_bytes,

@@ -179,7 +179,7 @@ async fn test_dynamic_stream_hp_preemption_flap_deterministic_keeps_idle_worker_
         }
     }
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::task::yield_now().await;
 
     let hook = HpPreemptTestHook::new();
     b_rt.set_hp_preempt_hook(Some(Arc::clone(&hook)));
@@ -285,7 +285,7 @@ async fn test_dynamic_stream_hp_preemption_flap_stress_both_budgets() {
         }
 
         for round in 0..4usize {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
             for k in 0..400usize {
                 let hp = b_rt.enter_high_priority();
                 for _ in 0..(k % 32) {
@@ -824,8 +824,10 @@ async fn test_parked_excess_dynamic_worker_exits_when_only_done_items_remain_in_
     });
 
     tokio::time::timeout(Duration::from_secs(3), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         while shared.lock().excess_parked_by_provider[0] != 1 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await

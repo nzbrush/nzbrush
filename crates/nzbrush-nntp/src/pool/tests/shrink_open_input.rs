@@ -74,7 +74,7 @@ async fn run_open_input_shrink_probe(
     // Phase 2: shrink connections live while input stays OPEN.
     cfg.connections = shrunk_conns;
     pool.upsert_server(cfg);
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::task::yield_now().await;
 
     // Optional high-priority preemption wave right after shrink.
     if with_hp_preemption {
@@ -172,13 +172,31 @@ async fn starvation_phase_tracker_splits_continuous_wait_across_runnable_budget_
     control.set_starvation_phase(StarvationPhase::Runnable);
     control.on_starved_enter();
     control.on_starved_enter();
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        nzbrush_test_support::until(Duration::from_secs(3), || control
+            .starvation_snapshot_us()
+            .0
+            >= 50_000)
+        .await
+    );
 
     control.set_starvation_phase(StarvationPhase::BudgetBlocked);
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        nzbrush_test_support::until(Duration::from_secs(3), || control
+            .starvation_snapshot_us()
+            .1
+            >= 50_000)
+        .await
+    );
 
     control.set_starvation_phase(StarvationPhase::TailDrain);
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        nzbrush_test_support::until(Duration::from_secs(3), || control
+            .starvation_snapshot_us()
+            .2
+            >= 50_000)
+        .await
+    );
 
     control.on_starved_leave();
     control.on_starved_leave();

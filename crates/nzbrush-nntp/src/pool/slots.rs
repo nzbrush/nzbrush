@@ -611,16 +611,21 @@ fn probe_reverts_on_loss_and_respects_limits() {
         w.observe(100.);
     }
     assert_eq!(w.cap, 7);
-    assert_eq!(w.sample(Instant::now(), 1, false, false), Some(8));
     assert_eq!(
-        ConnectionWindow::new(4).sample(Instant::now(), 1, true, true),
+        w.sample(nzbrush_test_support::epoch(), 1, false, false),
+        Some(8)
+    );
+
+    assert_eq!(
+        ConnectionWindow::new(4).sample(nzbrush_test_support::epoch(), 1, true, true),
         None
     );
 }
 
 #[test]
 fn idle_or_starved_provider_does_not_probe() {
-    let t = Instant::now();
+    let t = nzbrush_test_support::epoch();
+
     let mut w = ConnectionWindow::new(16);
     for i in 0..24 {
         assert_eq!(

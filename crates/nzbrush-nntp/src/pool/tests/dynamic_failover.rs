@@ -392,8 +392,10 @@ async fn test_batch_and_stat_preempt_saturated_dynamic_stream() {
     });
 
     tokio::time::timeout(Duration::from_secs(2), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         while bg_done.load(Ordering::SeqCst) < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await
@@ -437,8 +439,10 @@ async fn test_batch_and_stat_preempt_saturated_dynamic_stream() {
     );
 
     tokio::time::timeout(Duration::from_secs(5), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         while bg_done.load(Ordering::SeqCst) < bg_count {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await
@@ -560,16 +564,19 @@ async fn test_dynamic_stream_hp_preemption_after_provider_dies_does_not_strand_w
     harness.send_all(make_dyn_items(&ids, 0)).await;
 
     tokio::time::timeout(Duration::from_secs(5), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         while st_primary.total_body_requests() < 1 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await
     .expect("second worker must reach BODY on primary after first worker killed primary");
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::task::yield_now().await;
     let hp = p_rt.enter_high_priority();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    nzbrush_test_support::Pacer::latency(Duration::from_millis(50)).await;
+
     drop(hp);
 
     let emitted = harness

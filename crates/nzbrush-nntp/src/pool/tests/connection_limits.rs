@@ -288,7 +288,7 @@ async fn test_dynamic_stream_late_items_failover_after_primary_group_dies() {
     let feeder = tokio::spawn(async move {
         for i in 0..total_items {
             if i == 2 {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                nzbrush_test_support::Pacer::latency(Duration::from_millis(40)).await;
             }
             if tx
                 .send(make_dyn_item(i, format!("<late-{i}@test>")))

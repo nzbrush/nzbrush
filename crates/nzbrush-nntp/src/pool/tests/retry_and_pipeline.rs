@@ -473,7 +473,6 @@ async fn test_fetch_stream_dynamic_stop_sending_drains_inflight_with_zero_new_co
     assert_eq!(sent_before_pause, 1);
     harness.control.request_stop_sending();
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
     release.notify_waiters();
 
     let (results, summary) = harness.collect_all_and_finish(Duration::from_secs(2)).await;
@@ -577,12 +576,14 @@ async fn test_fetch_stream_dynamic_high_priority_preempts_normal_within_connecti
     });
 
     let wait_start = Instant::now();
+    let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
     while bg_done_count.load(Ordering::SeqCst) < 4 {
         assert!(
             wait_start.elapsed() < Duration::from_secs(5),
             "background stream failed to start"
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!polling.expired(), "condition did not settle");
+        polling.retry().await;
     }
     assert!(
         bg_done_count.load(Ordering::SeqCst) < bg_ids.len() / 2,

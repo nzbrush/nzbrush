@@ -419,7 +419,7 @@ async fn spawn_mock_nntp_with_first(
                         *st.requests_per_id.lock().entry(mid.clone()).or_insert(0) += 1;
 
                         if !st.proc_delay.is_zero() {
-                            tokio::time::sleep(st.proc_delay).await;
+                            nzbrush_test_support::Pacer::latency(st.proc_delay).await;
                         }
 
                         let action = st
@@ -430,7 +430,7 @@ async fn spawn_mock_nntp_with_first(
                             .unwrap_or(MockAction::Ok);
                         match action {
                             MockAction::HoldForever => {
-                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                while cmd_rx.recv().await.is_some() {}
                                 break;
                             }
                             MockAction::HoldUntil { arrived, release } => {
@@ -584,7 +584,7 @@ pub(super) async fn spawn_auth_kill_then_mid_body_drop_mock() -> (u16, MockNntpH
                     body_arrived_flag.store(true, Ordering::Release);
                     body_arrived.notify_waiters();
                     wait_flag(&auth_failed, &auth_failed_flag).await;
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    tokio::task::yield_now().await;
                     break;
                 }
             }

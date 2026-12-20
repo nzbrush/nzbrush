@@ -590,12 +590,12 @@ mod tests {
         health.on_auth_failure("auth".into(), true, base);
         assert!(
             health.inner.lock().auth_backoff_until.unwrap()
-                > Instant::now() + Duration::from_secs(60)
+                > nzbrush_test_support::Stopwatch::start().started_at() + Duration::from_secs(60)
         );
         health.limit_penalties(true);
         assert!(
             health.inner.lock().auth_backoff_until.unwrap()
-                <= Instant::now() + Duration::from_secs(60)
+                <= nzbrush_test_support::Stopwatch::start().started_at() + Duration::from_secs(60)
         );
         health.on_command_success();
         assert_eq!(

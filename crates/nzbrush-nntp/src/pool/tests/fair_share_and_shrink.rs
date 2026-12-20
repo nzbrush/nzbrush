@@ -296,9 +296,9 @@ async fn fair_share_dispatch_pause_and_cancel_drain_cleanly_without_loss_or_hang
         let mut delivered: HashSet<usize> = HashSet::new();
         if abort_mode {
             // Wait until multiple workers are actively in flight, then abort immediately.
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while st.active_sessions.load(Ordering::Relaxed) < 4 && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(3));
+            while st.active_sessions.load(Ordering::Relaxed) < 4 && !deadline.expired() {
+                deadline.retry().await;
             }
             harness.control.request_abort();
         } else {
@@ -496,9 +496,9 @@ async fn dynamic_shrink_8_to_2_completes_all_segments_once() {
     }
 
     // Wait until multiple workers are actively connected before shrinking 8 -> 2 live.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while st.active_sessions.load(Ordering::Relaxed) < 4 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(3));
+    while st.active_sessions.load(Ordering::Relaxed) < 4 && !deadline.expired() {
+        deadline.retry().await;
     }
 
     cfg.connections = 2;
@@ -596,9 +596,9 @@ async fn dynamic_shrink_with_high_priority_preemption_completes_cleanly() {
     normal_harness.close_input();
 
     // Wait until normal workers are actively connected.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while st.active_sessions.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(3));
+    while st.active_sessions.load(Ordering::Relaxed) < 2 && !deadline.expired() {
+        deadline.retry().await;
     }
 
     // Shrink 4 -> 2 and launch a concurrent high-priority stream, then shrink again 2 -> 1.
@@ -616,7 +616,7 @@ async fn dynamic_shrink_with_high_priority_preemption_completes_cleanly() {
     hp_harness.send_all(make_dyn_items(&hp_ids, 64)).await;
     hp_harness.close_input();
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::task::yield_now().await;
     cfg.connections = 1;
     pool.upsert_server(cfg);
 
@@ -669,10 +669,9 @@ async fn pop_or_wait_starved_wait_recorded_on_cancellation() {
     let stream_tel = StreamPipelineTelemetry::new(0, &control);
     let feeder_done = AtomicBool::new(false);
 
-    let cancelled = tokio::select! {
-        biased;
-        _ = tokio::time::sleep(Duration::from_millis(35)) => true,
-        _ = pop_or_wait_dynamic_work(
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(35),
+        pop_or_wait_dynamic_work(
             &provider,
             true,
             true,
@@ -682,8 +681,10 @@ async fn pop_or_wait_starved_wait_recorded_on_cancellation() {
             &work_notify,
             &control,
             &feeder_done,
-        ) => false,
-    };
+        ),
+    )
+    .await
+    .is_err();
     assert!(
         cancelled,
         "select must cancel pop_or_wait_dynamic_work mid-wait"
@@ -797,7 +798,12 @@ async fn concurrent_fetch_stream_by_file_isolates_per_stream_pipeline_telemetry(
             .expect("stream B closed early");
         b_got.insert(res.id, res.outcome.expect("stream B wave 1 must succeed"));
     }
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Hold input open and establish a measured idle gap for stream B only.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), b_res_rx.recv())
+            .await
+            .is_err()
+    );
     pool.reset_pipeline_telemetry();
     for item in b_items.into_iter().skip(4) {
         b_work_tx.send((item, None)).await.unwrap();
