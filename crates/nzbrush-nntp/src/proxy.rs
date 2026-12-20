@@ -582,6 +582,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_can_bypass_unavailable_global_proxy() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut server = nzbrush_core::config::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            ssl: false,
+            timeout_secs: 2,
+            ..Default::default()
+        };
+        let proxy = ProxyConfig {
+            socks5_url: Some("invalid://bad".into()),
+            ..Default::default()
+        };
+        assert!(server.use_proxy);
+        assert!(crate::client::NntpConnection::connect(&server, &proxy)
+            .await
+            .is_err());
+        server.use_proxy = false;
+        let task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"200 ready\r\n").await.unwrap();
+            let mut b = [0; 200];
+            while tokio::io::AsyncReadExt::read(&mut s, &mut b)
+                .await
+                .unwrap_or(0)
+                > 0
+            {
+                if s.write_all(b"200 ready\r\n").await.is_err() {
+                    break;
+                }
+            }
+        });
+        crate::client::NntpConnection::connect(&server, &proxy)
+            .await
+            .unwrap();
+        task.abort();
+    }
+    #[tokio::test]
     async fn unsupported_proxy_protocols_fail_before_opening_a_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

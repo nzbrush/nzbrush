@@ -100,6 +100,7 @@
                 : `${Number(st.availability ?? 100).toFixed(1)}% (${triedSum - failedSum}/${triedSum}, ${I18N.t("Failed")} ${failedSum})`;
             const policyTags = [
               sv.enabled ? `<span class="pill ok">${esc(I18N.t("Enabled"))}</span>` : `<span class="pill">${esc(I18N.t("Disabled"))}</span>`,
+              sv.use_proxy === false ? `<span class="pill">${esc(I18N.t("Direct"))}</span>` : "",
               sv.required ? `<span class="pill">${esc(I18N.t("Required server"))}</span>` : "",
               sv.optional ? `<span class="pill">${esc(I18N.t("Optional"))}</span>` : "",
               sv.ssl ? `<span class="pill info">TLS(${sv.ssl_verify})</span>` : `<span class="pill">${esc(I18N.t("Plain"))}</span>`,
@@ -173,6 +174,7 @@
             ${uiCheck({ id: "srv-enabled", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
             ${uiCheck({ id: "srv-required", param: "required", checked: !!(editing && editing.required), label: I18N.t("Pause the queue if this server fails") })}
             ${uiCheck({ id: "srv-optional", param: "optional", checked: !!(editing && editing.optional), label: I18N.t("Temporarily skip this server on failure") })}
+            ${uiCheck({ id: "srv-use-proxy", param: "use_proxy", checked: editing?.use_proxy !== false, label: I18N.t("Use global proxy settings for NNTP") })}
             ${uiCheck({ id: "srv-sendgroup", param: "send_group", checked: !!(editing && editing.send_group), label: I18N.t("Send GROUP") })}
             ${editing ? `${uiCheck({ id: "srv-clear-user", label: I18N.t("Clear saved username") })}${uiCheck({ id: "srv-clear-pass", label: I18N.t("Clear saved password") })}` : ""}
           </div>

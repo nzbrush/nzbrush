@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 fn invalid_tuning(params: &HashMap<String, String>) -> Option<(StatusCode, Value)> {
+    if params.contains_key("use_proxy") && parse_bool_opt(params.get("use_proxy")).is_none() {
+        return Some(super::bad_request("Invalid use_proxy"));
+    }
     if params
         .get("server_group")
         .is_some_and(|v| !v.trim().is_empty() && v.trim().parse::<u16>().is_err())
@@ -136,6 +139,9 @@ fn upsert_server_from_params(
     }
     if let Some(sg) = parse_bool_opt(params.get("send_group")) {
         srv.send_group = sg;
+    }
+    if let Some(use_proxy) = parse_bool_opt(params.get("use_proxy")) {
+        srv.use_proxy = use_proxy;
     }
     if let Some(prio) = params
         .get("priority")

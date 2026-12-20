@@ -550,6 +550,15 @@ async fn handle_test_server(
         candidate.timeout_secs = t.clamp(2, 15);
     }
 
+    if params.contains_key("use_proxy") {
+        let Some(enabled) = parse_bool_opt(params.get("use_proxy")) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({"status":false,"error":"Invalid use_proxy"}),
+            );
+        };
+        candidate.use_proxy = enabled;
+    }
     let result = engine.test_server_connection(&candidate).await;
     (
         StatusCode::OK,

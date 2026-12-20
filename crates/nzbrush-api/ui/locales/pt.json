@@ -1579,5 +1579,6 @@
   "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "Substituir a seleção por tarefas pausadas com novos IDs? Apenas tarefas pausadas não iniciadas com configurações iguais e mídia ou documentos independentes.",
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "Verifique a seleção. Apenas tarefas pausadas antes de iniciar, com configurações iguais e documentos ou mídia independentes. Sem senhas, arquivos compactados ou PAR2.",
   "Rule categories take precedence": "Categorias das regras têm prioridade",
-  "Changes apply to new downloads": "As alterações se aplicam a novos downloads"
+  "Changes apply to new downloads": "As alterações se aplicam a novos downloads",
+  "Use global proxy settings for NNTP": "Usar as configurações globais de proxy para NNTP"
 }

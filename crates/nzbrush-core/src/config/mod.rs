@@ -180,6 +180,9 @@ pub struct ServerConfig {
     /// Positive values identify servers sharing the same article inventory.
     #[serde(default)]
     pub server_group: u16,
+    /// Inherit global NNTP routing unless this endpoint explicitly opts out.
+    #[serde(default = "default_true")]
+    pub use_proxy: bool,
     /// Priority 0 (highest) to 99 (lowest).
     #[serde(default)]
     pub priority: u8,
@@ -237,6 +240,7 @@ impl Default for ServerConfig {
             ip_version: IpVersion::Auto,
             retention_days: 0,
             server_group: 0,
+            use_proxy: true,
             priority: 0,
             enabled: true,
             required: false,

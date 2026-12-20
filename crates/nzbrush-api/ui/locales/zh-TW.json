@@ -1579,5 +1579,6 @@
   "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "將原任務替換為新的暫停任務？任務 ID 將變更。僅支援設定一致、尚未開始且已暫停的任務，檔案須為獨立媒體或文件。",
   "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "請檢查選取範圍。僅支援設定相同、開始前已暫停的獨立媒體或文件任務，不支援密碼、壓縮檔或 PAR2。",
   "Rule categories take precedence": "優先使用規則指定的分類",
-  "Changes apply to new downloads": "從下一個下載任務開始生效"
+  "Changes apply to new downloads": "從下一個下載任務開始生效",
+  "Use global proxy settings for NNTP": "NNTP 使用全域代理設定"
 }

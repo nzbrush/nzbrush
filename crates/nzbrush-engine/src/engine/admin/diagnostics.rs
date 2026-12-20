@@ -716,13 +716,18 @@ impl NzbEngine {
         let cfg = self.config_snapshot();
         let http_route = explain_http_proxy_route(&cfg.proxy, target_url);
         let nntp_bypassed = !nntp_host.is_empty() && is_no_proxy(nntp_host, &cfg.proxy.no_proxy);
-        let nntp_route = if nntp_bypassed {
+        let mut targets = cfg
+            .servers
+            .iter()
+            .filter(|s| s.host.eq_ignore_ascii_case(nntp_host) && s.port == nntp_port);
+        let direct = targets.next().is_some_and(|s| !s.use_proxy) && targets.all(|s| !s.use_proxy);
+        let nntp_route = if direct || nntp_bypassed {
             serde_json::json!({
                 "target": format!("{nntp_host}:{nntp_port}"),
                 "mode": "direct",
                 "proxy_url": serde_json::Value::Null,
                 "bypassed": true,
-                "reason": "Matched configured no_proxy bypass rule"
+                "reason": if direct {"Proxy disabled for this server"}else{"Matched configured no_proxy bypass rule"}
             })
         } else if let Some(socks) = cfg
             .proxy
