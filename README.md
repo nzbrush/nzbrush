@@ -293,3 +293,31 @@ queue and history Parameters. Use SetParameter commands for nonsecret script
 arguments. Scripts receive them with the `NZBPR_` prefix. AddTop and XML-RPC
 are outside this subset. Test a client's required methods
 before changing its download endpoint.
+
+### Import, reconnects and notifications
+
+- Automatic watch imports require two matching scans. Set `watch_stable_secs`
+  to require additional quiet time (0–86400 seconds, default 0). A manual scan
+  bypasses the wait.
+- `article_retry_ms` sets the delay before reconnecting after a transient
+  NNTP failure (0–5000 ms, default 50). Provider cooldowns still apply.
+  `article_read_kib` limits individual reads to 1–1024 KiB. The default 0
+  leaves the reader in control.
+- For destinations managed on an Apprise API server, use
+  `apprises://notify.example.org/config-id?tag=media`. Treat the configuration
+  ID as a secret. The default v2 request sends it in the
+  `X-Apprise-Config-ID` header. Append `&v=1` for older servers that require
+  it in the path. Use TLS and the final endpoint since redirects are disabled.
+
+### Local compatibility checks
+
+Use Python 3.14+, a local Docker runtime and cached test images. The checks
+use disposable data and run outside CI. Pass `--filters FILE` to the
+differential tool to include your own NZBGet rules, one per line.
+
+```sh
+cargo build --locked -p nzbrush-testkit --examples
+python3 tools/compatibility/differential.py --archives --seven /path/to/7zz
+cargo build --locked -p nzbrush-cli
+python3 tools/compatibility/arr_e2e.py --nzbrush target/debug/nzbrush
+```
