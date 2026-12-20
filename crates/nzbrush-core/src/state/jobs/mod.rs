@@ -2,6 +2,7 @@ mod candidates;
 mod ordering;
 mod reshape;
 mod retry;
+mod rpc;
 
 pub use ordering::{QueueMoveReport, QueueMoveTarget};
 

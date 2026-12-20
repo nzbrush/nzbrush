@@ -498,7 +498,11 @@ impl NzbEngine {
         };
         {
             let mut active = self.active_download_ids.lock();
-            if self.store.candidate_in_use(&job.nzo_id, &active)?
+            if !self
+                .store
+                .get_job(&job.nzo_id)?
+                .is_some_and(|j| j.status == JobStatus::Queued && !j.paused)
+                || self.store.candidate_in_use(&job.nzo_id, &active)?
                 || !active.insert(job.nzo_id.clone())
             {
                 return Ok(None);

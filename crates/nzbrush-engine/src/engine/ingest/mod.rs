@@ -327,11 +327,13 @@ impl NzbEngine {
         let Some(job) = self.store.get_job(id)? else {
             return Ok(None);
         };
-        if !matches!(job.status, JobStatus::Completed | JobStatus::Failed)
-            || !self
-                .store
-                .get_history_item(id)?
-                .is_some_and(|h| matches!(h.status.as_str(), "Completed" | "Failed"))
+        if !matches!(
+            job.status,
+            JobStatus::Completed | JobStatus::Failed | JobStatus::Deleted
+        ) || !self
+            .store
+            .get_history_item(id)?
+            .is_some_and(|h| matches!(h.status.as_str(), "Completed" | "Failed" | "Deleted"))
         {
             return Ok(None);
         }

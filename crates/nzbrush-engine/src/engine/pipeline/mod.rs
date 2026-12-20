@@ -507,6 +507,23 @@ impl NzbEngine {
             }
         };
 
+        // Paused data must never be mistaken for completed or missing data.
+        if matches!(dl_outcome, DownloadPhaseOutcome::ReadyForPostProc { .. }) {
+            let paused = self.store.rpc_paused_files(&job.nzo_id)?;
+            if !paused.is_empty()
+                && self
+                    .store
+                    .get_job_files(&job.nzo_id)?
+                    .iter()
+                    .any(|f| !f.is_par2 && paused.contains(&f.file_index))
+            {
+                self.pause_job(&job.nzo_id)?;
+                job.paused = true;
+                job.status = JobStatus::Paused;
+                self.store.update_job_progress(&job)?;
+                return Ok(true);
+            }
+        }
         match dl_outcome {
             DownloadPhaseOutcome::Cancelled => {
                 self.cleanup_cancelled_download_dir(&cfg, &job);

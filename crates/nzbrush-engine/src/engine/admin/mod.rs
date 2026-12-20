@@ -1,6 +1,7 @@
 mod auto_backup;
 mod diagnostics;
 mod retry;
+mod rpc;
 mod updates;
 
 pub(crate) use auto_backup::AutoBackupRunState;

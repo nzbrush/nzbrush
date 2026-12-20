@@ -1,0 +1,157 @@
+use super::*;
+
+impl NzbEngine {
+    pub fn rpc_busy(&self, id: &str) -> bool {
+        self.active_download_ids.lock().contains(id)
+    }
+    pub fn rpc_delete_group(&self, id: &str, cmd: &str) -> Result<bool> {
+        let _gate = self.restore_gate.read();
+        let active = self.active_download_ids.lock();
+        if active.contains(id) {
+            return Ok(false);
+        }
+        let Some(job) = self.store.get_job(id)? else {
+            return Ok(false);
+        };
+        if !matches!(
+            job.status,
+            JobStatus::Paused | JobStatus::Queued | JobStatus::Fetching
+        ) {
+            return Ok(false);
+        }
+        if cmd == "groupfinaldelete" {
+            return self.delete_job(id, true);
+        }
+        let done = self.store.rpc_soft_delete(id, cmd == "groupdupedelete")?;
+        drop(active);
+        if done {
+            self.clear_resume_pause_state(id);
+            self.clear_clean_resume_cache_for_job(id);
+            self.notify_queue();
+        }
+        Ok(done)
+    }
+    pub fn rpc_return_deleted(&self, id: &str) -> Result<bool> {
+        let _gate = self.restore_gate.read();
+        let done = self.store.rpc_return_deleted(id)?;
+        if done {
+            self.clear_resume_pause_state(id);
+            self.notify_queue()
+        }
+        Ok(done)
+    }
+    pub fn rpc_metadata(&self, id: &str, history: bool, field: &str, val: &str) -> Result<bool> {
+        self.store.rpc_metadata(id, history, field, val)
+    }
+    pub fn rpc_edit_files(
+        &self,
+        id: &str,
+        files: &[usize],
+        cmd: &str,
+        offset: i32,
+    ) -> Result<bool> {
+        let _gate = self.restore_gate.read();
+        let active = self.active_download_ids.lock();
+        if active.contains(id) {
+            return Ok(false);
+        }
+        let Some(job) = self.store.get_job(id)? else {
+            return Ok(false);
+        };
+        if !matches!(job.status, JobStatus::Paused | JobStatus::Queued) {
+            return Ok(false);
+        }
+        let size = offset.unsigned_abs().min(10000) as usize;
+        match cmd {
+            "filepause" | "fileresume" => self.store.rpc_pause_files(id, files, cmd == "filepause"),
+            "filereorder" => self.store.rpc_reorder_files(id, files),
+            "filemovetop" => self.store.reorder_job_files(id, files, 0),
+            "filemovebottom" => self.store.reorder_job_files(id, files, usize::MAX),
+            "filemoveoffset" if size > 0 => self.store.move_job_files_direction(
+                id,
+                files,
+                if offset < 0 { "up" } else { "down" },
+                size,
+            ),
+            _ => Ok(false),
+        }
+    }
+    pub fn rpc_order(&self, ids: &[String], cmd: &str, param: &str) -> Result<bool> {
+        let _gate = self.restore_gate.read();
+        let mut jobs = self.list_active_jobs()?;
+        let positions: Vec<_> = jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| !j.status.is_postproc() && (ids.is_empty() || ids.contains(&j.nzo_id)))
+            .map(|(i, _)| i)
+            .collect();
+        if !ids.is_empty() && positions.len() != ids.len() {
+            return Ok(false);
+        }
+        if cmd == "groupsort" {
+            let mut selected: Vec<_> = positions.iter().map(|&i| jobs[i].clone()).collect();
+            let prop = param.trim_end_matches(['+', '-']);
+            if !matches!(prop, "name" | "size" | "left" | "priority" | "category") {
+                return Ok(false);
+            }
+            let mut reverse = param.ends_with('-');
+            for _ in 0..2 {
+                selected.sort_by(|a, b| {
+                    let ord = match prop {
+                        "name" => a.name.cmp(&b.name),
+                        "category" => a.category.cmp(&b.category),
+                        "size" => a.bytes_total.cmp(&b.bytes_total),
+                        "left" => a
+                            .bytes_total
+                            .saturating_sub(a.bytes_downloaded)
+                            .cmp(&b.bytes_total.saturating_sub(b.bytes_downloaded)),
+                        _ => a.priority.as_i32().cmp(&b.priority.as_i32()),
+                    };
+                    b.priority
+                        .as_i32()
+                        .cmp(&a.priority.as_i32())
+                        .then(if reverse { ord.reverse() } else { ord })
+                });
+                if reverse
+                    || param.ends_with('+')
+                    || positions
+                        .iter()
+                        .zip(&selected)
+                        .any(|(&i, j)| jobs[i].nzo_id != j.nzo_id)
+                {
+                    break;
+                }
+                reverse = true;
+            }
+            for (i, j) in positions.into_iter().zip(selected) {
+                jobs[i] = j
+            }
+        } else {
+            let Ok(offset) = param.parse::<i32>() else {
+                return Ok(false);
+            };
+            let selected: HashSet<_> = ids.iter().collect();
+            for _ in 0..jobs.len().min(offset.unsigned_abs() as usize) {
+                let mut changed = false;
+                for x in 1..jobs.len() {
+                    let i = if offset < 0 { x } else { jobs.len() - x };
+                    let (a, b) = if offset < 0 { (i, i - 1) } else { (i - 1, i) };
+                    if selected.contains(&jobs[a].nzo_id)
+                        && !selected.contains(&jobs[b].nzo_id)
+                        && jobs[a].priority == jobs[b].priority
+                        && !jobs[b].status.is_postproc()
+                    {
+                        jobs.swap(a, b);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        self.store.persist_queue_order(&jobs)?;
+        self.notify_queue();
+        Ok(true)
+    }
+}

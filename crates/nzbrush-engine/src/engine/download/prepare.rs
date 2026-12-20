@@ -226,13 +226,22 @@ impl NzbEngine {
         let available_par2_slices_est = NzbEngine::estimate_available_par2_slices(&all_files);
         // The streaming verifier blocks data admission until all queued PAR2 files finish.
         // Keep the index and any explicitly requested recovery volumes ahead of data.
+        let paused_files = self.store.rpc_paused_files(&job.nzo_id)?;
         let mut ordered_files: Vec<JobFileRecord> = all_files
             .iter()
             .filter(|f| {
-                !f.deleted && (cfg.enable_all_par || !cfg.enable_par_cleanup || !f.is_par2_recovery)
+                !f.deleted
+                    && !paused_files.contains(&f.file_index)
+                    && (cfg.enable_all_par || !cfg.enable_par_cleanup || !f.is_par2_recovery)
             })
             .cloned()
             .collect();
+        if ordered_files.is_empty() && !paused_files.is_empty() {
+            self.pause_job(&job.nzo_id)?;
+            return Ok(DownloadPrepOutcome::Early(
+                DownloadPhaseOutcome::PausedByUser,
+            ));
+        }
         if ordered_files.is_empty() {
             tracing::warn!(
                 component = "download",
@@ -247,7 +256,7 @@ impl NzbEngine {
                 "Job contains no downloadable files (missing or empty NZB)".into(),
             )));
         }
-        ordered_files.sort_by_key(|f| (!f.is_par2, f.is_par2_recovery, f.file_index));
+        ordered_files.sort_by_key(|f| (!f.is_par2, f.is_par2_recovery));
         // NZBs often list volumes alphabetically (`.r00`..`.r99`, `.rar`, `.s00`, ...). Download
         // and DirectUnpack feed in this order, so keep each named RAR set in volume order.
         nzbrush_core::archive::sort_rar_volumes_within_sets(&mut ordered_files, |f| {
