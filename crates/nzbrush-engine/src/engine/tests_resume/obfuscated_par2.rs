@@ -313,23 +313,38 @@ async fn test_multiset_obfuscated_par2_recovery_volumes_repair_missing_article()
 
 #[tokio::test]
 async fn pause_instead_of_failing_missing_articles_allows_retry() {
-    let fixture = NzbFixtureBuilder::new("health_pause")
-        .add_file(NzbFileSpec::new("movie.mkv", &[7u8; 65536], 8192).drop_articles(&[2]))
-        .build();
-    let (engine, _srv, id, _) = run_par2_delete_fixture(
-        "health_pause.nzb",
-        "HealthPause",
-        true,
-        |cfg| cfg.pause_on_missing_data = true,
-        fixture,
-    )
-    .await;
+    let (xml, mut bodies, mids) = NzbFixtureBuilder::new("health_pause")
+        .file("movie.mkv", &[7u8; 65536], 8192)
+        .build()
+        .into_parts();
+    let mid = mids[0][2].clone();
+    let missing = bodies.remove(&mid).unwrap();
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    let engine = make_par2_engine_with(&srv, true, |cfg| cfg.pause_on_missing_data = true);
+    let id = engine
+        .add_simple_and_run_idle(
+            "health_pause.nzb",
+            &xml,
+            "HealthPause",
+            PostProcessLevel::Delete,
+        )
+        .await;
     let paused = engine.job(&id);
     assert_eq!(paused.status, JobStatus::Paused);
     assert!(paused.fail_message.contains("missing articles"));
     assert!(engine.download_health(&id).is_none());
     assert!(engine.resume_job(&id).unwrap());
     assert_eq!(engine.job(&id).status, JobStatus::Queued);
+    let backup = MockNntpTestServer::spawn([(mid, missing)].into()).await;
+    engine.upsert_server_live(backup.sim_server("backup", 1, 1));
+    engine.run_until_idle().await.unwrap();
+    let (_, dir) = engine.assert_published(&id);
+    let files = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(std::fs::read(&files[0]).unwrap(), vec![7u8; 65536]);
 }
 
 #[tokio::test]
