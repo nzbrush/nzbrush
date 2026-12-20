@@ -488,13 +488,12 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
                 "Kind":"NZB","Name":clean(&item.name),"NZBName":clean(&item.name),
                 "Category":clean(&item.category),"HistoryTime":item.completed,
                 "Status":status,"DestDir":dir,"FinalDir":dir,
-                "ParStatus":if status=="FAILURE/PAR" {"FAILURE"}else{stage(par)},
+                "ParStatus":if matches!(status,"FAILURE/PAR"|"FAILURE/HEALTH") {"FAILURE"}else{stage(par)},
                 "UnpackStatus":if status=="FAILURE/UNPACK" {"FAILURE"}else{stage(unpack)},
                 "MoveStatus":if ok {"SUCCESS"}else{"NONE"},
                 "ScriptStatus":stage(ran("Script")),"ScriptStatuses":[],
                 "DeleteStatus":if deleted {"MANUAL"}else{"NONE"},"MarkStatus":"NONE",
                 "UrlStatus":"NONE",
-                "Health":if ok {1000}else{0},"CriticalHealth":1000,
             });
             sizes(&mut row, "FileSize", item.bytes);
             rows.push(row);
@@ -795,5 +794,10 @@ mod tests {
         assert_eq!(history[0]["DeleteStatus"], "NONE");
         assert_eq!(history[0]["ParStatus"], "NONE");
         assert!(!history.to_string().contains("synthetic-secret"));
+        rec.status = "Failed".into();
+        engine.upsert_history_record(&rec).unwrap();
+        let history = read_rpc(engine, "history", false).unwrap();
+        assert_eq!(history[0]["Status"], "FAILURE/HEALTH");
+        assert_eq!(history[0]["ParStatus"], "FAILURE");
     }
 }

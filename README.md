@@ -146,9 +146,13 @@ Merge accepts up to 32 matching jobs with 16 MiB of NZB data in total.
 Use POST at `/jsonrpc` under the configured URL base with the full API key as
 the Basic password or in `X-Api-Key` over HTTPS. Browser requests with an Origin,
 Referer or Sec-Fetch-Site header are refused. The request body limit is 32 MiB.
-Supported methods are `version`, `status`, `pausedownload`, `resumedownload`,
+The `version` method reports the compatible protocol dialect (21.1).
+The read-only `config` method exposes output directories, categories, unpack
+policy and day-based retention. Other supported methods are `status`, `pausedownload`, `resumedownload`,
 `listgroups`, `history`, `append` and `editqueue` (GroupPause and GroupResume).
 Use positional parameters. For append, pass a base64 NZB or an HTTP(S) URL.
-Only SCORE grouping is supported. AddTop, nonempty extension parameters,
-deletion and XML-RPC are outside this subset. Test a client's required methods
+Only SCORE grouping is supported. ALL is accepted without a duplicate key
+and local duplicate checks still apply. The drone correlation tag is returned
+in queue and history Parameters. AddTop, other extension parameters, deletion
+and XML-RPC are outside this subset. Test a client's required methods
 before changing its download endpoint.
