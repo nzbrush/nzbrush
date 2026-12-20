@@ -1604,5 +1604,7 @@
   "Width": "너비",
   "Height": "높이",
   "Channels": "채널",
-  "Downloads": "다운로드 수"
+  "Downloads": "다운로드 수",
+  "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "완료 폴더의 하드 링크로 다운로드를 미리 봅니다(직접 쓰기, 같은 디스크). 미리 보기를 편집하면 다운로드 내용이 변경됩니다.",
+  "Skip preview links for these extensions (comma-separated, # matches a digit)": "미리 보기에서 제외할 확장자(쉼표로 구분, #은 숫자 한 자리)"
 }

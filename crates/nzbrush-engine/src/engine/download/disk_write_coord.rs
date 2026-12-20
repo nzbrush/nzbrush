@@ -110,6 +110,7 @@ pub(super) enum DiskFileOpResult {
 /// OS-thread [`DiskWriter`], enforcing byte-bounded queue backpressure, hysteresis-linked
 /// NNTP `ProviderPool::set_downstream_backpressure`, and adaptive HDD/SSD I/O parameters.
 pub(super) struct DiskWriteCoordinator {
+    previews: Option<super::hard_links::Links>,
     #[cfg(test)]
     nzo_id: String,
     writer: Option<DiskWriter>,
@@ -166,7 +167,11 @@ impl DiskWriteCoordinator {
         let write_latency_monitor =
             AdaptiveWriteLatencyMonitor::new(cfg.storage_io_profile, base_io_profile.profile);
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (previews, sink) = super::hard_links::pair(cfg, work_dir);
         let writer = DiskWriter::spawn_with_sink(metrics, Some(fault_probe), move |ev| {
+            if let (Some(sink), DiskWriteEvent::BatchFlushed { file_index, .. }) = (&sink, &ev) {
+                sink.flushed(*file_index);
+            }
             let _ = ev_tx.send(ev);
         })?;
 
@@ -177,6 +182,7 @@ impl DiskWriteCoordinator {
         Ok(Self {
             #[cfg(test)]
             nzo_id: nzo_id.to_owned(),
+            previews,
             writer: Some(writer),
             event_rx: ev_rx,
             pool,
@@ -402,6 +408,9 @@ impl DiskWriteCoordinator {
         let Some(ref writer) = self.writer else {
             return Err(NzbError::Storage("Disk writer already shut down".into()));
         };
+        if let Some(links) = &self.previews {
+            links.enqueue(batch.file_index, &batch.path);
+        }
         let bytes = batch.total_bytes;
         writer.send(DiskWriteCommand::WriteBatch(batch))?;
         self.pending_batches += 1;

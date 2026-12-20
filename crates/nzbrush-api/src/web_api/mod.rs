@@ -869,6 +869,8 @@ macro_rules! special_spec {
 }
 
 const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
+    special_spec!("hard_linking", "boolean", "next_use", "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.", hard_linking),
+    special_spec!(csv "hard_linking_ignore_ext", "next_use", "Skip preview links for these extensions (comma-separated, # matches a digit)", hard_linking_ignore_ext),
     special_spec!("storage_io_profile", "profile", "next_use", "Storage type for download and extraction scheduling", storage_io_profile),
     special_spec!("adaptive_pipeline", "boolean", "hot", "Adapt NNTP pipeline depth to link speed and latency", adaptive_pipeline),
     special_spec!("max_pipeline_depth", "integer", "hot", "Maximum pipeline depth (0 = automatic)", max_pipeline_depth),

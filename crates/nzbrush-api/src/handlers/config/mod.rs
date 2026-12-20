@@ -781,6 +781,8 @@ fn apply_misc_setting(
         }
         "direct_unpack" => misc_bool!(direct_unpack),
         "direct_write" => misc_bool!(direct_write),
+        "hard_linking" => misc_bool!(hard_linking),
+        "hard_linking_ignore_ext" => misc_csv!(hard_linking_ignore_ext),
         "deobfuscate_final_filenames" => misc_bool!(deobfuscate_final_filenames),
         "top_only" => misc_bool!(top_only),
         "sfv_check" => misc_bool!(sfv_check),

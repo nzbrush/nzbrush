@@ -165,6 +165,8 @@ fn build_misc_config_map(
         "max_concurrent_unpack":cfg.max_concurrent_unpack,
         "download_timeline":cfg.download_timeline,
         "direct_write": cfg.direct_write,
+        "hard_linking":cfg.hard_linking,
+        "hard_linking_ignore_ext":cfg.hard_linking_ignore_ext,
         "direct_unpack": cfg.direct_unpack,
         "deobfuscate_final_filenames": cfg.deobfuscate_final_filenames,
         "bandwidth_limit_bps": cfg.bandwidth_limit_bps,

@@ -1253,6 +1253,8 @@ pub struct Config {
     pub max_inflight_articles: usize,
     pub max_open_file_handles: usize,
     pub direct_write: bool,
+    pub hard_linking: bool,
+    pub hard_linking_ignore_ext: Vec<String>,
     pub direct_decode: bool,
     pub storage_io_profile: StorageIoProfile,
     pub propagation_delay_mins: u64,
@@ -1466,6 +1468,11 @@ impl Default for Config {
             max_inflight_articles: 256,
             max_open_file_handles: 64,
             direct_write: true,
+            hard_linking: false,
+            hard_linking_ignore_ext: [".zip", ".7z", ".rar", "*.7z.###", "*.r##"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             direct_decode: false,
             storage_io_profile: StorageIoProfile::Auto,
             propagation_delay_mins: 0,

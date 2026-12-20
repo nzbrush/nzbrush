@@ -1604,5 +1604,7 @@
   "Width": "幅",
   "Height": "高さ",
   "Channels": "チャンネル",
-  "Downloads": "ダウンロード数"
+  "Downloads": "ダウンロード数",
+  "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "完了フォルダー内のハードリンクでダウンロード中のファイルをプレビューします（直接書き込み、同じディスク）。編集するとダウンロード内容が変わります。",
+  "Skip preview links for these extensions (comma-separated, # matches a digit)": "プレビューから除外する拡張子（カンマ区切り、# は数字 1 桁）"
 }

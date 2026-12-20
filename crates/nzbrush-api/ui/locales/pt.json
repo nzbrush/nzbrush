@@ -1604,5 +1604,7 @@
   "Width": "Largura",
   "Height": "Altura",
   "Channels": "Canais",
-  "Downloads": "Downloads"
+  "Downloads": "Downloads",
+  "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "Visualizar downloads por links físicos na pasta de destino (gravação direta, mesmo disco). Editar a prévia altera o download.",
+  "Skip preview links for these extensions (comma-separated, # matches a digit)": "Extensões sem prévia (separadas por vírgulas, # representa um dígito)"
 }

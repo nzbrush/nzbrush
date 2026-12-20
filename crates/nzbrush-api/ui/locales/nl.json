@@ -1604,5 +1604,7 @@
   "Width": "Breedte",
   "Height": "Hoogte",
   "Channels": "Kanalen",
-  "Downloads": "Downloads"
+  "Downloads": "Downloads",
+  "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "Downloads bekijken via harde koppelingen in de doelmap (direct schrijven, dezelfde schijf). Bewerkingen wijzigen de download.",
+  "Skip preview links for these extensions (comma-separated, # matches a digit)": "Extensies zonder voorbeeld (kommagescheiden, # staat voor één cijfer)"
 }

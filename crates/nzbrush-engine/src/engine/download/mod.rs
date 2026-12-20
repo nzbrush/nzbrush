@@ -3,6 +3,7 @@ mod async_finalize;
 mod db_writer;
 mod direct_unpack_worker;
 mod disk_write_coord;
+pub(in crate::engine) mod hard_links;
 mod lookahead;
 mod par2_finalize;
 mod prepare;

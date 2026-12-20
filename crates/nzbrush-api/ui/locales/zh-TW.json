@@ -1604,5 +1604,7 @@
   "Width": "寬度",
   "Height": "高度",
   "Channels": "聲道",
-  "Downloads": "下載次數"
+  "Downloads": "下載次數",
+  "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "在完成目錄中以硬連結預覽下載中的檔案（需啟用直接寫入且位於同一檔案系統）。編輯預覽檔會變更下載內容。",
+  "Skip preview links for these extensions (comma-separated, # matches a digit)": "不建立預覽硬連結的副檔名（以逗號分隔，# 匹配一位數字）"
 }

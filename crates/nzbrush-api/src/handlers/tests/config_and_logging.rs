@@ -1751,3 +1751,40 @@ async fn special_postproc_controls_roundtrip_and_reset() {
     assert_eq!(c.par2_time_limit_secs, 0);
     assert!(c.postproc_success_scripts.is_empty() && c.postproc_failure_scripts.is_empty());
 }
+
+#[tokio::test]
+async fn hard_linking_preview_controls_round_trip_and_reset() {
+    let api = TestApiHarness::new(false).await;
+    let meta = api.get_json("mode=special_meta").await;
+    let entries = meta["items"].as_array().unwrap();
+    for (key, default, input, expected) in [
+        (
+            "hard_linking",
+            serde_json::json!(false),
+            "1",
+            serde_json::json!(true),
+        ),
+        (
+            "hard_linking_ignore_ext",
+            serde_json::json!(".zip,.7z,.rar,*.7z.###,*.r##"),
+            "*.rar, *.a##",
+            serde_json::json!(["*.rar", "*.a##"]),
+        ),
+    ] {
+        assert_eq!(
+            entries.iter().find(|e| e["key"] == key).unwrap()["default"],
+            default
+        );
+        let update = api
+            .post_form_json(
+                "mode=set_config&section=misc",
+                &[("keyword", key), ("value", input)],
+            )
+            .await;
+        assert_eq!(update["config"]["misc"][key], expected, "{update}");
+        let reset = api
+            .post_json(&format!("mode=reset_special&key={key}"))
+            .await;
+        assert_eq!(reset["status"], true);
+    }
+}
