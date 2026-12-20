@@ -480,17 +480,38 @@ impl NzbEngine {
         // Only forward `filename` when `entry_name` (or outer container `original_filename`) has a
         // leading `{{cat}}` prefix followed by non-empty title content so `{{OnlyPass}}.nzb` is not
         // misclassified as a category.
+        use nzbrush_core::config::RssCategorySource;
+        let feed_only = opts.rss_category_source == RssCategorySource::FeedOnly;
+        let mut rss_entry = opts.rss_entry_cat.as_deref();
+        if opts.rss_category_source == RssCategorySource::NzbOnly
+            || (opts.rss_category_source == RssCategorySource::NzbFirst
+                && nzb.meta.all_categories().into_iter().any(|cat| {
+                    nzbrush_core::policy::category::match_auto_category(&cfg.categories, cat)
+                        .is_some()
+                }))
+        {
+            rss_entry = None;
+        }
         let resolved = resolve_category(
             &cfg,
             &CategoryInputs {
                 explicit_api_cat: opts.category.as_deref(),
                 rss_rule_cat: opts.rss_rule_cat.as_deref(),
                 rss_feed_cat: opts.rss_feed_cat.as_deref(),
-                rss_entry_cat: opts.rss_entry_cat.as_deref(),
+                rss_entry_cat: rss_entry,
                 watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
-                filename: filename_for_cat,
-                indexer_header_cats: &opts.indexer_header_cats,
-                nzb: Some(&nzb),
+                filename: (opts.rss_category_source == RssCategorySource::FeedFirst)
+                    .then_some(filename_for_cat)
+                    .flatten(),
+                indexer_header_cats: if matches!(
+                    opts.rss_category_source,
+                    RssCategorySource::FeedFirst
+                ) {
+                    &opts.indexer_header_cats
+                } else {
+                    &[]
+                },
+                nzb: (!feed_only).then_some(&nzb),
             },
             opts.pp,
             opts.priority,

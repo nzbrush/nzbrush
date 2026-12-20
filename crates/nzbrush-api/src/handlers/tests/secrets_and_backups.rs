@@ -512,6 +512,9 @@ async fn test_sentinel_never_leaks_in_api_db_wal_toml_or_backups() {
                 priority: None,
                 enabled: true,
             }],
+            poll_minutes: 0,
+            download_initial: false,
+            category_source: Default::default(),
             is_cart: false,
             allow_duplicates: false,
         })

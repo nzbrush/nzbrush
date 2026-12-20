@@ -1558,5 +1558,8 @@
   "When output names conflict": "输出重名时",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "出站 HTTPS 额外信任的 CA 证书（PEM 格式，请勿粘贴私钥）",
   "Selected archived records will be permanently deleted.": "将永久删除选中的归档记录。",
-  "Shared article group (skip peers on 430, 0 = off)": "来源组（430 时跳过同组服务器，0 禁用）"
+  "Shared article group (skip peers on 430, 0 = off)": "来源组（430 时跳过同组服务器，0 禁用）",
+  "Poll interval (minutes, 0 = inherit, minimum 15)": "检查间隔（分钟，0 沿用全局设置，至少 15）",
+  "Category source": "分类来源",
+  "Download matching items on first poll": "首次检查时下载符合条件的条目"
 }

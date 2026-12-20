@@ -1393,6 +1393,9 @@ async fn test_search_indexer_quota_enforced_returns_quota_skipped_and_direct_thu
             script: None,
             priority: None,
             filters: Vec::new(),
+            poll_minutes: 0,
+            download_initial: false,
+            category_source: Default::default(),
             is_cart: false,
             allow_duplicates: false,
         });

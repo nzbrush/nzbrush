@@ -333,6 +333,9 @@ async fn same_origin_enforces_concurrency_one_and_two_second_spacing_while_disti
         script: None,
         priority: None,
         filters: vec![],
+        poll_minutes: 0,
+        download_initial: false,
+        category_source: Default::default(),
         is_cart: false,
         allow_duplicates: false,
     };
@@ -547,6 +550,9 @@ async fn retry_after_429_and_exp_backoff_share_cooldown_without_stalling_other_o
         script: None,
         priority: None,
         filters: vec![],
+        poll_minutes: 0,
+        download_initial: false,
+        category_source: Default::default(),
         is_cart: false,
         allow_duplicates: false,
     };
@@ -818,6 +824,9 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
             script: None,
             priority: None,
         }],
+        poll_minutes: 0,
+        download_initial: false,
+        category_source: Default::default(),
         is_cart: false,
         allow_duplicates: false,
     });
@@ -1196,6 +1205,9 @@ async fn draft_test_and_rss_preview_auth_failures_never_block_saved_indexer_or_f
         script: None,
         priority: None,
         filters: Vec::new(),
+        poll_minutes: 0,
+        download_initial: false,
+        category_source: Default::default(),
         is_cart: false,
         allow_duplicates: false,
     }];
@@ -1250,6 +1262,9 @@ async fn draft_test_and_rss_preview_auth_failures_never_block_saved_indexer_or_f
         script: None,
         priority: None,
         filters: Vec::new(),
+        poll_minutes: 0,
+        download_initial: false,
+        category_source: Default::default(),
         is_cart: false,
         allow_duplicates: false,
     };

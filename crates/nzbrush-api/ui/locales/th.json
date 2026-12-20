@@ -1558,5 +1558,8 @@
   "When output names conflict": "เมื่อชื่อผลลัพธ์ซ้ำกัน",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "ใบรับรอง CA เพิ่มเติมสำหรับ HTTPS ขาออก (PEM ห้ามวางคีย์ส่วนตัว)",
   "Selected archived records will be permanently deleted.": "ระบบจะลบรายการที่เก็บถาวรที่เลือกอย่างถาวร",
-  "Shared article group (skip peers on 430, 0 = off)": "กลุ่มบทความร่วม (ข้ามกลุ่มเมื่อพบ 430, 0 = ปิด)"
+  "Shared article group (skip peers on 430, 0 = off)": "กลุ่มบทความร่วม (ข้ามกลุ่มเมื่อพบ 430, 0 = ปิด)",
+  "Poll interval (minutes, 0 = inherit, minimum 15)": "ช่วงตรวจสอบ (นาที 0 = ค่าเริ่มต้น ขั้นต่ำ 15)",
+  "Category source": "แหล่งหมวดหมู่",
+  "Download matching items on first poll": "ดาวน์โหลดรายการที่ตรงกันในการตรวจสอบครั้งแรก"
 }

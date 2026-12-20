@@ -721,7 +721,7 @@ pub(super) fn handle_set_rss(
                         "uri": redact_url_secrets(&feed.uri),
                         "uris": feed.uris.iter().map(|u| redact_url_secrets(u)).collect::<Vec<_>>(),
                         "enabled": feed.enabled,
-                        "is_cart": feed.is_cart,
+                        "poll_minutes": feed.poll_minutes, "category_source": feed.category_source, "download_initial": feed.download_initial, "is_cart": feed.is_cart,
                         "allow_duplicates": feed.allow_duplicates,
                         "filters": feed.filters,
                     }
@@ -1055,6 +1055,21 @@ fn parse_rss_feed_from_params(
                 }
             }),
         filters,
+        poll_minutes: match params.get("poll_minutes").map(|s| s.trim()) {
+            None => existing.map_or(0, |f| f.poll_minutes),
+            Some("" | "0") => 0,
+            Some(raw) => raw
+                .parse::<u16>()
+                .ok()
+                .filter(|v| u64::from(*v) >= nzbrush_core::config::MIN_RECOMMENDED_RSS_RATE_MINS)
+                .ok_or("Invalid poll_minutes")?,
+        },
+        download_initial: parse_bool_opt(params.get("download_initial"))
+            .unwrap_or_else(|| existing.is_some_and(|f| f.download_initial)),
+        category_source: match params.get("category_source") {
+            None => existing.map(|f| f.category_source).unwrap_or_default(),
+            Some(v) => serde_json::from_value(json!(v)).map_err(|_| "Invalid category_source")?,
+        },
         is_cart: parse_bool_opt(params.get("is_cart"))
             .unwrap_or_else(|| existing.map(|f| f.is_cart).unwrap_or(false)),
         allow_duplicates: parse_bool_opt(params.get("allow_duplicates"))

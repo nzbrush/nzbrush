@@ -557,7 +557,7 @@ impl NzbEngine {
                 "downloaded"
             } else if prev_status.is_some() && !feed.allow_duplicates {
                 "seen"
-            } else if is_first_poll && !feed.is_cart {
+            } else if is_first_poll && feed.skip_first_poll() {
                 if eval.accepted {
                     "initial_skip_matched"
                 } else {
@@ -573,8 +573,13 @@ impl NzbEngine {
                 &CategoryInputs {
                     rss_rule_cat: eval.category.as_deref(),
                     rss_feed_cat: feed.category.as_deref(),
-                    rss_entry_cat: (!safe_category.trim().is_empty())
-                        .then_some(safe_category.as_str()),
+                    rss_entry_cat: (!safe_category.trim().is_empty()
+                        && !matches!(
+                            feed.category_source,
+                            nzbrush_core::config::RssCategorySource::NzbOnly
+                                | nzbrush_core::config::RssCategorySource::NzbFirst
+                        ))
+                    .then_some(safe_category.as_str()),
                     ..Default::default()
                 },
                 eval.pp.or(feed.pp),

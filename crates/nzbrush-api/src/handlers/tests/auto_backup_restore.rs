@@ -1291,6 +1291,9 @@ async fn slow_rss_poll_returns_409_for_both_manual_and_auto_restore_api() {
                 priority: None,
                 enabled: true,
             }],
+            poll_minutes: 0,
+            download_initial: false,
+            category_source: Default::default(),
             is_cart: false,
             allow_duplicates: false,
         });

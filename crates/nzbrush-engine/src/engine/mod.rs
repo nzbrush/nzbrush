@@ -133,6 +133,8 @@ pub struct AddJobOptions {
     pub rss_feed_cat: Option<String>,
     #[serde(default)]
     pub rss_entry_cat: Option<String>,
+    #[serde(default)]
+    pub rss_category_source: nzbrush_core::config::RssCategorySource,
     pub watch_subdir_cat: Option<String>,
     #[serde(default)]
     pub indexer_header_cats: Vec<String>,

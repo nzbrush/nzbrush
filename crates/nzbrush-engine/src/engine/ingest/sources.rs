@@ -999,7 +999,7 @@ impl NzbEngine {
 
                 // First-poll safety: seed items as "seen" without auto-downloading all history,
                 // unless this is a cart feed or force_download_initial is set.
-                if is_first_poll && !feed.is_cart && !force_download_initial {
+                if is_first_poll && feed.skip_first_poll() && !force_download_initial {
                     let url_secret_ref = persist_secret_url(&entry.url, &safe_guid)?;
                     let rec = RssItemRecord {
                         feed_name: feed.name.clone(),
@@ -1068,6 +1068,7 @@ impl NzbEngine {
                     name: Some(safe_title.clone()),
                     rss_rule_cat: eval.category.clone(),
                     rss_feed_cat: feed.category.clone(),
+                    rss_category_source: feed.category_source,
                     rss_entry_cat: (!safe_category.trim().is_empty())
                         .then(|| safe_category.clone()),
                     pp: eval.pp.or(feed.pp),
@@ -1250,6 +1251,7 @@ impl NzbEngine {
                 name: Some(item.title.clone()),
                 rss_rule_cat: eval.category.clone(),
                 rss_feed_cat: feed.category.clone(),
+                rss_category_source: feed.category_source,
                 rss_entry_cat: (!item.category.trim().is_empty()).then(|| item.category.clone()),
                 pp: eval.pp.or(feed.pp),
                 script: eval.script.clone().or_else(|| feed.script.clone()),

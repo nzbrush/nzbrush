@@ -1558,5 +1558,8 @@
   "When output names conflict": "Si coinciden los nombres de salida",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Certificados CA adicionales para HTTPS saliente (PEM, sin claves privadas)",
   "Selected archived records will be permanently deleted.": "Se eliminarán definitivamente los registros archivados seleccionados.",
-  "Shared article group (skip peers on 430, 0 = off)": "Grupo de artículos (omitir grupo tras 430, 0 = no)"
+  "Shared article group (skip peers on 430, 0 = off)": "Grupo de artículos (omitir grupo tras 430, 0 = no)",
+  "Poll interval (minutes, 0 = inherit, minimum 15)": "Intervalo (minutos, 0 = heredar, mínimo 15)",
+  "Category source": "Origen de la categoría",
+  "Download matching items on first poll": "Descargar coincidencias en la primera consulta"
 }

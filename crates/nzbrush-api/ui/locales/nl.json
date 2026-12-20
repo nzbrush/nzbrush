@@ -1558,5 +1558,8 @@
   "When output names conflict": "Bij conflicterende uitvoernamen",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Extra vertrouwde CA-certificaten voor uitgaande HTTPS (PEM, geen privésleutels)",
   "Selected archived records will be permanently deleted.": "De geselecteerde gearchiveerde items worden definitief verwijderd.",
-  "Shared article group (skip peers on 430, 0 = off)": "Artikelgroep (groep overslaan bij 430, 0 = uit)"
+  "Shared article group (skip peers on 430, 0 = off)": "Artikelgroep (groep overslaan bij 430, 0 = uit)",
+  "Poll interval (minutes, 0 = inherit, minimum 15)": "Interval (minuten, 0 = standaard, minimaal 15)",
+  "Category source": "Categoriebron",
+  "Download matching items on first poll": "Bij de eerste controle ook overeenkomsten downloaden"
 }

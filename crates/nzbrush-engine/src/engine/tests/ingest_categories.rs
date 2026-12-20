@@ -54,6 +54,9 @@ fn make_accept_all_feed(name: &str, uri: String) -> RssFeedConfig {
             priority: None,
             enabled: true,
         }],
+        poll_minutes: 0,
+        download_initial: false,
+        category_source: Default::default(),
         is_cart: false,
         allow_duplicates: false,
     }
@@ -1352,4 +1355,58 @@ async fn watch_scan_recovers_orphaned_claim_files_after_restart() {
         leftover_claims.is_empty(),
         "no .nzbrush_claim_* files should remain: {leftover_claims:?}"
     );
+}
+
+#[test]
+fn rss_poll_defaults_and_overrides() {
+    let mut f: RssFeedConfig =
+        serde_json::from_str(r#"{"name":"old","uri":"https://example.test/rss"}"#).unwrap();
+    assert!(f.skip_first_poll());
+    assert_eq!(f.interval_secs(1800), 1800);
+    f.download_initial = true;
+    f.poll_minutes = 15;
+    assert!(!f.skip_first_poll());
+    assert_eq!(f.interval_secs(1800), 900);
+    f.download_initial = false;
+    f.is_cart = true;
+    assert!(!f.skip_first_poll());
+}
+
+#[tokio::test]
+async fn rss_source_override_prioritizes_feed_or_nzb() {
+    use nzbrush_core::config::RssCategorySource::*;
+    for (i, (source, expected)) in [
+        (FeedFirst, "film"),
+        (NzbFirst, "show"),
+        (FeedOnly, "film"),
+        (NzbOnly, "show"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let engine = TestEngine::builder()
+            .configure(|cfg| {
+                cfg.categories = ["film", "show"]
+                    .into_iter()
+                    .map(|name| CategoryConfig {
+                        name: name.into(),
+                        ..Default::default()
+                    })
+                    .collect();
+            })
+            .build();
+        let xml = make_category_nzb(&["show"], "rss-source");
+        let id = engine
+            .add_nzb(
+                &format!("item{i}.nzb"),
+                &xml,
+                AddJobOptions {
+                    rss_entry_cat: Some("film".into()),
+                    rss_category_source: source,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(engine.job(&id).category, expected);
+    }
 }

@@ -1558,5 +1558,8 @@
   "When output names conflict": "출력 이름 충돌 시",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "아웃바운드 HTTPS 추가 신뢰 CA 인증서 (PEM, 개인 키 제외)",
   "Selected archived records will be permanently deleted.": "선택한 보관 기록이 영구 삭제됩니다.",
-  "Shared article group (skip peers on 430, 0 = off)": "글 공유 그룹 (430이면 같은 그룹 건너뛰기, 0 = 끔)"
+  "Shared article group (skip peers on 430, 0 = off)": "글 공유 그룹 (430이면 같은 그룹 건너뛰기, 0 = 끔)",
+  "Poll interval (minutes, 0 = inherit, minimum 15)": "조회 간격(분, 0 = 기본값, 최소 15)",
+  "Category source": "카테고리 출처",
+  "Download matching items on first poll": "첫 조회 시 일치 항목도 다운로드"
 }

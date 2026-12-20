@@ -587,6 +587,9 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
             script: None,
             priority: None,
         }],
+        poll_minutes: 0,
+        download_initial: false,
+        category_source: Default::default(),
         is_cart: false,
         allow_duplicates: false,
     };

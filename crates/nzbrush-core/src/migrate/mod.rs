@@ -984,6 +984,9 @@ pub fn import_legacy_ini_with_context(
                 .filter(|s| !s.is_empty() && s != "Default"),
             priority: ini_i32_enum(map, "priority", Priority::from_i32),
             filters,
+            poll_minutes: 0,
+            download_initial: false,
+            category_source: Default::default(),
             is_cart: ini_bool(map, "cart", false),
             allow_duplicates: ini_bool(map, "allow_duplicates", false),
         });

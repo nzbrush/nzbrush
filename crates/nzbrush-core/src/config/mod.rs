@@ -402,6 +402,16 @@ pub enum RssFilterAction {
     FromSeasonEpisode,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RssCategorySource {
+    #[default]
+    FeedFirst,
+    NzbFirst,
+    FeedOnly,
+    NzbOnly,
+}
+
 /// RSS feed definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RssFeedConfig {
@@ -422,6 +432,13 @@ pub struct RssFeedConfig {
     pub priority: Option<Priority>,
     #[serde(default)]
     pub filters: Vec<RssFilterRule>,
+    /// Zero inherits the global cadence.
+    #[serde(default)]
+    pub poll_minutes: u16,
+    #[serde(default)]
+    pub download_initial: bool,
+    #[serde(default)]
+    pub category_source: RssCategorySource,
     /// True if this feed is an indexer cart feed (items are cleared after fetch).
     #[serde(default)]
     pub is_cart: bool,
@@ -431,6 +448,18 @@ pub struct RssFeedConfig {
 }
 
 impl RssFeedConfig {
+    pub fn interval_secs(&self, global: u64) -> u64 {
+        if self.poll_minutes == 0 {
+            global.max(1)
+        } else {
+            u64::from(self.poll_minutes) * 60
+        }
+    }
+
+    pub fn skip_first_poll(&self) -> bool {
+        !self.is_cart && !self.download_initial
+    }
+
     /// Return all non-empty deduplicated URLs configured on this feed.
     pub fn effective_uris(&self) -> Vec<String> {
         let mut out = Vec::new();

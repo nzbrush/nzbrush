@@ -939,32 +939,48 @@ impl NzbEngine {
         // automatic RSS reads and regular periodic polling is paused (manual `rss_now` still works).
         let rss_eng = self.clone();
         handles.push(tokio::spawn(async move {
-            loop {
-                if rss_eng.is_shutdown_requested() {
-                    break;
-                }
-                let interval_secs = {
-                    let c = rss_eng.config.lock();
-                    c.rss_rate_secs
-                        .unwrap_or_else(|| c.rss_rate_mins.max(1) * 60)
-                        .max(1)
-                };
-                if rss_eng
-                    .sleep_until_shutdown(Duration::from_secs(interval_secs))
-                    .await
-                {
-                    break;
-                }
-                let should_poll = {
-                    let c = rss_eng.config.lock();
-                    let schedule_owns_rss = c
+            let mut last = std::collections::HashMap::new();
+            while !rss_eng.is_shutdown_requested() {
+                let (wait, batch) = {
+                    let cfg = rss_eng.config.lock();
+                    let now = tokio::time::Instant::now();
+                    let global = cfg
+                        .rss_rate_secs
+                        .unwrap_or_else(|| cfg.rss_rate_mins.saturating_mul(60));
+                    let scheduled = cfg
                         .schedules
                         .iter()
                         .any(|s| s.enabled && matches!(s.action, ScheduleAction::ReadRss));
-                    !schedule_owns_rss && !c.rss_feeds.is_empty()
+                    let mut due = Vec::new();
+                    let mut wait = Duration::from_secs(5);
+                    last.retain(|name, _| {
+                        cfg.rss_feeds.iter().any(|f| f.enabled && &f.name == name)
+                    });
+                    if !scheduled {
+                        for f in cfg.rss_feeds.iter().filter(|f| f.enabled) {
+                            let elapsed =
+                                now.duration_since(*last.entry(f.name.clone()).or_insert(now));
+                            let interval = Duration::from_secs(f.interval_secs(global));
+                            if elapsed >= interval {
+                                due.push(f.clone());
+                            } else {
+                                wait = wait.min(interval - elapsed);
+                            }
+                        }
+                    } else {
+                        last.clear();
+                    }
+                    (wait, (!due.is_empty()).then(|| (cfg.clone(), due)))
                 };
-                if should_poll {
-                    let _ = rss_eng.poll_rss(false).await;
+                if let Some((cfg, due)) = batch {
+                    let _ = rss_eng.poll_rss_feeds_list(&cfg, &due, false).await;
+                    for f in due {
+                        last.insert(f.name, tokio::time::Instant::now());
+                    }
+                    continue;
+                }
+                if rss_eng.sleep_until_shutdown(wait).await {
+                    break;
                 }
             }
         }));

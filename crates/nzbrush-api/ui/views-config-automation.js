@@ -683,6 +683,11 @@
             ${uiField({ id: "rss-cat", param: "category", trim: true, label: I18N.t("Default Category"), value: editFeed ? editFeed.cat || "" : "", placeholder: I18N.t("Optional") })}
             ${uiField({ id: "rss-prio", param: "priority", trim: true, type: "number", label: I18N.t("Default Priority"), value: editFeed && editFeed.priority !== -100 ? editFeed.priority : "", placeholder: I18N.t("Inherit default") })}
           </div>
+          <div class="grid-3">
+            ${uiField({ id: "rss-minutes", param: "poll_minutes", type: "number", min: 0, max: 65535, value: editFeed?.poll_minutes ?? 0, label: I18N.t("Poll interval (minutes, 0 = inherit, minimum 15)") })}
+            ${uiSelect({ id: "rss-category-source", param: "category_source", label: I18N.t("Category source"), selected: editFeed?.category_source || "feed_first", options: [["feed_first","RSS → NZB"],["nzb_first","NZB → RSS"],["feed_only","RSS"],["nzb_only","NZB"]] })}
+            ${uiCheck({id: "rss-initial", param: "download_initial", checked: !!editFeed?.download_initial, label: I18N.t("Download matching items on first poll")})}
+          </div>
           ${uiField({ id: "rss-uris", param: "uris", type: "textarea", label: I18N.t("Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"), value: editFeed ? (editFeed.uri || []).join("\n") : "", placeholder: "https://indexer.example/rss?t=5000&apikey=..." })}
           <div class="row">
             ${uiCheck({ id: "rss-en", param: "enabled", checked: !editFeed || editFeed.enabled, label: I18N.t("Enabled") })}

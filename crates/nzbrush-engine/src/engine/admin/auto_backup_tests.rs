@@ -970,6 +970,9 @@ async fn slow_rss_sync_download_blocks_auto_and_manual_restore_with_conflict() {
                 priority: None,
                 enabled: true,
             }],
+            poll_minutes: 0,
+            download_initial: false,
+            category_source: Default::default(),
             is_cart: false,
             allow_duplicates: false,
         });
