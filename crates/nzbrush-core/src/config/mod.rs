@@ -175,6 +175,9 @@ pub struct ServerConfig {
     pub ip_version: IpVersion,
     #[serde(default)]
     pub retention_days: u32,
+    /// Positive values identify servers sharing the same article inventory.
+    #[serde(default)]
+    pub server_group: u16,
     /// Priority 0 (highest) to 99 (lowest).
     #[serde(default)]
     pub priority: u8,
@@ -231,6 +234,7 @@ impl Default for ServerConfig {
             custom_ca_pem: None,
             ip_version: IpVersion::Auto,
             retention_days: 0,
+            server_group: 0,
             priority: 0,
             enabled: true,
             required: false,

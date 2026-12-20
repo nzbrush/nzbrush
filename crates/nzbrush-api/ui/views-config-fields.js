@@ -276,6 +276,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["srv-ciphers", "ssl_ciphers", "TLS Ciphers (optional)"],
       ["srv-ipver", "ip_version", "IP Version"],
       ["srv-timeout", "timeout_secs", "Timeout (seconds)"],
+      ["srv-group", "server_group", "Shared article group (skip peers on 430, 0 = off)"],
       ["srv-retention", "retention_days", "Retention (days, 0=unlimited)"],
       ["srv-expire", "expire_date", "Expiry Date (YYYY-MM-DD)"],
       ["srv-quota", "quota", "Quota (e.g. 500G or blank)"],

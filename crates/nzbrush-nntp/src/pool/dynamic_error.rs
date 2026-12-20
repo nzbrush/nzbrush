@@ -281,6 +281,13 @@ impl ProviderPool {
                 current.done_providers[ctx.p_idx] = true;
                 current.push_tried_provider(&ctx.srv_name);
                 update(&mut current, &ctx.srv_name);
+                if current.saw_healthy_430 && current.tried_providers.len() > 1 {
+                    for (idx, name) in st.provider_names.iter().enumerate() {
+                        if current.is_provider_excluded(name) {
+                            current.done_providers[idx] = true;
+                        }
+                    }
+                }
                 let esc = |tu| self.escalate_carried_limit_unavailable(tu);
                 route_dynamic_after_provider_done(
                     Some(&esc),

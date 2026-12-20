@@ -159,6 +159,7 @@
             ${uiField({ id: "srv-ciphers", param: "ssl_ciphers", trim: true, label: I18N.t("TLS Ciphers (optional)"), value: editing ? editing.ssl_ciphers || "" : "" })}
             ${uiSelect({ id: "srv-ipver", param: "ip_version", label: I18N.t("IP Version"), options: [["auto", I18N.t("Automatic")], ["v4_only", I18N.t("IPv4 Only")], ["v6_only", I18N.t("IPv6 Only")]], selected: editing && editing.ip_version ? editing.ip_version : "auto" })}
             ${uiField({ id: "srv-timeout", param: "timeout_secs", type: "number", min: 1, label: I18N.t("Timeout (seconds)"), value: editing ? editing.timeout || 30 : 30 })}
+            ${uiField({ id: "srv-group", param: "server_group", type: "number", min: 0, max: 65535, label: I18N.t("Shared article group (skip peers on 430, 0 = off)"), value: editing ? editing.server_group || 0 : 0 })}
             ${uiField({ id: "srv-retention", param: "retention_days", type: "number", min: 0, label: I18N.t("Retention (days, 0=unlimited)"), value: editing ? editing.retention || 0 : 0 })}
             ${uiField({ id: "srv-expire", param: "expire_date", trim: true, label: I18N.t("Expiry Date (YYYY-MM-DD)"), value: editing ? editing.expire_date || "" : "", placeholder: "YYYY-MM-DD" })}
             ${uiField({ id: "srv-quota", param: "quota", trim: true, label: I18N.t("Quota (e.g. 500G or blank)"), value: editing ? editing.quota || "" : "" })}

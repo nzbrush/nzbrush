@@ -1547,5 +1547,6 @@
   "Fail the job": "ジョブを失敗にする",
   "When output names conflict": "出力名が重複した場合",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "送信 HTTPS 用の追加信頼 CA 証明書（PEM、秘密鍵は不可）",
-  "Selected archived records will be permanently deleted.": "選択したアーカイブ済みの履歴を完全に削除します。"
+  "Selected archived records will be permanently deleted.": "選択したアーカイブ済みの履歴を完全に削除します。",
+  "Shared article group (skip peers on 430, 0 = off)": "記事共有グループ（430 で同グループをスキップ、0 で無効）"
 }

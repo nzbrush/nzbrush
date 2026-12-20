@@ -1547,5 +1547,6 @@
   "Fail the job": "將任務標記為失敗",
   "When output names conflict": "輸出名稱衝突時",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "對外 HTTPS 額外信任的 CA 憑證（PEM 格式，請勿貼上私鑰）",
-  "Selected archived records will be permanently deleted.": "將永久刪除選取的封存記錄。"
+  "Selected archived records will be permanently deleted.": "將永久刪除選取的封存記錄。",
+  "Shared article group (skip peers on 430, 0 = off)": "來源群組（430 時略過同組伺服器，0 停用）"
 }

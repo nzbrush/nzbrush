@@ -196,8 +196,13 @@ impl ProviderPool {
             post_date,
             excluded_servers: Arc::new(empty_excluded),
         };
+        let mut missing_groups = HashSet::new();
         for prio_group in groups {
             for provider in prio_group {
+                let inventory = provider.server_group();
+                if missing_groups.contains(&inventory) {
+                    continue;
+                }
                 let (is_required, send_group) = {
                     let c = provider.config_snapshot();
                     (c.required, c.send_group)
@@ -278,6 +283,9 @@ impl ProviderPool {
                         return StatCheckResult::Found;
                     }
                     Ok(false) => {
+                        if inventory != 0 {
+                            missing_groups.insert(inventory);
+                        }
                         provider.on_command_success();
                         self.checkin_conn(&provider, conn);
                         provider.release_permit(permit);

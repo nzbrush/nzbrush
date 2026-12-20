@@ -1547,5 +1547,6 @@
   "Fail the job": "작업 실패 처리",
   "When output names conflict": "출력 이름 충돌 시",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "아웃바운드 HTTPS 추가 신뢰 CA 인증서 (PEM, 개인 키 제외)",
-  "Selected archived records will be permanently deleted.": "선택한 보관 기록이 영구 삭제됩니다."
+  "Selected archived records will be permanently deleted.": "선택한 보관 기록이 영구 삭제됩니다.",
+  "Shared article group (skip peers on 430, 0 = off)": "글 공유 그룹 (430이면 같은 그룹 건너뛰기, 0 = 끔)"
 }

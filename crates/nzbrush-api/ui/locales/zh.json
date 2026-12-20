@@ -1547,5 +1547,6 @@
   "Fail the job": "将任务标记为失败",
   "When output names conflict": "输出重名时",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "出站 HTTPS 额外信任的 CA 证书（PEM 格式，请勿粘贴私钥）",
-  "Selected archived records will be permanently deleted.": "将永久删除选中的归档记录。"
+  "Selected archived records will be permanently deleted.": "将永久删除选中的归档记录。",
+  "Shared article group (skip peers on 430, 0 = off)": "来源组（430 时跳过同组服务器，0 禁用）"
 }

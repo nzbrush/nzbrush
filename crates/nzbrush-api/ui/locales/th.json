@@ -1547,5 +1547,6 @@
   "Fail the job": "ทำเครื่องหมายงานว่าล้มเหลว",
   "When output names conflict": "เมื่อชื่อผลลัพธ์ซ้ำกัน",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "ใบรับรอง CA เพิ่มเติมสำหรับ HTTPS ขาออก (PEM ห้ามวางคีย์ส่วนตัว)",
-  "Selected archived records will be permanently deleted.": "ระบบจะลบรายการที่เก็บถาวรที่เลือกอย่างถาวร"
+  "Selected archived records will be permanently deleted.": "ระบบจะลบรายการที่เก็บถาวรที่เลือกอย่างถาวร",
+  "Shared article group (skip peers on 430, 0 = off)": "กลุ่มบทความร่วม (ข้ามกลุ่มเมื่อพบ 430, 0 = ปิด)"
 }

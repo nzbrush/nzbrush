@@ -1547,5 +1547,6 @@
   "Fail the job": "Завершить задание с ошибкой",
   "When output names conflict": "Если имена совпадают",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Дополнительные доверенные сертификаты CA для исходящих HTTPS-запросов (PEM, без закрытых ключей)",
-  "Selected archived records will be permanently deleted.": "Выбранные архивные записи будут удалены безвозвратно."
+  "Selected archived records will be permanently deleted.": "Выбранные архивные записи будут удалены безвозвратно.",
+  "Shared article group (skip peers on 430, 0 = off)": "Группа источников (при 430 пропускать группу, 0 — выкл.)"
 }

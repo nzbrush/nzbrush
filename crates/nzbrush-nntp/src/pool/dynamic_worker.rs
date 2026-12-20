@@ -249,6 +249,18 @@ impl ProviderPool {
             active: true,
         };
 
+        // Snapshot group membership once per worker, outside the queue lock.
+        let inventory = provider.server_group();
+        let peers: Vec<String> = if inventory == 0 {
+            Vec::new()
+        } else {
+            self.providers
+                .lock()
+                .iter()
+                .filter(|other| !Arc::ptr_eq(other, &provider) && other.server_group() == inventory)
+                .map(|other| other.name())
+                .collect()
+        };
         let env = DynamicWorkerCtx::new(
             &provider,
             (g_idx, p_idx, max_tries),
@@ -1335,6 +1347,9 @@ impl ProviderPool {
                             &result_tx,
                             |cur, srv_name| {
                                 cur.saw_healthy_430 = true;
+                                for peer in &peers {
+                                    cur.push_tried_provider(peer);
+                                }
                                 cur.last_error =
                                     Some((srv_name.to_string(), NntpError::ArticleNotFound));
                             },

@@ -1181,3 +1181,37 @@ async fn test_pool_splits_430_missing_from_non_430_transport_errors() {
     assert_eq!(after_reset[0].articles_missing, 0);
     assert_eq!(after_reset[0].articles_failed, 0);
 }
+
+#[tokio::test]
+async fn server_group_skips_only_shared_430_inventory_for_body_and_stat() {
+    let id = "<missing@test>".to_string();
+    for same_tier in [true, false] {
+        let first = MockServerState::empty().into_arc();
+        let peer = MockServerState::empty().into_arc();
+        let fill = MockServerState::new(HashMap::from([(id.clone(), b"article\r\n".to_vec())]));
+        let (p0, _s0) = spawn_mock_nntp(first.clone()).await;
+        let (p1, _s1) = spawn_mock_nntp(peer.clone()).await;
+        let (p2, _s2) = spawn_mock_nntp(fill.clone()).await;
+        let mut a = make_server_cfg("first", p0, 0, 1, 1);
+        let mut b = make_server_cfg("peer", p1, u8::from(!same_tier), 1, 1);
+        a.server_group = 7;
+        b.server_group = 7;
+        let pool = ProviderPool::new(
+            vec![a, b, make_server_cfg("fill", p2, 2, 1, 1)],
+            ProxyConfig::default(),
+            1,
+            2,
+            0,
+            &[],
+        );
+        assert!(pool.stat_article(&id, None, None).await.unwrap());
+        let count = |s: &MockServerState| s.stat_requests.load(Ordering::SeqCst);
+        assert_eq!(count(&first) + count(&peer), 1);
+        let result = pool
+            .fetch_batch(std::slice::from_ref(&id), None, None)
+            .await;
+        assert!(result.results[0].is_ok());
+        assert_eq!(first.total_body_requests() + peer.total_body_requests(), 1);
+        assert_eq!(fill.total_body_requests(), 1);
+    }
+}

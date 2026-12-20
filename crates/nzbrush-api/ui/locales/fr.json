@@ -1547,5 +1547,6 @@
   "Fail the job": "Marquer la tâche en échec",
   "When output names conflict": "En cas de conflit de noms en sortie",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Certificats d’autorité supplémentaires pour HTTPS sortant (PEM, sans clé privée)",
-  "Selected archived records will be permanently deleted.": "Les entrées archivées sélectionnées seront définitivement supprimées."
+  "Selected archived records will be permanently deleted.": "Les entrées archivées sélectionnées seront définitivement supprimées.",
+  "Shared article group (skip peers on 430, 0 = off)": "Groupe de sources (ignorer le groupe après 430, 0 = non)"
 }

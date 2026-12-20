@@ -182,6 +182,10 @@ impl ProviderRuntime {
         Ok(Some(built))
     }
 
+    pub(super) fn server_group(&self) -> u16 {
+        self.config.lock().server_group
+    }
+
     pub(super) fn name(&self) -> String {
         self.config.lock().name.clone()
     }

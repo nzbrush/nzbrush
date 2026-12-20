@@ -10,6 +10,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 fn invalid_tuning(params: &HashMap<String, String>) -> Option<(StatusCode, Value)> {
+    if params
+        .get("server_group")
+        .is_some_and(|v| !v.trim().is_empty() && v.trim().parse::<u16>().is_err())
+    {
+        return Some(super::bad_request("Invalid server_group"));
+    }
     for key in [
         "adaptive_pipeline",
         "adaptive_connections",
@@ -148,6 +154,9 @@ fn upsert_server_from_params(
     };
     if let Some(ret) = ret_val.and_then(|s| s.trim().parse::<u32>().ok()) {
         srv.retention_days = ret;
+    }
+    if let Some(raw) = params.get("server_group") {
+        srv.server_group = raw.trim().parse().unwrap_or_default();
     }
     if let Some(pipe_raw) = params
         .get("pipelining_requests")

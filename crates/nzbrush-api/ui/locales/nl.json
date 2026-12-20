@@ -1547,5 +1547,6 @@
   "Fail the job": "Taak als mislukt markeren",
   "When output names conflict": "Bij conflicterende uitvoernamen",
   "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)": "Extra vertrouwde CA-certificaten voor uitgaande HTTPS (PEM, geen privésleutels)",
-  "Selected archived records will be permanently deleted.": "De geselecteerde gearchiveerde items worden definitief verwijderd."
+  "Selected archived records will be permanently deleted.": "De geselecteerde gearchiveerde items worden definitief verwijderd.",
+  "Shared article group (skip peers on 430, 0 = off)": "Artikelgroep (groep overslaan bij 430, 0 = uit)"
 }
