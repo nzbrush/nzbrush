@@ -182,7 +182,10 @@ impl NzbEngine {
     }
 
     pub fn purge_history(&self) -> Result<usize> {
-        self.store.purge_history()
+        let _gate = self.restore_gate.read();
+        let n = self.store.purge_history()?;
+        self.sweep_rpc_retired()?;
+        Ok(n)
     }
 
     pub fn record_warning(&self, kind: &str, text: &str) -> Result<()> {

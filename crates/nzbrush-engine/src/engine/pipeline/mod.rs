@@ -1052,7 +1052,12 @@ impl NzbEngine {
                     if let Some(policy) = policy.filter(|p| *p != HistoryRetention::All) {
                         let eng = sch_eng.clone();
                         let result = tokio::task::spawn_blocking(move || {
-                            eng.store.apply_history_retention(policy, now.as_second())
+                            let _gate = eng.restore_gate.read();
+                            let result = eng.store.apply_history_retention(policy, now.as_second());
+                            if result.is_ok() {
+                                eng.sweep_rpc_retired()?;
+                            }
+                            result
                         })
                         .await;
                         match result {

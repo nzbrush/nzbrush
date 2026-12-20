@@ -1648,7 +1648,7 @@ impl NzbEngine {
                     }
                 }
                 ScheduleAction::PurgeHistory => {
-                    if let Err(e) = self.store.purge_history() {
+                    if let Err(e) = self.purge_history() {
                         tracing::warn!(
                             component = "schedule",
                             schedule_id = %item.id,

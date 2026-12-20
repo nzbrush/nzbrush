@@ -589,6 +589,9 @@ impl NzbEngine {
             ));
         };
         let removed = self.store.delete_history_item(nzo_id)?;
+        if removed && rec.status == "Deleted" {
+            self.sweep_rpc_retired()?;
+        }
         let raw_target = if !rec.storage.trim().is_empty() {
             Some(PathBuf::from(&rec.storage))
         } else if !rec.path.trim().is_empty() {
@@ -1254,6 +1257,7 @@ impl NzbEngine {
     }
 
     pub fn queue_repair(&self) -> Result<QueueRepairReport> {
+        self.sweep_rpc_retired()?;
         let cfg = self.config_snapshot();
         let dl_dir = cfg.download_dir.clone();
         let script_can_fail = cfg.script_can_fail;

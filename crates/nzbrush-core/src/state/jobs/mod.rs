@@ -601,8 +601,7 @@ impl StateStore {
         let conn = self.read_conn();
         let sql = format!(
             "SELECT {JOB_SELECT_COLS} FROM jobs
-             WHERE status NOT IN ('Completed','Deleted') OR (status='Deleted' AND published=0 AND EXISTS
-             (SELECT 1 FROM history h WHERE h.nzo_id=jobs.nzo_id AND h.status='Deleted'))
+             WHERE status NOT IN ('Completed','Deleted') OR (status='Deleted' AND published=0)
              ORDER BY priority DESC, queue_order ASC"
         );
         let jobs = query_rows(&conn, &sql, [], row_to_job)?;

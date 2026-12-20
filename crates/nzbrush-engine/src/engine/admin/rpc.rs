@@ -46,22 +46,36 @@ impl NzbEngine {
         if !self.store.delete_history_item(id)? {
             return Ok(false);
         }
-        // Only soft-deleted groups retain a temporary directory. The published
-        // output of successful or failed jobs always belongs to the user.
         if record.status == "Deleted" {
-            let cfg = self.config_snapshot();
-            if let Some(job) = self.store.get_job(id)? {
-                if job.status == JobStatus::Deleted
-                    && !job.published
-                    && job.work_dir == cfg.download_dir.join(id)
-                    && !job.work_dir.is_symlink()
-                    && Path::new(id).file_name() == Some(id.as_ref())
-                {
-                    let _ = self.delete_record_target_fs(&cfg, id, Some(&job.work_dir), None);
-                }
-            }
+            self.sweep_rpc_retired()?;
         }
         Ok(true)
+    }
+
+    pub(in crate::engine) fn sweep_rpc_retired(&self) -> Result<()> {
+        let cfg = self.config_snapshot();
+        for id in self.store.rpc_retired_jobs()? {
+            let Some(job) = self.store.get_job(&id)? else {
+                continue;
+            };
+            if job.status != JobStatus::Deleted
+                || job.published
+                || !id
+                    .strip_prefix("NZBrush_nzo_")
+                    .is_some_and(|x| x.len() == 32 && x.bytes().all(|b| b.is_ascii_hexdigit()))
+                || job.work_dir != cfg.download_dir.join(&id)
+                || job.work_dir.is_symlink()
+            {
+                continue;
+            }
+            if self
+                .delete_record_target_fs(&cfg, &id, Some(&job.work_dir), None)
+                .0
+            {
+                self.store.delete_job(&id)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn rpc_return_deleted(&self, id: &str) -> Result<bool> {

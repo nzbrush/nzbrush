@@ -781,6 +781,8 @@ mod tests {
             assert_eq!(groups["result"][0]["NZBID"], *id);
         }
         assert_eq!(rpc("history", json!([false])).await["result"], json!([]));
+        let original = api.engine.list_active_jobs().unwrap().pop().unwrap();
+        assert!(original.work_dir.is_dir());
         let f = rpc("listfiles", json!([0, 0, id])).await["result"][0]["ID"].clone();
         for (cmd, param, target) in [
             ("GroupResume", "", id),
@@ -866,6 +868,8 @@ mod tests {
             true
         );
         assert_eq!(rpc("history", json!([true])).await["result"], json!([]));
+        assert!(api.engine.get_job(&original.nzo_id).unwrap().is_none());
+        assert!(!original.work_dir.exists());
         let again = rpc(
             "append",
             json!([
@@ -901,6 +905,30 @@ mod tests {
         );
         assert_eq!(rpc("history", json!([false])).await["result"], json!([]));
         assert_eq!(rpc("listgroups", json!([])).await["result"], json!([]));
+        let third = rpc(
+            "append",
+            json!([
+                "third.nzb",
+                STANDARD.encode(sample_nzb()),
+                "",
+                0,
+                false,
+                true
+            ]),
+        )
+        .await["result"]
+            .clone();
+        let retired = api.engine.list_active_jobs().unwrap().pop().unwrap();
+        assert_eq!(
+            rpc("editqueue", json!(["GroupDelete", "", [third]])).await["result"],
+            true
+        );
+        api.engine.state_store().purge_history().unwrap();
+        assert!(api.engine.list_orphans().unwrap().is_empty());
+        api.engine.queue_repair().unwrap();
+        assert!(!retired.work_dir.exists());
+        assert!(api.engine.get_job(&retired.nzo_id).unwrap().is_none());
+        assert!(api.engine.list_active_jobs().unwrap().is_empty());
         for (cmd, paused) in [("pausedownload", true), ("resumedownload", false)] {
             assert_eq!(rpc(cmd, json!([])).await["result"], true);
             assert_eq!(

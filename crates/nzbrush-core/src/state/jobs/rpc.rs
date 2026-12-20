@@ -1,6 +1,19 @@
 use super::*;
 
 impl StateStore {
+    /// History deletion commits before filesystem cleanup. Keep ownership until
+    /// cleanup succeeds so a crash cannot resurrect an orphaned NZB marker.
+    pub fn rpc_retired_jobs(&self) -> Result<Vec<String>> {
+        query_rows(
+            &self.read_conn(),
+            "SELECT nzo_id FROM jobs j WHERE status='Deleted' AND published=0
+            AND NOT EXISTS(SELECT 1 FROM history h WHERE h.nzo_id=j.nzo_id)
+            AND NOT EXISTS(SELECT 1 FROM job_payloads p WHERE p.nzo_id=j.nzo_id)",
+            [],
+            |r| r.get(0),
+        )
+    }
+
     pub fn rpc_pp_params(&self, id: &str) -> Result<Vec<(String, String)>> {
         query_rows(
             &self.read_conn(),
