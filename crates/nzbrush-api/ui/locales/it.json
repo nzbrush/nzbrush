@@ -1573,5 +1573,9 @@
   "Score (higher first)": "Punteggio (decrescente)",
   "Standby": "In attesa",
   "Try next candidate": "Prova la prossima alternativa",
-  "Reject this version and allow the next candidate? Existing files will be kept.": "Scartare questa versione e consentire la prossima? I file esistenti saranno conservati."
+  "Reject this version and allow the next candidate? Existing files will be kept.": "Scartare questa versione e consentire la prossima? I file esistenti saranno conservati.",
+  "Merge jobs": "Unisci attività",
+  "Split out selected files": "Separa i file selezionati",
+  "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "Sostituire la selezione con attività in pausa con nuovi ID? Solo attività in pausa non avviate, con impostazioni uguali e file multimediali o documenti indipendenti.",
+  "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "Verifica la selezione. Solo attività in pausa prima di iniziare, con impostazioni uguali e documenti o media indipendenti. Niente password, archivi o PAR2."
 }

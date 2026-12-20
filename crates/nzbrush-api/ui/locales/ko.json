@@ -1573,5 +1573,9 @@
   "Score (higher first)": "점수(높은 순)",
   "Standby": "대기 중",
   "Try next candidate": "다음 후보 시도",
-  "Reject this version and allow the next candidate? Existing files will be kept.": "이 버전을 제외하고 다음 후보를 허용할까요? 기존 파일은 유지됩니다."
+  "Reject this version and allow the next candidate? Existing files will be kept.": "이 버전을 제외하고 다음 후보를 허용할까요? 기존 파일은 유지됩니다.",
+  "Merge jobs": "작업 병합",
+  "Split out selected files": "선택한 파일 분리",
+  "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.": "새 ID의 일시 중지된 작업으로 바꿀까요? 설정이 같고 시작 전 일시 중지된 작업의 독립 미디어나 문서만 지원합니다.",
+  "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.": "선택을 확인하세요. 설정이 같고 시작 전 일시 중지된 독립 미디어나 문서만 지원합니다. 암호, 압축 파일 및 PAR2는 지원하지 않습니다."
 }

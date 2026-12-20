@@ -218,6 +218,8 @@
     if (selBar) {
       const n = st.selectedQueueIds.size;
       selBar.hidden = n === 0;
+      const merge = document.getElementById("btn-q-merge");
+      if (merge) merge.disabled = n < 2 || n > 32;
       const cnt = document.getElementById("queue-sel-count");
       if (cnt) cnt.textContent = I18N.t("{n} jobs selected", { n });
       syncQueueBatchControls(st.cats);
@@ -369,6 +371,13 @@
     renderFilesDrawer();
   }
 
+  function syncSplitAction() {
+    const button = document.getElementById("btn-files-split");
+    if (!button) return;
+    const count = APP.state.selectedFileIds.size;
+    button.disabled = !count || count >= (APP.state.openFilesData || []).length;
+  }
+
   function renderFilesDrawer() {
     const st = APP.state;
     const drawer = document.getElementById("files-drawer");
@@ -378,6 +387,7 @@
       return;
     }
     drawer.hidden = false;
+    syncSplitAction();
     const titleEl = document.getElementById("files-job-id");
     if (titleEl) titleEl.textContent = st.openFilesJobId;
     const skipSel = document.getElementById("btn-files-delete-sel");
@@ -956,6 +966,49 @@
       await APP.refreshActiveView(true);
     });
 
+    function reshapeQueue(split, triggerEl) {
+      const st = APP.state;
+      const ids = split ? [st.openFilesJobId] : Array.from(st.selectedQueueIds);
+      const files = Array.from(st.selectedFileIds);
+      if (split ? !ids[0] || !files.length : ids.length < 2) {
+        APP.showToast(I18N.t("reshapeConflict"), "warn");
+        return;
+      }
+      const identity = APP.getIdentitySeq();
+      const title = split ? I18N.t("queueSplit") : I18N.t("queueMerge");
+      const body = document.createElement("p");
+      body.textContent = I18N.t("reshapeConfirm");
+      APP.openModal({
+        title,
+        triggerEl,
+        bodyEl: body,
+        actions: [
+          { label: I18N.t("cancel"), className: "secondary" },
+          { label: title, className: "primary", onClick: async () => {
+            if (identity !== APP.getIdentitySeq()) return;
+            const params = { name: split ? "split" : "merge", value: ids.join(",") };
+            if (split) params.nzf_ids = files.join(",");
+            const r = await APP.apiRequest("reshape_queue", params, { method: "POST" });
+            if (identity !== APP.getIdentitySeq()) return;
+            if (!r.ok) {
+              APP.showToast(r.data?.error_code === "reshape_conflict" ? I18N.t("reshapeConflict") : r.error, "danger", true);
+            } else {
+              ids.forEach((id) => st.selectedQueueIds.delete(id));
+              if (ids.includes(st.openFilesJobId)) {
+                st.selectedFileIds.clear();
+                st.openFilesJobId = null;
+                st.openFilesData = null;
+                renderFilesDrawer();
+              }
+            }
+            await APP.refreshActiveView(true);
+          } },
+        ],
+      });
+    }
+    document.getElementById("btn-q-merge")?.addEventListener("click", (ev) => reshapeQueue(false, ev.currentTarget));
+    document.getElementById("btn-files-split")?.addEventListener("click", (ev) => reshapeQueue(true, ev.currentTarget));
+
     // Files drawer controls
     document.getElementById("btn-close-files").addEventListener("click", () => {
       APP.state.openFilesJobId = null;
@@ -1004,6 +1057,7 @@
       if (chk) {
         if (chk.checked) APP.state.selectedFileIds.add(chk.dataset.nzfId);
         else APP.state.selectedFileIds.delete(chk.dataset.nzfId);
+        syncSplitAction();
         return;
       }
       const btn = ev.target.closest("button[data-f-act]");
