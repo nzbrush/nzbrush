@@ -488,6 +488,7 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
                 "ScriptStatus":stage(ran("Script")),"ScriptStatuses":[],
                 "DeleteStatus":if deleted {"MANUAL"}else{"NONE"},"MarkStatus":"NONE",
                 "UrlStatus":"NONE",
+                "Health":if ok {1000}else{0},"CriticalHealth":1000,
             });
             sizes(&mut row, "FileSize", item.bytes);
             rows.push(row);
