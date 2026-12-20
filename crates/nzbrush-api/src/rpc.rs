@@ -1175,8 +1175,20 @@ mod tests {
         assert_eq!(new_group["NZBID"], second);
         assert_eq!(new_group["Parameters"][0]["Value"], "music");
         assert_eq!(rpc("history", json!([false])).await["result"], json!([]));
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!("2"),
+            json!(1.5),
+            json!(2147483648u64),
+        ] {
+            assert!(
+                rpc("editqueue", json!(["GroupFinalDelete", 0, "", bad])).await["error"]
+                    .is_object()
+            );
+        }
         assert_eq!(
-            rpc("editqueue", json!(["GroupFinalDelete", "", [second]])).await["result"],
+            rpc("editqueue", json!(["GroupFinalDelete", 0, "", second])).await["result"],
             true
         );
         assert_eq!(rpc("history", json!([false])).await["result"], json!([]));

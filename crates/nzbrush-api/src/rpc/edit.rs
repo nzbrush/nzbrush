@@ -12,8 +12,14 @@ pub(super) struct Edit {
 
 pub(super) fn parse(args: &[Value]) -> Option<Edit> {
     let (command, param, offset, ids) = match args {
-        [cmd, param, Value::Array(ids)] => (cmd, param, None, ids),
-        [cmd, offset, param, Value::Array(ids)] => {
+        [cmd, param, Value::Array(ids)] => (cmd, param, None, ids.as_slice()),
+        [cmd, offset, param, target] => {
+            // Arr uses the legacy four-argument form with a scalar NZBID.
+            let ids = match target {
+                Value::Array(ids) => ids.as_slice(),
+                Value::Number(_) => std::slice::from_ref(target),
+                _ => return None,
+            };
             (cmd, param, Some(i32::try_from(offset.as_i64()?).ok()?), ids)
         }
         _ => return None,
