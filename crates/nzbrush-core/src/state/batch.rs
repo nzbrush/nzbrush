@@ -692,7 +692,7 @@ mod tests {
                         jiff::Timestamp::from_second(123).unwrap(),
                         &jiff::tz::TimeZone::UTC,
                     );
-                    v.record(123, 4096, 8, 3);
+                    v.record(123, 123, 4096, 8, 3);
                     v
                 },
                 server_name: "legacy-srv".into(),
@@ -710,7 +710,10 @@ mod tests {
         let reopened = StateStore::open(&db_path).unwrap();
         let after_reopen = reopened.list_server_stats().unwrap();
         assert_eq!(after_reopen.len(), 1);
-        assert_eq!(after_reopen[0].volumes.series(123).days, [[4096, 8, 3]]);
+        assert_eq!(
+            after_reopen[0].volumes.series(123, 123).days,
+            [[4096, 8, 3]]
+        );
         assert_eq!(after_reopen[0].articles_failed, 3);
         assert_eq!(after_reopen[0].articles_missing, 0);
         assert_eq!(after_reopen[0].articles_unclassified, 2);

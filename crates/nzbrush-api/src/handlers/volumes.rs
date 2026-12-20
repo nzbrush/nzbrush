@@ -24,7 +24,8 @@ pub(crate) fn render(
     let stats = engine.server_stats();
     let ts = jiff::Timestamp::now();
     let now = ts.as_second();
-    let local = local_second(ts, &nzbrush_core::schedule::local_timezone());
+    let zone = nzbrush_core::schedule::local_timezone();
+    let local = local_second(ts, &zone);
     let mut counters = vec![(String::new(), 0u64)];
     for name in names {
         let stat = stats.iter().find(|s| s.server_name == name);
@@ -50,7 +51,7 @@ pub(crate) fn render(
         .map(|(name, _)| {
             stats.iter().find(|s| &s.server_name == name).map_or_else(
                 || (now, VolumeSeries::empty(today, today)),
-                |s| (s.volumes.since, s.volumes.series(local)),
+                |s| (s.volumes.since, s.volumes.series(local, now)),
             )
         })
         .collect();
@@ -105,7 +106,20 @@ pub(crate) fn render(
         rows.push(row);
     }
     if compact {
-        Some(json!({"local_second":local,"series":rows}))
+        // Supply server-clock labels separately from elapsed positions across DST.
+        let labels = WINDOWS.map(|(step, len)| {
+            let last = now - local.rem_euclid(step);
+            (0..len)
+                .rev()
+                .map(|i| {
+                    let stamp = last - i as i64 * step;
+                    jiff::Timestamp::from_second(stamp)
+                        .map(|t| local_second(t, &zone))
+                        .unwrap_or(stamp)
+                })
+                .collect::<Vec<_>>()
+        });
+        Some(json!({"local_second":local,"labels":labels,"series":rows}))
     } else {
         Some(Value::Array(rows))
     }

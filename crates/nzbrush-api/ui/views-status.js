@@ -365,7 +365,7 @@
         const start = daily ? Math.max(0, end - 30) : 0;
         const points = values.slice(start, end).map(v => daily ? v[0] : v);
         const first = daily ? row.first + start : Math.floor(data.local_second / width) - points.length + 1;
-        const date = i => new Date((first + i) * width * 1000).toISOString().slice(daily ? 0 : 11, daily ? 10 : unit ? 16 : 19);
+        const date = i => new Date((data.labels?.[unit]?.[i] ?? (first + i) * width) * 1000).toISOString().slice(daily ? 0 : 11, daily ? 10 : unit ? 16 : 19);
         older.hidden = newer.hidden = !daily;
         older.disabled = !start;
         newer.disabled = !page;

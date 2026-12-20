@@ -419,7 +419,7 @@ impl ProviderStats {
 
     pub(super) fn record_bytes_at(&self, bytes: u64, ts: Timestamp) {
         let mut volumes = self.volumes.lock();
-        volumes.record(local_second(ts, &self.zone), bytes, 0, 0);
+        volumes.record(local_second(ts, &self.zone), ts.as_second(), bytes, 0, 0);
         self.bytes_total.fetch_add(bytes, Ordering::Relaxed);
         // Release before taking period_rollover (reset takes period_rollover first).
         drop(volumes);
@@ -464,19 +464,22 @@ impl ProviderStats {
 
     pub(super) fn record_article_success(&self) {
         let mut volumes = self.volumes.lock();
-        volumes.record(local_second(Timestamp::now(), &self.zone), 0, 1, 0);
+        let ts = Timestamp::now();
+        volumes.record(local_second(ts, &self.zone), ts.as_second(), 0, 1, 0);
         self.articles_success.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_article_failed(&self) {
         let mut volumes = self.volumes.lock();
-        volumes.record(local_second(Timestamp::now(), &self.zone), 0, 0, 1);
+        let ts = Timestamp::now();
+        volumes.record(local_second(ts, &self.zone), ts.as_second(), 0, 0, 1);
         self.articles_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_article_missing(&self) {
         let mut volumes = self.volumes.lock();
-        volumes.record(local_second(Timestamp::now(), &self.zone), 0, 0, 1);
+        let ts = Timestamp::now();
+        volumes.record(local_second(ts, &self.zone), ts.as_second(), 0, 0, 1);
         self.articles_failed.fetch_add(1, Ordering::Relaxed);
         self.articles_missing.fetch_add(1, Ordering::Relaxed);
     }
@@ -814,7 +817,7 @@ mod tests {
         let at = local_second(Timestamp::now(), &stats.zone);
         assert_eq!(
             snap.volumes
-                .series(at)
+                .series(at, ts.as_second())
                 .days
                 .iter()
                 .map(|d| d[1])
@@ -823,7 +826,7 @@ mod tests {
         );
         assert_eq!(
             snap.volumes
-                .series(at)
+                .series(at, ts.as_second())
                 .days
                 .iter()
                 .map(|d| d[2])
@@ -859,7 +862,7 @@ mod tests {
         assert_eq!(
             after_period
                 .volumes
-                .series(local_second(ts, &rehydrated.zone))
+                .series(local_second(ts, &rehydrated.zone), ts.as_second())
                 .rings[0]
                 .iter()
                 .sum::<u64>(),
@@ -878,7 +881,7 @@ mod tests {
         assert_eq!(
             after_all
                 .volumes
-                .series(local_second(ts, &rehydrated.zone))
+                .series(local_second(ts, &rehydrated.zone), ts.as_second())
                 .rings[0]
                 .iter()
                 .sum::<u64>(),
