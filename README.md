@@ -272,6 +272,12 @@ Sub-day time series are unavailable. `resetservervolume` accepts a server ID
 `viewfeed` lists retained feed entries. `previewfeed` evaluates the supplied
 HTTP(S) feed and filters without adding jobs. It skips caching and rejects
 script requests. Both methods omit download URLs to protect credentials.
+Read-only diagnostics include `sysinfo` (OS and CPU architecture) and
+`systemhealth` (storage, servers and feeds). `loadextensions(false)` lists the
+startup script inventory and `loadextensions(true)` inventories local files
+again without executing them. The result omits paths and script contents.
+`logscript` returns up to 1,000 script exit summaries without output or arguments.
+`logupdate` is empty because NZBrush has no integrated updater.
 Use file IDs from `listfiles` for file commands and NZBIDs for group commands.
 GroupDelete retains the private work for HistoryReturn. GroupFinalDelete skips
 retention. HistoryDelete hides a record and HistoryFinalDelete removes it.

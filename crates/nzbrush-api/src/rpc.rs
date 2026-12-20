@@ -19,6 +19,7 @@ use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
+pub(crate) mod diagnostics;
 mod edit;
 mod inspect;
 mod management;
@@ -140,8 +141,7 @@ pub(crate) async fn handle(
         {
             return StatusCode::FORBIDDEN.into_response();
         }
-        let Some(result) = management::run(state.engine.clone(), &cfg, method, args, epoch).await
-        else {
+        let Some(result) = management::run(&state, &cfg, method, args, epoch).await else {
             return bad();
         };
         return Json(json!({"version":"1.1","id":id,"result":result})).into_response();
@@ -958,6 +958,33 @@ mod tests {
         .await
         .get("error")
         .is_some());
+        let info = rpc("sysinfo", json!([])).await;
+        assert_eq!(info["result"]["CPU"]["Arch"], std::env::consts::ARCH);
+        assert_eq!(info["result"]["Network"]["PublicIP"], "");
+        let report = rpc("systemhealth", json!([])).await;
+        assert!(report["result"]["Sections"].is_array());
+        assert!(!report
+            .to_string()
+            .contains(&api.path().to_string_lossy().to_string()));
+        assert_eq!(rpc("logupdate", json!([0, 5])).await["result"], json!([]));
+        assert_eq!(rpc("logscript", json!([0, 5])).await["result"], json!([]));
+        assert!(rpc("logscript", json!([1, 1])).await.get("error").is_some());
+        api.engine
+            .insert_script_log(&nzbrush_core::state::ScriptLogRecord {
+                id: 0,
+                nzo_id: "job".into(),
+                script_name: "/private/script".into(),
+                stage: "post".into(),
+                exit_code: 2,
+                output: "test-api-key".into(),
+                started_at: 1,
+                finished_at: 2,
+            })
+            .unwrap();
+        let log = rpc("logscript", json!([0, 1])).await;
+        assert_eq!(log["result"][0]["Time"], 2);
+        assert!(!log.to_string().contains("/private/script"));
+        assert!(rpc("loadextensions", json!([false])).await["result"].is_array());
         let volumes = rpc("servervolumes", json!([])).await;
         assert_eq!(volumes["result"][1]["ServerID"], 1);
         assert_eq!(

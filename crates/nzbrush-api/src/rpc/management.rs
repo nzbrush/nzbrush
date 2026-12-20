@@ -4,6 +4,9 @@ use nzbrush_core::config::{Config, ServerConfig, TlsVerifyLevel};
 
 pub(super) fn mode(method: &str) -> Option<&'static str> {
     Some(match method {
+        "sysinfo" | "systemhealth" => "status",
+        "logscript" | "logupdate" => "get_logs",
+        "loadextensions" => "get_scripts",
         "servervolumes" => "server_stats",
         "resetservervolume" => "reset_server_stats",
         "editserver" => "set_server",
@@ -16,13 +19,44 @@ pub(super) fn mode(method: &str) -> Option<&'static str> {
 }
 
 pub(super) async fn run(
-    engine: Arc<NzbEngine>,
+    state: &ApiState,
     cfg: &Config,
     method: &str,
     args: &[Value],
     epoch: u64,
 ) -> Option<Value> {
+    let engine = state.engine.clone();
     match (method, args) {
+        ("loadextensions", [Value::Bool(false)]) => Some(state.aux.startup_extensions.clone()),
+        ("sysinfo", []) => Some(diagnostics::info()),
+        ("systemhealth", []) | ("loadextensions", [Value::Bool(true)]) => {
+            let cfg = cfg.clone();
+            let health = method == "systemhealth";
+            tokio::task::spawn_blocking(move || {
+                if health {
+                    diagnostics::health(&cfg)
+                } else {
+                    diagnostics::extensions(&cfg)
+                }
+            })
+            .await
+            .ok()
+        }
+        ("logscript" | "logupdate", [from, last]) if inspect::valid("log", args) => {
+            // NZBrush has no integrated updater or update log.
+            if method == "logupdate" {
+                return Some(json!([]));
+            }
+            let from = from.as_u64()?;
+            let last = last.as_u64()?;
+            let entries = tokio::task::spawn_blocking(move || {
+                engine.state_store().script_outcomes(from, last)
+            })
+            .await
+            .ok()?
+            .ok()?;
+            Some(Value::Array(entries.into_iter().map(|(id,time,code)|json!({"ID":id,"Time":time,"Kind":"INFO","Text":format!("Script exited with code {code}")})).collect()))
+        }
         ("configtemplates", [] | [Value::Bool(_)]) => Some(
             json!([{"Name":"","DisplayName":"NZBrush","Template":"### DOWNLOAD ###\n# Download limit in KiB/s (0 disables throttling).\nDownloadRate=0\n"}]),
         ),

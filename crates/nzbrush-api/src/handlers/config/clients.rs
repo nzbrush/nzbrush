@@ -110,7 +110,16 @@ async fn scoped_client_lifecycle() {
             .send()
     };
     assert_eq!(rpc("listgroups").await.unwrap().status(), 200);
-    assert_eq!(rpc("config").await.unwrap().status(), 403);
+    for method in [
+        "config",
+        "sysinfo",
+        "systemhealth",
+        "loadextensions",
+        "logscript",
+        "logupdate",
+    ] {
+        assert_eq!(rpc(method).await.unwrap().status(), 403);
+    }
     let changed = api
         .post_form_json(
             "mode=update_client",

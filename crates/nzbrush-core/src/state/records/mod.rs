@@ -457,6 +457,27 @@ impl StateStore {
         Ok(())
     }
 
+    /// RPC exposes numeric outcomes only. Script names, arguments and output
+    /// can contain arbitrary user data and are deliberately not selected.
+    pub fn script_outcomes(&self, from: u64, last: u64) -> Result<Vec<(i64, i64, i32)>> {
+        let conn = self.read_conn();
+        let sql = if last > 0 {
+            "SELECT id,finished_at,exit_code FROM script_logs ORDER BY id DESC LIMIT ?2"
+        } else {
+            "SELECT id,finished_at,exit_code FROM script_logs WHERE id>=?1 ORDER BY id LIMIT ?2"
+        };
+        let mut rows = query_rows(
+            &conn,
+            sql,
+            params![from, if last > 0 { last.min(1000) } else { 1000 }],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if last > 0 {
+            rows.reverse()
+        }
+        Ok(rows)
+    }
+
     pub fn get_script_logs(&self, nzo_id: &str) -> Result<Vec<ScriptLogRecord>> {
         let conn = self.read_conn();
         query_rows(

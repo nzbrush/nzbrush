@@ -54,6 +54,7 @@ pub struct WebSession {
 
 /// Shared auxiliary runtime stores grouped behind one `Arc` to keep [`ApiState`] compact.
 pub struct ApiAuxState {
+    pub(crate) startup_extensions: serde_json::Value,
     started_at: Instant,
     pub(crate) https: https::Runtime,
     pub indexer_caps_cache: Mutex<crate::search_cache::IndexerCapsCache>,
@@ -93,6 +94,7 @@ impl ApiState {
     /// Use the host's monotonic start time, including startup before binding the API.
     pub fn with_start_time(engine: Arc<NzbEngine>, started_at: Instant) -> Self {
         let https = https::Runtime::new(engine.listener_https().clone());
+        let startup_extensions = rpc::diagnostics::extensions(&engine.config_snapshot());
         Self {
             engine,
             sabconnect_compat: false,
@@ -110,6 +112,7 @@ impl ApiState {
             search_tokens: Arc::new(Mutex::new(crate::search_tokens::SearchTokenStore::new())),
             search_cache: Arc::new(Mutex::new(crate::search_cache::SearchResultCache::new())),
             aux: Arc::new(ApiAuxState {
+                startup_extensions,
                 started_at,
                 https,
                 indexer_caps_cache: Mutex::new(crate::search_cache::IndexerCapsCache::new()),

@@ -1,0 +1,171 @@
+//! Read-only diagnostics. No shell commands, external address probes or script contents.
+use super::*;
+use nzbrush_core::config::{Config, ScheduleAction, TlsVerifyLevel};
+
+pub(super) fn info() -> Value {
+    json!({
+        "OS":{"Name":std::env::consts::OS,"Version":""},
+        "CPU":{"Arch":std::env::consts::ARCH,"Model":""},
+        "Network":{"PublicIP":"","PrivateIP":""},"Tools":[],"Libraries":[]
+    })
+}
+
+pub(super) fn health(cfg: &Config) -> Value {
+    let mut alerts = vec![];
+    let mut sections = vec![];
+    let mut section = |name: &str, checks: Vec<(String, &str, &str)>| {
+        let mut options = vec![];
+        for (option, severity, message) in checks {
+            let row = json!({"Name":option,"Status":{"Severity":severity,"Message":message}});
+            if severity != "Ok" {
+                alerts.push(row.clone())
+            }
+            options.push(row)
+        }
+        sections.push(json!({"Name":name,"Alerts":[],"Options":options,"Subsections":[]}));
+    };
+    let mut paths = vec![];
+    for (option, path, min) in [
+        ("InterDir", &cfg.download_dir, cfg.min_free_space_bytes),
+        ("DestDir", &cfg.complete_dir, cfg.complete_free),
+    ] {
+        let (free, total) = crate::handlers::query_disk_space_bytes(path);
+        let (severity, message) = if path.is_file() {
+            ("Error", "Expected a directory.")
+        } else if total == 0 {
+            ("Warning", "Storage capacity unavailable.")
+        } else if free == 0 || free < min {
+            ("Error", "Insufficient free space.")
+        } else {
+            ("Ok", "")
+        };
+        paths.push((option.into(), severity, message));
+    }
+    section("Paths", paths);
+    let mut servers = vec![];
+    let mut enabled = false;
+    for (i, s) in cfg.servers.iter().enumerate().filter(|(_, s)| s.enabled) {
+        enabled = true;
+        let (severity, message) = if s.host.trim().is_empty() || s.port == 0 || s.connections == 0 {
+            ("Error", "Missing host, port or connections.")
+        } else if s.ssl && matches!(s.ssl_verify, TlsVerifyLevel::Disabled) {
+            ("Warning", "Certificate verification disabled.")
+        } else if !s.ssl && !s.password.is_empty() {
+            ("Warning", "Credentials sent without TLS.")
+        } else {
+            ("Ok", "")
+        };
+        servers.push((format!("Server{}", i + 1), severity, message));
+    }
+    if !enabled {
+        servers.push((
+            "Server1.Active".into(),
+            "Warning",
+            "No enabled news server.",
+        ))
+    }
+    section("NewsServers", servers);
+    let mut feeds = vec![];
+    for (i, f) in cfg.rss_feeds.iter().enumerate().filter(|(_, f)| f.enabled) {
+        let (severity, message) = if f.effective_uris().is_empty() {
+            ("Error", "Missing feed URL.")
+        } else if !f.cert_verification {
+            ("Warning", "Certificate verification disabled.")
+        } else {
+            ("Ok", "")
+        };
+        feeds.push((format!("Feed{}", i + 1), severity, message))
+    }
+    section("Feeds", feeds);
+    let status = if alerts.iter().any(|a| a["Status"]["Severity"] == "Error") {
+        "Error"
+    } else if alerts.is_empty() {
+        "Ok"
+    } else {
+        "Warning"
+    };
+    json!({"Status":status,"Sections":sections,"Alerts":alerts})
+}
+
+pub(crate) fn extensions(cfg: &Config) -> Value {
+    let Some(dir) = cfg.script_dir.as_ref() else {
+        return json!([]);
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return json!([]);
+    };
+    let secrets = rpc_secrets(cfg);
+    let mut rows = std::collections::BTreeMap::new();
+    for entry in entries.flatten().take(4096) {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.')
+            || name.trim() != name
+            || name.chars().any(char::is_control)
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            || nzbrush_engine::scripts::resolve_script_path(cfg, &name).is_err()
+            || scrub_secrets_in_text(&name, &secrets) != name
+        {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !entry
+                .metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            {
+                continue;
+            }
+        }
+        let feed = cfg
+            .rss_feeds
+            .iter()
+            .any(|f| f.feed_script.as_ref() == Some(&name));
+        let scheduled = cfg
+            .schedules
+            .iter()
+            .any(|task| matches!(&task.action,ScheduleAction::Process{program} if program==&name));
+        let queue = cfg.end_queue_script.as_ref() == Some(&name);
+        let scan = cfg.pre_script.as_ref() == Some(&name);
+        let post = (!feed && !scheduled && !queue && !scan)
+            || cfg
+                .categories
+                .iter()
+                .any(|c| c.script.as_ref() == Some(&name))
+            || cfg.postproc_success_scripts.contains(&name)
+            || cfg.postproc_failure_scripts.contains(&name);
+        rows.insert(name.clone(),json!({"Entry":name,"Location":"","RootDir":"","Name":name,"DisplayName":name,
+            "About":"","Author":"","Homepage":"","License":"","Version":"","NZBGetMinVersion":"",
+            "PostScript":post,"FeedScript":feed,"ScanScript":scan,"QueueScript":queue,"SchedulerScript":scheduled,
+            "QueueEvents":"","TaskTime":"","Description":[],"Requirements":[],"Options":[],"Commands":[],"Sections":[]}));
+    }
+    Value::Array(rows.into_values().collect())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn local_inventory_hides_secrets_and_never_executes_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.script_dir = Some(tmp.path().into());
+    cfg.api_key = "private-sentinel".into();
+    for name in ["visible.sh", "private-sentinel.sh", ".hidden"] {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, b"#!/bin/sh\nexit 1").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    symlink("visible.sh", tmp.path().join("linked.sh")).unwrap();
+    let result = extensions(&cfg);
+    assert_eq!(result.as_array().unwrap().len(), 1);
+    assert_eq!(result[0]["Entry"], "visible.sh");
+    assert_eq!(result[0]["RootDir"], "");
+    cfg.servers.clear();
+    assert!(health(&cfg)["Alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["Name"] == "Server1.Active"));
+}
