@@ -95,3 +95,13 @@ fn nzbget_conf_does_not_expand_secrets_or_bad_paths() {
     assert!(r.imported_categories.is_empty());
     assert!(r.warnings.len() >= 3);
 }
+
+#[test]
+fn import_nzbget_short_rule_options() {
+    let (cfg,_)=parse("Feed1.URL=https://example.test/feed\nFeed1.Filter=O(m:a,r:-50): 720p % A(p:y,r:50,m:f): orbit");
+    let rules = &cfg.rss_feeds[0].filters;
+    assert_eq!(rules[0].dupe_mode, Some(DupeMode::All));
+    assert_eq!(rules[0].priority, Some(Priority::Low));
+    assert_eq!(rules[1].dupe_mode, Some(DupeMode::Force));
+    assert_eq!(rules[1].priority, Some(Priority::Paused));
+}
