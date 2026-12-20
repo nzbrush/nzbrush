@@ -1086,6 +1086,7 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
         .to_ascii_lowercase();
     let action = match action_s.as_str() {
         "accept" => RssFilterAction::Accept,
+        "accept_expression" => RssFilterAction::AcceptExpression,
         "reject" => RssFilterAction::Reject,
         "requires" => RssFilterAction::Requires,
         "requires_cat" => RssFilterAction::RequiresCat,
@@ -1095,7 +1096,7 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
         "from_season_episode" => RssFilterAction::FromSeasonEpisode,
         _ => {
             return Err(format!(
-                "Unknown RSS filter action '{action_s}' (expected accept, reject, requires, requires_cat, min_size, max_size, max_age, or from_season_episode)"
+                "Unknown RSS filter action '{action_s}' (expected accept, accept_expression, reject, requires, requires_cat, min_size, max_size, max_age, or from_season_episode)"
             ));
         }
     };
@@ -1104,6 +1105,9 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
         .and_then(|x| x.as_str())
         .ok_or_else(|| "RSS filter rule missing string 'pattern'".to_string())?
         .to_string();
+    if matches!(action, RssFilterAction::AcceptExpression) {
+        nzbrush_engine::rss::validate_rss_expression(&pattern)?;
+    }
     Ok(RssFilterRule {
         action,
         pattern,

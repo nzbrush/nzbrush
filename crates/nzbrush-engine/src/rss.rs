@@ -617,21 +617,27 @@ pub fn evaluate_rss_rules(
             continue;
         }
         match rule.action {
-            RssFilterAction::Accept => match matches_text_pattern(&entry.title, &rule.pattern) {
-                Ok(true) => {
-                    return RssEvalOutcome {
-                        accepted: true,
-                        matched_rule_index: Some(idx),
-                        category: rule.category.clone(),
-                        pp: rule.pp,
-                        script: rule.script.clone(),
-                        priority: rule.priority,
-                        warnings,
-                    };
+            RssFilterAction::Accept | RssFilterAction::AcceptExpression => {
+                match if matches!(rule.action, RssFilterAction::AcceptExpression) {
+                    rss_expression(Some(entry), &rule.pattern, now_ts)
+                } else {
+                    matches_text_pattern(&entry.title, &rule.pattern)
+                } {
+                    Ok(true) => {
+                        return RssEvalOutcome {
+                            accepted: true,
+                            matched_rule_index: Some(idx),
+                            category: rule.category.clone(),
+                            pp: rule.pp,
+                            script: rule.script.clone(),
+                            priority: rule.priority,
+                            warnings,
+                        };
+                    }
+                    Ok(false) => {}
+                    Err(w) => warnings.push(w),
                 }
-                Ok(false) => {}
-                Err(w) => warnings.push(w),
-            },
+            }
             RssFilterAction::Reject => match matches_text_pattern(&entry.title, &rule.pattern) {
                 Ok(true) => return RssEvalOutcome::rejected(Some(idx), warnings),
                 Ok(false) => {}
@@ -684,6 +690,72 @@ pub fn evaluate_rss_rules(
     RssEvalOutcome::rejected(None, warnings)
 }
 
+/// Expressions use OR of AND clauses. Text predicates retain the existing
+/// wildcard and regex syntax. Do not allow querying signed URL fields.
+pub fn validate_rss_expression(pattern: &str) -> std::result::Result<(), String> {
+    rss_expression(None, pattern, 0).map(|_| ())
+}
+
+fn rss_expression(
+    entry: Option<&ParsedRssEntry>,
+    pattern: &str,
+    now: i64,
+) -> std::result::Result<bool, String> {
+    if pattern.len() > 2048 {
+        return Err("RSS expression exceeds 2048 bytes".into());
+    }
+    let mut terms = 0;
+    let mut matched = false;
+    for group in pattern.split("||") {
+        let mut accepted = true;
+        for term in group.split("&&") {
+            terms += 1;
+            if terms > 32 {
+                return Err("RSS expression exceeds 32 terms".into());
+            }
+            let term = term.trim();
+            let (negated, body) = term
+                .strip_prefix('!')
+                .map_or((false, term), |s| (true, s.trim()));
+            let (field, value) = body
+                .split_once(':')
+                .filter(|(_, v)| !v.trim().is_empty())
+                .ok_or("Expected field:value in RSS expression")?;
+            let value = value.trim();
+            let condition = match field.trim() {
+                "title" => matches_text_pattern(entry.map_or("", |e| &e.title), value)?,
+                "category" => {
+                    matches_text_pattern(entry.map_or("", |e| &e.category), value)?
+                        && entry.is_some_and(|e| !e.category.is_empty())
+                }
+                size @ ("min_size" | "max_size") => {
+                    let bytes = parse_size_spec(value)
+                        .filter(|n| *n > 0 && *n < u64::MAX)
+                        .ok_or("Invalid RSS size")?;
+                    entry.is_some_and(|e| {
+                        e.size_bytes > 0
+                            && if size == "min_size" {
+                                e.size_bytes >= bytes
+                            } else {
+                                e.size_bytes <= bytes
+                            }
+                    })
+                }
+                "max_age" => {
+                    let secs = parse_age_spec(value)
+                        .filter(|n| *n > 0)
+                        .ok_or("Invalid RSS age")?;
+                    entry.is_some_and(|e| e.pub_date > 0 && now.saturating_sub(e.pub_date) <= secs)
+                }
+                _ => return Err("Expected title, category, min_size, max_size or max_age".into()),
+            };
+            accepted &= condition != negated;
+        }
+        matched |= accepted;
+    }
+    Ok(matched)
+}
+
 fn matches_text_pattern(text: &str, pattern: &str) -> std::result::Result<bool, String> {
     let p = pattern.trim();
     if p.is_empty() || p == "*" {
@@ -721,13 +793,13 @@ fn parse_size_spec(s: &str) -> Option<u64> {
 fn parse_age_spec(s: &str) -> Option<i64> {
     let t = s.trim().to_ascii_lowercase();
     if let Some(n) = t.strip_suffix('d') {
-        Some(n.trim().parse::<i64>().ok()? * 86_400)
+        n.trim().parse::<i64>().ok()?.checked_mul(86_400)
     } else if let Some(n) = t.strip_suffix('h') {
-        Some(n.trim().parse::<i64>().ok()? * 3_600)
+        n.trim().parse::<i64>().ok()?.checked_mul(3_600)
     } else if let Some(n) = t.strip_suffix('m') {
-        Some(n.trim().parse::<i64>().ok()? * 60)
+        n.trim().parse::<i64>().ok()?.checked_mul(60)
     } else {
-        Some(t.parse::<i64>().ok()? * 86_400)
+        t.parse::<i64>().ok()?.checked_mul(86_400)
     }
 }
 
@@ -1521,4 +1593,15 @@ mod tests {
             ]
         );
     }
+}
+
+#[test]
+fn rss_expressions_check_every_term_and_and_before_or() {
+    let e=parse_rss_xml("<rss><channel><item><title>Show.1080p</title><link>https://example.test/show</link><category>TV</category></item></channel></rss>").unwrap();
+    let matches = |p| rss_expression(Some(&e[0]), p, 100);
+    assert!(matches("title:other || category:TV && !title:720p").unwrap());
+    assert!(!matches("title:other || category:TV && title:720p").unwrap());
+    assert!(matches("title:* || title:").is_err());
+    assert!(matches("max_age:999999999999999999d").is_err());
+    assert!(matches("url:anything").is_err());
 }

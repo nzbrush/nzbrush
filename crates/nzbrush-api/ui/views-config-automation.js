@@ -40,6 +40,7 @@
 
   const rssRuleActions = () => [
     ["accept", I18N.t("Accept")],
+    ["accept_expression", I18N.t("Accept by expression")],
     ["reject", I18N.t("Reject")],
     ["requires", I18N.t("Requires")],
     ["requires_cat", I18N.t("Requires Category")],
@@ -696,6 +697,7 @@
           </div>
 
           <h3>${esc(I18N.t("Ordered Filter Rules ("))}<span id="rss-rules-count">${editingRssFilters.length}</span>)</h3>
+          <p class="muted">${esc(I18N.t("Accept by expression"))}: <code>category:TV &amp;&amp; title:1080p &amp;&amp; !title:CAM || min_size:1G &amp;&amp; max_size:4G &amp;&amp; max_age:7d</code></p>
           <div id="rss-rules-list" class="stack"></div>
           <div class="row">
             <select id="rf-action">${uiOptions(rssRuleActions())}</select>

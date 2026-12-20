@@ -393,6 +393,7 @@ pub struct RssFilterRule {
 #[serde(rename_all = "snake_case")]
 pub enum RssFilterAction {
     Accept,
+    AcceptExpression,
     Reject,
     Requires,
     RequiresCat,

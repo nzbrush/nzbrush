@@ -1561,5 +1561,6 @@
   "Shared article group (skip peers on 430, 0 = off)": "來源群組（430 時略過同組伺服器，0 停用）",
   "Poll interval (minutes, 0 = inherit, minimum 15)": "檢查間隔（分鐘，0 沿用全域設定，至少 15）",
   "Category source": "分類來源",
-  "Download matching items on first poll": "首次檢查時下載符合條件的項目"
+  "Download matching items on first poll": "首次檢查時下載符合條件的項目",
+  "Accept by expression": "依運算式接受"
 }

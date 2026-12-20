@@ -1561,5 +1561,6 @@
   "Shared article group (skip peers on 430, 0 = off)": "Artikelgroep (groep overslaan bij 430, 0 = uit)",
   "Poll interval (minutes, 0 = inherit, minimum 15)": "Interval (minuten, 0 = standaard, minimaal 15)",
   "Category source": "Categoriebron",
-  "Download matching items on first poll": "Bij de eerste controle ook overeenkomsten downloaden"
+  "Download matching items on first poll": "Bij de eerste controle ook overeenkomsten downloaden",
+  "Accept by expression": "Accepteren op basis van expressie"
 }

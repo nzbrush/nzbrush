@@ -1561,5 +1561,6 @@
   "Shared article group (skip peers on 430, 0 = off)": "Groupe de sources (ignorer le groupe après 430, 0 = non)",
   "Poll interval (minutes, 0 = inherit, minimum 15)": "Intervalle (minutes, 0 = hériter, minimum 15)",
   "Category source": "Source de la catégorie",
-  "Download matching items on first poll": "Télécharger les résultats correspondants au premier relevé"
+  "Download matching items on first poll": "Télécharger les résultats correspondants au premier relevé",
+  "Accept by expression": "Accepter selon une expression"
 }
