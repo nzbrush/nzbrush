@@ -124,6 +124,7 @@ pub(crate) async fn handle(
     let mut uploaded = None;
     let mode = match method {
         "version" | "status" if args.is_empty() => "status",
+        "config" if args.is_empty() => "get_config",
         "pausedownload" | "resumedownload" if args.is_empty() => {
             if method == "pausedownload" {
                 "pause"
@@ -196,7 +197,10 @@ pub(crate) async fn handle(
     }
     let engine = state.engine.clone();
     let result = match method {
-        "version" => json!(env!("CARGO_PKG_VERSION")),
+        // Download clients negotiate the NZBGet dialect with a numeric version.
+        // Keep the application version separate from this compatibility level.
+        "version" => json!("21.1"),
+        "config" => client_config(&cfg),
         "listgroups" | "history" | "status" => {
             let operation = method.to_owned();
             let Ok(Some(value)) =
@@ -238,6 +242,55 @@ pub(crate) async fn handle(
         }
     };
     Json(json!({"version":"1.1","id":id,"result":result})).into_response()
+}
+
+// A small allowlist, never serialize the daemon configuration for this RPC.
+fn client_config(cfg: &nzbrush_core::config::Config) -> Value {
+    use nzbrush_core::category::resolve_category_dir;
+    use nzbrush_core::config::PostProcessLevel;
+    let mut rows = Vec::new();
+    let secrets = collect_config_secrets(cfg);
+    let mut push = |name: &str, value: &str| {
+        rows.push(json!({"Name":name,"Value":scrub_secrets_in_text(value,&secrets)}))
+    };
+    let unpack = |pp| {
+        if matches!(pp, PostProcessLevel::Unpack | PostProcessLevel::Delete) {
+            "yes"
+        } else {
+            "no"
+        }
+    };
+    let default = cfg.categories.iter().find(|c| c.name == "*");
+    let dir = resolve_category_dir(&cfg.complete_dir, default.map_or("", |c| &c.dir)).0;
+    push("DestDir", &dir.to_string_lossy());
+    push("AppendCategoryDir", "no");
+    push(
+        "Unpack",
+        unpack(default.and_then(|c| c.pp).unwrap_or(cfg.default_pp)),
+    );
+    if let Some(days) = cfg
+        .history_retention
+        .strip_prefix("days:")
+        .and_then(|n| n.parse::<std::num::NonZeroU32>().ok())
+    {
+        push("KeepHistory", &days.to_string());
+    }
+    for (i, cat) in cfg
+        .categories
+        .iter()
+        .filter(|c| c.name != "*" && !c.name.is_empty())
+        .enumerate()
+    {
+        let prefix = format!("Category{}", i + 1);
+        let path = resolve_category_dir(&cfg.complete_dir, &cat.dir).0;
+        push(&format!("{prefix}.Name"), &cat.name);
+        push(&format!("{prefix}.DestDir"), &path.to_string_lossy());
+        push(
+            &format!("{prefix}.Unpack"),
+            unpack(cat.pp.unwrap_or(cfg.default_pp)),
+        );
+    }
+    Value::Array(rows)
 }
 
 struct Append {
@@ -437,6 +490,39 @@ mod tests {
     use crate::handlers::tests::{sample_nzb, TestApiHarness};
 
     #[test]
+    fn config_is_a_sanitized_list_with_real_category_paths() {
+        use nzbrush_core::config::{CategoryConfig, Config, PostProcessLevel};
+        let mut cfg = Config::with_base_dir(std::path::Path::new("/lab"));
+        cfg.api_key = "private-sentinel".to_owned();
+        cfg.categories = vec![
+            CategoryConfig::default(),
+            CategoryConfig {
+                name: "tv".into(),
+                dir: "shows*".into(),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        ];
+        let rows = client_config(&cfg);
+        let field = |name: &str| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["Name"] == name)
+                .unwrap()["Value"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(field("Category1.Name"), "tv");
+        assert_eq!(field("Category1.Unpack"), "no");
+        assert_eq!(
+            std::path::Path::new(field("Category1.DestDir")),
+            cfg.complete_dir.join("shows")
+        );
+        assert!(!rows.to_string().contains("private-sentinel"));
+    }
+
+    #[test]
     fn append_score_routes_to_the_same_candidate_group() {
         let mut args = json!(["file.nzb", "YQ==", "", 0, false, false, "episode", -5, "SCORE"]);
         let opts = parse_append(&args).unwrap().params;
@@ -493,7 +579,7 @@ mod tests {
             .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(version["result"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(version["result"], "21.1");
         let rpc = |method: &str, params: Value| {
             let req = post(method, params);
             async move {
@@ -503,6 +589,16 @@ mod tests {
                 body
             }
         };
+        let config = rpc("config", json!([])).await;
+        assert!(config["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["Name"] == "DestDir"));
+        assert!(rpc("config", json!(["Server1.Password"]))
+            .await
+            .get("error")
+            .is_some());
         let add = rpc(
             "append",
             json!([
