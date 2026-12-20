@@ -11,6 +11,7 @@ macro_rules! emit_dual_log {
 mod admin;
 mod checkpoint;
 mod control;
+pub(crate) use control::hold_downloads;
 mod download;
 mod facade;
 mod ingest;
@@ -664,7 +665,8 @@ pub struct NzbEngine {
     active_download_workers: AtomicUsize,
     active_postproc_workers: AtomicUsize,
     flush_done_notify: Arc<tokio::sync::Notify>,
-    active_streams: Mutex<Vec<ActiveStreamEntry>>,
+    active_streams: Arc<Mutex<Vec<ActiveStreamEntry>>>,
+    stage_holds: Arc<AtomicUsize>,
     next_stream_id: AtomicU64,
     #[cfg(test)]
     pub(super) retry_pre_apply_hook: Mutex<Option<Arc<tokio::sync::Barrier>>>,

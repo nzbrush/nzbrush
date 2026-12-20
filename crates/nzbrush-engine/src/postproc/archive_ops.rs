@@ -404,6 +404,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     let par2_inplace = cfg.par2_inplace;
                     let par2_threads = cfg.par2_threads;
                     let par2_memory_mb = cfg.par2_memory_mb;
+                    let repair_hold = crate::engine::hold_downloads(cfg.pause_on_repair);
                     let limit = std::time::Duration::from_secs(cfg.par2_time_limit_secs.into());
                     let cancel_rep = Arc::clone(cancel);
                     let repair_start = Instant::now();
@@ -424,6 +425,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     let (repaired_set, repaired_vrep, rrep) =
                         crate::postproc::priority::spawn_blocking(move || {
                             let _enter = span.enter();
+                            let _repair_hold = repair_hold;
                             let rrep = crate::postproc::par2_helpers::timed_repair(
                                 limit,
                                 &cancel_rep,

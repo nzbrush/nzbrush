@@ -269,6 +269,7 @@ impl NzbEngine {
                 fast_lane,
             )
             .instrument(pp_span);
+            let pp = self.scope_stage_pause(pp);
             tokio::pin!(pp);
             // The stages poll `stop` themselves; the post-processing script does not, so a
             // `cancel_pp` that arrives while it runs drops the future, which kills the script.

@@ -400,7 +400,8 @@ impl NzbEngine {
             active_download_workers: AtomicUsize::new(0),
             active_postproc_workers: AtomicUsize::new(0),
             flush_done_notify: Arc::new(tokio::sync::Notify::new()),
-            active_streams: Mutex::new(Vec::new()),
+            active_streams: Arc::new(Mutex::new(Vec::new())),
+            stage_holds: Arc::new(AtomicUsize::new(0)),
             next_stream_id: AtomicU64::new(1),
             #[cfg(test)]
             retry_pre_apply_hook: Mutex::new(None),

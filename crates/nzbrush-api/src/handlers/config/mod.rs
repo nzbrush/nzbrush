@@ -869,6 +869,10 @@ fn apply_misc_setting(
             }
         }
         "ui_refresh_secs" => misc_num!(u64, ui_refresh_secs, |v: u64| v.min(3600)),
+        "sequential_postproc" => misc_bool!(sequential_postproc),
+        "pause_on_repair" => misc_bool!(pause_on_repair),
+        "pause_on_unpack" => misc_bool!(pause_on_unpack),
+        "pause_on_script" => misc_bool!(pause_on_script),
         "par2_time_limit_secs" => misc_num!(u32, par2_time_limit_secs),
         "par2_threads" => misc_num!(usize, par2_threads),
         "par2_memory_mb" => misc_num!(usize, par2_memory_mb, |v: usize| v.max(16)),

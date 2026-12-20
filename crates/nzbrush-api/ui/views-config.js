@@ -1050,7 +1050,7 @@
       [I18N.t("Download scheduling"), ["max_inflight_articles", "tail_hedging", "tail_hedge_delay_ms"]],
       [I18N.t("Disk and cache"), ["storage_io_profile", "article_cache_limit_bytes", "max_open_file_handles"]],
       [I18N.t("Verification and repair"), ["par2_streaming_verify", "par2_full_md5_verify", "par2_inplace", "par2_threads", "par2_memory_mb", "par2_time_limit_secs", "quick_check_ext_ignore"]],
-      [I18N.t("Extraction and post-processing"), ["max_concurrent_unpack", "script_timeout_secs", "script_env_prefixes", "unrar_bin", "sevenz_bin"]],
+      [I18N.t("Extraction and post-processing"), ["sequential_postproc", "pause_on_repair", "pause_on_unpack", "pause_on_script", "max_concurrent_unpack", "script_timeout_secs", "script_env_prefixes", "unrar_bin", "sevenz_bin"]],
       [I18N.t("Performance monitoring"), ["download_timeline", "api_logging"]],
     ];
     const grouped = new Set(groups.flatMap(([, keys]) => keys));

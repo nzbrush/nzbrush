@@ -383,6 +383,26 @@ async fn remember_manual_and_timed_pause_across_restarts_only_when_enabled() {
 }
 
 #[tokio::test]
+async fn scoped_stage_holds_nest_without_changing_global_pause() {
+    let (dir, engine) = build_test_engine();
+    let job = insert_test_job(&engine, dir.path(), "item", "movies", Priority::Normal);
+    engine
+        .scope_stage_pause(async {
+            assert!(crate::engine::hold_downloads(false).is_none());
+            let a = crate::engine::hold_downloads(true).unwrap();
+            let b = crate::engine::hold_downloads(true).unwrap();
+            assert!(engine.should_pause_download(&job));
+            assert!(engine.select_next_downloadable_job().unwrap().is_none());
+            drop(a);
+            assert!(engine.should_pause_download(&job));
+            drop(b);
+        })
+        .await;
+    assert!(!engine.should_pause_download(&job));
+    assert!(!engine.is_global_paused());
+}
+
+#[tokio::test]
 async fn postproc_holds_ordinary_downloads_until_both_lanes_exit() {
     let (dir, engine) = build_test_engine();
     let job = insert_test_job(&engine, dir.path(), "item", "movies", Priority::Normal);

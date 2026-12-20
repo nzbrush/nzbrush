@@ -142,6 +142,9 @@ impl NzbEngine {
         }
         let active_dl = self.active_download_ids.lock().clone();
         let active_pp = self.active_postproc_ids.lock().clone();
+        if cfg.sequential_postproc && (fast_lane_only || !active_pp.is_empty()) {
+            return Ok(None);
+        }
         let pp_provider_paused = self
             .is_provider_fetch_paused()
             .then(|| self.pp_provider_paused_jobs.lock().clone());

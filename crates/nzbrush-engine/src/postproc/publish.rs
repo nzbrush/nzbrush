@@ -573,6 +573,7 @@ pub(super) async fn maybe_run_pp_script(
     {
         return None;
     }
+    let _hold = crate::engine::hold_downloads(cfg.pause_on_script);
     faults.script_invocations.fetch_add(1, Ordering::SeqCst);
     let mut secrets: Vec<&str> = vec![&cfg.api_key, &cfg.nzb_key];
     if let Some(ref pw) = job.password {
