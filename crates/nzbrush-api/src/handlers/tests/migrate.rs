@@ -798,3 +798,68 @@ async fn migrate_checks_partial_quota_against_live_period_and_reports_restart() 
     }
     assert_eq!(api.engine.config_snapshot().quota_day, "2");
 }
+
+#[tokio::test]
+async fn migrate_nzbget_conf_preserves_directories_and_requires_explicit_disabled_automation() {
+    let api = harness_with_config(|cfg| {
+        cfg.categories.push(nzbrush_core::config::CategoryConfig {
+            name: "Movies".to_owned(),
+            dir: "my-films".to_owned(),
+            ..Default::default()
+        })
+    })
+    .await;
+    let before = api.engine.config_snapshot();
+    let text = "InterDir=/old/download\nDestDir=/old/completed\nControlPassword=CONTROL_SECRET\nServer2.Host=news.example.test\nServer2.Password=SERVER_SECRET\nCategory1.Name=Movies\nCategory1.DestDir=/old/movies\nCategory1.Aliases=film\nFeed1.Name=Films\nFeed1.URL=https://example.test/rss?token=RSS_SECRET\nTask1.Time=13:40\nTask1.Command=PauseDownload\nDownloadRate=1024\nParTimeLimit=20\n";
+    let part = multipart::Part::bytes(text.as_bytes()).file_name("nzbget.conf");
+    let form = multipart::Form::new().part("ini_file", part);
+    let preview = api.post_multipart_resp("mode=migrate_preview", form).await;
+    assert_eq!(preview.status(), 200);
+    let json = preview.text().await.unwrap();
+    for private in ["CONTROL_SECRET", "SERVER_SECRET", "RSS_SECRET", "/old/"] {
+        assert!(!json.contains(private));
+    }
+    let preview: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(preview["format"], "nzbget");
+    assert_eq!(preview["rss_feeds"], 1);
+    assert_eq!(preview["schedules"], 1);
+    assert_eq!(preview["categories"][0]["dir"], "my-films");
+    assert_eq!(
+        api.engine.config_snapshot().servers.len(),
+        before.servers.len()
+    );
+    let default = api
+        .post_form_json("mode=migrate_apply", &[("ini_text", text)])
+        .await;
+    assert_eq!(default["imported"]["servers"], 1);
+    assert_eq!(default["imported"]["rss_feeds"], 0);
+    assert_eq!(default["imported"]["schedules"], 0);
+    let params = [
+        ("ini_text", text),
+        ("import_rss", "1"),
+        ("import_schedules", "1"),
+        ("import_switches", "1"),
+        ("overwrite_existing", "1"),
+    ];
+    let result = api.post_form_json("mode=migrate_apply", &params).await;
+    assert_eq!(result["imported"]["rss_feeds"], 1);
+    assert_eq!(result["imported"]["schedules"], 1);
+    let cfg = api.engine.config_snapshot();
+    assert_eq!(cfg.download_dir, before.download_dir);
+    assert_eq!(cfg.complete_dir, before.complete_dir);
+    assert_eq!(
+        cfg.categories
+            .iter()
+            .find(|c| c.name == "Movies")
+            .unwrap()
+            .dir,
+        "my-films"
+    );
+    assert_eq!(cfg.bandwidth_limit_bps, 1024 * 1024);
+    assert_eq!(cfg.par2_time_limit_secs, 1200);
+    assert!(!cfg.rss_feeds[0].enabled);
+    assert!(!cfg.schedules[0].enabled);
+    let again = api.post_form_json("mode=migrate_apply", &params[..4]).await;
+    assert_eq!(again["skipped"]["rss_feeds"], 1);
+    assert_eq!(again["skipped"]["schedules"], 1);
+}

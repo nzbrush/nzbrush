@@ -273,6 +273,13 @@ fn build_switch_plan(
             );
         };
     }
+    include_switch!(bandwidth_limit_bps);
+    include_switch!(article_cache_limit_bytes);
+    include_switch!(par2_time_limit_secs);
+    include_switch!(pause_on_repair);
+    include_switch!(pause_on_unpack);
+    include_switch!(pause_on_script);
+    include_switch!(default_pp);
     include_switch!(min_free_space_bytes);
     include_switch!(complete_free);
     include_switch!(watch_dir_scan_secs);
@@ -448,6 +455,20 @@ fn apply_switch_plan(
     let mut applied = 0usize;
     for item in plan {
         match item.name {
+            "bandwidth_limit_bps" => {
+                candidate.bandwidth_limit_bps = parsed_cfg.bandwidth_limit_bps;
+                candidate.speedlimit_percent = None;
+            }
+            "article_cache_limit_bytes" => {
+                candidate.article_cache_limit_bytes = parsed_cfg.article_cache_limit_bytes
+            }
+            "par2_time_limit_secs" => {
+                candidate.par2_time_limit_secs = parsed_cfg.par2_time_limit_secs
+            }
+            "pause_on_repair" => candidate.pause_on_repair = parsed_cfg.pause_on_repair,
+            "pause_on_unpack" => candidate.pause_on_unpack = parsed_cfg.pause_on_unpack,
+            "pause_on_script" => candidate.pause_on_script = parsed_cfg.pause_on_script,
+            "default_pp" => candidate.default_pp = parsed_cfg.default_pp,
             "min_free_space_bytes" => {
                 candidate.min_free_space_bytes = parsed_cfg.min_free_space_bytes
             }
@@ -581,7 +602,43 @@ fn apply_switch_plan(
     applied
 }
 
-/// Dry-run preview of a legacy `sabnzbd.ini` migration.
+fn parse_upload(
+    live: &Config,
+    text: &str,
+) -> Result<(Config, MigrationReport, bool), (StatusCode, Value)> {
+    let nzbget = nzbrush_core::migrate::is_nzbget_conf(text);
+    let (mut cfg, report) =
+        import_legacy_ini_with_context(text, preview_base_dir(live), None, None).map_err(|e| {
+            let message = if nzbget {
+                "Invalid NZBGet configuration".to_owned()
+            } else {
+                format!(
+                    "Failed to parse INI: {}",
+                    redact_urls_in_text(&e.to_string())
+                )
+            };
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"status":false,"error":message}),
+            )
+        })?;
+    if nzbget {
+        cfg.categories
+            .retain(|c| report.imported_categories.contains(&c.name));
+        for cat in &mut cfg.categories {
+            // Never carry an old machine's destination into the WebUI instance.
+            cat.dir = live
+                .categories
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&cat.name))
+                .map(|c| c.dir.clone())
+                .unwrap_or_default();
+        }
+    }
+    Ok((cfg, report, nzbget))
+}
+
+/// Dry-run preview of a SABnzbd or NZBGet migration.
 /// Purely in-memory: performs zero disk writes, zero mutations, and redacts all secrets.
 pub(super) fn handle_migrate_preview(
     engine: &NzbEngine,
@@ -594,21 +651,10 @@ pub(super) fn handle_migrate_preview(
     };
 
     let live_cfg = engine.config_snapshot();
-    let base_dir = preview_base_dir(&live_cfg);
-    let (parsed, report) = match import_legacy_ini_with_context(&ini_text, base_dir, None, None) {
-        Ok(res) => res,
-        Err(e) => {
-            let err_msg = redact_urls_in_text(&e.to_string());
-            return (
-                StatusCode::BAD_REQUEST,
-                json!({
-                    "status": false,
-                    "error": format!("Failed to parse INI: {err_msg}"),
-                }),
-            );
-        }
+    let (parsed, report, nzbget) = match parse_upload(&live_cfg, &ini_text) {
+        Ok(v) => v,
+        Err(response) => return response,
     };
-
     let secrets = collect_ini_secrets(&parsed, &ini_text);
     let mut warnings = scrub_warnings(&report.warnings, &secrets);
 
@@ -672,6 +718,9 @@ pub(super) fn handle_migrate_preview(
         StatusCode::OK,
         json!({
             "status": true,
+            "format": if nzbget { "nzbget" } else { "sabnzbd" },
+            "rss_feeds": parsed.rss_feeds.len(),
+            "schedules": parsed.schedules.len(),
             "servers": servers,
             "categories": categories,
             "sorting": sorting,
@@ -681,7 +730,12 @@ pub(super) fn handle_migrate_preview(
     )
 }
 
+#[derive(Default)]
 struct MigrateApplyOutcome {
+    imported_rss: usize,
+    imported_schedules: usize,
+    skipped_rss: usize,
+    skipped_schedules: usize,
     imported_servers: usize,
     imported_categories: usize,
     imported_sorting: usize,
@@ -692,7 +746,7 @@ struct MigrateApplyOutcome {
     synced_servers: Vec<ServerConfig>,
 }
 
-/// Selectively apply a legacy `sabnzbd.ini` migration onto live configuration atomically,
+/// Selectively apply a SABnzbd or NZBGet migration onto live configuration atomically,
 /// preserving existing credentials/host/port/url_base/directories/indexers, and syncing
 /// imported servers live into `engine.pool`.
 pub(super) fn handle_migrate_apply(
@@ -712,37 +766,55 @@ pub(super) fn handle_migrate_apply(
     let overwrite_existing = parse_bool_param(params.get("overwrite_existing"), false);
 
     let live_cfg = engine.config_snapshot();
-    let base_dir = preview_base_dir(&live_cfg);
-    let (parsed, report) = match import_legacy_ini_with_context(&ini_text, base_dir, None, None) {
-        Ok(res) => res,
-        Err(e) => {
-            let err_msg = redact_urls_in_text(&e.to_string());
-            return (
-                StatusCode::BAD_REQUEST,
-                json!({
-                    "status": false,
-                    "error": format!("Failed to parse INI: {err_msg}"),
-                }),
-            );
-        }
+    let (parsed, report, nzbget) = match parse_upload(&live_cfg, &ini_text) {
+        Ok(v) => v,
+        Err(response) => return response,
     };
-
     let secrets = collect_ini_secrets(&parsed, &ini_text);
     let mut warnings = scrub_warnings(&report.warnings, &secrets);
     let parsed_cats = imported_categories(&parsed, &report);
     let imported_key_set: HashSet<String> = report.imported_keys.iter().cloned().collect();
 
     let outcome = engine.try_update_config_with::<_, NzbError, _>(|candidate| {
-        let mut out = MigrateApplyOutcome {
-            imported_servers: 0,
-            imported_categories: 0,
-            imported_sorting: 0,
-            imported_switches: 0,
-            skipped_servers: 0,
-            skipped_categories: 0,
-            skipped_sorting: 0,
-            synced_servers: Vec::new(),
-        };
+        let mut out = MigrateApplyOutcome::default();
+        // Never import automation implicitly or activate side effects during migration.
+        if parse_bool_param(params.get("import_rss"), false) {
+            for feed in &parsed.rss_feeds {
+                let mut incoming = feed.clone();
+                incoming.enabled = false;
+                if let Some(existing) = candidate
+                    .rss_feeds
+                    .iter_mut()
+                    .find(|f| f.name.eq_ignore_ascii_case(&incoming.name))
+                {
+                    if !overwrite_existing {
+                        out.skipped_rss += 1;
+                        continue;
+                    }
+                    *existing = incoming;
+                } else {
+                    candidate.rss_feeds.push(incoming);
+                }
+                out.imported_rss += 1;
+            }
+        }
+        if parse_bool_param(params.get("import_schedules"), false) {
+            for schedule in &parsed.schedules {
+                let mut incoming = schedule.clone();
+                incoming.enabled = false;
+                if let Some(existing) = candidate.schedules.iter_mut().find(|s| s.id == incoming.id)
+                {
+                    if !overwrite_existing {
+                        out.skipped_schedules += 1;
+                        continue;
+                    }
+                    *existing = incoming;
+                } else {
+                    candidate.schedules.push(incoming);
+                }
+                out.imported_schedules += 1;
+            }
+        }
 
         if import_servers {
             for srv in &parsed.servers {
@@ -770,7 +842,11 @@ pub(super) fn handle_migrate_apply(
                     .position(|e| e.name.eq_ignore_ascii_case(&cat.name))
                 {
                     if overwrite_existing {
-                        candidate.categories[pos] = cat.clone();
+                        let mut incoming = cat.clone();
+                        if nzbget {
+                            incoming.dir.clone_from(&candidate.categories[pos].dir);
+                        }
+                        candidate.categories[pos] = incoming;
                         out.imported_categories += 1;
                     } else {
                         out.skipped_categories += 1;
@@ -838,12 +914,16 @@ pub(super) fn handle_migrate_apply(
             "status": true,
             "restart_required": !engine.pending_restart_fields().is_empty(),
             "imported": {
+                "rss_feeds": outcome.imported_rss,
+                "schedules": outcome.imported_schedules,
                 "servers": outcome.imported_servers,
                 "categories": outcome.imported_categories,
                 "sorting": outcome.imported_sorting,
                 "switches": outcome.imported_switches,
             },
             "skipped": {
+                "rss_feeds": outcome.skipped_rss,
+                "schedules": outcome.skipped_schedules,
                 "servers": outcome.skipped_servers,
                 "categories": outcome.skipped_categories,
                 "sorting": outcome.skipped_sorting,
