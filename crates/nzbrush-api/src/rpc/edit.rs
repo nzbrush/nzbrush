@@ -18,10 +18,7 @@ pub(super) fn parse(args: &[Value]) -> Option<Edit> {
         }
         _ => return None,
     };
-    let mut cmd = command.as_str()?.to_ascii_lowercase();
-    if cmd.starts_with("postmove") {
-        cmd.replace_range(..4, "group")
-    }
+    let cmd = command.as_str()?.to_ascii_lowercase();
     let mut param = param.as_str()?.to_owned();
     if param.len() > 1024
         || param.chars().any(char::is_control)
@@ -218,7 +215,9 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
         e.list_active_jobs()
             .ok()?
             .into_iter()
-            .filter(|j| j.status.is_postproc() == (cmd == "postdelete"))
+            .filter(|j| {
+                cmd.starts_with("groupmove") || j.status.is_postproc() == cmd.starts_with("post")
+            })
             .map(|j| j.nzo_id)
             .collect()
     };
@@ -234,6 +233,11 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
         .iter()
         .map(|i| refs.remove(i))
         .collect::<Option<Vec<_>>>()?;
+    if cmd.starts_with("postmove")
+        || (cmd.starts_with("groupmove") && e.get_job(keys.first()?).ok()??.status.is_postproc())
+    {
+        return e.rpc_post_order(&keys, cmd, param).ok();
+    }
     match cmd {
         "groupmerge" => return Some(e.reshape_queue(&keys, None).is_ok()),
         "groupsort" | "groupmoveoffset" => return e.rpc_order(&keys, cmd, param).ok(),
@@ -262,13 +266,7 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
                 }
                 e.rpc_delete_group(key, cmd).ok()?
             }
-            "postdelete" => {
-                if e.active_postproc_jobs().contains(key) {
-                    e.cancel_postproc(key)
-                } else {
-                    e.delete_job(key, false).ok()?
-                }
-            }
+            "postdelete" => e.rpc_post_delete(key).ok()?,
             "grouppauseallpars" | "grouppauseextrapars" => {
                 let active = e.rpc_busy(key);
                 if active && !drain(e, key) {
@@ -327,4 +325,69 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
         }
     }
     Some(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::tests::{sample_nzb, TestApiHarness};
+
+    #[tokio::test]
+    async fn post_moves_reorder_only_pending_slots_and_post_delete_keeps_private_files() {
+        let api = TestApiHarness::new(false).await;
+        let engine = &api.engine;
+        let mut keys = Vec::new();
+        for i in 0..4 {
+            let xml = sample_nzb().replace("@example.invalid", &format!("_{i}@example.invalid"));
+            let id = engine
+                .add_nzb_bytes(&format!("pp{i}.nzb"), xml.as_bytes(), Default::default())
+                .await
+                .unwrap()
+                .nzo_ids
+                .remove(0);
+            let mut job = engine.get_job(&id).unwrap().unwrap();
+            if i != 1 {
+                job.status = nzbrush_core::state::JobStatus::Verifying
+            }
+            job.queue_order = i + 1;
+            engine.state_store().update_job(&job).unwrap();
+            keys.push(id);
+        }
+        let refs = engine.rpc_job_refs(&keys).unwrap();
+        let order = || {
+            engine
+                .list_active_jobs()
+                .unwrap()
+                .into_iter()
+                .map(|j| j.nzo_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(), keys);
+        for (method, param, idx, want) in [
+            ("PostMoveTop", "", 3usize, vec![3usize, 1, 0, 2]),
+            ("PostMoveBottom", "", 3, vec![0, 1, 2, 3]),
+            ("PostMoveOffset", "1", 0, vec![2, 1, 0, 3]),
+            ("GroupMoveOffset", "-1", 0, vec![0, 1, 2, 3]),
+            ("PostDelete", "", 0, vec![1, 2, 3]),
+        ] {
+            let params = json!([method, param, [refs[idx].id]]);
+            assert_eq!(
+                apply(engine, parse(params.as_array().unwrap()).unwrap()),
+                Some(true),
+                "{method}"
+            );
+            assert_eq!(
+                order(),
+                want.into_iter()
+                    .map(|i| keys[i].clone())
+                    .collect::<Vec<_>>(),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            engine.get_history_item(&keys[0]).unwrap().unwrap().status,
+            "Deleted"
+        );
+        assert!(engine.get_job(&keys[0]).unwrap().unwrap().work_dir.is_dir());
+    }
 }

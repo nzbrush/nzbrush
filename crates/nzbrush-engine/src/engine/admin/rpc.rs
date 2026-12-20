@@ -29,7 +29,7 @@ impl NzbEngine {
             }
             return self.delete_job(id, true);
         }
-        let done = self.store.rpc_soft_delete(id, cmd == "groupdupedelete")?;
+        let done = self.store.rpc_soft_delete(id, cmd)?;
         drop(active);
         if done {
             self.clear_resume_pause_state(id);
@@ -154,6 +154,91 @@ impl NzbEngine {
             _ => Ok(false),
         }
     }
+    pub fn rpc_post_delete(&self, id: &str) -> Result<bool> {
+        let _gate = self.restore_gate.read();
+        let _claim = self.postproc_claim_lock.lock();
+        if self.active_postproc_ids.lock().contains(id) {
+            return Ok(self.cancel_postproc(id));
+        }
+        if self.active_download_ids.lock().contains(id) {
+            return Ok(false);
+        }
+        let deleted = self.store.rpc_soft_delete(id, "postdelete")?;
+        if deleted {
+            self.pending_postproc.lock().remove(id);
+            self.notify_queue();
+        }
+        Ok(deleted)
+    }
+
+    /// PostMove* and their GroupMove* replacements reorder only pending PP
+    /// slots. A running worker or a download in an intervening slot stays put.
+    pub fn rpc_post_order(&self, ids: &[String], cmd: &str, param: &str) -> Result<bool> {
+        let offset = match cmd {
+            "postmovetop" | "groupmovetop" => i32::MIN,
+            "postmovebottom" | "groupmovebottom" => i32::MAX,
+            "postmoveoffset" | "groupmoveoffset" => match param.parse::<i32>() {
+                Ok(n) => n,
+                Err(_) => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        let _gate = self.restore_gate.read();
+        let _claim = self.postproc_claim_lock.lock();
+        let mut jobs = self.store.list_active_jobs()?;
+        let mut busy = self.active_download_ids.lock().clone();
+        busy.extend(self.active_postproc_ids.lock().iter().cloned());
+        let selected: HashSet<_> = ids.iter().collect();
+        let slots: Vec<_> = jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, j)| {
+                (j.status == JobStatus::Verifying && !busy.contains(&j.nzo_id)).then_some(i)
+            })
+            .collect();
+        if selected.is_empty()
+            || slots
+                .iter()
+                .filter(|&&i| selected.contains(&jobs[i].nzo_id))
+                .count()
+                != ids.len()
+        {
+            return Ok(false);
+        }
+        for same_priority in slots
+            .chunk_by(|&a, &b| jobs[a].priority == jobs[b].priority)
+            .map(<[_]>::to_vec)
+            .collect::<Vec<_>>()
+        {
+            // Keep selected IDs in queue order, shifting by the requested
+            // number of unselected neighbours. No loops proportional to offset.
+            let mut order = same_priority;
+            if offset > 0 {
+                order.reverse()
+            }
+            let mut target = vec![None; order.len()];
+            let mut remaining = Vec::new();
+            let mut taken = 0;
+            for (pos, &idx) in order.iter().enumerate() {
+                if selected.contains(&jobs[idx].nzo_id) {
+                    target[taken.max(pos.saturating_sub(offset.unsigned_abs() as usize))] =
+                        Some(jobs[idx].clone());
+                    taken += 1;
+                } else {
+                    remaining.push(jobs[idx].clone());
+                }
+            }
+            let mut remaining = remaining.into_iter();
+            for (idx, job) in order.into_iter().zip(target) {
+                jobs[idx] =
+                    job.unwrap_or_else(|| remaining.next().expect("one output per pending job"));
+            }
+        }
+        self.store.persist_queue_order(&jobs)?;
+        self.notify_queue();
+        Ok(true)
+    }
+
     pub fn rpc_order(&self, ids: &[String], cmd: &str, param: &str) -> Result<bool> {
         let _gate = self.restore_gate.read();
         let mut jobs = self.list_active_jobs()?;

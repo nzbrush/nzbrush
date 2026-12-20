@@ -96,10 +96,11 @@ impl StateStore {
 
     /// Tombstones keep the original XML, segment map and working directory until
     /// Return or FinalDelete. Never expose the working directory as published output.
-    pub fn rpc_soft_delete(&self, id: &str, dupe: bool) -> Result<bool> {
+    pub fn rpc_soft_delete(&self, id: &str, command: &str) -> Result<bool> {
+        let dupe = command == "groupdupedelete";
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        let changed=tx.execute("UPDATE jobs SET status='Deleted',paused=0,completed_at=unixepoch() WHERE nzo_id=? AND status IN ('Queued','Paused') AND published=0",[id]).map_err(db_err)?;
+        let changed=tx.execute("UPDATE jobs SET status='Deleted',paused=0,completed_at=unixepoch() WHERE nzo_id=?1 AND ((?2 AND status='Verifying') OR (NOT ?2 AND status IN ('Queued','Paused'))) AND published=0",params![id,command=="postdelete"]).map_err(db_err)?;
         if changed != 1 {
             return Ok(false);
         }
