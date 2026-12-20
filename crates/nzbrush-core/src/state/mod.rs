@@ -783,6 +783,11 @@ impl StateStore {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS rpc_job_ids (
+                rpc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nzo_id TEXT NOT NULL UNIQUE
+            );
+
             -- Monotonic `last_history_update` source. Every write that changes what the
             -- History view shows (final rows, and jobs entering, moving between, or leaving
             -- post-processing stages) bumps it; it survives restarts so pollers never see a

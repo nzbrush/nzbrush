@@ -659,3 +659,38 @@ impl StateStore {
         Ok(())
     }
 }
+
+impl StateStore {
+    /// Numeric identifiers for external clients. Keep the same identity through
+    /// queue/history transitions. Never recycle identifiers when history is purged.
+    pub fn rpc_job_ids(&self, jobs: &[String]) -> Result<Vec<i32>> {
+        if jobs.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let ids = {
+            let mut lookup = tx
+                .prepare_cached("SELECT rpc_id FROM rpc_job_ids WHERE nzo_id=?1")
+                .map_err(db_err)?;
+            let mut assign = tx
+                .prepare_cached("INSERT INTO rpc_job_ids(nzo_id) VALUES (?1) RETURNING rpc_id")
+                .map_err(db_err)?;
+            jobs.iter()
+                .map(|job| {
+                    if let Some(id) = lookup
+                        .query_row([job], |r| r.get(0))
+                        .optional()
+                        .map_err(db_err)?
+                    {
+                        Ok(id)
+                    } else {
+                        assign.query_row([job], |r| r.get(0)).map_err(db_err)
+                    }
+                })
+                .collect::<Result<Vec<i32>>>()?
+        };
+        tx.commit().map_err(db_err)?;
+        Ok(ids)
+    }
+}

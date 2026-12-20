@@ -1,0 +1,496 @@
+//! Authenticated JSON-RPC subset. Positional protocol reference:
+//! https://nzbget.com/documentation/api/
+use crate::{
+    auth::{
+        authorize_api_action, evaluate_key, extract_header_api_key, resolve_client_access, KeyScope,
+    },
+    handlers::{route_api_mode, ApiCaller},
+    ApiState,
+};
+use axum::{
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use nzbrush_core::config::{collect_config_secrets, scrub_secrets_in_text};
+use nzbrush_engine::engine::NzbEngine;
+use serde_json::{json, Value};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+
+const MAX_RPC: usize = 32 * 1024 * 1024;
+
+fn credential(headers: &HeaderMap) -> Option<String> {
+    if let Some(key) = extract_header_api_key(headers) {
+        return Some(key.to_owned());
+    }
+    let (scheme, token) = headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let pair = String::from_utf8(STANDARD.decode(token).ok()?).ok()?;
+    Some(pair.split_once(':')?.1.to_owned())
+}
+
+fn error(id: &Value, code: i32, message: &str) -> Response {
+    Json(json!({"version":"1.1","id":id,"error":{"code":code,"message":message}})).into_response()
+}
+
+pub(crate) async fn handle(
+    State(state): State<ApiState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers;
+    if headers.contains_key("origin")
+        || headers.contains_key("sec-fetch-site")
+        || headers.contains_key("referer")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let epoch = state.engine.auth_epoch();
+    let cfg = state.engine.config_snapshot();
+    let client = resolve_client_access(&cfg, peer.map(|p| p.0), &headers);
+    let scope = evaluate_key(&cfg, credential(&headers).as_deref());
+    // No cookie sessions, public version exception or add-only credentials.
+    if scope != KeyScope::ApiKey {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [("www-authenticate", "Basic realm=\"NZBrush\"")],
+        )
+            .into_response();
+    }
+    if authorize_api_action(&cfg, "status", None, scope, &client).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(_permit) = state.upload_semaphore.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let bytes = match tokio::time::timeout(
+        state.upload_total_timeout,
+        axum::body::to_bytes(body, MAX_RPC),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    let Ok(Ok(mut call)) =
+        tokio::task::spawn_blocking(move || serde_json::from_slice::<Value>(&bytes)).await
+    else {
+        return error(&Value::Null, -32700, "Invalid JSON");
+    };
+    if !call.is_object() {
+        return error(&Value::Null, -32600, "Invalid request");
+    }
+    let id = call["id"].take();
+    if !(id.is_null() || id.is_number() || id.as_str().is_some_and(|s| s.len() <= 256)) {
+        return error(&Value::Null, -32600, "Invalid id");
+    }
+    let bad = || error(&id, -32602, "Invalid or unsupported parameters");
+    let failed = || error(&id, -32603, "Operation failed");
+    let args = match call.get("params") {
+        None => &[][..],
+        Some(Value::Array(v)) => v.as_slice(),
+        _ => return bad(),
+    };
+    let hidden = args.first().and_then(Value::as_bool).unwrap_or(false);
+    let method = call["method"]
+        .as_str()
+        .filter(|s| s.len() <= 64)
+        .unwrap_or("")
+        .to_owned();
+    let method = method.as_str();
+    let mut params = HashMap::new();
+    let mut uploaded = None;
+    let mode = match method {
+        "version" | "status" if args.is_empty() => "status",
+        "pausedownload" | "resumedownload" if args.is_empty() => {
+            if method == "pausedownload" {
+                "pause"
+            } else {
+                "resume"
+            }
+        }
+        "listgroups" if args.is_empty() || matches!(args,[n] if n.as_u64()==Some(0)) => "queue",
+        "history" if args.is_empty() || matches!(args,[n] if n.is_boolean()) => "history",
+        "append" => {
+            let Ok(Some(append)) =
+                tokio::task::spawn_blocking(move || parse_append(&call["params"])).await
+            else {
+                return bad();
+            };
+            params = append.params;
+            uploaded = append.file;
+            if uploaded.is_some() {
+                "addfile"
+            } else {
+                "addurl"
+            }
+        }
+        "editqueue" => {
+            let (command, ids) = match args {
+                [cmd, p, Value::Array(ids)] if p == "" => (cmd, ids),
+                [cmd, offset, p, Value::Array(ids)] if p == "" && offset.as_i64() == Some(0) => {
+                    (cmd, ids)
+                }
+                _ => return bad(),
+            };
+            let action = match command.as_str() {
+                Some("GroupPause") => "pause",
+                Some("GroupResume") => "resume",
+                _ => return bad(),
+            };
+            if ids.is_empty() || ids.len() > 1024 {
+                return bad();
+            }
+            let Some(ids) = ids
+                .iter()
+                .map(|id| id.as_u64().and_then(|v| i32::try_from(v).ok()))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return bad();
+            };
+            let engine = state.engine.clone();
+            let Ok(Some(keys)) =
+                tokio::task::spawn_blocking(move || active_ids(&engine, &ids)).await
+            else {
+                return bad();
+            };
+            params.insert("name".into(), action.into());
+            params.insert("value".into(), keys);
+            "queue"
+        }
+        _ => return error(&id, -32601, "Unsupported method or arguments"),
+    };
+    if state.engine.auth_epoch() != epoch
+        || authorize_api_action(
+            &cfg,
+            mode,
+            params.get("name").map(String::as_str),
+            scope,
+            &client,
+        )
+        .is_err()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let engine = state.engine.clone();
+    let result = match method {
+        "version" => json!(env!("CARGO_PKG_VERSION")),
+        "listgroups" | "history" | "status" => {
+            let operation = method.to_owned();
+            let Ok(Some(value)) =
+                tokio::task::spawn_blocking(move || read_rpc(&engine, &operation, hidden)).await
+            else {
+                return failed();
+            };
+            value
+        }
+        _ => {
+            let caller = ApiCaller {
+                scope,
+                auth_via: "api_key",
+                session_user: None,
+                session_csrf: None,
+                client,
+                headers,
+            };
+            let (code, result) =
+                route_api_mode(state, cfg, mode.to_string(), params, uploaded, caller).await;
+            let ok = code.is_success() && result["status"] == true;
+            if method == "append" {
+                if ok {
+                    let Some(key) = result["nzo_ids"][0].as_str().map(str::to_owned) else {
+                        return failed();
+                    };
+                    let Ok(Ok(ids)) =
+                        tokio::task::spawn_blocking(move || engine.rpc_job_ids(&[key])).await
+                    else {
+                        return failed();
+                    };
+                    json!(ids[0])
+                } else {
+                    json!(0)
+                }
+            } else {
+                json!(ok)
+            }
+        }
+    };
+    Json(json!({"version":"1.1","id":id,"result":result})).into_response()
+}
+
+struct Append {
+    params: HashMap<String, String>,
+    file: Option<(String, Vec<u8>)>,
+}
+fn parse_append(params: &Value) -> Option<Append> {
+    let args = params.as_array()?;
+    if !(2..=11).contains(&args.len()) {
+        return None;
+    }
+    let name = args[0].as_str()?;
+    let content = args[1].as_str()?;
+    if name.len() > 1024
+        || name.contains(['/', '\\', '\0'])
+        || content.is_empty()
+        || args
+            .get(2)
+            .is_some_and(|v| v.as_str().is_some_and(|s| s.len() > 1024))
+    {
+        return None;
+    }
+    let mut params = HashMap::new();
+    if let Some(cat) = args.get(2) {
+        params.insert("cat".into(), cat.as_str()?.to_owned());
+    }
+    let priority = match args.get(3) {
+        None => 0,
+        Some(n) => n.as_i64()?,
+    };
+    let paused = match args.get(5) {
+        None => false,
+        Some(p) => p.as_bool()?,
+    };
+    let mapped = if paused {
+        -2
+    } else if priority >= 900 {
+        2
+    } else {
+        priority.signum()
+    };
+    params.insert("priority".into(), mapped.to_string());
+    // Reject options whose semantics cannot be honoured.
+    if args.get(4).is_some_and(|v| v != false)
+        || args.get(6).is_some_and(|v| v != "")
+        || args.get(7).is_some_and(|v| v.as_i64() != Some(0))
+        || args.get(8).is_some_and(|v| v != "" && v != "SCORE")
+        || args.get(9).is_some_and(|v| v != false)
+        || args
+            .get(10)
+            .is_some_and(|v| !matches!(v,Value::Array(a) if a.is_empty()))
+    {
+        return None;
+    }
+    let file = if content.starts_with("http://") || content.starts_with("https://") {
+        if content.len() > crate::MAX_FORM_TEXT_BYTES {
+            return None;
+        }
+        params.insert("name".into(), content.to_owned());
+        if !name.is_empty() {
+            params.insert("nzbname".into(), name.to_owned());
+        }
+        None
+    } else {
+        if !name.to_ascii_lowercase().ends_with(".nzb") {
+            return None;
+        }
+        Some((name.to_owned(), STANDARD.decode(content).ok()?))
+    };
+    Some(Append { params, file })
+}
+
+fn active_ids(engine: &NzbEngine, ids: &[i32]) -> Option<String> {
+    let keys: Vec<_> = engine
+        .list_active_jobs()
+        .ok()?
+        .into_iter()
+        .filter(|j| !j.status.is_postproc())
+        .map(|j| j.nzo_id)
+        .collect();
+    let by_id: HashMap<_, _> = engine
+        .rpc_job_ids(&keys)
+        .ok()?
+        .into_iter()
+        .zip(keys)
+        .collect();
+    let targets = ids
+        .iter()
+        .map(|id| {
+            by_id
+                .get(id)
+                .filter(|s| !s.is_empty() && !s.contains(',') && s.as_str() != "all")
+                .cloned()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(targets.join(","))
+}
+
+fn sizes(row: &mut Value, key: &str, bytes: u64) {
+    row[format!("{key}Lo")] = json!(bytes as u32);
+    row[format!("{key}Hi")] = json!(bytes >> 32);
+    row[format!("{key}MB")] = json!(bytes >> 20);
+}
+
+fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value> {
+    let secrets = collect_config_secrets(&engine.config_snapshot());
+    let clean = |s: &str| scrub_secrets_in_text(s, &secrets);
+    let mut keys = vec![];
+    let mut rows = vec![];
+    if method == "history" {
+        let entries = if hidden {
+            engine.list_all_history()
+        } else {
+            engine.list_history(false, false, None, None)
+        }
+        .ok()?;
+        for item in entries {
+            keys.push(item.nzo_id);
+            let status = match item.status.as_str() {
+                "Completed" => "SUCCESS/ALL",
+                "CompletedPartial" => "WARNING/DAMAGED",
+                "Deleted" => "DELETED/MANUAL",
+                _ => "FAILURE/INTERNAL_ERROR",
+            };
+            let mut row = json!({"Kind":"NZB","Name":clean(&item.name),"NZBName":clean(&item.name),"Category":clean(&item.category),"HistoryTime":item.completed,"Status":status,"DestDir":clean(&item.storage),"FinalDir":clean(&item.storage)});
+            sizes(&mut row, "FileSize", item.bytes);
+            rows.push(row);
+        }
+    } else {
+        let jobs = engine.list_active_jobs().ok()?;
+        if method == "status" {
+            let d = engine.diagnostics();
+            let mut row = json!({"DownloadPaused":d.global_paused,"PostPaused":d.pp_paused,"DownloadRate":d.current_bytes_per_sec as u64,"DownloadLimit":d.bandwidth_limit_bps,"PostJobCount":jobs.iter().filter(|j|j.status.is_postproc()).count()});
+            sizes(
+                &mut row,
+                "RemainingSize",
+                jobs.iter().fold(0u64, |n, j| {
+                    n.saturating_add(j.bytes_total.saturating_sub(j.bytes_downloaded))
+                }),
+            );
+            sizes(&mut row, "DownloadedSize", d.total_bytes_downloaded);
+            return Some(row);
+        }
+        for job in jobs {
+            keys.push(job.nzo_id);
+            let status = match job.status.as_str() {
+                "Fetching" => "FETCHING",
+                "Verifying" => "VERIFYING_SOURCES",
+                "RunningScript" => "EXECUTING_SCRIPT",
+                other => other,
+            };
+            let mut row = json!({"Kind":"NZB","NZBName":clean(&job.name),"NZBNicename":clean(&job.name),"Category":clean(&job.category),"Status":status.to_ascii_uppercase(),"Priority":match job.priority.as_i32(){2=>900,1=>50,-1=>-50,_=>0}});
+            sizes(&mut row, "FileSize", job.bytes_total);
+            sizes(
+                &mut row,
+                "RemainingSize",
+                job.bytes_total.saturating_sub(job.bytes_downloaded),
+            );
+            rows.push(row);
+        }
+    }
+    for (row, id) in rows.iter_mut().zip(engine.rpc_job_ids(&keys).ok()?) {
+        row["NZBID"] = json!(id);
+        row["ID"] = json!(id);
+    }
+    Some(Value::Array(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::tests::{sample_nzb, TestApiHarness};
+
+    #[tokio::test]
+    async fn authenticated_rpc_queue_roundtrip() {
+        let api = TestApiHarness::with_custom_state(|_| {}).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{}/jsonrpc", api.addr);
+        let post = |method: &str, params: Value| {
+            client
+                .post(&url)
+                .basic_auth("nzbget", Some("test-api-key"))
+                .json(&json!({"id":1,"method":method,"params":params}))
+        };
+        for key in ["", "test-nzb-key"] {
+            assert_eq!(
+                client
+                    .post(&url)
+                    .header("X-Api-Key", key)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+        }
+        assert_eq!(
+            post("version", json!([]))
+                .header("origin", "https://example.invalid")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let version = client
+            .post(&url)
+            .header("X-Api-Key", "test-api-key")
+            .json(&json!({"method":"version"}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(version["result"], env!("CARGO_PKG_VERSION"));
+        let rpc = |method: &str, params: Value| {
+            let req = post(method, params);
+            async move {
+                let body = req.send().await.unwrap().json::<Value>().await.unwrap();
+                assert_eq!(body["id"], 1);
+                assert!(!body.to_string().contains("test-api-key"));
+                body
+            }
+        };
+        let add = rpc(
+            "append",
+            json!([
+                "sample.nzb",
+                STANDARD.encode(sample_nzb()),
+                "",
+                0,
+                false,
+                true,
+                "",
+                0,
+                "SCORE",
+                false,
+                []
+            ]),
+        )
+        .await;
+        assert!(add["result"].as_u64().is_some_and(|id| id > 0), "{add}");
+        let id = &add["result"];
+        assert_eq!(
+            rpc("listgroups", json!([0])).await["result"][0]["NZBID"],
+            *id
+        );
+        assert!(rpc("editqueue", json!(["GroupResume", "", []])).await["error"].is_object());
+        for (cmd, status) in [("GroupResume", "QUEUED"), ("GroupPause", "PAUSED")] {
+            assert_eq!(
+                rpc("editqueue", json!([cmd, "", [id]])).await["result"],
+                true
+            );
+            let groups = rpc("listgroups", json!([])).await;
+            assert_eq!(groups["result"][0]["Status"], status);
+            assert_eq!(groups["result"][0]["NZBID"], *id);
+        }
+        assert_eq!(rpc("history", json!([false])).await["result"], json!([]));
+        for (cmd, paused) in [("pausedownload", true), ("resumedownload", false)] {
+            assert_eq!(rpc(cmd, json!([])).await["result"], true);
+            assert_eq!(
+                rpc("status", json!([])).await["result"]["DownloadPaused"],
+                paused
+            );
+        }
+    }
+}

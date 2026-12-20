@@ -4,6 +4,7 @@ pub mod handlers;
 pub mod host;
 mod https;
 pub mod metrics;
+mod rpc;
 pub mod search_cache;
 pub mod search_tokens;
 pub mod sse;
@@ -256,6 +257,7 @@ pub fn build_router_with_state(state: ApiState) -> Router {
         .layer(CorsLayer::permissive());
 
     ui_routes
+        .route(&p("/jsonrpc"), axum::routing::post(rpc::handle))
         .merge(api_routes)
         .layer(axum::middleware::from_fn_with_state(
             state.engine.clone(),
