@@ -1,6 +1,86 @@
 use super::*;
 
 impl StateStore {
+    pub fn rpc_pp_params(&self, id: &str) -> Result<Vec<(String, String)>> {
+        query_rows(
+            &self.read_conn(),
+            "SELECT name,value FROM rpc_pp_params WHERE nzo_id=? ORDER BY name LIMIT 32",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
+    /// Public parameters only. Credentials use edit_job_options and never enter
+    /// this table, the list response or the script parameter environment.
+    pub fn rpc_set_parameter(&self, id: &str, name: &str, value: &str) -> Result<bool> {
+        let lower = name.to_ascii_lowercase();
+        if name.is_empty()
+            || name.len() > 96
+            || value.len() > 1024
+            || value.chars().any(char::is_control)
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_:*".contains(&b))
+            || [
+                "password",
+                "passphrase",
+                "secret",
+                "token",
+                "apikey",
+                "api_key",
+                "api-key",
+                "credential",
+                "cookie",
+                "auth",
+            ]
+            .iter()
+            .any(|p| lower.contains(p))
+            || value.contains("://")
+        {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock();
+        if lower == "drone" {
+            if value.len() > 128
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            {
+                return Ok(false);
+            }
+            return conn
+                .execute(
+                    "UPDATE rpc_job_ids SET drone=NULLIF(?2,'') WHERE nzo_id=?1",
+                    params![id, value],
+                )
+                .map(|n| n == 1)
+                .map_err(db_err);
+        }
+        let tx = conn.transaction().map_err(db_err)?;
+        if value.is_empty() {
+            tx.execute(
+                "DELETE FROM rpc_pp_params WHERE nzo_id=? AND name=?",
+                params![id, name],
+            )
+            .map_err(db_err)?;
+        } else {
+            if tx
+                .execute(
+                    "INSERT INTO rpc_pp_params(nzo_id,name,value) SELECT ?1,?2,?3
+                WHERE (SELECT COUNT(*) FROM rpc_pp_params WHERE nzo_id=?1 AND name<>?2)<32
+                ON CONFLICT(nzo_id,name) DO UPDATE SET value=excluded.value",
+                    params![id, name, value],
+                )
+                .map_err(db_err)?
+                != 1
+            {
+                return Ok(false);
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(true)
+    }
+
     /// Tombstones keep the original XML, segment map and working directory until
     /// Return or FinalDelete. Never expose the working directory as published output.
     pub fn rpc_soft_delete(&self, id: &str, dupe: bool) -> Result<bool> {

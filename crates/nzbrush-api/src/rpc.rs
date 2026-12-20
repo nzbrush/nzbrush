@@ -446,6 +446,7 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             let status = match item.status.as_str() {
                 "Completed" if !par && !unpack && !ran("Script") => "SUCCESS/HEALTH",
                 "Completed" => "SUCCESS/ALL",
+                "Deleted" if item.fail_message == "DUPE" => "DELETED/DUPE",
                 "Deleted" => "DELETED/MANUAL",
                 _ if unpack => "FAILURE/UNPACK",
                 _ if par => "FAILURE/PAR",
@@ -525,7 +526,11 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             rows.push(row);
         }
     }
-    for (row, reference) in rows.iter_mut().zip(engine.rpc_job_refs(&keys).ok()?) {
+    for ((row, reference), key) in rows
+        .iter_mut()
+        .zip(engine.rpc_job_refs(&keys).ok()?)
+        .zip(&keys)
+    {
         // Both group and history readers enumerate Parameters. Do not project
         // job passwords, URLs or arbitrary submission metadata into this array.
         if reference.shared_output && method == "history" {
@@ -543,6 +548,11 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             || json!([]),
             |tag| json!([{"Name":"drone","Value":clean(&tag)}]),
         );
+        for (name, value) in engine.state_store().rpc_pp_params(key).ok()? {
+            row["Parameters"]
+                .as_array_mut()?
+                .push(json!({"Name":clean(&name),"Value":clean(&value)}));
+        }
         row["NZBID"] = json!(id);
         row["ID"] = json!(id);
     }
@@ -770,6 +780,10 @@ mod tests {
             ("GroupSetCategory", "tv", id),
             ("GroupSetPriority", "50", id),
             ("GroupSetParameter", "*Unpack:=yes", id),
+            ("GroupSetParameter", "Sort:Category=movies", id),
+            ("GroupSetDupeKey", "batch-1", id),
+            ("GroupSetDupeScore", "133", id),
+            ("GroupSetDupeMode", "ALL", id),
             ("GroupPause", "", id),
             ("GroupDelete", "", id),
         ] {
@@ -790,7 +804,42 @@ mod tests {
         assert_eq!(h["result"][0]["Status"], "DELETED/MANUAL");
         assert!(api.engine.list_orphans().unwrap().is_empty());
         assert_eq!(h["result"][0]["Name"], "changed");
-        for cmd in ["HistoryReturn", "GroupDupeDelete", "HistoryDelete"] {
+        assert_eq!(h["result"][0]["DupeMode"], "ALL");
+        assert_eq!(h["result"][0]["DupeScore"], 133);
+        assert_eq!(
+            h["result"][0]["Parameters"][1],
+            json!({"Name":"Sort:Category","Value":"movies"})
+        );
+        for (cmd, param) in [
+            ("HistorySetName", "renamed"),
+            ("HistorySetCategory", "audio"),
+            ("HistorySetParameter", "Sort:Category=audio"),
+            ("HistorySetDupeScore", "90"),
+            ("HistorySetDupeMode", "FORCE"),
+            ("HistoryReturn", ""),
+        ] {
+            assert_eq!(
+                rpc("editqueue", json!([cmd, param, [id]])).await["result"],
+                true,
+                "{cmd}"
+            );
+        }
+        let group = &rpc("listgroups", json!([])).await["result"][0];
+        assert_eq!(group["NZBName"], "renamed");
+        assert_eq!(group["Category"], "audio");
+        assert_eq!(group["Priority"], 50);
+        assert_eq!(group["DupeScore"], 90);
+        assert_eq!(group["DupeMode"], "FORCE");
+        assert_eq!(group["Parameters"][1]["Value"], "audio");
+        assert_eq!(
+            rpc(
+                "editqueue",
+                json!(["GroupSetParameter", "Sort:Secret=never", [id]])
+            )
+            .await["result"],
+            false
+        );
+        for cmd in ["GroupDupeDelete", "HistoryDelete"] {
             assert_eq!(
                 rpc("editqueue", json!([cmd, 0, "", [id]])).await["result"],
                 true,

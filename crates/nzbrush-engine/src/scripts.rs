@@ -12,6 +12,7 @@ use tokio::process::Command;
 /// Extra runtime context supplied to post-processing scripts.
 #[derive(Debug, Clone, Default)]
 pub struct PostProcScriptContext {
+    pub rpc_parameters: Vec<(String, String)>,
     pub download_time: u64,
     pub download_duration_ms: u64,
     pub bytes_tried: u64,
@@ -276,9 +277,23 @@ async fn run_logged_script(
     nzo_id: &str,
     started_at: i64,
     env_pairs: &[(&str, String)],
+    rpc_parameters: &[(String, String)],
     secrets_to_redact: &[&str],
 ) -> Result<ScriptRunResult> {
-    let env_vars = build_prefixed_env(cfg, env_pairs);
+    let mut env_vars = build_prefixed_env(cfg, env_pairs);
+    for (name, value) in rpc_parameters {
+        let suffix: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        env_vars.insert(format!("NZBPR_{suffix}"), value.clone());
+    }
     let (exit_code, stdout, stderr, timed_out) =
         exec_script(path, cwd, &env_vars, cfg.script_timeout_secs).await?;
     let finished_at = Timestamp::now().as_second();
@@ -442,6 +457,7 @@ pub async fn run_post_proc_script(
         &job.nzo_id,
         started_at,
         &env_pairs,
+        &ctx.rpc_parameters,
         secrets_to_redact,
     )
     .await
@@ -494,6 +510,7 @@ pub async fn run_notification_script(
         nzo_id.unwrap_or("notification"),
         started_at,
         &env_pairs,
+        &[],
         secrets_to_redact,
     )
     .await
@@ -521,6 +538,7 @@ pub async fn run_end_of_queue_script(
         "end_of_queue",
         started_at,
         &env_pairs,
+        &[],
         &[],
     )
     .await
@@ -744,6 +762,7 @@ mod tests {
         };
 
         let ctx = PostProcScriptContext {
+            rpc_parameters: vec![("Sort:Category".into(), "tv".into())],
             download_time: 10,
             download_duration_ms: 0,
             bytes_tried: 1200,
@@ -769,6 +788,7 @@ mod tests {
         assert_eq!(res.exit_code, 0);
 
         let pp_env = std::fs::read_to_string(&pp_dump).unwrap();
+        assert!(pp_env.contains("NZBPR_SORT_CATEGORY=tv"));
         for prefix in ["NZBRUSH_", "CUSTOM_"] {
             for key in [
                 "7ZIP_COMMAND=",
@@ -934,6 +954,7 @@ mod tests {
         };
 
         let ctx = PostProcScriptContext {
+            rpc_parameters: vec![],
             download_time: 0,
             download_duration_ms: 250,
             bytes_tried: 500_000,

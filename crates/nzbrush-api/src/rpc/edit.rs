@@ -173,7 +173,10 @@ fn parameter(e: &NzbEngine, key: &str, p: &str) -> bool {
             e.change_job_options(key, None, Some(pp), None, None)
                 .unwrap_or(false)
         }
-        _ => false,
+        _ => e
+            .state_store()
+            .rpc_set_parameter(key, name, value)
+            .unwrap_or(false),
     }
 }
 

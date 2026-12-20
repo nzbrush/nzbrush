@@ -555,6 +555,10 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
         }
     }
 
+    if table_exists(&tx, "rpc_pp_params")? {
+        tx.execute("DELETE FROM rpc_pp_params", [])
+            .map_err(db_err)?;
+    }
     if table_exists(&tx, "published_outputs")? {
         tx.execute("DELETE FROM published_outputs", [])
             .map_err(db_err)?;

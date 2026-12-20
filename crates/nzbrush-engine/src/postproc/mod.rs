@@ -311,6 +311,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     let mut stages: Vec<StageLogEntry> = Vec::new();
     let mut file_snapshot = JobFileSnapshot::new(store, job.nzo_id.clone());
     let mut script_ctx = PostProcScriptContext {
+        rpc_parameters: store.rpc_pp_params(&job.nzo_id)?,
         download_time,
         download_duration_ms,
         bytes_tried,

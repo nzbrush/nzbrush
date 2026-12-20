@@ -800,6 +800,14 @@ impl StateStore {
                 UNIQUE(nzo_id,file_index),
                 FOREIGN KEY(nzo_id,file_index) REFERENCES job_files(nzo_id,file_index) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS rpc_pp_params (
+                nzo_id TEXT NOT NULL REFERENCES jobs(nzo_id) ON DELETE CASCADE ON UPDATE CASCADE,
+                name TEXT NOT NULL COLLATE NOCASE, value TEXT NOT NULL,
+                PRIMARY KEY(nzo_id,name)
+            );
+            CREATE TRIGGER IF NOT EXISTS rpc_drop_history_params AFTER DELETE ON history
+            WHEN EXISTS(SELECT 1 FROM jobs WHERE nzo_id=old.nzo_id AND status IN ('Deleted','Completed','Failed'))
+            BEGIN DELETE FROM rpc_pp_params WHERE nzo_id=old.nzo_id; END;
             CREATE TABLE IF NOT EXISTS rpc_job_ids (
                 rpc_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 nzo_id TEXT NOT NULL UNIQUE
