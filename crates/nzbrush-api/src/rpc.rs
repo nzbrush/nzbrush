@@ -937,13 +937,18 @@ mod tests {
             }
         };
         for (cmd, field, paused) in [
+            ("pausedownload", "DownloadPaused", true),
+            ("resumedownload", "DownloadPaused", false),
             ("pausepost", "PostPaused", true),
             ("pausescan", "ScanPaused", true),
             ("resumepost", "PostPaused", false),
             ("resumescan", "ScanPaused", false),
         ] {
+            assert_eq!(rpc("scheduleresume", json!([60])).await["result"], true);
             assert_eq!(rpc(cmd, json!([])).await["result"], true);
-            assert_eq!(rpc("status", json!([])).await["result"][field], paused);
+            let status = rpc("status", json!([])).await;
+            assert_eq!(status["result"][field], paused);
+            assert_eq!(status["result"]["ResumeTime"], 0, "{cmd}");
         }
         let options = json!([[{"Name":"DownloadRate","Value":"123"}]]);
         assert_eq!(rpc("saveconfig", options.clone()).await["result"], true);

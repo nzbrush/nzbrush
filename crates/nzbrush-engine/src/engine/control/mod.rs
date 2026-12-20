@@ -270,6 +270,21 @@ impl NzbEngine {
         self.drain_interrupt_notify.notify_waiters();
     }
 
+    // Lock order: pause_until, then scheduled_resume. Expiry takes both before
+    // consuming the deadline so a newer manual change cannot be undone by a
+    // worker that observed an expired deadline and was then descheduled.
+    fn user_pause_timer(&self) -> parking_lot::MutexGuard<'_, Option<Timestamp>> {
+        let timer = self.pause_until.lock();
+        *self.scheduled_resume.lock() = None;
+        timer
+    }
+
+    fn set_pause_flag(&self, flag: &AtomicBool, paused: bool) {
+        let mut deadline = self.scheduled_resume.lock();
+        *deadline = None;
+        flag.store(paused, Ordering::SeqCst);
+    }
+
     pub async fn pause_global(&self, reason: Option<String>) {
         self.pause_global_inner(reason, true, true).await;
     }
@@ -278,10 +293,14 @@ impl NzbEngine {
         &self,
         reason: Option<String>,
         emit_notification: bool,
-        emit_log: bool,
+        manual: bool,
     ) {
         {
-            let mut timer = self.pause_until.lock();
+            let mut timer = if manual {
+                self.user_pause_timer()
+            } else {
+                self.pause_until.lock()
+            };
             *timer = None;
             self.global_paused.store(true, Ordering::SeqCst);
             if !self.provider_auth_paused.load(Ordering::SeqCst) {
@@ -291,7 +310,7 @@ impl NzbEngine {
         }
         self.notify_queue();
         self.stop_active_streams_global();
-        if emit_log {
+        if manual {
             let eff_reason = reason.as_deref().unwrap_or("Global download queue paused");
             let scope = if self.quota_paused.load(Ordering::SeqCst) {
                 "quota"
@@ -348,7 +367,11 @@ impl NzbEngine {
         let until = Timestamp::now() + jiff::SignedDuration::from_secs(duration_secs as i64);
         let eff_reason = reason.unwrap_or_else(|| format_timed_pause_reason(duration_secs));
         let preserved_existing = {
-            let mut timer = self.pause_until.lock();
+            let mut timer = if respect_existing_longer {
+                self.pause_until.lock()
+            } else {
+                self.user_pause_timer()
+            };
             let preserve = respect_existing_longer
                 && self.global_paused.load(Ordering::SeqCst)
                 && timer.is_none_or(|existing| existing >= until);
@@ -413,7 +436,7 @@ impl NzbEngine {
     /// Release a user pause while preserving quota holds, provider failures and retry deadlines.
     pub async fn clear_queue_pause(&self) {
         let resumed = {
-            let mut timer = self.pause_until.lock();
+            let mut timer = self.user_pause_timer();
             self.save_user_pause(0);
             self.release_user_pause(&mut timer, *self.provider_limit_backoff_until.lock())
         };
@@ -456,11 +479,10 @@ impl NzbEngine {
 
     /// Cancel any active timed-pause expiry timer while leaving the queue paused (or resumed if not paused).
     pub fn cancel_timed_pause(&self) {
-        let mut timer = self.pause_until.lock();
+        let mut timer = self.user_pause_timer();
         if timer.take().is_some() && !self.provider_backoff_active() {
             self.save_user_pause(-1);
         }
-        drop(timer);
         if self.global_paused.load(Ordering::SeqCst) {
             *self.last_pause_reason.lock() = Some("Manual pause (timer cancelled)".into());
             tracing::info!(
@@ -476,17 +498,16 @@ impl NzbEngine {
     /// and return `true`.
     pub fn check_timed_pause_expiry(&self) -> bool {
         let now = Timestamp::now();
-        let resume_all = self
-            .scheduled_resume
-            .lock()
-            .take_if(|deadline| *deadline <= now)
-            .is_some();
-        if resume_all {
-            self.set_scan_paused(false);
-            self.resume_pp();
-        }
-        let (resumed, provider_expired) = {
+        let (resumed, provider_expired, resume_all) = {
             let mut timer = self.pause_until.lock();
+            let mut deadline = self.scheduled_resume.lock();
+            let resume_all = deadline.take_if(|t| *t <= now).is_some();
+            if resume_all {
+                // Do not re-enter the manual controls: they invalidate timers.
+                self.scan_paused.store(false, Ordering::Release);
+                self.pp_paused.store(false, Ordering::SeqCst);
+            }
+            drop(deadline);
             let mut provider = self.provider_limit_backoff_until.lock();
             let provider_expired = provider.is_some_and(|until| until <= now);
             if provider_expired {
@@ -501,7 +522,7 @@ impl NzbEngine {
             }
             let resumed = (resume_all || timer.is_some_and(|until| until <= now))
                 && self.release_user_pause(&mut timer, *provider);
-            (resumed, provider_expired)
+            (resumed, provider_expired, resume_all)
         };
         if resumed {
             emit_dual_log!(
@@ -574,7 +595,7 @@ impl NzbEngine {
         }
 
         let recovered_woken = self.wake_deferred_jobs_for_recovered_providers();
-        if resumed || provider_expired || deferred_expired || recovered_woken {
+        if resume_all || resumed || provider_expired || deferred_expired || recovered_woken {
             self.notify_queue();
             true
         } else {
@@ -591,7 +612,7 @@ impl NzbEngine {
             return;
         }
         let cleared_auth = {
-            let mut timer = self.pause_until.lock();
+            let mut timer = self.user_pause_timer();
             *timer = None;
             self.save_user_pause(0);
             self.global_paused.store(false, Ordering::SeqCst);
@@ -664,7 +685,8 @@ impl NzbEngine {
     }
 
     pub fn set_scan_paused(&self, paused: bool) {
-        self.scan_paused.store(paused, Ordering::Release);
+        self.set_pause_flag(&self.scan_paused, paused);
+        self.notify_queue();
     }
 
     pub fn is_scan_paused(&self) -> bool {
@@ -684,7 +706,7 @@ impl NzbEngine {
     }
 
     pub fn pause_pp(&self) {
-        self.pp_paused.store(true, Ordering::SeqCst);
+        self.set_pause_flag(&self.pp_paused, true);
         tracing::info!(
             component = "queue",
             scope = "postproc",
@@ -694,7 +716,7 @@ impl NzbEngine {
     }
 
     pub fn resume_pp(&self) {
-        self.pp_paused.store(false, Ordering::SeqCst);
+        self.set_pause_flag(&self.pp_paused, false);
         tracing::info!(
             component = "queue",
             scope = "postproc",

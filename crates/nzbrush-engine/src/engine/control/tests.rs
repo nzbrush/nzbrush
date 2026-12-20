@@ -36,6 +36,77 @@ fn build_test_engine() -> (tempfile::TempDir, Arc<NzbEngine>) {
     (dir, engine)
 }
 
+#[tokio::test]
+async fn scheduled_resume_is_superseded_by_manual_timers_and_queue_controls() {
+    let (_dir, e) = build_test_engine();
+    e.pause_pp();
+    e.set_scan_paused(true);
+    e.schedule_resume(30);
+    e.pause_global_for(600, None).await;
+    assert!(e.scheduled_resume_time().is_none());
+    assert!(e.pause_until.lock().is_some());
+    e.schedule_resume(30);
+    e.cancel_timed_pause();
+    assert!(e.scheduled_resume_time().is_none());
+    assert!(e.pause_until.lock().is_none());
+    assert!(e.is_global_paused());
+    e.schedule_resume(30);
+    e.clear_queue_pause().await;
+    assert!(e.scheduled_resume_time().is_none());
+    assert!(!e.is_global_paused());
+    assert!(e.is_pp_paused() && e.is_scan_paused());
+    for action in [
+        ScheduleAction::PauseDownload,
+        ScheduleAction::ResumeDownload,
+        ScheduleAction::PausePostProc,
+        ScheduleAction::ResumePostProc,
+    ] {
+        e.schedule_resume(30);
+        e.apply_sync_schedule_action(&action);
+        assert!(e.scheduled_resume_time().is_none());
+    }
+}
+
+#[tokio::test]
+async fn scheduled_resume_expires_once_and_preserves_provider_holds() {
+    let (_dir, e) = build_test_engine();
+    e.pause_global(None).await;
+    e.pause_pp();
+    e.set_scan_paused(true);
+    e.schedule_resume(60);
+    e.pause_global_for_inner(120, None, false, true, false)
+        .await;
+    assert!(e.scheduled_resume_time().is_some());
+    e.provider_auth_paused.store(true, Ordering::SeqCst);
+    *e.scheduled_resume.lock() = Some(Timestamp::now());
+    assert!(e.check_timed_pause_expiry());
+    assert!(e.is_global_paused());
+    assert!(!e.is_pp_paused() && !e.is_scan_paused());
+    assert!(e.scheduled_resume_time().is_none());
+    e.provider_auth_paused.store(false, Ordering::SeqCst);
+    *e.scheduled_resume.lock() = Some(Timestamp::now());
+    assert!(e.check_timed_pause_expiry());
+    assert!(!e.is_global_paused());
+    assert!(!e.check_timed_pause_expiry());
+}
+
+#[test]
+fn scheduled_resume_racing_a_new_pause_never_overwrites_it() {
+    let (_dir, e) = build_test_engine();
+    for _ in 0..32 {
+        *e.scheduled_resume.lock() = Some(Timestamp::now());
+        std::thread::scope(|scope| {
+            scope.spawn(|| e.check_timed_pause_expiry());
+            e.pause_pp();
+            e.set_scan_paused(true);
+            e.apply_sync_schedule_action(&ScheduleAction::PauseDownload);
+            e.schedule_resume(600);
+        });
+        assert!(e.is_global_paused() && e.is_pp_paused() && e.is_scan_paused());
+        assert!(e.scheduled_resume_time().is_some());
+    }
+}
+
 fn insert_test_job(
     engine: &NzbEngine,
     base_dir: &Path,

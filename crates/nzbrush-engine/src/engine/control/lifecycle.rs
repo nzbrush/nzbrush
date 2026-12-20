@@ -556,18 +556,22 @@ impl NzbEngine {
     pub(in crate::engine) fn apply_sync_schedule_action(&self, action: &ScheduleAction) {
         match action {
             ScheduleAction::PauseDownload => {
-                *self.pause_until.lock() = None;
+                let mut timer = self.user_pause_timer();
+                *timer = None;
                 self.global_paused.store(true, Ordering::SeqCst);
+                drop(timer);
                 self.drain_interrupt_notify.notify_waiters();
             }
             ScheduleAction::ResumeDownload => {
-                *self.pause_until.lock() = None;
+                let mut timer = self.user_pause_timer();
+                *timer = None;
                 self.global_paused.store(false, Ordering::SeqCst);
+                drop(timer);
                 self.notify_queue();
             }
-            ScheduleAction::PausePostProc => self.pp_paused.store(true, Ordering::SeqCst),
+            ScheduleAction::PausePostProc => self.set_pause_flag(&self.pp_paused, true),
             ScheduleAction::ResumePostProc => {
-                self.pp_paused.store(false, Ordering::SeqCst);
+                self.set_pause_flag(&self.pp_paused, false);
                 self.notify_queue();
             }
             ScheduleAction::SpeedLimit { bps } => self.set_speed_limit(*bps),
