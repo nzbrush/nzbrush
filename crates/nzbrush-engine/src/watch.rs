@@ -89,7 +89,7 @@ pub struct WatchScanner {
     hydrate_error_warned: Mutex<bool>,
     #[cfg(test)]
     path_dev_override: Mutex<Option<PathDevLookup>>,
-    seen_sizes: Mutex<HashMap<PathBuf, WatchFileSig>>,
+    seen_sizes: Mutex<HashMap<PathBuf, (WatchFileSig, std::time::Instant)>>,
     dispatched_meta: Mutex<HashMap<PathBuf, WatchFileSig>>,
     rejected_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
     ingested_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
@@ -680,6 +680,19 @@ impl WatchScanner {
         watch_dir: &Path,
         require_two_pass_stability: bool,
     ) -> Result<(Vec<WatchCandidate>, Vec<PathBuf>)> {
+        self.discover_stable(
+            watch_dir,
+            require_two_pass_stability,
+            std::time::Duration::ZERO,
+        )
+    }
+
+    pub(crate) fn discover_stable(
+        &self,
+        watch_dir: &Path,
+        require_two_pass_stability: bool,
+        stable: std::time::Duration,
+    ) -> Result<(Vec<WatchCandidate>, Vec<PathBuf>)> {
         let mut ready = Vec::new();
         let mut in_progress = Vec::new();
         if !watch_dir.is_dir() {
@@ -978,6 +991,7 @@ impl WatchScanner {
                 continue;
             };
             if len == 0 {
+                seen.remove(&path);
                 in_progress.push(path);
                 continue;
             }
@@ -997,11 +1011,15 @@ impl WatchScanner {
 
             if require_two_pass_stability {
                 match seen.get(&path) {
-                    Some(&(prev_len, prev_mtime)) if prev_len == len && prev_mtime == mtime => {
+                    Some(&(previous, since)) if previous == sig => {
+                        if since.elapsed() < stable {
+                            in_progress.push(path);
+                            continue;
+                        }
                         seen.remove(&path);
                     }
                     _ => {
-                        seen.insert(path.clone(), (len, mtime));
+                        seen.insert(path.clone(), (sig, std::time::Instant::now()));
                         in_progress.push(path);
                         continue;
                     }

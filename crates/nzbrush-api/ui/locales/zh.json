@@ -1608,5 +1608,6 @@
   "Skip preview links for these extensions (comma-separated, # matches a digit)": "不创建预览硬链接的扩展名（逗号分隔，# 匹配一位数字）",
   "Allow different releases": "允许不同版本",
   "Skip duplicate checks": "跳过重复检查",
-  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "关闭验证仅对获取订阅源生效。下载 NZB 或重定向到其他网站时仍会验证证书。"
+  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "关闭验证仅对获取订阅源生效。下载 NZB 或重定向到其他网站时仍会验证证书。",
+  "Wait for an unchanged file before automatic import (seconds)": "自动导入前文件需保持不变的时间（秒）"
 }

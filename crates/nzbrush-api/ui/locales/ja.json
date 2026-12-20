@@ -1608,5 +1608,6 @@
   "Skip preview links for these extensions (comma-separated, # matches a digit)": "プレビューから除外する拡張子（カンマ区切り、# は数字 1 桁）",
   "Allow different releases": "異なるリリースを許可",
   "Skip duplicate checks": "重複チェックを省略",
-  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "検証の無効化はフィードの取得にのみ適用されます。NZB のダウンロードや他サイトへの転送時は証明書を検証します。"
+  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "検証の無効化はフィードの取得にのみ適用されます。NZB のダウンロードや他サイトへの転送時は証明書を検証します。",
+  "Wait for an unchanged file before automatic import (seconds)": "自動取り込み前にファイルの変更がないことを確認する時間（秒）"
 }

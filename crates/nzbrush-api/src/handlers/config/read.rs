@@ -180,6 +180,7 @@ fn build_misc_config_map(
         "enable_recursive": cfg.recursive_unpack,
         "keep_broken_archives": cfg.keep_broken_archives,
         "fail_hopeless_jobs": cfg.fail_hopeless_jobs,
+        "watch_stable_secs": cfg.watch_stable_secs,
         "max_art_tries": cfg.max_art_tries,
         "pre_check": cfg.pre_check,
         "propagation_delay": cfg.propagation_delay_mins,

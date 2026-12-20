@@ -1608,5 +1608,6 @@
   "Skip preview links for these extensions (comma-separated, # matches a digit)": "Extensiones sin vista previa (separadas por comas, # equivale a un dígito)",
   "Allow different releases": "Permitir versiones distintas",
   "Skip duplicate checks": "Omitir la detección de duplicados",
-  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "La desactivación solo afecta a la fuente. Las descargas NZB y las redirecciones a otros sitios siguen verificando los certificados."
+  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "La desactivación solo afecta a la fuente. Las descargas NZB y las redirecciones a otros sitios siguen verificando los certificados.",
+  "Wait for an unchanged file before automatic import (seconds)": "Tiempo sin cambios antes de importar automáticamente (segundos)"
 }

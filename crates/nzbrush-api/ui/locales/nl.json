@@ -1608,5 +1608,6 @@
   "Skip preview links for these extensions (comma-separated, # matches a digit)": "Extensies zonder voorbeeld (kommagescheiden, # staat voor één cijfer)",
   "Allow different releases": "Andere uitgaven toestaan",
   "Skip duplicate checks": "Dubbelcontrole overslaan",
-  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "Uitschakelen geldt alleen voor de feed. Bij NZB-downloads en doorverwijzingen naar andere sites blijven certificaten gecontroleerd."
+  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "Uitschakelen geldt alleen voor de feed. Bij NZB-downloads en doorverwijzingen naar andere sites blijven certificaten gecontroleerd.",
+  "Wait for an unchanged file before automatic import (seconds)": "Wachttijd zonder wijzigingen voor automatisch importeren (seconden)"
 }

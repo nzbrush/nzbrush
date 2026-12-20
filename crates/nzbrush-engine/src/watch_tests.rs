@@ -1585,3 +1585,26 @@ fn watch_scanner_active_dir_temp_files_in_progress_and_rename_to_ready() {
     assert!(ip_pass2.is_empty());
     assert!(scanner2.take_pruned_paths().is_empty());
 }
+
+#[test]
+fn stable_time_counts_from_last_observed_change() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("a.nzb");
+    let scanner = WatchScanner::new();
+    let delay = std::time::Duration::from_secs(60);
+    let ready = || {
+        scanner
+            .discover_stable(dir.path(), true, delay)
+            .unwrap()
+            .0
+            .len()
+    };
+    std::fs::write(&file, b"a").unwrap();
+    assert_eq!(ready(), 0);
+    assert_eq!(ready(), 0);
+    scanner.seen_sizes.lock().get_mut(&file).unwrap().1 -= delay;
+    std::fs::write(&file, b"abc").unwrap();
+    assert_eq!(ready(), 0);
+    scanner.seen_sizes.lock().get_mut(&file).unwrap().1 -= delay;
+    assert_eq!(ready(), 1);
+}

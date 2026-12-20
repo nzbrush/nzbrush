@@ -760,7 +760,10 @@ fn apply_misc_setting(
             c.storage_io_profile = profile;
             return misc_ok(keyword, profile.as_str());
         }
-        "max_pipeline_depth" | "max_concurrent_unpack" | "tail_hedge_delay_ms" => {
+        "watch_stable_secs"
+        | "max_pipeline_depth"
+        | "max_concurrent_unpack"
+        | "tail_hedge_delay_ms" => {
             let Some((min, max)) = web_api::special_range(keyword) else {
                 return bad_request("Unsupported setting");
             };
@@ -775,6 +778,7 @@ fn apply_misc_setting(
             match keyword {
                 "max_pipeline_depth" => c.max_pipeline_depth = n,
                 "max_concurrent_unpack" => c.max_concurrent_unpack = n,
+                "watch_stable_secs" => c.watch_stable_secs = n as u64,
                 _ => c.tail_hedge_delay_ms = n as u64,
             }
             return misc_ok(keyword, n);

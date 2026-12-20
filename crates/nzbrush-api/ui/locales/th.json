@@ -1608,5 +1608,6 @@
   "Skip preview links for these extensions (comma-separated, # matches a digit)": "นามสกุลที่ไม่สร้างลิงก์ตัวอย่าง (คั่นด้วยจุลภาค # แทนตัวเลขหนึ่งหลัก)",
   "Allow different releases": "อนุญาตรุ่นที่แตกต่างกัน",
   "Skip duplicate checks": "ข้ามการตรวจหารายการซ้ำ",
-  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "การปิดการตรวจสอบมีผลเฉพาะฟีด การดาวน์โหลด NZB และการเปลี่ยนเส้นทางไปยังเว็บไซต์อื่นยังคงตรวจสอบใบรับรอง"
+  "Disabling verification only affects the feed itself. NZB downloads and redirects to other sites still verify certificates.": "การปิดการตรวจสอบมีผลเฉพาะฟีด การดาวน์โหลด NZB และการเปลี่ยนเส้นทางไปยังเว็บไซต์อื่นยังคงตรวจสอบใบรับรอง",
+  "Wait for an unchanged file before automatic import (seconds)": "ระยะเวลาที่ไฟล์ต้องไม่เปลี่ยนแปลงก่อนนำเข้าอัตโนมัติ (วินาที)"
 }

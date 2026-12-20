@@ -127,16 +127,23 @@ impl NzbEngine {
     ) -> Result<WatchScanReport> {
         let _watch_scan_guard = self.watch_scan_lock.lock().await;
         let mut report = WatchScanReport::default();
-        let Some(watch_dir) = self.config.lock().watch_dir.clone() else {
+        let (directory, stable) = {
+            let cfg = self.config.lock();
+            (
+                cfg.watch_dir.clone(),
+                std::time::Duration::from_secs(cfg.watch_stable_secs.min(86400)),
+            )
+        };
+        let Some(watch_dir) = directory else {
             return Ok(report);
         };
         if watch_dir.is_dir() {
             self.watch_scanner
                 .ensure_hydrated(&watch_dir, || self.store.list_watch_file_states());
         }
-        let (candidates, skipped) = self
-            .watch_scanner
-            .discover_candidates(&watch_dir, require_two_pass_stability)?;
+        let (candidates, skipped) =
+            self.watch_scanner
+                .discover_stable(&watch_dir, require_two_pass_stability, stable)?;
         for pruned in self.watch_scanner.take_pruned_paths() {
             let _ = self
                 .store
