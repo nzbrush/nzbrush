@@ -117,6 +117,7 @@ fn files(e: &Arc<NzbEngine>, edit: &Edit) -> Option<bool> {
     }
     for (key, indices) in groups {
         let running = e.rpc_busy(&key);
+        let restart = cmd == "fileresume" && e.state_store().rpc_file_stop(&key).ok()?;
         if running && (cmd == "filesplit" || !drain(e, &key)) {
             return Some(false);
         }
@@ -133,7 +134,10 @@ fn files(e: &Arc<NzbEngine>, edit: &Edit) -> Option<bool> {
                 .rpc_edit_files(&key, &indices, cmd, edit.param.parse().unwrap_or_default())
                 .unwrap_or(false),
         };
-        if running && cmd != "filesplit" && !e.resume_job(&key).ok()? {
+        if (running || (restart && ok))
+            && cmd != "filesplit"
+            && !e.resume_after_file_edit(&key).ok()?
+        {
             return Some(false);
         }
         if !ok {
@@ -251,16 +255,7 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
     for key in keys.iter().map(String::as_str) {
         let ok = match cmd {
             "grouppause" => e.pause_job(key).ok()?,
-            "groupresume" => {
-                let indices: Vec<usize> = e
-                    .state_store()
-                    .rpc_paused_files(key)
-                    .ok()?
-                    .into_iter()
-                    .collect();
-                (indices.is_empty() || e.rpc_edit_files(key, &indices, "fileresume", 0).ok()?)
-                    && e.resume_job(key).ok()?
-            }
+            "groupresume" => e.resume_job(key).ok()?,
             "groupdelete" | "groupdupedelete" | "groupfinaldelete" => {
                 if e.rpc_busy(key) && !drain(e, key) {
                     return Some(false);
@@ -280,7 +275,7 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit) -> Option<bool> {
                     return Some(false);
                 }
                 let applied = pause_pars(e, key, None, cmd == "grouppauseextrapars");
-                (!active || e.resume_job(key).ok()?) && applied
+                (!active || e.resume_after_file_edit(key).ok()?) && applied
             }
             "groupsetpriority" => priority(e, key, param),
             "groupapplycategory" => e.change_job_category(key, param).ok()?,

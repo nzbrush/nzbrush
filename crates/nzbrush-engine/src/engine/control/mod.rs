@@ -765,6 +765,14 @@ impl NzbEngine {
     }
 
     pub fn pause_job(&self, nzo_id: &str) -> Result<bool> {
+        self.pause_job_impl(nzo_id, false)
+    }
+
+    pub(in crate::engine) fn pause_for_held_files(&self, id: &str) -> Result<bool> {
+        self.pause_job_impl(id, true)
+    }
+
+    fn pause_job_impl(&self, nzo_id: &str, file_stop: bool) -> Result<bool> {
         // A job in post-processing (including one fetching PAR2 volumes) or already terminal
         // has nothing left to pause; flagging it would only leave a stale pause on the finished job.
         if let Some(ref j) = self.store.get_job(nzo_id)? {
@@ -790,6 +798,8 @@ impl NzbEngine {
         let Some(mut job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
         };
+        self.store
+            .rpc_set_file_stop(nzo_id, file_stop && !job.paused)?;
         let prev_status = job.status;
         if job.status == JobStatus::Paused && Self::is_disk_pause(&job.fail_message) {
             // An explicit pause takes precedence over automatic recovery.
@@ -839,6 +849,15 @@ impl NzbEngine {
             "Resumed job"
         );
         self.queue_was_active.store(true, Ordering::SeqCst);
+        self.notify_queue();
+        Ok(true)
+    }
+
+    pub fn resume_after_file_edit(&self, id: &str) -> Result<bool> {
+        if !self.store.resume_after_file_edit(id)? {
+            return Ok(false);
+        }
+        self.clear_resume_pause_state(id);
         self.notify_queue();
         Ok(true)
     }

@@ -784,6 +784,53 @@ mod tests {
         let original = api.engine.list_active_jobs().unwrap().pop().unwrap();
         assert!(original.work_dir.is_dir());
         let f = rpc("listfiles", json!([0, 0, id])).await["result"][0]["ID"].clone();
+        let fs = rpc("listfiles", json!([0, 0, id])).await["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["ID"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rpc("editqueue", json!(["GroupResume", "", [id]])).await["result"],
+            true
+        );
+        assert_eq!(
+            rpc("editqueue", json!(["FilePause", "", fs])).await["result"],
+            true
+        );
+        api.engine.pause_job(&original.nzo_id).unwrap();
+        api.engine.resume_job_async(&original.nzo_id).await.unwrap();
+        assert!(api
+            .engine
+            .state_store()
+            .rpc_paused_files(&original.nzo_id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            rpc("editqueue", json!(["FilePause", "", fs])).await["result"],
+            true
+        );
+        api.engine.pause_job(&original.nzo_id).unwrap();
+        api.engine
+            .state_store()
+            .rpc_set_file_stop(&original.nzo_id, true)
+            .unwrap();
+        assert_eq!(
+            rpc("editqueue", json!(["FileResume", "", [f]])).await["result"],
+            true
+        );
+        assert_eq!(
+            rpc("listgroups", json!([])).await["result"][0]["Status"],
+            "QUEUED"
+        );
+        assert_eq!(
+            api.engine
+                .state_store()
+                .rpc_paused_files(&original.nzo_id)
+                .unwrap()
+                .len(),
+            2
+        );
         for (cmd, param, target) in [
             ("GroupResume", "", id),
             ("FilePause", "", &f),

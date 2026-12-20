@@ -517,7 +517,7 @@ impl NzbEngine {
                     .iter()
                     .any(|f| !f.is_par2 && paused.contains(&f.file_index))
             {
-                self.pause_job(&job.nzo_id)?;
+                self.pause_for_held_files(&job.nzo_id)?;
                 job.paused = true;
                 job.status = JobStatus::Paused;
                 self.store.update_job_progress(&job)?;

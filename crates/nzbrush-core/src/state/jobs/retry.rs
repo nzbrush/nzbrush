@@ -824,6 +824,10 @@ impl StateStore {
         self.resume_if_unchanged(nzo_id, resume_in_postproc, None)
     }
 
+    pub fn resume_after_file_edit(&self, id: &str) -> Result<bool> {
+        self.resume_impl(id, false, None, false)
+    }
+
     /// Automatic recovery must not override a manual pause, cancellation, or category edit
     /// committed while probing the filesystem.
     pub fn resume_if_unchanged(
@@ -831,6 +835,16 @@ impl StateStore {
         nzo_id: &str,
         resume_in_postproc: bool,
         expected: Option<(&str, &str)>,
+    ) -> Result<bool> {
+        self.resume_impl(nzo_id, resume_in_postproc, expected, expected.is_none())
+    }
+
+    fn resume_impl(
+        &self,
+        nzo_id: &str,
+        resume_in_postproc: bool,
+        expected: Option<(&str, &str)>,
+        release_files: bool,
     ) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
@@ -852,8 +866,23 @@ impl StateStore {
             return Ok(false);
         }
 
+        if !release_files && expected.is_none() {
+            tx.execute(
+                "UPDATE rpc_file_ids SET paused=1 WHERE nzo_id=? AND paused=2",
+                [nzo_id],
+            )
+            .map_err(db_err)?;
+        }
+        let released = release_files
+            && tx
+                .execute(
+                    "UPDATE rpc_file_ids SET paused=0 WHERE nzo_id=? AND paused<>0",
+                    [nzo_id],
+                )
+                .map_err(db_err)?
+                > 0;
         if status == "Paused" {
-            let next_status = if resume_in_postproc {
+            let next_status = if resume_in_postproc && !released {
                 "Verifying"
             } else {
                 "Queued"

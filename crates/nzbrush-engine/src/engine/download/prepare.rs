@@ -237,7 +237,7 @@ impl NzbEngine {
             .cloned()
             .collect();
         if ordered_files.is_empty() && !paused_files.is_empty() {
-            self.pause_job(&job.nzo_id)?;
+            self.pause_for_held_files(&job.nzo_id)?;
             return Ok(DownloadPrepOutcome::Early(
                 DownloadPhaseOutcome::PausedByUser,
             ));

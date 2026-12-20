@@ -152,8 +152,31 @@ impl StateStore {
         tx.commit().map_err(db_err)?;
         Ok(true)
     }
+    // Level two distinguishes an automatic stop on the last held file
+    // from an explicit pause, which a later FileResume must not override.
+    pub fn rpc_set_file_stop(&self, id: &str, automatic: bool) -> Result<()> {
+        self.conn
+            .lock()
+            .execute(
+                "UPDATE rpc_file_ids SET paused=?2 WHERE nzo_id=?1 AND paused<>0",
+                params![id, if automatic { 2 } else { 1 }],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn rpc_file_stop(&self, id: &str) -> Result<bool> {
+        self.read_conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM rpc_file_ids WHERE nzo_id=? AND paused=2)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
+
     pub fn rpc_paused_files(&self, id: &str) -> Result<std::collections::HashSet<usize>> {
-        Ok(query_rows(&self.read_conn(),"SELECT file_index FROM rpc_file_ids JOIN job_files USING(nzo_id,file_index) WHERE nzo_id=? AND paused=1 AND deleted=0 AND completed=0",[id],|r|r.get(0))?.into_iter().collect())
+        Ok(query_rows(&self.read_conn(),"SELECT file_index FROM rpc_file_ids JOIN job_files USING(nzo_id,file_index) WHERE nzo_id=? AND paused<>0 AND deleted=0 AND completed=0",[id],|r|r.get(0))?.into_iter().collect())
     }
     pub fn rpc_pause_files(&self, id: &str, indices: &[usize], pause: bool) -> Result<bool> {
         let mut conn = self.conn.lock();
