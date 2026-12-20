@@ -874,6 +874,8 @@ fn apply_misc_setting(
         "pause_on_repair" => misc_bool!(pause_on_repair),
         "pause_on_unpack" => misc_bool!(pause_on_unpack),
         "pause_on_script" => misc_bool!(pause_on_script),
+        "postproc_success_scripts" => misc_csv!(postproc_success_scripts),
+        "postproc_failure_scripts" => misc_csv!(postproc_failure_scripts),
         "par2_time_limit_secs" => misc_num!(u32, par2_time_limit_secs),
         "par2_threads" => misc_num!(usize, par2_threads),
         "par2_memory_mb" => misc_num!(usize, par2_memory_mb, |v: usize| v.max(16)),

@@ -219,6 +219,8 @@ fn build_misc_config_map(
         "pause_on_repair": cfg.pause_on_repair,
         "pause_on_unpack": cfg.pause_on_unpack,
         "pause_on_script": cfg.pause_on_script,
+        "postproc_success_scripts": cfg.postproc_success_scripts,
+        "postproc_failure_scripts": cfg.postproc_failure_scripts,
         "par2_time_limit_secs": cfg.par2_time_limit_secs,
         "par2_threads": cfg.par2_threads,
         "par2_memory_mb": cfg.par2_memory_mb,

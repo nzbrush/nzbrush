@@ -1714,3 +1714,40 @@ async fn private_ca_can_be_saved_and_cleared_without_accepting_keys() {
     );
     assert!(api.engine.config_snapshot().proxy.https_ca_pem.is_empty());
 }
+
+#[tokio::test]
+async fn special_postproc_controls_roundtrip_and_reset() {
+    let api = TestApiHarness::new(false).await;
+    let keys = [
+        ("par2_time_limit_secs", "60"),
+        ("sequential_postproc", "1"),
+        ("pause_on_repair", "1"),
+        ("pause_on_unpack", "1"),
+        ("pause_on_script", "1"),
+        ("postproc_success_scripts", "one,two"),
+        ("postproc_failure_scripts", "failed"),
+    ];
+    for (k, v) in keys {
+        let body = api
+            .post_json(&format!(
+                "mode=set_config&section=misc&keyword={k}&value={v}"
+            ))
+            .await;
+        assert_eq!(body["status"], true, "{k}: {body}");
+    }
+    let c = api.engine.config_snapshot();
+    assert!(c.sequential_postproc && c.pause_on_repair && c.pause_on_unpack && c.pause_on_script);
+    assert_eq!(c.par2_time_limit_secs, 60);
+    assert_eq!(c.postproc_success_scripts, ["one", "two"]);
+    assert_eq!(c.postproc_failure_scripts, ["failed"]);
+    for (k, _) in keys {
+        let body = api.post_json(&format!("mode=reset_special&key={k}")).await;
+        assert_eq!(body["status"], true, "{k}: {body}");
+    }
+    let c = api.engine.config_snapshot();
+    assert!(
+        !c.sequential_postproc && !c.pause_on_repair && !c.pause_on_unpack && !c.pause_on_script
+    );
+    assert_eq!(c.par2_time_limit_secs, 0);
+    assert!(c.postproc_success_scripts.is_empty() && c.postproc_failure_scripts.is_empty());
+}

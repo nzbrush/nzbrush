@@ -39,7 +39,10 @@ pub(super) fn has_custom_pp_script(script: &str) -> bool {
 
 impl NzbEngine {
     fn is_job_fast_lane_eligible(&self, job: &JobRecord, cfg: &Config) -> bool {
-        if has_custom_pp_script(&job.script) {
+        if has_custom_pp_script(&job.script)
+            || !cfg.postproc_success_scripts.is_empty()
+            || !cfg.postproc_failure_scripts.is_empty()
+        {
             return false;
         }
         if job.pp_level == PostProcessLevel::Download {

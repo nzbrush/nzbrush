@@ -566,14 +566,77 @@ pub(super) async fn maybe_run_pp_script(
     ctx: &PostProcScriptContext,
     faults: &FaultInjector,
 ) -> Option<ScriptLogRecord> {
-    let sname = job.script.trim();
-    if sname.is_empty()
-        || sname.eq_ignore_ascii_case("none")
-        || sname.eq_ignore_ascii_case("default")
-    {
+    // Preserve the exact job-selected script name (including commas). Only
+    // administrator-configured lists expand into multiple executables.
+    let hooks = if job_ok {
+        &cfg.postproc_success_scripts
+    } else {
+        &cfg.postproc_failure_scripts
+    };
+    let mut names = Vec::new();
+    for name in std::iter::once(&job.script).chain(hooks) {
+        let name = name.trim();
+        if !name.is_empty()
+            && !name.eq_ignore_ascii_case("none")
+            && !name.eq_ignore_ascii_case("default")
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
         return None;
     }
     let _hold = crate::engine::hold_downloads(cfg.pause_on_script);
+    let mut log: Option<ScriptLogRecord> = None;
+    for sname in names {
+        let entry = run_pp_hook(
+            cfg,
+            job,
+            dir,
+            pp_status,
+            job_ok,
+            final_files,
+            primary_group,
+            ctx,
+            faults,
+            sname,
+        )
+        .await;
+        let failed = entry.exit_code != 0;
+        if let Some(ref mut previous) = log {
+            previous.script_name.push_str(" -> ");
+            previous.script_name.push_str(sname);
+            previous
+                .output
+                .push_str(&format!("\n[{sname}: {}]\n", entry.exit_code));
+            previous.output.push_str(&entry.output);
+            previous.finished_at = entry.finished_at;
+            if previous.exit_code == 0 {
+                previous.exit_code = entry.exit_code;
+            }
+        } else {
+            log = Some(entry);
+        }
+        if failed && cfg.script_can_fail {
+            break;
+        }
+    }
+    log
+}
+#[allow(clippy::too_many_arguments)]
+async fn run_pp_hook(
+    cfg: &Config,
+    job: &JobRecord,
+    dir: &Path,
+    pp_status: i32,
+    job_ok: bool,
+    final_files: &[PathBuf],
+    primary_group: &str,
+    ctx: &PostProcScriptContext,
+    faults: &FaultInjector,
+    sname: &str,
+) -> ScriptLogRecord {
     faults.script_invocations.fetch_add(1, Ordering::SeqCst);
     let mut secrets: Vec<&str> = vec![&cfg.api_key, &cfg.nzb_key];
     if let Some(ref pw) = job.password {
@@ -622,7 +685,7 @@ pub(super) async fn maybe_run_pp_script(
                     "Post-processing script exited with non-zero status"
                 );
             }
-            Some(res.log_record)
+            res.log_record
         }
         Err(e) => {
             let elapsed_ms = script_start.elapsed().as_millis() as u64;
@@ -638,7 +701,7 @@ pub(super) async fn maybe_run_pp_script(
                 first_error_line = %first_line,
                 "Post-processing script execution failed"
             );
-            Some(ScriptLogRecord {
+            ScriptLogRecord {
                 id: 0,
                 nzo_id: job.nzo_id.clone(),
                 script_name: sname.to_string(),
@@ -647,7 +710,7 @@ pub(super) async fn maybe_run_pp_script(
                 output: err_str,
                 started_at: jiff::Timestamp::now().as_second(),
                 finished_at: jiff::Timestamp::now().as_second(),
-            })
+            }
         }
     }
 }
@@ -1264,7 +1327,11 @@ pub(super) async fn stage_and_publish_output(
     let fail_after_publish = faults
         .fail_after_publish_before_commit
         .load(Ordering::SeqCst);
-    let has_script = {
+    let has_script = (if partial_broken_reasons.is_empty() {
+        !cfg.postproc_success_scripts.is_empty()
+    } else {
+        !cfg.postproc_failure_scripts.is_empty()
+    }) || {
         let s = job.script.trim();
         !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("default")
     };

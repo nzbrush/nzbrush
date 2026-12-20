@@ -873,6 +873,8 @@ const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
     special_spec!("pause_on_repair", "boolean", "next_use", "Pause normal downloads during PAR2 repair", pause_on_repair),
     special_spec!("pause_on_unpack", "boolean", "next_use", "Pause normal downloads during post-download extraction", pause_on_unpack),
     special_spec!("pause_on_script", "boolean", "next_use", "Pause normal downloads during post-processing scripts", pause_on_script),
+    special_spec!(csv "postproc_success_scripts", "next_use", "Scripts after successful processing in execution order (comma-separated)", postproc_success_scripts),
+    special_spec!(csv "postproc_failure_scripts", "next_use", "Scripts after failed or partial processing in execution order (comma-separated)", postproc_failure_scripts),
     special_spec!("par2_time_limit_secs", "integer", "next_use", "Time limit per PAR2 repair in seconds (0 = unlimited)", par2_time_limit_secs),
     special_spec!("par2_threads", "integer", "next_use", "PAR2 Reed-Solomon worker thread count (0 = automatic CPU count)", par2_threads),
     special_spec!("par2_memory_mb", "integer", "next_use", "PAR2 repair stripe memory budget in MiB", par2_memory_mb),

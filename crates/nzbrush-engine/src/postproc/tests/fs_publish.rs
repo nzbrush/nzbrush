@@ -1534,3 +1534,36 @@ async fn publish_conflict_skip_all_does_not_claim_old_files_or_run_script() {
     assert!(h.store.published_outputs(h.nzo_id(), 0).unwrap().is_empty());
     assert_eq!(std::fs::read(dest.join("movie.mkv")).unwrap(), b"old");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordered_postproc_hooks_run_once_after_job_script() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = PostProcTestHarness::new(tmp.path(), "chain", &["movie.mkv"]);
+    let scripts = tmp.path().join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    for name in ["one", "two"] {
+        let path = scripts.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\necho {name}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    h.cfg.script_dir = Some(scripts);
+    h.job.script = "one".into();
+    h.cfg.script_can_fail = true;
+    h.cfg.postproc_success_scripts = vec!["one".into(), "two".into()];
+    h.cfg.postproc_failure_scripts = vec!["missing".into()];
+    h.sync_job();
+    h.write_work_file("movie.mkv", b"new");
+    h.mark_all_completed(&["movie.mkv"]);
+    let PostProcResult::Completed {
+        script_log: Some(log),
+        ..
+    } = h.run_ok().await
+    else {
+        panic!()
+    };
+    assert_eq!(log.script_name, "one -> two");
+    assert_eq!(log.exit_code, 0);
+    assert!(log.output.contains("one") && log.output.contains("two"));
+}

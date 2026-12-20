@@ -1366,6 +1366,8 @@ pub struct Config {
     pub pause_on_repair: bool,
     pub pause_on_unpack: bool,
     pub pause_on_script: bool,
+    pub postproc_success_scripts: Vec<String>,
+    pub postproc_failure_scripts: Vec<String>,
     pub par2_time_limit_secs: u32,
     pub par2_memory_mb: usize,
     /// File extensions (case-insensitive, with or without leading `.`) ignored during PAR2
@@ -1567,6 +1569,8 @@ impl Default for Config {
             pause_on_repair: false,
             pause_on_unpack: false,
             pause_on_script: false,
+            postproc_success_scripts: Vec::new(),
+            postproc_failure_scripts: Vec::new(),
             par2_time_limit_secs: 0,
             par2_memory_mb: 256,
             quick_check_ext_ignore: vec!["nfo".into(), "sfv".into(), "srr".into()],

@@ -290,7 +290,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         let s = job.script.trim();
         let has_script =
             !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("default");
-        if has_script {
+        if has_script
+            || !cfg.postproc_success_scripts.is_empty()
+            || !cfg.postproc_failure_scripts.is_empty()
+        {
             return Ok(PostProcResult::DeferToStandardLane {
                 reason: "custom_script_configured".into(),
                 updated_direct_unpack_report: None,
