@@ -1572,7 +1572,7 @@
   "Alternative group (optional)": "후보 그룹(선택)",
   "Score (higher first)": "점수(높은 순)",
   "Standby": "대기 중",
-  "Try next candidate": "다음 후보 시도",
+  "Reject version": "이 버전 제외",
   "Reject this version and allow the next candidate? Existing files will be kept.": "이 버전을 제외하고 다음 후보를 허용할까요? 기존 파일은 유지됩니다.",
   "Merge jobs": "작업 병합",
   "Split out selected files": "선택한 파일 분리",

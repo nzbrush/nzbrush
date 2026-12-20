@@ -916,12 +916,12 @@
     if (act === "mark-bad" && item?.can_mark_bad) {
       const identity = APP.getIdentitySeq();
       APP.openModal({
-        title: I18N.t("Try next candidate"),
+        title: I18N.t("Reject version"),
         bodyEl: I18N.t("Reject this version and allow the next candidate? Existing files will be kept."),
         triggerEl: trigger,
         actions: [
           { label: I18N.t("cancel"), className: "secondary" },
-          { label: I18N.t("Try next candidate"), className: "primary", onClick: async () => {
+          { label: I18N.t("Reject version"), className: "primary", onClick: async () => {
             if (identity !== APP.getIdentitySeq()) return;
             const r = await APP.apiRequest("mark_bad", { value: id }, { method: "POST" });
             if (identity !== APP.getIdentitySeq()) return;
@@ -1034,7 +1034,7 @@
       needsPw && { sep: true },
       !isActive && { label: isFailed ? I18N.t("Diagnose failure") : I18N.t("Files at publication"), onSelect: run("inspect") },
       { label: expanded ? I18N.t("hideDetails") : I18N.t("showDetails"), onSelect: run("toggle") },
-      !isActive && item.can_mark_bad && { label: I18N.t("Try next candidate"), onSelect: run("mark-bad") },
+      !isActive && item.can_mark_bad && { label: I18N.t("Reject version"), onSelect: run("mark-bad") },
       !isActive && { label: I18N.t("Download again"), disabled: !item.has_saved_nzb, onSelect: run("rerun") },
       !isActive && { label: I18N.t("Export NZB"), disabled: !item.has_saved_nzb, hint: item.has_saved_nzb ? "" : I18N.t("NZB unavailable"), onSelect: run("export-nzb") },
       isFailed && item.can_repostprocess && { label: I18N.t("Run post-processing again"), onSelect: run("repostprocess") },

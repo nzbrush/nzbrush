@@ -1572,7 +1572,7 @@
   "Alternative group (optional)": "Alternativgruppe (optional)",
   "Score (higher first)": "Punkte (höchste zuerst)",
   "Standby": "In Reserve",
-  "Try next candidate": "Nächste Alternative versuchen",
+  "Reject version": "Version ablehnen",
   "Reject this version and allow the next candidate? Existing files will be kept.": "Diese Version ablehnen und die nächste zulassen? Vorhandene Dateien bleiben erhalten.",
   "Merge jobs": "Aufträge zusammenführen",
   "Split out selected files": "Ausgewählte Dateien abtrennen",

@@ -1572,7 +1572,7 @@
   "Alternative group (optional)": "候選群組（選填）",
   "Score (higher first)": "評分（高分優先）",
   "Standby": "候補中",
-  "Try next candidate": "嘗試下一版本",
+  "Reject version": "捨棄此版本",
   "Reject this version and allow the next candidate? Existing files will be kept.": "捨棄此版本並允許下載下一個候選版本？現有檔案會保留。",
   "Merge jobs": "合併任務",
   "Split out selected files": "拆出所選檔案",

@@ -128,11 +128,12 @@ Client grants are excluded from redacted backups.
 To keep different releases of the same episode in reserve, submit each NZB separately
 with the same optional `dupekey` and a signed integer `dupescore` (default 0).
 Use a stable identifier such as `series-42-s01e08`. Never put credentials in a group name.
-This opts into candidate selection in place of ordinary duplicate checks. The highest
+This uses candidate ranking instead of name-based duplicate checks. Duplicate content
+and new submissions for a group with an accepted winner are ignored. The highest
 score wins among unstarted alternatives. A started transfer takes precedence.
 Other releases stay on standby until the winner fails or an administrator chooses
-**Try next candidate** in History (`POST /api?mode=mark_bad&value=<job-id>`).
-Existing output files are retained. Remove unwanted alternatives from the queue.
+**Reject version** in History (`POST /api?mode=mark_bad&value=<job-id>`).
+Existing output files are retained. If no alternatives remain, the group can now accept a new release. Remove unwanted alternatives from the queue.
 RSS can derive the key from media titles. Check naming consistency before enabling it.
 Within one feed poll the strongest match is submitted first. Separate feeds run independently.
 

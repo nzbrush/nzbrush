@@ -1572,7 +1572,7 @@
   "Alternative group (optional)": "Groupe de variantes (facultatif)",
   "Score (higher first)": "Score (ordre décroissant)",
   "Standby": "En réserve",
-  "Try next candidate": "Essayer la variante suivante",
+  "Reject version": "Rejeter cette version",
   "Reject this version and allow the next candidate? Existing files will be kept.": "Rejeter cette version et autoriser la suivante ? Les fichiers existants seront conservés.",
   "Merge jobs": "Fusionner les tâches",
   "Split out selected files": "Isoler les fichiers sélectionnés",

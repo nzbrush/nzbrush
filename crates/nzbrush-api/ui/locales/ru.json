@@ -1572,7 +1572,7 @@
   "Alternative group (optional)": "Группа вариантов (необязательно)",
   "Score (higher first)": "Оценка (по убыванию)",
   "Standby": "В резерве",
-  "Try next candidate": "Попробовать следующий вариант",
+  "Reject version": "Отклонить версию",
   "Reject this version and allow the next candidate? Existing files will be kept.": "Отклонить эту версию и разрешить следующую? Существующие файлы сохранятся.",
   "Merge jobs": "Объединить задания",
   "Split out selected files": "Отделить выбранные файлы",

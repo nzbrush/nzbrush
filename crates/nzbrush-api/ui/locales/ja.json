@@ -1572,7 +1572,7 @@
   "Alternative group (optional)": "候補グループ（任意）",
   "Score (higher first)": "スコア（高い順）",
   "Standby": "待機中",
-  "Try next candidate": "次の候補を試す",
+  "Reject version": "この版を却下",
   "Reject this version and allow the next candidate? Existing files will be kept.": "この版を却下し、次の候補を許可しますか？既存のファイルは残ります。",
   "Merge jobs": "ジョブを結合",
   "Split out selected files": "選択ファイルを分離",

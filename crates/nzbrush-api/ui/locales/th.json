@@ -1572,7 +1572,7 @@
   "Alternative group (optional)": "กลุ่มตัวเลือก (ไม่บังคับ)",
   "Score (higher first)": "คะแนน (สูงสุดก่อน)",
   "Standby": "รอสำรอง",
-  "Try next candidate": "ลองตัวเลือกถัดไป",
+  "Reject version": "ปฏิเสธเวอร์ชันนี้",
   "Reject this version and allow the next candidate? Existing files will be kept.": "ปฏิเสธเวอร์ชันนี้และอนุญาตตัวเลือกถัดไปหรือไม่ ไฟล์เดิมจะยังคงอยู่",
   "Merge jobs": "รวมงาน",
   "Split out selected files": "แยกไฟล์ที่เลือก",
