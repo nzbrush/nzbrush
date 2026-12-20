@@ -1,6 +1,14 @@
 //! NZBGet circular arrays and the opt-in chronological WebUI projection.
-use super::*;
 use nzbrush_core::state::volumes::{local_second, VolumeSeries, WINDOWS};
+use nzbrush_engine::engine::NzbEngine;
+use serde_json::{json, Value};
+
+pub(crate) fn sizes(row: &mut Value, key: &str, bytes: u64) {
+    row[format!("{key}Lo")] = json!(bytes as u32);
+    row[format!("{key}Hi")] = json!(bytes >> 32);
+    row[format!("{key}MB")] = json!(bytes >> 20);
+}
+
 fn size(bytes: u64) -> Value {
     let mut row = json!({});
     sizes(&mut row, "Size", bytes);
@@ -17,7 +25,6 @@ pub(crate) fn render(
     let ts = jiff::Timestamp::now();
     let now = ts.as_second();
     let local = local_second(ts, &nzbrush_core::schedule::local_timezone());
-    let store = engine.state_store();
     let mut counters = vec![(String::new(), 0u64)];
     for name in names {
         let stat = stats.iter().find(|s| s.server_name == name);
@@ -34,7 +41,7 @@ pub(crate) fn render(
             .filter(|(i, _)| id == -1 || *i as i64 == id)
             .map(|(_, (name, total))| (name, total))
             .collect::<Vec<_>>();
-        return Some(json!(store.rpc_reset_volumes(&values, now).is_ok()));
+        return Some(json!(engine.reset_custom_volumes(&values, now).is_ok()));
     }
     let today = local.div_euclid(86400);
     let mut histories: Vec<_> = counters
@@ -74,14 +81,7 @@ pub(crate) fn render(
             rows.push(json!({"name":name,"rings":values,"days":series.days,"first":series.first}));
             continue;
         }
-        let since = store
-            .get_state_meta_i64(&format!("rpc_reset:{name}"))
-            .ok()?
-            .unwrap_or_default();
-        let base = store
-            .get_state_meta_i64(&format!("rpc_volume:{name}"))
-            .ok()?
-            .unwrap_or_default() as u64;
+        let (since, base) = engine.custom_volume_baseline(&name).ok()?;
         let mut row = json!({
             "ServerID":id,"DataTime":now,"CustomTime":if since>0{since}else{start},"CountersResetTime":start,
             "FirstDay":series.first,"DaySlot":today-series.first,

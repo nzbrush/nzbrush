@@ -23,7 +23,7 @@ pub(crate) mod diagnostics;
 mod edit;
 mod inspect;
 mod management;
-pub(crate) mod volumes;
+use crate::handlers::volumes::{self, sizes};
 const MAX_RPC: usize = 32 * 1024 * 1024;
 
 fn rpc_secrets(cfg: &nzbrush_core::config::Config) -> Vec<String> {
@@ -629,12 +629,6 @@ fn parse_append(params: &Value) -> Option<Append> {
         file,
         drone,
     })
-}
-
-fn sizes(row: &mut Value, key: &str, bytes: u64) {
-    row[format!("{key}Lo")] = json!(bytes as u32);
-    row[format!("{key}Hi")] = json!(bytes >> 32);
-    row[format!("{key}MB")] = json!(bytes >> 20);
 }
 
 fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value> {

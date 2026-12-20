@@ -307,6 +307,23 @@ impl NzbEngine {
         self.telemetry_ring.lock().samples()
     }
 
+    pub fn custom_volume_baseline(&self, name: &str) -> Result<(i64, u64)> {
+        let since = self
+            .store
+            .get_state_meta_i64(&format!("rpc_reset:{name}"))?
+            .unwrap_or_default();
+        let base = self
+            .store
+            .get_state_meta_i64(&format!("rpc_volume:{name}"))?
+            .unwrap_or_default()
+            .max(0) as u64;
+        Ok((since, base))
+    }
+
+    pub fn reset_custom_volumes(&self, values: &[(String, u64)], now: i64) -> Result<()> {
+        self.store.rpc_reset_volumes(values, now)
+    }
+
     /// Serialize custom snapshots with full counter resets across both APIs.
     pub fn volume_guard(&self) -> impl Drop + '_ {
         self.volume_lock.lock()

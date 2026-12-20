@@ -17,6 +17,7 @@ mod status;
 #[cfg(test)]
 pub(crate) mod tests;
 mod upload;
+pub(crate) mod volumes;
 
 pub use dispatch::{api_get_handler, api_post_handler};
 pub(crate) use dispatch::{route_api_mode, ApiCaller};

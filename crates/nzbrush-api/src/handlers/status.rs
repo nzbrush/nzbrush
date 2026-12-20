@@ -259,7 +259,7 @@ pub(super) async fn handle_server_stats(
                 .collect();
             return (
                 StatusCode::OK,
-                crate::rpc::volumes::render(&engine, names, None, true).unwrap_or_default(),
+                super::volumes::render(&engine, names, None, true).unwrap_or_default(),
             );
         }
         handle_server_stats_sync(&engine)
