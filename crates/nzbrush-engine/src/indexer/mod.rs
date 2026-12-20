@@ -1181,6 +1181,7 @@ pub(crate) async fn test_indexer_traced(
         None,
         pre_send_check,
         LocalAbortGuard::new(None),
+        false,
         Some(trace),
     )
     .await?;
@@ -1254,6 +1255,7 @@ async fn fetch_indexer_xml_scheduled(
     auth_scope: Option<AuthScopeKey>,
     pre_send_check: Option<PreSendCheck>,
     guard: LocalAbortGuard,
+    raw_nfo: bool,
     mut trace: Option<&mut IndexerTestDiagnostics>,
 ) -> Result<(String, Option<crate::origin_rate_limit::OriginPermitGuard>), String> {
     let url_str = url.to_string();
@@ -1348,13 +1350,24 @@ async fn fetch_indexer_xml_scheduled(
         t.stage = TestStage::Body;
     }
     // Keep `guarded.permit` alive across the entire bounded streaming XML read and settlement.
-    let body = read_bounded_response_text(
-        &mut guarded.response,
-        MAX_XML_RESPONSE_BYTES,
-        &url_str,
-        &safe_url,
-    )
-    .await
+    let body = if raw_nfo {
+        crate::http_client::read_bounded_response_bytes(
+            &mut guarded.response,
+            256 * 1024,
+            &url_str,
+            &safe_url,
+        )
+        .await
+        .map(metadata::decode_nfo)
+    } else {
+        read_bounded_response_text(
+            &mut guarded.response,
+            MAX_XML_RESPONSE_BYTES,
+            &url_str,
+            &safe_url,
+        )
+        .await
+    }
     .map_err(|e| redact_urls_in_text(&e.to_string()))?;
     let permit = guarded.permit.take();
     drop(guarded);
@@ -1493,6 +1506,7 @@ async fn query_single_indexer_scheduled(
         auth_scope,
         pre_send_check,
         guard,
+        false,
         None,
     )
     .await?;

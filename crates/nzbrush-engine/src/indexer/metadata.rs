@@ -71,6 +71,7 @@ pub(crate) async fn lookup(
         Some(scope),
         Some(req.check.clone()),
         guard,
+        matches!(kind, ReleaseLookup::Nfo),
         None,
     )
     .await
@@ -95,6 +96,32 @@ pub(crate) async fn lookup(
     } else {
         Ok(rows)
     }
+}
+
+// Preserve UTF-8. Legacy scene releases commonly use DOS line drawing characters.
+pub(super) fn decode_nfo(raw: Vec<u8>) -> String {
+    const HIGH: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ',
+        'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú',
+        'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡',
+        '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟',
+        '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘',
+        '┌', '█', '▄', '▌', '▐', '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ',
+        '∞', 'φ', 'ε', '∩', '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²',
+        '■', '\u{a0}',
+    ];
+    String::from_utf8(raw).unwrap_or_else(|err| {
+        err.into_bytes()
+            .into_iter()
+            .map(|b| {
+                if b.is_ascii() {
+                    char::from(b)
+                } else {
+                    HIGH[usize::from(b - 128)]
+                }
+            })
+            .collect()
+    })
 }
 
 // t=info is a plain text document. Do not expose upstream error pages,
@@ -285,6 +312,16 @@ fn parse(body: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_nfo_preserves_utf8_and_dos_art() {
+        assert_eq!(super::decode_nfo("标题 █".as_bytes().to_vec()), "标题 █");
+        assert_eq!(
+            super::decode_nfo(vec![218, 196, 191, 10, 179, 32, 179]),
+            "┌─┐\n│ │"
+        );
+        assert!(super::nfo_text(super::decode_nfo(vec![179, 0])).is_none());
+    }
+
     use super::*;
     #[test]
     fn nfo_plain_text_only() {
