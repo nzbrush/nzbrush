@@ -1802,3 +1802,50 @@ async fn set_proxy_tri_state_defaults_preserves_disabled_and_validates_clear() {
         "direct"
     );
 }
+
+#[tokio::test]
+async fn rss_scores_survive_partial_edits_and_reject_invalid_rules() {
+    let api = TestApiHarness::new(false).await;
+    let result = api
+        .post_form_json(
+            "mode=set_rss",
+            &[
+                ("name", "scores"),
+                ("uri", "http://127.0.0.1:18735/feed"),
+                ("dupe_by_media", "1"),
+                ("dupe_score", "-10"),
+                (
+                    "filters_json",
+                    r#"[{"action":"accept","pattern":"1080p","dupe_score":0}]"#,
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(result["status"], true, "{result}");
+    for bad in [
+        ("dupe_score", "2147483648"),
+        (
+            "filters_json",
+            r#"[{"action":"reject","pattern":"1080p","dupe_score":4}]"#,
+        ),
+        (
+            "filters_json",
+            r#"[{"action":"accept","pattern":"4K","dupe_score":1.5}]"#,
+        ),
+    ] {
+        let resp = api
+            .post_form_resp("mode=set_rss", &[("name", "scores"), bad])
+            .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+    let updated = api
+        .post_form_json(
+            "mode=set_rss",
+            &[("name", "scores"), ("poll_minutes", "30")],
+        )
+        .await;
+    let feed = &updated["feed"];
+    assert_eq!(feed["dupe_by_media"], true);
+    assert_eq!(feed["dupe_score"], -10);
+    assert_eq!(feed["filters"][0]["dupe_score"], 0);
+}
