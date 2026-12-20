@@ -683,39 +683,33 @@ impl StateStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         let ids = {
-            let mut lookup = tx
-                .prepare_cached(
-                    "SELECT rpc_id,drone,shared_output FROM rpc_job_ids WHERE nzo_id=?1",
-                )
-                .map_err(db_err)?;
+            let mut lookup=tx.prepare_cached("SELECT rpc_id,drone,shared_output,COALESCE(c.mode,'SCORE'),COALESCE(c.score,0),COALESCE(c.mark,'NONE'),COALESCE(c.backup,0)
+                FROM rpc_job_ids LEFT JOIN dupe_candidates c USING(nzo_id) WHERE nzo_id=?1").map_err(db_err)?;
             let mut assign = tx
-                .prepare_cached("INSERT INTO rpc_job_ids(nzo_id) VALUES (?1) RETURNING rpc_id")
+                .prepare_cached("INSERT INTO rpc_job_ids(nzo_id) VALUES (?1)")
                 .map_err(db_err)?;
+            let from_row = |r: &rusqlite::Row<'_>| {
+                Ok(super::RpcJobRef {
+                    id: r.get(0)?,
+                    drone: r.get(1)?,
+                    shared_output: r.get(2)?,
+                    mode: r.get(3)?,
+                    score: r.get(4)?,
+                    mark: r.get(5)?,
+                    backup: r.get(6)?,
+                })
+            };
             jobs.iter()
                 .map(|job| {
-                    if let Some(id) = lookup
-                        .query_row([job], |r| {
-                            Ok(super::RpcJobRef {
-                                id: r.get(0)?,
-                                drone: r.get(1)?,
-                                shared_output: r.get(2)?,
-                            })
-                        })
+                    if let Some(existing) = lookup
+                        .query_row([job], from_row)
                         .optional()
                         .map_err(db_err)?
                     {
-                        Ok(id)
-                    } else {
-                        assign
-                            .query_row([job], |r| {
-                                Ok(super::RpcJobRef {
-                                    id: r.get(0)?,
-                                    drone: None,
-                                    shared_output: false,
-                                })
-                            })
-                            .map_err(db_err)
+                        return Ok(existing);
                     }
+                    assign.execute([job]).map_err(db_err)?;
+                    lookup.query_row([job], from_row).map_err(db_err)
                 })
                 .collect::<Result<Vec<_>>>()?
         };

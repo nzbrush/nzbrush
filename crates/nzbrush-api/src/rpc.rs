@@ -532,6 +532,12 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             row["DestDir"] = json!("");
             row["FinalDir"] = json!("");
         }
+        row["DupeMode"] = json!(reference.mode);
+        row["DupeScore"] = json!(reference.score);
+        if method == "history" {
+            row["MarkStatus"] = json!(reference.mark);
+            row["DupeBackup"] = json!(reference.backup || row["DeleteStatus"] == "DUPE");
+        }
         let id = reference.id;
         row["Parameters"] = reference.drone.map_or_else(
             || json!([]),

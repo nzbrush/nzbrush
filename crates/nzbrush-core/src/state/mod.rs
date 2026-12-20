@@ -233,6 +233,10 @@ pub struct RpcJobRef {
     pub id: i32,
     pub drone: Option<String>,
     pub shared_output: bool,
+    pub mode: String,
+    pub score: i32,
+    pub mark: String,
+    pub backup: bool,
 }
 
 /// History entry schema (omits deprecated fields completeness/meta/series/id/script_log).

@@ -672,6 +672,16 @@ mod candidate_tests {
         assert!(e.claim_next_downloadable_job().unwrap().is_none());
         let late = e.add_nzb_bytes("late.nzb",br#"<nzb><file poster="u" date="1700000000" subject="late.bin yEnc (1/1)"><groups><group>alt.test</group></groups><segments><segment bytes="32" number="1">late@test</segment></segments></file></nzb>"#,crate::engine::AddJobOptions{dupe_key:Some("one".into()),dupe_score:99,..Default::default()}).await.unwrap();
         assert!(!late.accepted);
+        assert!(e.rpc_dupe_edit(&ids[2], "historymarkgood", ""));
+        assert!(e.rpc_dupe_edit(&ids[0], "groupsetdupemode", "ALL"));
+        assert!(e.select_next_downloadable_job().unwrap().is_none());
+        assert!(e.rpc_dupe_edit(&ids[0], "groupsetdupemode", "FORCE"));
+        assert_eq!(
+            e.select_next_downloadable_job().unwrap().unwrap().nzo_id,
+            ids[0]
+        );
+        assert!(!e.rpc_dupe_edit(&ids[0], "groupsetdupemode", "bogus"));
+        assert!(e.rpc_dupe_edit(&ids[0], "groupsetdupemode", "SCORE"));
         assert!(e.reject_candidate(&ids[2]).unwrap());
         assert!(!e.reject_candidate(&ids[2]).unwrap());
         assert_eq!(

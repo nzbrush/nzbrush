@@ -1126,6 +1126,15 @@ impl NzbEngine {
     pub fn standby_candidates(&self) -> Result<HashSet<String>> {
         self.store.standby_candidates()
     }
+    pub fn rpc_dupe_edit(&self, id: &str, cmd: &str, param: &str) -> bool {
+        let _gate = self.restore_gate.read();
+        if self.store.edit_candidate(id, cmd, param).unwrap_or(false) {
+            let _ = self.store.bump_history_update();
+            self.notify_queue();
+            return true;
+        }
+        false
+    }
     pub fn winning_candidates(&self) -> Result<HashSet<String>> {
         self.store.winning_candidates()
     }
