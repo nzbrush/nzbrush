@@ -841,7 +841,11 @@ mod tests {
             final_state
         });
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !nzbrush_test_support::until(Duration::from_millis(50), || barrier_completed
+                .load(Ordering::Acquire))
+            .await
+        );
         assert!(
             !barrier_completed.load(Ordering::Acquire),
             "await_direct_unpack_worker_exit must block while worker #1 is still in-flight"
@@ -929,10 +933,10 @@ mod tests {
             );
             session.record_completed_volume(0, &vols[0].0, Some(vols[0].1.clone()));
             let progress = session.progress_handle().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
             while progress.load(Ordering::Relaxed) < 1 {
-                assert!(Instant::now() < deadline);
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                assert!(!deadline.expired());
+                deadline.retry().await;
             }
             let (paused_du, _, _, _) = session.pause_and_into_parts().await;
             tokio::time::timeout(
@@ -965,10 +969,10 @@ mod tests {
             );
             session.record_completed_volume(0, &vols[0].0, Some(vols[0].1.clone()));
             let progress = session.progress_handle().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
             while progress.load(Ordering::Relaxed) < 1 {
-                assert!(Instant::now() < deadline);
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                assert!(!deadline.expired());
+                deadline.retry().await;
             }
             let _ = session.abort_and_shutdown().await;
             tokio::time::timeout(

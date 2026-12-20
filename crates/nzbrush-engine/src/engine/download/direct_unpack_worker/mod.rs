@@ -1092,9 +1092,9 @@ mod tests {
         let finish_task =
             tokio::spawn(async move { session.finish_and_commit(&ids_for_finish, "nzo1").await });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
         while !local_unpack_ids.lock().contains("nzo1") {
-            assert!(Instant::now() < deadline, "local_unpack_ids not registered");
+            assert!(!deadline.expired(), "local_unpack_ids not registered");
             tokio::task::yield_now().await;
         }
 
@@ -1343,20 +1343,20 @@ mod tests {
         );
         let progress2 = session_drop.progress_handle().unwrap();
         session_drop.record_completed_volume(0, &vols[0].0, Some(vols[0].1.clone()));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
         while progress2.load(Ordering::Relaxed) < 1 {
-            assert!(Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(!deadline.expired());
+            deadline.retry().await;
         }
         assert!(unpack_dir2.exists());
         drop(session_drop);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
         while unpack_dir2.exists() {
             assert!(
-                Instant::now() < deadline,
+                !deadline.expired(),
                 "Drop must clean up _UNPACK_ off-thread"
             );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            deadline.retry().await;
         }
     }
 }

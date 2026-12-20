@@ -933,7 +933,9 @@ fn unpack_timing_preserves_phase_on_defer_and_error() {
         fast_lane: true,
         used_direct_unpack: false,
         phase: Phase::Setup,
-        started: Instant::now() - std::time::Duration::from_millis(40),
+        started: nzbrush_test_support::Stopwatch::start().started_at()
+            - std::time::Duration::from_millis(40),
+
         elapsed_ms: [0; 6],
         outcome: "cancelled",
     };

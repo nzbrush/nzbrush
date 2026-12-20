@@ -31,8 +31,8 @@ async fn pause_du_job_after_vol1(
     .expect("volume 1 must be served");
     assert_eq!(srv.served_count_for(vol0_mid), expected_vol0_count);
 
-    let wait_du = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < wait_du {
+    let wait_du = nzbrush_test_support::Poll::within(Duration::from_secs(10));
+    while !wait_du.expired() {
         if staged_movie.is_file()
             && std::fs::metadata(staged_movie)
                 .map(|m| m.len())
@@ -41,7 +41,7 @@ async fn pause_du_job_after_vol1(
         {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait_du.retry().await;
     }
     assert!(
         staged_movie.is_file(),
@@ -50,14 +50,14 @@ async fn pause_du_job_after_vol1(
 
     assert!(eng.pause_job(nzo_id).unwrap());
     srv.release_all();
-    let wait_pause = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < wait_pause {
+    let wait_pause = nzbrush_test_support::Poll::within(Duration::from_secs(10));
+    while !wait_pause.expired() {
         if let Ok(Some(j)) = eng.store.get_job(nzo_id) {
             if j.status == JobStatus::Paused && !eng.active_download_ids.lock().contains(nzo_id) {
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait_pause.retry().await;
     }
     assert!(
         eng.paused_direct_unpack_cache.lock().contains_key(nzo_id),
@@ -138,16 +138,16 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
 
     assert!(eng.resume_job(&nzo_id).unwrap());
 
-    let wait_done = Instant::now() + Duration::from_secs(15);
+    let wait_done = nzbrush_test_support::Poll::within(Duration::from_secs(15));
     let mut completed_storage: Option<PathBuf> = None;
-    while Instant::now() < wait_done {
+    while !wait_done.expired() {
         let hist = eng.store.list_history(false, false, None, None).unwrap();
         if let Some(h) = hist.iter().find(|h| h.nzo_id == nzo_id) {
             assert_eq!(h.status, "Completed");
             completed_storage = Some(PathBuf::from(&h.storage));
             break;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait_done.retry().await;
     }
     let storage = completed_storage.expect("resumed DU job must complete");
     let (delivered_dir, delivered_file) = if storage.is_file() {

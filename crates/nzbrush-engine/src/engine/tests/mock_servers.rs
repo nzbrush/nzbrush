@@ -450,7 +450,7 @@ async fn handle_mock_nntp_conn(
                 .copied()
                 .unwrap_or(state.global_delay);
             if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+                nzbrush_test_support::Pacer::latency(delay).await;
             }
 
             let maybe_body = state.articles.lock().get(&mid).cloned();

@@ -250,7 +250,8 @@ mod tests {
     #[test]
     fn interval_download_uses_monotonic_delta_without_changing_raw_speed() {
         let mut ring = TelemetryRing::new(10);
-        let start = Instant::now();
+        let start = nzbrush_test_support::epoch();
+
         for (ms, total, expected) in [
             (0, 1000, 0),
             (6250, 7250, 1000),

@@ -507,6 +507,11 @@ impl NzbEngine {
         self.spawn_url_fetch_task(job.nzo_id, source, opts, current_defaults);
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn has_active_url_fetches(&self) -> bool {
+        !self.active_url_fetch_ids.lock().is_empty()
+    }
+
     fn spawn_url_fetch_task(
         self: &Arc<Self>,
         bg_nzo_id: String,
@@ -1058,8 +1063,10 @@ mod tests {
         second.write_all(reply.as_bytes()).await.unwrap();
         second.write_all(SAMPLE).await.unwrap();
         tokio::time::timeout(Duration::from_secs(4), async {
+            let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
             while eng.active_url_fetch_ids.lock().contains(&id) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                assert!(!polling.expired(), "condition did not settle");
+                polling.retry().await;
             }
         })
         .await
@@ -1173,12 +1180,12 @@ mod tests {
     }
 
     async fn wait_for_waiter(scheduler: &OriginHttpScheduler, origin: &OriginKey) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
+        let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(3));
+        while !deadline.expired() {
             if scheduler.waiter_count_for(origin) >= 1 {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            deadline.retry().await;
         }
         panic!(
             "timed out waiting for queued waiter on {origin} (active={}, waiters={})",
@@ -1188,8 +1195,8 @@ mod tests {
     }
 
     async fn wait_for_failed_history(eng: &NzbEngine, nzo_id: &str) -> HistoryRecord {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
+        let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
+        while !deadline.expired() {
             if let Ok(Some(item)) = eng.store.get_history_item(nzo_id) {
                 if item.status == "Failed" {
                     assert!(
@@ -1199,7 +1206,7 @@ mod tests {
                     return item;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            deadline.retry().await;
         }
         panic!("timed out waiting for placeholder {nzo_id} to reach Failed history");
     }

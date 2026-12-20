@@ -183,7 +183,8 @@ mod tests {
         let registry = Registry::default();
         let mut a = registry.register("a");
         let mut b = registry.register("b");
-        let start = Instant::now();
+        let start = nzbrush_test_support::epoch();
+
         for i in 0..=100 {
             let now = start + PERIOD * i;
             assert!(a.due(now));

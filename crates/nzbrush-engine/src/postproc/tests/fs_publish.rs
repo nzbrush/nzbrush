@@ -36,7 +36,8 @@ async fn wait_ext_drive_retries_a_temporarily_inaccessible_parent() {
     assert!(ensure_publish_target(&cfg, &dest, &cancel).await.is_err());
     cfg.wait_ext_drive = 2;
     let (result, ()) = tokio::join!(ensure_publish_target(&cfg, &dest, &cancel), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_millis(100)).await;
+
         std::fs::remove_file(&parent).unwrap();
     });
     result.unwrap();

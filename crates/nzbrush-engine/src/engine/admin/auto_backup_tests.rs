@@ -857,18 +857,15 @@ async fn active_url_fetch_blocks_auto_and_manual_restore_and_manual_restore_reco
 
     // Release slow HTTP response and wait until the active URL fetch settles.
     let _ = release_tx.send(());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while !engine.active_url_fetch_ids.lock().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "URL fetch did not settle"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!deadline.expired(), "URL fetch did not settle");
+        deadline.retry().await;
     }
 
     // After fetch finishes, manual restore runs unified pipeline cleanly (queue_repair + Fetching re-dispatch).
     engine.restore_state_db(&manual_path).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     loop {
         if let Some(job) = engine.get_job(&nzo_id).unwrap() {
             if job.status == JobStatus::Queued {
@@ -876,10 +873,10 @@ async fn active_url_fetch_blocks_auto_and_manual_restore_and_manual_restore_reco
             }
         }
         assert!(
-            tokio::time::Instant::now() < deadline,
+            !deadline.expired(),
             "manual restore should re-dispatch recoverable Fetching job to Queued"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        deadline.retry().await;
     }
     srv.abort();
 }

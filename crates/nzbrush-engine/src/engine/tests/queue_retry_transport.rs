@@ -510,11 +510,12 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
     eng.change_job_options(&ph_id, None, None, None, Some("LiveFetchPw".into()))
         .unwrap();
     let _ = gate_tx.send(());
-    for _ in 0..100 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(2000));
+    while !wait.expired() {
         if eng.job(&ph_id).status != JobStatus::Fetching {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait.retry().await;
     }
     let resolved_ph = eng.job(&ph_id);
     assert_eq!(resolved_ph.category, "movies");
@@ -543,11 +544,12 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
         )
         .unwrap();
     eng.recover_pending_fetches();
-    for _ in 0..100 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(2000));
+    while !wait.expired() {
         if eng.job(&ph_restart_id).status != JobStatus::Fetching {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait.retry().await;
     }
     let recovered_ph = eng.job(&ph_restart_id);
     assert_eq!(recovered_ph.category, "movies");
@@ -822,11 +824,12 @@ async fn force_category_unpauses_sqlite_state_and_sync_retry_gate_does_not_block
     });
 
     // Wait until `id_a` has entered `retry_gate` and reached `retry_pre_apply_hook`
-    for _ in 0..100 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(500));
+    while !wait.expired() {
         if eng.retry_gate.lock().contains(&id_a) {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        wait.retry().await;
     }
     assert!(eng.retry_gate.lock().contains(&id_a));
 

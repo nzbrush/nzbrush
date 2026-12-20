@@ -21,11 +21,11 @@ fn verified_segment_count(engine: &NzbEngine, nzo_id: &str) -> usize {
         .count()
 }
 
-async fn wait_until(timeout: Duration, poll: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
+async fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = nzbrush_test_support::Poll::within(timeout);
     while !cond() {
-        assert!(Instant::now() < deadline, "timed out waiting for {desc}");
-        tokio::time::sleep(poll).await;
+        assert!(!deadline.expired(), "timed out waiting for {desc}");
+        deadline.retry().await;
     }
 }
 
@@ -77,7 +77,6 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
         let run_handle = tokio::spawn(async move { eng_bg.download_next_job().await });
         wait_until(
             Duration::from_secs(5),
-            Duration::from_millis(10),
             "segments 1..2 buffered/dispatched",
             || {
                 engine
@@ -97,7 +96,12 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
     {
         let (expected_sha, srv, engine, nzo_id, run_handle, _) =
             spawn_gated_4seg_case(11, "ram_inv", "payload.bin", None, None).await;
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            !nzbrush_test_support::until(Duration::from_millis(350), || verified_segment_count(
+                &engine, &nzo_id
+            ) != 0)
+            .await
+        );
 
         assert_eq!(
             verified_segment_count(&engine, &nzo_id),
@@ -143,7 +147,12 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
         )
         .await;
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !nzbrush_test_support::until(Duration::from_millis(300), || verified_segment_count(
+                &engine, &nzo_id
+            ) != 0)
+            .await
+        );
         assert_eq!(
             verified_segment_count(&engine, &nzo_id),
             0,
@@ -152,7 +161,6 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
 
         wait_until(
             Duration::from_secs(5),
-            Duration::from_millis(25),
             "segments 1..2 to commit Verified after DiskWriter finished Batch 1",
             || verified_segment_count(&engine, &nzo_id) == 2,
         )
@@ -200,11 +208,12 @@ async fn slow_disk_writer_enforces_byte_cap_and_downstream_backpressure_without_
     let obs_clone = Arc::clone(&observed_pool_bp);
     let stop_clone = Arc::clone(&stop_poller);
     let poller = tokio::spawn(async move {
+        let mut ticker = nzbrush_test_support::sampler(Duration::from_millis(5));
         while !stop_clone.load(Ordering::Acquire) {
             if eng_poll.pool.is_downstream_backpressured() {
                 obs_clone.store(true, Ordering::Release);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ticker.tick().await;
         }
     });
 
@@ -260,12 +269,9 @@ async fn disk_full_in_disk_writer_pauses_cleanly_preserving_flushed_batches_and_
     let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
 
     // Wait until Batch 1 (segments 1 & 2) is physically flushed and committed Verified in SQLite.
-    wait_until(
-        Duration::from_secs(5),
-        Duration::from_millis(15),
-        "Batch 1 flush",
-        || verified_segment_count(&engine, &nzo_id) == 2,
-    )
+    wait_until(Duration::from_secs(5), "Batch 1 flush", || {
+        verified_segment_count(&engine, &nzo_id) == 2
+    })
     .await;
 
     // Inject ENOSPC / DiskFull mid-job for Batch 2 and release remaining segments!
@@ -366,7 +372,7 @@ async fn pause_drains_inflight_disk_batches_and_cancel_closes_all_handles_before
         tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(&mids[0][5]))
             .await
             .expect("timed out waiting for segments 1..5");
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_millis(40)).await;
 
         // Pause mid-flight while DiskWriter still has queued batches AND FileAssembler has seg 5 in RAM!
         engine.pause_job(&nzo_id).unwrap();
@@ -435,19 +441,14 @@ async fn pause_drains_inflight_disk_batches_and_cancel_closes_all_handles_before
 
         // Wait until at least 1 batch has written (open file handle exists on DiskWriter) and
         // several more batches are queued behind the 120ms delay!
-        wait_until(
-            Duration::from_secs(5),
-            Duration::from_millis(10),
-            "DiskWriter activity",
-            || {
-                engine
-                    .limiter
-                    .metrics
-                    .total_write_ops
-                    .load(Ordering::Relaxed)
-                    >= 1
-            },
-        )
+        wait_until(Duration::from_secs(5), "DiskWriter activity", || {
+            engine
+                .limiter
+                .metrics
+                .total_write_ops
+                .load(Ordering::Relaxed)
+                >= 1
+        })
         .await;
 
         assert!(
@@ -642,21 +643,22 @@ async fn direct_write_false_holds_out_of_order_segments_in_ram_with_zero_sparse_
             spawn_case(false, bodies.clone(), "p2_01_false.nzb").await;
 
         let expected_buffered = (num_segs - 2) * seg_size; // 35.0 MiB
-        wait_until(
-            Duration::from_secs(10),
-            Duration::from_millis(10),
-            "segments 2..=72 in RAM",
-            || {
-                let cached = engine
-                    .limiter
-                    .metrics
-                    .current_cache_bytes
-                    .load(Ordering::SeqCst);
-                srv.request_count_for(&mids[0][0]) >= 1 && cached >= expected_buffered
-            },
-        )
+        wait_until(Duration::from_secs(10), "segments 2..=72 in RAM", || {
+            let cached = engine
+                .limiter
+                .metrics
+                .current_cache_bytes
+                .load(Ordering::SeqCst);
+            srv.request_count_for(&mids[0][0]) >= 1 && cached >= expected_buffered
+        })
         .await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !nzbrush_test_support::until(Duration::from_millis(60), || std::fs::metadata(
+                work_dir.join("movie.bin")
+            )
+            .is_ok_and(|m| m.len() > 0))
+            .await
+        );
 
         let target_on_disk = work_dir.join("movie.bin");
         let on_disk_len = std::fs::metadata(&target_on_disk)
@@ -715,7 +717,6 @@ async fn direct_write_false_holds_out_of_order_segments_in_ram_with_zero_sparse_
 
         wait_until(
             Duration::from_secs(10),
-            Duration::from_millis(10),
             "direct_write=true control to spill >= 24 MiB before segment 1 released",
             || {
                 engine

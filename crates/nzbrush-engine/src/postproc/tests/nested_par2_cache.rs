@@ -452,7 +452,6 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
             c.checkin_verifier_after_verify(&stage, &set, verifier, &vrep);
         }
 
-        std::thread::sleep(std::time::Duration::from_millis(20));
         let mid_off = 3 * slice_size + 4096;
         {
             let mut f = std::fs::OpenOptions::new()
@@ -461,7 +460,9 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
                 .unwrap();
             f.seek(SeekFrom::Start(mid_off)).unwrap();
             f.write_all(&[payload[mid_off as usize] ^ 0xFF]).unwrap();
-            let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+            let bumped =
+                f.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+
             let _ = f.set_modified(bumped);
         }
         assert_eq!(

@@ -330,7 +330,8 @@ mod tests {
                 .unwrap();
             tx.send(second).unwrap();
         });
-        let start = Instant::now();
+        let start = nzbrush_test_support::Stopwatch::start();
+
         while gate.state.lock().waiting.is_empty() {
             assert!(start.elapsed() < Duration::from_secs(2));
             std::thread::yield_now();
@@ -367,7 +368,8 @@ mod tests {
                     writer.update_config(|cfg| cfg.max_concurrent_unpack = limit);
                 }
             });
-            let start = Instant::now();
+            let start = nzbrush_test_support::Poll::within(Duration::from_secs(3));
+
             let visible = loop {
                 if engine
                     .config
@@ -376,10 +378,10 @@ mod tests {
                 {
                     break true;
                 }
-                if start.elapsed() > Duration::from_secs(3) {
+                if start.expired() {
                     break false;
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                start.retry_blocking();
             };
             let before = gate.limit.load(Ordering::Acquire);
             drop(registry);
@@ -432,7 +434,8 @@ mod tests {
         g.writer_pressure(false);
         assert_eq!(g.state.lock().writers, 1);
         let no = AtomicBool::new(false);
-        let t = Instant::now();
+        let t = nzbrush_test_support::Stopwatch::start();
+
         let _turn = g.enter(&no, &no).unwrap();
         assert!(t.elapsed() >= Duration::from_millis(30));
         g.writer_pressure(false);
@@ -455,7 +458,8 @@ mod tests {
                         .unwrap();
                     tx.send(i).unwrap();
                 });
-                let start = Instant::now();
+                let start = nzbrush_test_support::Stopwatch::start();
+
                 while gate.state.lock().waiting.len() < i + 1 {
                     assert!(start.elapsed() < Duration::from_secs(3));
                     std::thread::yield_now();

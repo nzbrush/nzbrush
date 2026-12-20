@@ -2,11 +2,12 @@ use super::*;
 use nzbrush_core::config::{RssFilterAction, RssFilterRule};
 
 async fn wait_for_history_item(engine: &NzbEngine, nzo_id: &str) -> HistoryRecord {
-    for _ in 0..400 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(6000));
+    while !wait.expired() {
         if let Some(h) = engine.store.get_history_item(nzo_id).unwrap() {
             return h;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait.retry().await;
     }
     panic!("timed out waiting for history entry {nzo_id}");
 }
@@ -16,11 +17,12 @@ async fn wait_for_job_where(
     nzo_id: &str,
     pred: impl Fn(&JobRecord) -> bool,
 ) -> JobRecord {
-    for _ in 0..400 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(6000));
+    while !wait.expired() {
         if let Some(j) = engine.store.get_job(nzo_id).unwrap().filter(&pred) {
             return j;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait.retry().await;
     }
     panic!("timed out waiting for job {nzo_id} to reach expected state");
 }

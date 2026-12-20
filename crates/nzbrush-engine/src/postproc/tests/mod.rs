@@ -343,8 +343,12 @@ pub(super) async fn spawn_mock_e2e_nntp_server(
                         let mid = mid_raw.trim();
                         if let Some((ref target_mid, ref gate)) = gate_cfg {
                             if mid == target_mid {
+                                let polling = nzbrush_test_support::Poll::within(
+                                    std::time::Duration::from_secs(30),
+                                );
                                 while !gate.load(Ordering::Acquire) {
-                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                    assert!(!polling.expired(), "condition did not settle");
+                                    polling.retry().await;
                                 }
                             }
                         }
@@ -382,13 +386,13 @@ pub(super) async fn await_e2e_job_history(
     nzo_id: &str,
     timeout_secs: u64,
 ) -> HistoryRecord {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    while Instant::now() < deadline {
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(timeout_secs));
+    while !deadline.expired() {
         let hist = eng.list_history(false, false, None, None).unwrap();
         if let Some(h) = hist.into_iter().find(|h| h.nzo_id == nzo_id) {
             return h;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        deadline.retry().await;
     }
     let job_state = eng.get_job(nzo_id).ok().flatten();
     panic!("timed out waiting for job {nzo_id} in history; active state: {job_state:?}");

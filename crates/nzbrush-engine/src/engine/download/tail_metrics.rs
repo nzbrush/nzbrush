@@ -130,7 +130,8 @@ mod tests {
 
     #[test]
     fn tail_windows_measure_elapsed_time_and_exclude_incomplete_runs() {
-        let start = Instant::now();
+        let start = nzbrush_test_support::epoch();
+
         for n in [1, 16, 17, 100, 101, 2000] {
             let mut m = TailMetrics::new();
             m.start(n, start);
@@ -147,7 +148,8 @@ mod tests {
 
     #[test]
     fn terminal_misses_bound_tail_windows_without_adding_latency_samples() {
-        let start = Instant::now();
+        let start = nzbrush_test_support::epoch();
+
         let mut m = TailMetrics::new();
         m.start(17, start);
         m.terminal(17, 0, 1, start + Duration::from_millis(20));

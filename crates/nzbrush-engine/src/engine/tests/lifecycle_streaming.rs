@@ -171,23 +171,27 @@ async fn two_step_shutdown_notifications_use_startup_category_and_titles() {
 async fn wait_for_active_flush_waits_for_postproc_workers() {
     let engine = TestEngine::new_default();
 
-    // Simulate an active post-processing worker running for 80ms
+    // Keep the worker registered until the flush has actually been polled.
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
     let eng_bg = Arc::clone(&engine);
     let pp_task = tokio::spawn(async move {
         let _g =
             ActiveWorkerGuard::enter(&eng_bg.active_postproc_workers, &eng_bg.flush_done_notify);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        started.send(()).unwrap();
+        gate.await.unwrap();
     });
-    tokio::time::sleep(Duration::from_millis(15)).await;
-
-    let t0 = Instant::now();
+    ready.await.unwrap();
     engine.request_shutdown();
-    engine.wait_for_active_flush(Duration::from_secs(2)).await;
-    let elapsed = t0.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(50),
-        "wait_for_active_flush must wait for active postproc worker; elapsed={elapsed:?}"
-    );
+    let flush = engine.wait_for_active_flush(Duration::from_secs(2));
+    tokio::pin!(flush);
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut flush)
+        .await
+        .is_err());
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), flush)
+        .await
+        .expect("flush must wake after worker exit");
     pp_task.await.unwrap();
 }
 
@@ -243,7 +247,7 @@ async fn pause_global_stops_new_body_commands_immediately_and_resumes_cleanly() 
     paused_flag.store(true, Ordering::SeqCst);
 
     // Release the held first reply AFTER global pause is active
-    tokio::time::sleep(Duration::from_millis(20)).await;
+
     srv.release_all();
 
     assert!(tokio::time::timeout(Duration::from_secs(2), dl_task)
@@ -366,7 +370,7 @@ async fn in_process_pause_resume_zero_reread_and_tamper_fallback() {
             .await
             .expect("second BODY must arrive");
             engine.pause_global(Some(reason.into())).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
+
             srv.release_all();
             assert!(dl_task.await.unwrap().unwrap());
             nzo
@@ -587,7 +591,7 @@ async fn idle_background_loops_wake_immediately_on_job_add() {
     let loops = engine.spawn_background_loops();
 
     // Let loops settle into their 1s idle wait
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::task::yield_now().await;
 
     let t0 = Instant::now();
     let nzo_id = engine
@@ -603,12 +607,13 @@ async fn idle_background_loops_wake_immediately_on_job_add() {
 
     // With 1s idle fallback, immediate event-driven wakeup must process this job in well under 500ms
     let mut done = false;
-    for _ in 0..50 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(500));
+    while !wait.expired() {
         if engine.store.get_history_item(&nzo_id).unwrap().is_some() {
             done = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        wait.retry().await;
     }
     let elapsed = t0.elapsed();
     engine.request_shutdown();
@@ -891,13 +896,13 @@ async fn watch_scan_persists_per_entry_container_progress_before_mid_container_c
     let engine1_bg = Arc::clone(&engine1);
     let scan2_task = tokio::spawn(async move { engine1_bg.scan_watch_dir(true).await });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while !second_started.exists() {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            !deadline.expired(),
             "timed out waiting for second.nzb pre_script to start"
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        deadline.retry().await;
     }
 
     // While add_nzb_bytes_for_watch is still in flight on second.nzb, SQLite MUST already hold
@@ -1121,14 +1126,14 @@ async fn direct_unpack_offloads_encrypted_compressed_rar_and_records_stage_summa
         .await;
     let loops = eng.spawn_background_loops();
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(15));
     let hist = loop {
-        assert!(Instant::now() < deadline, "Direct Unpack job timed out");
+        assert!(!deadline.expired(), "Direct Unpack job timed out");
         let list = eng.store.list_history(false, false, None, None).unwrap();
         if let Some(h) = list.into_iter().find(|h| h.nzo_id == nzo_id) {
             break h;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        deadline.retry().await;
     };
     assert_eq!(hist.status, "Completed");
     assert!(
@@ -1406,13 +1411,15 @@ async fn pause_followed_by_shutdown_disarms_pause_timer_and_hands_off_to_shutdow
     engine
         .pause_global(Some("pause before shutdown".into()))
         .await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+
     engine.request_shutdown();
 
     // Wait past the 60ms pause grace: shutdown owns drain escalation now, so the pause timer
     // must be disarmed (neither aborting prematurely nor busy-spinning on an expired deadline).
     let polls_at_shutdown = poll_count.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !nzbrush_test_support::until(Duration::from_millis(120), || dl_task.is_finished()).await
+    );
     let polls_during_wait = poll_count
         .load(Ordering::Relaxed)
         .saturating_sub(polls_at_shutdown);
@@ -1463,8 +1470,10 @@ async fn history_retention_runs_without_user_schedules() {
     assert!(engine.store.get_history_item(&id).unwrap().is_some());
     let loops = engine.spawn_background_loops();
     let expired = tokio::time::timeout(Duration::from_secs(3), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         while engine.store.get_history_item(&id).unwrap().is_some() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await;
@@ -1537,6 +1546,7 @@ async fn check_gated_response(articles: usize) {
     let task = tokio::spawn(async move { eng.download_next_job().await });
     tokio::time::timeout(Duration::from_secs(10), async {
         srv.wait_for_body_calls_at_least(articles).await;
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         loop {
             if let Some(row) = engine.download_pressure().first() {
                 let row = serde_json::to_value(row).unwrap();
@@ -1548,7 +1558,8 @@ async fn check_gated_response(articles: usize) {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
         srv.release_all();
         assert!(task.await.unwrap().unwrap());

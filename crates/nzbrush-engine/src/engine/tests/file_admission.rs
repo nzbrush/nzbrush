@@ -161,7 +161,12 @@ async fn hdd_non_draining_files_above_threshold_block_extra_admission_and_record
         }
     }
 
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !nzbrush_test_support::until(Duration::from_millis(40), || srv
+            .request_count_for(&mids[6][0])
+            != 0)
+        .await
+    );
     assert_eq!(
         srv.request_count_for(&mids[6][0]),
         0,
@@ -267,7 +272,12 @@ async fn hdd_corrupt_failover_retry_demotes_draining_file_back_to_normal_active(
 
     // Release File 0 seg 1 -> File 0 now has remaining == 2, undispatched == 0, pending_retry == 1.
     primary_srv.release_mid(&mids[0][1]);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !nzbrush_test_support::until(Duration::from_millis(50), || primary_srv
+            .request_count_for(&mids[6][0])
+            != 0)
+        .await
+    );
     assert_eq!(
         primary_srv.request_count_for(&mids[6][0]),
         0,
@@ -396,7 +406,12 @@ async fn assert_nntp_internal_failover_blocks_draining_admission(
     // Release File 0 seg 1 -> File 0 now has remaining == 2 (seg 0 on backup + seg 2 on primary),
     // undispatched == 0, Engine pending_retry_segments == 0, while NNTP-internal failover is active!
     primary_srv.release_mid(&mids[0][1]);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !nzbrush_test_support::until(Duration::from_millis(80), || primary_srv
+            .request_count_for(&mids[6][0])
+            != 0)
+        .await
+    );
     assert_eq!(
         primary_srv.request_count_for(&mids[6][0]),
         0,
@@ -510,7 +525,12 @@ async fn cross_job_handle_contention_records_file_admission_blocked_time() {
     // Start Job B via public `download_next_job()` while all 4 handle permits are held by Job A.
     let eng_b = Arc::<NzbEngine>::clone(&engine);
     let task_b = tokio::spawn(async move { eng_b.download_next_job().await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !nzbrush_test_support::until(Duration::from_millis(200), || srv
+            .request_count_for(&mids_b[0][0])
+            != 0)
+        .await
+    );
     assert_eq!(
         srv.request_count_for(&mids_b[0][0]),
         0,

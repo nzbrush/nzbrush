@@ -37,15 +37,19 @@ async fn background_download_slots_overlap_and_drain_after_limit_reduction() {
     engine.update_config(|cfg| cfg.max_concurrent_downloads = 2);
     let _loops = engine.engine.spawn_background_loops();
     tokio::time::timeout(Duration::from_secs(10), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         while engine.active_download_ids.lock().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
         assert_eq!(engine.active_download_ids.lock().len(), 2);
         engine.update_config(|cfg| cfg.max_concurrent_downloads = 1);
         assert!(engine.claim_next_downloadable_job().unwrap().is_none());
         for id in ids {
+            let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
             while engine.get_history_item(&id).unwrap().is_none() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(!polling.expired(), "condition did not settle");
+                polling.retry().await;
             }
             engine.assert_history_completed(&id);
         }
@@ -1034,10 +1038,11 @@ async fn pre_check_required_server_connection_limit_502_defers_and_recovers_with
     assert_eq!(backup_srv.stat_calls(), 0);
     assert_eq!(backup_srv.body_calls(), 0);
 
-    // 2. Sleep past timed auto-retry expiry, auto-resume, and complete download + postproc.
-    tokio::time::sleep(Duration::from_millis(1150)).await;
+    // 2. Wait for timed auto-retry expiry, auto-resume, and complete download + postproc.
+
     assert!(
-        engine.check_timed_pause_expiry(),
+        nzbrush_test_support::until(Duration::from_secs(4), || engine.check_timed_pause_expiry())
+            .await,
         "timed provider limit pause must auto-resume after expiry"
     );
     assert!(!engine.is_global_paused());

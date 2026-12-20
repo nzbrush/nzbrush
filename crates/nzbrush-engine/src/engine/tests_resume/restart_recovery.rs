@@ -361,9 +361,9 @@ async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publis
         });
 
         // Wait until post-processing script has started (file already published + DB persisted).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !marker.exists() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+        let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
+        while !marker.exists() && !deadline.expired() {
+            deadline.retry().await;
         }
         assert!(marker.exists(), "post-processing script must start");
 
@@ -551,10 +551,10 @@ async fn test_recovery_job_completes_before_large_concurrent_download() {
         .await;
 
     let loops = eng.spawn_background_loops();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(20));
     let mut done_a: Option<Instant> = None;
     let mut done_b: Option<Instant> = None;
-    while (done_a.is_none() || done_b.is_none()) && Instant::now() < deadline {
+    while (done_a.is_none() || done_b.is_none()) && !deadline.expired() {
         let hist = eng.store.list_history(false, false, None, None).unwrap();
         for h in &hist {
             if h.nzo_id == nzo_a && done_a.is_none() {
@@ -565,7 +565,7 @@ async fn test_recovery_job_completes_before_large_concurrent_download() {
             }
         }
         if done_a.is_none() || done_b.is_none() {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            deadline.retry().await;
         }
     }
 
@@ -624,9 +624,11 @@ async fn test_tokio_runtime_stays_responsive_during_par2_repair() {
     let done_probe = Arc::clone(&done);
     let probe = tokio::spawn(async move {
         let mut max_gap = Duration::ZERO;
+        let mut ticker = nzbrush_test_support::sampler(Duration::from_millis(5));
+        ticker.tick().await;
         while !done_probe.load(Ordering::Acquire) {
             let t0 = Instant::now();
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ticker.tick().await;
             let elapsed = t0.elapsed();
             if elapsed > max_gap {
                 max_gap = elapsed;

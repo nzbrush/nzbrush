@@ -212,11 +212,12 @@ async fn concurrent_retry_while_resume_completes_does_not_requeue_or_delete_hist
         }
     });
 
-    for _ in 0..100 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(1000));
+    while !wait.expired() {
         if eng.retry_pre_apply_hook.lock().is_none() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        wait.retry().await;
     }
     assert!(
         eng.retry_pre_apply_hook.lock().is_none(),

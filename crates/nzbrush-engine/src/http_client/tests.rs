@@ -240,7 +240,8 @@ async fn fetch_nzb_url_rejects_oversized_content_length_without_retry() {
         let _ = sock.write_all(hdr.as_bytes()).await;
         let _ = sock.flush().await;
         // Hold open briefly without sending a giant body; client must reject on headers alone.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_secs(2)).await;
+
     })
     .await;
 
@@ -248,7 +249,8 @@ async fn fetch_nzb_url_rejects_oversized_content_length_without_retry() {
         "http://127.0.0.1:{}/huge.nzb?apikey=OversizeSecret1",
         srv.port
     );
-    let t0 = std::time::Instant::now();
+    let t0 = nzbrush_test_support::Stopwatch::start();
+
     let err = fetch_nzb_url(&url, &localhost_no_proxy(), 3, 200)
         .await
         .unwrap_err();
@@ -300,7 +302,7 @@ async fn fetch_nzb_url_aborts_streaming_body_exceeding_limit() {
                     break;
                 }
                 chunks_srv.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                nzbrush_test_support::Pacer::latency(Duration::from_millis(2)).await;
             }
         }
     })

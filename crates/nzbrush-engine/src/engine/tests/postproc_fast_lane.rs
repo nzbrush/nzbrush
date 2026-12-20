@@ -27,7 +27,7 @@ async fn postproc_strategy_adds_a_standard_worker_only_in_parallel_mode() {
     let wait_for_count = |count| async move {
         tokio::time::timeout(Duration::from_secs(5), async {
             while engine.active_postproc_jobs().len() < count {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
             }
         })
         .await
@@ -191,11 +191,13 @@ async fn fast_lane_bypasses_blocked_heavy_postproc_worker_via_background_loops()
 
     // While HeavyJob is STILL blocked, FastJob must be picked up by FastPostProc and complete!
     let fast_hist = tokio::time::timeout(Duration::from_secs(5), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         loop {
             if let Some(h) = engine.get_history_item(&fast_id).unwrap() {
                 break h;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await
@@ -218,11 +220,13 @@ async fn fast_lane_bypasses_blocked_heavy_postproc_worker_via_background_loops()
     // Release HeavyJob and confirm it repairs, unpacks, and completes cleanly too.
     release_heavy.notify_one();
     let heavy_hist = tokio::time::timeout(Duration::from_secs(10), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         loop {
             if let Some(h) = engine.get_history_item(&heavy_id).unwrap() {
                 break h;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await
@@ -834,7 +838,14 @@ async fn cancel_while_waiting_on_publish_lock_aborts_before_rename() {
             std::thread::yield_now();
         }
         // Let the worker thread reach `publish_lock.lock()` (after copy for cross-FS).
-        std::thread::sleep(Duration::from_millis(40));
+        let blocked = nzbrush_test_support::Poll::within(Duration::from_millis(40));
+        while !blocked.expired() {
+            assert!(
+                !handle.is_finished(),
+                "publication returned despite held lock"
+            );
+            blocked.retry_blocking();
+        }
         cancel.store(true, Ordering::SeqCst);
         drop(guard);
 
@@ -884,7 +895,14 @@ async fn cancel_while_waiting_on_publish_lock_aborts_before_rename() {
         while !entered.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        std::thread::sleep(Duration::from_millis(40));
+        let blocked = nzbrush_test_support::Poll::within(Duration::from_millis(40));
+        while !blocked.expired() {
+            assert!(
+                !handle.is_finished(),
+                "publication returned despite held lock"
+            );
+            blocked.retry_blocking();
+        }
         cancel.store(true, Ordering::SeqCst);
         drop(guard);
 
@@ -939,6 +957,7 @@ async fn cancel_while_waiting_on_publish_lock_aborts_before_rename() {
 
     // Wait until the job has reached `JobStatus::Moving` and is blocked on `publish_lock`.
     tokio::time::timeout(Duration::from_secs(5), async {
+        let polling = nzbrush_test_support::Poll::within(std::time::Duration::from_secs(30));
         loop {
             if matches!(
                 engine.store.get_job(&nzo_id).unwrap(),
@@ -946,12 +965,12 @@ async fn cancel_while_waiting_on_publish_lock_aborts_before_rename() {
             ) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!polling.expired(), "condition did not settle");
+            polling.retry().await;
         }
     })
     .await
     .expect("job must reach Moving stage while publish_lock is held");
-    tokio::time::sleep(Duration::from_millis(30)).await;
 
     assert!(engine.cancel_postproc(&nzo_id));
     release_lock.notify_one();

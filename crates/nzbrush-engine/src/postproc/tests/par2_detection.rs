@@ -700,7 +700,7 @@ fn par2_detection_supports_big_slice_over_32mib_zero_prefixed_gap() {
 fn par2_detection_rejects_intact_extensionless_iso_and_udf_with_embedded_par2() {
     use nzbrush_core::par2::create_par2_set;
     use std::io::{Seek, SeekFrom, Write};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let src_dir = dir.path().join("src");
@@ -758,7 +758,8 @@ fn par2_detection_rejects_intact_extensionless_iso_and_udf_with_embedded_par2() 
         ("extless_udf_boot2_8800", 0x8800, *b"\x00BOOT2\x01"),
     ] {
         let p = write_disc_image(name, sig_off, sig);
-        let start = Instant::now();
+        let start = nzbrush_test_support::Stopwatch::start();
+
         let detected = is_par2_file_path(&p);
         let elapsed = start.elapsed();
         assert!(
@@ -791,7 +792,8 @@ fn par2_detection_rejects_intact_extensionless_iso_and_udf_with_embedded_par2() 
         f.set_len(aligned + par2_bytes.len() as u64 + 65536)
             .unwrap();
     }
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     assert!(!is_par2_file_path(&p_iso_gap));
     assert!(start.elapsed() < Duration::from_millis(200));
 
@@ -985,7 +987,7 @@ fn par2_detection_rejects_large_header_rar5_and_zip_containers() {
 #[test]
 fn par2_detection_bounds_multi_packet_rescan_linear_time() {
     use std::io::{Seek, SeekFrom, Write};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
 
@@ -1019,7 +1021,8 @@ fn par2_detection_bounds_multi_packet_rescan_linear_time() {
             f.write_all(&junk_chunk).unwrap();
         }
     }
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     let detected = is_par2_file_path(&p_many);
     let elapsed = start.elapsed();
     assert!(
@@ -1058,7 +1061,8 @@ fn par2_detection_bounds_multi_packet_rescan_linear_time() {
             f.write_all(&junk_chunk).unwrap();
         }
     }
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     assert!(
         !is_par2_file_path(&p_merge),
         "merged dead chain suffix must return false"
@@ -1116,7 +1120,7 @@ fn par2_detection_bounds_multi_packet_rescan_linear_time() {
 #[test]
 fn par2_detection_handles_over_131072_packets_linear_fast() {
     use std::io::{Seek, SeekFrom, Write};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let p_many = dir.path().join("par2_140k_packets");
@@ -1147,7 +1151,8 @@ fn par2_detection_handles_over_131072_packets_linear_fast() {
         }
     }
 
-    let start = Instant::now();
+    let start = nzbrush_test_support::Stopwatch::start();
+
     let detected = is_par2_file_path(&p_many);
     let elapsed = start.elapsed();
     assert!(
@@ -1169,7 +1174,8 @@ fn par2_detection_handles_over_131072_packets_linear_fast() {
         f.write_all(&[0xDEu8; 64]).unwrap();
     }
 
-    let start_dead = Instant::now();
+    let start_dead = nzbrush_test_support::Stopwatch::start();
+
     let detected_dead = is_par2_file_path(&p_many);
     let elapsed_dead = start_dead.elapsed();
     assert!(
@@ -1185,7 +1191,7 @@ fn par2_detection_handles_over_131072_packets_linear_fast() {
 #[test]
 fn par2_detection_accepts_multi_hole_large_slice_beyond_256mib_total() {
     use std::io::{Seek, SeekFrom, Write};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let chunk = vec![0x99u8; 4 * 1024 * 1024];
@@ -1235,7 +1241,8 @@ fn par2_detection_accepts_multi_hole_large_slice_beyond_256mib_total() {
         f.set_len(slice9_off + slice_pkt_len).unwrap();
     }
 
-    let start_ok = Instant::now();
+    let start_ok = nzbrush_test_support::Stopwatch::start();
+
     let detected_ok = is_par2_file_path(&p_multi_hole);
     let elapsed_ok = start_ok.elapsed();
     assert!(
@@ -1274,7 +1281,8 @@ fn par2_detection_accepts_multi_hole_large_slice_beyond_256mib_total() {
         write_nonzero_span(&mut f, 16 * 1024 * 1024);
     }
 
-    let start_bad = Instant::now();
+    let start_bad = nzbrush_test_support::Stopwatch::start();
+
     let detected_bad = is_par2_file_path(&p_pkmany);
     let elapsed_bad = start_bad.elapsed();
     assert!(
@@ -1290,7 +1298,7 @@ fn par2_detection_accepts_multi_hole_large_slice_beyond_256mib_total() {
 #[test]
 fn par2_detection_enforces_consistent_recovery_set_id_and_caps_unaligned_flood() {
     use std::io::{Seek, SeekFrom, Write};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
 
@@ -1385,7 +1393,8 @@ fn par2_detection_enforces_consistent_recovery_set_id_and_caps_unaligned_flood()
         f.write_all(&flood).unwrap();
     }
 
-    let start_flood = Instant::now();
+    let start_flood = nzbrush_test_support::Stopwatch::start();
+
     let detected_flood = is_par2_file_path(&p_flood);
     let elapsed_flood = start_flood.elapsed();
     assert!(
@@ -1544,7 +1553,7 @@ fn par2_detection_rejects_ext4_gpt_btrfs_disk_images() {
 #[test]
 fn par2_detection_bounds_over_2m_chained_packets_linear_time() {
     use std::io::{Seek, SeekFrom, Write};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let p_2m = dir.path().join("dc_2m_plus_60000");
@@ -1579,7 +1588,8 @@ fn par2_detection_bounds_over_2m_chained_packets_linear_time() {
         f.write_all(&[0xDEu8; 64]).unwrap();
     }
 
-    let start_dead = Instant::now();
+    let start_dead = nzbrush_test_support::Stopwatch::start();
+
     let detected_dead = is_par2_file_path(&p_2m);
     let elapsed_dead = start_dead.elapsed();
     assert!(
@@ -1597,7 +1607,8 @@ fn par2_detection_bounds_over_2m_chained_packets_linear_time() {
         let f = std::fs::OpenOptions::new().write(true).open(&p_2m).unwrap();
         f.set_len(valid_end_len).unwrap();
     }
-    let start_valid = Instant::now();
+    let start_valid = nzbrush_test_support::Stopwatch::start();
+
     let detected_valid = is_par2_file_path(&p_2m);
     let elapsed_valid = start_valid.elapsed();
     assert!(

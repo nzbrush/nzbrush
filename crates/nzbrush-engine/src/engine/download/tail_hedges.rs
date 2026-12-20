@@ -363,7 +363,8 @@ mod tests {
         let run = eng.add_and_run_idle("quotahedge.nzb", &xml, AddJobOptions::default());
         let release = async {
             attempted.notified().await;
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            nzbrush_test_support::Pacer::latency(Duration::from_millis(150)).await;
+
             srv.release_all();
         };
         let (id, _) =

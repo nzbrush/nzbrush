@@ -611,8 +611,8 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
     let loops = eng.spawn_background_loops();
 
     // Wait until Set A has finished unpacking AND Set B has unpacked volume 1 of 3 into `.du_set_1/`.
-    let wait_du = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < wait_du {
+    let wait_du = nzbrush_test_support::Poll::within(Duration::from_secs(10));
+    while !wait_du.expired() {
         let ep1_ready = std::fs::metadata(&staged_ep1)
             .map(|m| m.len() == ep1.len() as u64)
             .unwrap_or(false);
@@ -622,7 +622,7 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
         if ep1_ready && ep2_partial {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait_du.retry().await;
     }
     assert_eq!(
         std::fs::metadata(&staged_ep1).map(|m| m.len()).unwrap_or(0),
@@ -640,8 +640,8 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
     assert!(eng.pause_job(&nzo_id).unwrap());
     gate_open.store(true, Ordering::Release);
 
-    let wait_paused = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < wait_paused {
+    let wait_paused = nzbrush_test_support::Poll::within(Duration::from_secs(10));
+    while !wait_paused.expired() {
         if let Ok(Some(j)) = eng.get_job(&nzo_id) {
             if j.status == JobStatus::Paused
                 && j.recovered_segments >= 3
@@ -650,9 +650,13 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait_paused.retry().await;
     }
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !nzbrush_test_support::until(Duration::from_millis(30), || !staged_ep1.is_file()
+            || !staged_ep2_slot.is_file())
+        .await
+    );
     assert!(
         staged_ep1.is_file() && staged_ep2_slot.is_file(),
         "paused multi-set DirectUnpacker must retain completed Set A and partial Set B (.du_set_1) on disk"

@@ -1695,7 +1695,7 @@ mod tests {
         use crate::http_client::fetch_nzb_url_scheduled_with_check;
         use crate::origin_rate_limit::OriginSchedulerConfig;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let srv = spawn_mock_http(|_, _| {
             b"HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<nzb/>".to_vec()
@@ -1747,7 +1747,8 @@ mod tests {
         let url_500 = format!("http://127.0.0.1:{}/retry.nzb", srv_500.port);
         let origin_500 = OriginKey::from_url_str(&url_500).unwrap();
         let allow_b_check = Arc::clone(&allow_b);
-        let started = Instant::now();
+        let started = nzbrush_test_support::Stopwatch::start();
+
         let err_b = fetch_nzb_url_scheduled_with_check(
             &url_500,
             &proxy,

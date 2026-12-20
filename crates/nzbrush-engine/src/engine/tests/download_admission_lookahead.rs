@@ -207,7 +207,13 @@ async fn pause_and_cancel_stay_responsive_when_all_handle_permits_are_held_durin
         tokio::time::timeout(Duration::from_secs(3), srv.wait_for_body_calls_at_least(8))
             .await
             .expect("first 4 files did not dispatch");
-        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(
+            nzbrush_test_support::until(Duration::from_secs(3), || engine
+                .open_handles_sem
+                .available_permits()
+                == 0)
+            .await
+        );
 
         assert!(engine.pause_job(&nzo_id).unwrap());
         tokio::time::timeout(Duration::from_secs(3), dl_task)
@@ -264,7 +270,13 @@ async fn pause_and_cancel_stay_responsive_when_all_handle_permits_are_held_durin
         tokio::time::timeout(Duration::from_secs(3), srv.wait_for_body_calls_at_least(8))
             .await
             .expect("first 4 files did not dispatch");
-        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            nzbrush_test_support::until(Duration::from_secs(3), || engine
+                .open_handles_sem
+                .available_permits()
+                == 0)
+            .await
+        );
 
         assert!(engine.delete_job(&nzo_id, true).unwrap());
         tokio::time::timeout(Duration::from_secs(3), dl_task)
@@ -287,7 +299,13 @@ async fn pause_and_cancel_stay_responsive_when_all_handle_permits_are_held_durin
             .await;
         let eng_bg2 = Arc::<NzbEngine>::clone(&engine);
         let wait_task = tokio::spawn(async move { eng_bg2.download_next_job().await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            nzbrush_test_support::until(Duration::from_secs(3), || engine
+                .active_download_ids
+                .lock()
+                .contains(&nzo_wait))
+            .await
+        );
 
         assert!(engine.pause_job(&nzo_wait).unwrap());
         tokio::time::timeout(Duration::from_secs(1), wait_task)
@@ -300,7 +318,13 @@ async fn pause_and_cancel_stay_responsive_when_all_handle_permits_are_held_durin
         engine.resume_job_async(&nzo_wait).await.unwrap();
         let eng_bg3 = Arc::<NzbEngine>::clone(&engine);
         let wait_task2 = tokio::spawn(async move { eng_bg3.download_next_job().await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            nzbrush_test_support::until(Duration::from_secs(3), || engine
+                .active_download_ids
+                .lock()
+                .contains(&nzo_wait))
+            .await
+        );
 
         assert!(engine.delete_job(&nzo_wait, true).unwrap());
         tokio::time::timeout(Duration::from_secs(1), wait_task2)
@@ -425,8 +449,9 @@ async fn run_tail_policy(enabled: bool) {
             tokio::select! {
                 _=&mut attempt => panic!("unexpected duplicate bypassed stalled original"),
                 _=async {
-                    while srv.request_count_for(last)==0 {tokio::time::sleep(Duration::from_millis(20)).await;}
-                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    assert!(nzbrush_test_support::until(Duration::from_secs(3), || srv.request_count_for(last) > 0).await);
+                    nzbrush_test_support::Pacer::latency(Duration::from_millis(2500)).await;
+
                 } => srv.release_all(),
             }
         }
@@ -763,7 +788,11 @@ async fn lookahead_with_understated_nzb_sizes_cannot_starve_failover_of_admitted
         .await
         .expect("corrupt article must fail over to the backup provider");
     // Let the look-ahead fill up while the retry is still outstanding.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        nzbrush_test_support::until(Duration::from_secs(3), || (8..160)
+            .any(|i| primary.request_count_for(&mids[i][0]) > 0))
+        .await
+    );
     let ahead = (8..160)
         .filter(|&i| primary.request_count_for(&mids[i][0]) > 0)
         .count();

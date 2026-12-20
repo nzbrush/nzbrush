@@ -165,7 +165,8 @@ mod tests {
     use std::time::Duration;
     #[test]
     fn compaction_preserves_time_bytes_and_pressure() {
-        let t = Instant::now();
+        let t = nzbrush_test_support::epoch();
+
         let mut trace = Timeline::new(t);
         for i in 0..3600 {
             trace.observe(

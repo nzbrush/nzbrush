@@ -133,16 +133,20 @@ async fn adaptive_50_conn_wire_window_exceeds_old_190_cap_and_records_zero_false
                 eng_bg.run_until_idle().with_subscriber(sub_bg).await
             });
 
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(10));
             while srv.in_flight_bodies() < min_wire_target {
                 assert!(
-                    Instant::now() < deadline,
+                    !deadline.expired(),
                     "max_inflight={max_inflight}: expected >= {min_wire_target} concurrent wire BODY requests, got {}",
                     srv.in_flight_bodies()
                 );
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                deadline.retry().await;
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                !nzbrush_test_support::until(Duration::from_millis(40), || srv.in_flight_bodies()
+                    > max_inflight)
+                .await
+            );
 
             srv.release_all();
             {
@@ -359,12 +363,25 @@ async fn download_db_writer_coalesces_multifile_updates_and_enforces_pause_and_s
     tokio::time::timeout(Duration::from_secs(10), srv.wait_for_hit(&mids[15][0]))
         .await
         .expect("timed out waiting for file 15 gate");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while srv.body_calls() < 15 * segs_per_file {
-        assert!(Instant::now() < deadline, "files 0..14 did not finish");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!deadline.expired(), "files 0..14 did not finish");
+        deadline.retry().await;
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        nzbrush_test_support::until(Duration::from_secs(5), || {
+            engine
+                .store
+                .get_job_files(&nzo_id)
+                .unwrap()
+                .iter()
+                .filter(|file| file.completed)
+                .count()
+                >= 15
+        })
+        .await,
+        "files 0..14 not finalized while file 15 was gated"
+    );
 
     // Pause mid-job and verify strict durability barrier + status preservation!
     assert!(engine.pause_job(&nzo_id).unwrap());
@@ -420,8 +437,6 @@ async fn download_db_writer_coalesces_multifile_updates_and_enforces_pause_and_s
     )
     .await
     .expect("timed out waiting for final segment gate");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
     engine.request_shutdown();
     srv.release_all();
     dl_task2.await.unwrap().unwrap();
@@ -944,7 +959,7 @@ async fn decode_budget_returns_all_permits_on_pause_cancel_and_disk_full_while_t
         tokio::time::timeout(Duration::from_secs(5), srv.wait_for_body_calls_at_least(48))
             .await
             .expect("expected >= 48 BODY requests before pause");
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_millis(60)).await;
 
         assert!(engine.pause_job(&nzo_id).unwrap());
         tokio::time::timeout(Duration::from_secs(6), dl_task)
@@ -995,7 +1010,7 @@ async fn decode_budget_returns_all_permits_on_pause_cancel_and_disk_full_while_t
         tokio::time::timeout(Duration::from_secs(5), srv.wait_for_body_calls_at_least(48))
             .await
             .expect("expected >= 48 BODY requests before cancel");
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_millis(60)).await;
 
         assert!(engine.delete_job(&nzo_id, true).unwrap());
         tokio::time::timeout(Duration::from_secs(4), dl_task)
@@ -1038,7 +1053,7 @@ async fn decode_budget_returns_all_permits_on_pause_cancel_and_disk_full_while_t
         tokio::time::timeout(Duration::from_secs(5), srv.wait_for_body_calls_at_least(48))
             .await
             .expect("expected >= 48 BODY requests before disk full");
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_millis(60)).await;
 
         engine.faults.disk_full_temp.store(true, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(4), dl_task)
@@ -1260,7 +1275,7 @@ async fn large_segments_missing_size_hints_and_noninline_strictly_respect_decode
         .await
         .expect("out-of-order seg_2 (16 MiB) and seg_3 (4 MiB) were not served");
         // Allow `stream_loop` to stage `seg_2` + `seg_3` (>= 20 MiB) in `FileAssembler` and park in `select!`.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        nzbrush_test_support::Pacer::latency(Duration::from_millis(50)).await;
 
         srv.release_all();
         tokio::time::timeout(Duration::from_secs(15), run_task)

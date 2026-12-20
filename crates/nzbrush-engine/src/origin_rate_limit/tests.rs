@@ -119,12 +119,13 @@ fn http_response(status: &str, extra_headers: &str, body: &str) -> Vec<u8> {
 }
 
 async fn wait_for_pending_sleeps(clock: &ManualRateLimitClock, expected: usize) {
-    for _ in 0..200 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(400));
+    while !wait.expired() {
         if clock.pending_sleep_count() >= expected {
             return;
         }
         tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        wait.retry().await;
     }
     panic!(
         "timed out waiting for {expected} pending sleeps; got {}",
@@ -383,14 +384,15 @@ async fn same_origin_enforces_concurrency_one_and_two_second_spacing_while_disti
     release_first_req.notify_one();
 
     for completed_hits in 1..=4 {
-        for _ in 0..500 {
+        let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(1000));
+        while !wait.expired() {
             if srv_a.hit_count() == completed_hits
                 && scheduler.active_permits_for(&srv_a.origin()) == 0
                 && clock.pending_sleep_count() >= 1
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            wait.retry().await;
         }
         assert_eq!(
             srv_a.hit_count(),
@@ -893,11 +895,12 @@ async fn cancellation_mid_flight_drop_and_cross_origin_redirect_never_leak_permi
             .await
     });
 
-    for _ in 0..100 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(200));
+    while !wait.expired() {
         if scheduler.waiter_count_for(&origin) == 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        wait.retry().await;
     }
     assert_eq!(scheduler.waiter_count_for(&origin), 2);
 
@@ -997,11 +1000,12 @@ async fn wait_queue_cap_and_bounded_origin_table_eviction() {
         s2.acquire(&o2, None, Duration::from_secs(30), None, false)
             .await
     });
-    for _ in 0..100 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(200));
+    while !wait.expired() {
         if scheduler.waiter_count_for(&origin) == 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        wait.retry().await;
     }
 
     let err = scheduler
@@ -1426,11 +1430,12 @@ async fn finish_rate_limited_publishes_cooldown_atomically_before_waking_waiters
             .await
     });
 
-    for _ in 0..100 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(200));
+    while !wait.expired() {
         if scheduler.waiter_count_for(&origin) == 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        wait.retry().await;
     }
     assert_eq!(scheduler.waiter_count_for(&origin), 2);
 
@@ -1495,11 +1500,12 @@ async fn finish_rate_limited_publishes_cooldown_atomically_before_waking_waiters
             .acquire(&o_draft, None, Duration::from_secs(30), None, false)
             .await
     });
-    for _ in 0..100 {
+    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(200));
+    while !wait.expired() {
         if scheduler.waiter_count_for(&origin) == 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        wait.retry().await;
     }
 
     p2.finish_auth_failed(Some(&scope_a), "HTTP 401".into());

@@ -100,10 +100,10 @@ fn nzb_from_blobs(tag: &str, blobs: &[(String, Vec<u8>)], seg_size: usize) -> Bu
 }
 
 async fn wait_for_du_drain_gate(eng: &NzbEngine, nzo_id: &str, gate: &Gate, msg: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(10));
     while !(gate.has_arrived() && eng.local_unpack_jobs().contains(nzo_id)) {
-        assert!(Instant::now() < deadline, "{msg}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!deadline.expired(), "{msg}");
+        deadline.retry().await;
     }
 }
 
@@ -172,13 +172,10 @@ async fn direct_unpack_session_tracks_live_backlog_peaks_and_throughput_stats() 
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while !gate0.has_arrived() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for vol 0 gate"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!deadline.expired(), "timed out waiting for vol 0 gate");
+        deadline.retry().await;
     }
 
     // While volume 0 is executing before `on_dequeue_volume`, all 3 enqueued volumes remain in
@@ -235,7 +232,7 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
     let eng_a = build_perf_engine(&srv, true);
     *eng_a.direct_unpack_after_volume_hook.lock() = Some(Arc::new(|_, idx| {
         if idx == 0 {
-            std::thread::sleep(Duration::from_millis(30));
+            nzbrush_test_support::blocking_latency(Duration::from_millis(30));
         }
     }));
     let id_a = eng_a
@@ -441,7 +438,7 @@ async fn run_pause_during_du_drain_case(case: PauseDuringDuDrainCase<'_>) -> His
     .await;
 
     assert!(eng.pause_job(&nzo_id).unwrap());
-    tokio::time::sleep(Duration::from_millis(5)).await;
+
     gate.release();
     assert!(dl_task.await.unwrap());
 
@@ -562,7 +559,7 @@ async fn e2e_cancel_during_direct_unpack_final_drain_cleans_up_unpack_and_work_d
         .await;
 
         assert!(eng.delete_job(&nzo_id, del_files).unwrap());
-        tokio::time::sleep(Duration::from_millis(5)).await;
+
         gate_vol0.release();
         assert!(dl_task.await.unwrap());
         eng.await_direct_unpack_worker_exit(&nzo_id).await;

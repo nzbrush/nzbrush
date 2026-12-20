@@ -14,7 +14,7 @@ async fn spawn_delayed_mock(delay: Duration, body: String) -> (u16, tokio::task:
                 let mut buf = [0u8; 2048];
                 let _ = sock.read(&mut buf).await;
                 if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+                    nzbrush_test_support::Pacer::latency(delay).await;
                 }
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -74,7 +74,8 @@ async fn search_budget_returns_partial_fast_results_and_releases_slow_permits() 
         ..Default::default()
     };
 
-    let started = std::time::Instant::now();
+    let started = nzbrush_test_support::Stopwatch::start();
+
     let mut steps = Vec::new();
     let resp = search_with_progress(
         &cfg,

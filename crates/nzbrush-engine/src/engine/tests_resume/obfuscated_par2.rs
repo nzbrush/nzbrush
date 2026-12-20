@@ -734,8 +734,8 @@ async fn test_extensionless_par2_missing_seg0_and_last_completes_and_repairs() {
         assert!(eng.pause_job(&nzo_id).unwrap());
         srv.release_all();
 
-        let wait_pause = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < wait_pause {
+        let wait_pause = nzbrush_test_support::Poll::within(Duration::from_secs(10));
+        while !wait_pause.expired() {
             if let Ok(Some(j)) = eng.store.get_job(&nzo_id) {
                 if j.status == JobStatus::Paused
                     && !eng.active_download_ids.lock().contains(&nzo_id)
@@ -743,7 +743,7 @@ async fn test_extensionless_par2_missing_seg0_and_last_completes_and_repairs() {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            wait_pause.retry().await;
         }
         assert_eq!(
             eng.store.get_job(&nzo_id).unwrap().unwrap().status,
@@ -763,14 +763,14 @@ async fn test_extensionless_par2_missing_seg0_and_last_completes_and_repairs() {
             assert_movie_published_and_clean(&eng2, &nzo_id, &fx.payload, &["m5n6b7v8"]);
         } else {
             assert!(eng.resume_job(&nzo_id).unwrap());
-            let wait_done = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < wait_done {
+            let wait_done = nzbrush_test_support::Poll::within(Duration::from_secs(15));
+            while !wait_done.expired() {
                 if let Ok(Some(j)) = eng.get_job(&nzo_id) {
                     if matches!(j.status, JobStatus::Completed | JobStatus::Failed) {
                         break;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                wait_done.retry().await;
             }
             assert_movie_published_and_clean(&eng, &nzo_id, &fx.payload, &["m5n6b7v8"]);
             eng.request_shutdown();
