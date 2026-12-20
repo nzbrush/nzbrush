@@ -418,10 +418,11 @@ impl ProviderStats {
     }
 
     pub(super) fn record_bytes_at(&self, bytes: u64, ts: Timestamp) {
-        self.volumes
-            .lock()
-            .record(local_second(ts, &self.zone), bytes, 0, 0);
+        let mut volumes = self.volumes.lock();
+        volumes.record(local_second(ts, &self.zone), bytes, 0, 0);
         self.bytes_total.fetch_add(bytes, Ordering::Relaxed);
+        // Release before taking period_rollover (reset takes period_rollover first).
+        drop(volumes);
         self.speed_window.record(bytes);
         let sec = ts.as_second();
         let start = self.day_start_sec.load(Ordering::Acquire);
@@ -462,23 +463,20 @@ impl ProviderStats {
     }
 
     pub(super) fn record_article_success(&self) {
-        self.volumes
-            .lock()
-            .record(local_second(Timestamp::now(), &self.zone), 0, 1, 0);
+        let mut volumes = self.volumes.lock();
+        volumes.record(local_second(Timestamp::now(), &self.zone), 0, 1, 0);
         self.articles_success.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_article_failed(&self) {
-        self.volumes
-            .lock()
-            .record(local_second(Timestamp::now(), &self.zone), 0, 0, 1);
+        let mut volumes = self.volumes.lock();
+        volumes.record(local_second(Timestamp::now(), &self.zone), 0, 0, 1);
         self.articles_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_article_missing(&self) {
-        self.volumes
-            .lock()
-            .record(local_second(Timestamp::now(), &self.zone), 0, 0, 1);
+        let mut volumes = self.volumes.lock();
+        volumes.record(local_second(Timestamp::now(), &self.zone), 0, 0, 1);
         self.articles_failed.fetch_add(1, Ordering::Relaxed);
         self.articles_missing.fetch_add(1, Ordering::Relaxed);
     }
@@ -520,7 +518,8 @@ impl ProviderStats {
                 self.bytes_day.store(0, Ordering::Relaxed);
                 self.bytes_week.store(0, Ordering::Relaxed);
                 self.bytes_month.store(0, Ordering::Relaxed);
-                *self.volumes.lock() = Volumes::new(now, &self.zone);
+                let mut volumes = self.volumes.lock();
+                *volumes = Volumes::new(now, &self.zone);
                 self.bytes_total.store(0, Ordering::Relaxed);
                 self.quota_baseline_bytes.store(0, Ordering::Relaxed);
                 self.articles_tried.store(0, Ordering::Relaxed);
@@ -542,9 +541,10 @@ impl ProviderStats {
         ts: Timestamp,
     ) -> ServerStatsRecord {
         self.ensure_period_current(ts);
+        let volumes = self.volumes.lock();
         let bytes = self.bytes_total.load(Ordering::Relaxed);
         ServerStatsRecord {
-            volumes: self.volumes.lock().clone(),
+            volumes: volumes.clone(),
             server_name,
             bytes_total: bytes,
             bytes_day: self.bytes_day.load(Ordering::Relaxed),
@@ -811,6 +811,25 @@ mod tests {
         stats.record_article_failed();
 
         let snap = stats.snapshot_at("primary".to_string(), None, ts);
+        let at = local_second(Timestamp::now(), &stats.zone);
+        assert_eq!(
+            snap.volumes
+                .series(at)
+                .days
+                .iter()
+                .map(|d| d[1])
+                .sum::<u64>(),
+            1
+        );
+        assert_eq!(
+            snap.volumes
+                .series(at)
+                .days
+                .iter()
+                .map(|d| d[2])
+                .sum::<u64>(),
+            3
+        );
         assert_eq!(snap.articles_tried, 14);
         assert_eq!(snap.articles_success, 7);
         assert_eq!(snap.articles_failed, 7);
