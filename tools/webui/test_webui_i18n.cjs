@@ -228,6 +228,8 @@ function createWebUiHarness(options = {}) {
             "wiz-mig-categories",
             "wiz-mig-sorting",
             "wiz-mig-switches",
+            "wiz-mig-rss",
+            "wiz-mig-schedules",
             "wiz-mig-overwrite",
           ]) {
             if (elements.has(childId)) elements.get(childId)._listeners.clear();
@@ -345,6 +347,35 @@ function createWebUiHarness(options = {}) {
     },
   };
 }
+
+test("NZBGet migration keeps feed and schedule imports opt-in", async () => {
+  const { window, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  app.loadSharedMetadata = async () => {};
+  app.showToast = () => {};
+  let form;
+  app.apiRequest = async (mode, _, opts) => {
+    if (mode === "migrate_preview") return { ok: true, data: { format: "nzbget", rss_feeds: 2, schedules: 4 } };
+    form = opts.body;
+    return { ok: true, data: { imported: { rss_feeds: 2 } } };
+  };
+  window.NZB_VIEWS_MAIN.renderWizard();
+  const input = getEl("wiz-migrate-file");
+  input.files = [{ name: "nzbget.conf", size: 420 }];
+  input.dispatch("change");
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  const html = getEl("panel-wizard").innerHTML;
+  assert.match(html, /id="wiz-mig-rss"/);
+  assert.match(html, /id="wiz-mig-schedules"/);
+  assert.doesNotMatch(html, /id="wiz-mig-(rss|schedules)"[^>]*checked|id="wiz-mig-sorting"/);
+  getEl("wiz-mig-rss").checked = true;
+  getEl("wiz-mig-rss").dispatch("change");
+  getEl("wiz-migrate-apply-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(form.getEntry("import_rss").value, "1");
+  assert.equal(form.getEntry("import_schedules").value, "0");
+});
 
 test("wizard migration preview and apply append raw File directly without calling file.text()", async () => {
   const { window, getEl, MockFormData } = createWebUiHarness();
@@ -547,12 +578,12 @@ test("clearAllSensitiveState resets wizard migration state, overwrite flag, and 
   getEl("wiz-migrate-preview-btn").dispatch("click");
   await new Promise((r) => setImmediate(r));
   assert.equal(calls.length, 2);
-  assert.match(getEl("panel-wizard").innerHTML, /Please select a sabnzbd\.ini file first\./);
+  assert.match(getEl("panel-wizard").innerHTML, /Select a configuration file\./);
 
   // Subsequent clearAllSensitiveState clears the error too
   app.clearAllSensitiveState();
   views.renderWizard();
-  assert.doesNotMatch(getEl("panel-wizard").innerHTML, /Please select a sabnzbd\.ini file first\./);
+  assert.doesNotMatch(getEl("panel-wizard").innerHTML, /Select a configuration file\./);
 
   // New identity selects a new file and previews: overwrite_existing must be reset to false (unchecked)
   const fileB = { name: "user-b.ini", size: 80 };

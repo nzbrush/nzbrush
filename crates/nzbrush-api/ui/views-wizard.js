@@ -347,6 +347,8 @@
       import_categories: true,
       import_sorting: true,
       import_switches: false,
+      import_rss: false,
+      import_schedules: false,
       overwrite_existing: false,
     };
   }
@@ -374,6 +376,11 @@
     const fileInput = document.getElementById("wiz-migrate-file") || document.getElementById("wiz-mig-file");
     if (fileInput) fileInput.value = "";
     lastWizardRenderKey = null;
+  }
+
+  function automationSummary(imported) {
+    if (!imported.rss_feeds && !imported.schedules) return "";
+    return ` ${I18N.t("RSS Feeds")} (${Number(imported.rss_feeds || 0)}) · ${I18N.t("Schedules")} (${Number(imported.schedules || 0)})`;
   }
 
   function renderWizardMigrateCard() {
@@ -487,8 +494,10 @@
            <div class="stack">
              ${uiCheck({ id: "wiz-mig-servers", label: I18N.t("Import Servers"), checked: wizardMigrateFlags.import_servers, disabled: isApplying })}
              ${uiCheck({ id: "wiz-mig-categories", label: I18N.t("Import Categories"), checked: wizardMigrateFlags.import_categories, disabled: isApplying })}
-             ${uiCheck({ id: "wiz-mig-sorting", label: I18N.t("Import Sorting Rules"), checked: wizardMigrateFlags.import_sorting, disabled: isApplying })}
+             ${pv.format === "nzbget" ? "" : uiCheck({ id: "wiz-mig-sorting", label: I18N.t("Import Sorting Rules"), checked: wizardMigrateFlags.import_sorting, disabled: isApplying })}
              ${uiCheck({ id: "wiz-mig-switches", label: I18N.t("Import Switches"), checked: wizardMigrateFlags.import_switches, disabled: isApplying })}
+             ${pv.rss_feeds > 0 ? uiCheck({ id: "wiz-mig-rss", label: I18N.t("RSS Feeds") + " (" + Number(pv.rss_feeds) + ")", checked: wizardMigrateFlags.import_rss, disabled: isApplying }) : ""}
+             ${pv.schedules > 0 ? uiCheck({ id: "wiz-mig-schedules", label: I18N.t("Schedules") + " (" + Number(pv.schedules) + ")", checked: wizardMigrateFlags.import_schedules, disabled: isApplying }) : ""}
              ${uiCheck({ id: "wiz-mig-overwrite", label: I18N.t("Overwrite existing entries with same name"), checked: wizardMigrateFlags.overwrite_existing, disabled: isApplying })}
            </div>
            <div class="row">
@@ -500,12 +509,12 @@
     const migFileName = (wizardMigratePendingFile && wizardMigratePendingFile.name) || "";
     return `
       <details id="wiz-migrate-card" class="card" style="margin-top:12px;" ${wizardMigrateOpen ? "open" : ""}>
-        <summary style="cursor:pointer;font-weight:600;">${esc(I18N.t("Migrating from SABnzbd?"))}</summary>
+        <summary style="cursor:pointer;font-weight:600;">${esc(I18N.t("Import from SABnzbd or NZBGet"))}</summary>
         <div class="stack" style="margin-top:12px;">
-          <p class="muted">${esc(I18N.t("Upload your existing sabnzbd.ini file to preview and selectively import servers, categories, sorting rules, and switches. Passwords and keys are never echoed back in the preview."))}</p>
+          <p class="muted">${esc(I18N.t("Preview settings and choose what to import. Passwords and keys stay hidden. Existing download directories are preserved. Imported RSS feeds and schedules start disabled."))}</p>
           <label class="field">
-            <span>${esc(I18N.t("SABnzbd configuration file (.ini)"))}</span>
-            <input id="wiz-migrate-file" type="file" accept=".ini,.txt" ${isApplying ? "disabled" : ""} />
+            <span>sabnzbd.ini / nzbget.conf</span>
+            <input id="wiz-migrate-file" type="file" accept=".ini,.conf,.txt" ${isApplying ? "disabled" : ""} />
           </label>
           ${migFileName ? `<div class="muted">${esc(I18N.t("Selected file: {name}", { name: migFileName }))}</div>` : ""}
           <div class="row">
@@ -531,13 +540,13 @@
     }
     const file = wizardMigratePendingFile;
     if (!file) {
-      wizardMigrateError = I18N.t("Please select a sabnzbd.ini file first.");
+      wizardMigrateError = I18N.t("Select a configuration file.");
       wizardMigrateOpen = true;
       renderWizard();
       return;
     }
     if (file.size > 512 * 1024) {
-      wizardMigrateError = I18N.t("INI file exceeds the 512 KiB size limit.");
+      wizardMigrateError = I18N.t("The file exceeds the 512 KiB limit.");
       wizardMigratePreview = null;
       wizardMigrateOpen = true;
       renderWizard();
@@ -578,7 +587,7 @@
     if (wizardMigrateBusyMode || !wizardMigratePendingFile) return;
     const file = wizardMigratePendingFile;
     if (file.size > 512 * 1024) {
-      wizardMigrateError = I18N.t("INI file exceeds the 512 KiB size limit.");
+      wizardMigrateError = I18N.t("The file exceeds the 512 KiB limit.");
       wizardMigrateOpen = true;
       renderWizard();
       return;
@@ -595,6 +604,8 @@
       fd.append("import_categories", wizardMigrateFlags.import_categories ? "1" : "0");
       fd.append("import_sorting", wizardMigrateFlags.import_sorting ? "1" : "0");
       fd.append("import_switches", wizardMigrateFlags.import_switches ? "1" : "0");
+      fd.append("import_rss", wizardMigrateFlags.import_rss ? "1" : "0");
+      fd.append("import_schedules", wizardMigrateFlags.import_schedules ? "1" : "0");
       fd.append("overwrite_existing", wizardMigrateFlags.overwrite_existing ? "1" : "0");
       const res = await APP.apiRequest("migrate_apply", {}, { method: "POST", body: fd });
       if (APP.getIdentitySeq() !== startIdentity || wizardMigrateFileSeq !== startFileSeq) return;
@@ -623,7 +634,7 @@
           categories: imp.categories || 0,
           sorting: imp.sorting || 0,
           switches: imp.switches || 0,
-        }),
+        }) + automationSummary(imp),
         "ok"
       );
       wizardStep = 3;
@@ -676,6 +687,8 @@
       ["wiz-mig-categories", "import_categories"],
       ["wiz-mig-sorting", "import_sorting"],
       ["wiz-mig-switches", "import_switches"],
+      ["wiz-mig-rss", "import_rss"],
+      ["wiz-mig-schedules", "import_schedules"],
       ["wiz-mig-overwrite", "overwrite_existing"],
     ];
     for (const [elId, key] of flagMap) {
@@ -782,7 +795,7 @@
                          categories: wizardMigrateResult.categories || 0,
                          sorting: wizardMigrateResult.sorting || 0,
                          switches: wizardMigrateResult.switches || 0,
-                       })
+                       }) + automationSummary(wizardMigrateResult)
                      : I18N.t("Setup complete. Server settings saved.")
                  )}</span></div>
                  <div class="row">
