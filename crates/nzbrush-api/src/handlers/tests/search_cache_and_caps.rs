@@ -1264,3 +1264,108 @@ async fn test_indexer_caps_caching_refresh_test_warming_auth_and_structured_sear
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn release_metadata_binds_origin_charges_quota_and_preserves_download_token() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = base.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let requests = hits.clone();
+    let server = tokio::spawn(async move {
+        let app=Router::new().fallback(any(move |uri:Uri|{
+            let origin=endpoint.clone();
+            requests.fetch_add(1,Ordering::SeqCst);
+            async move{
+                let q=uri.query().unwrap();
+                assert!(q.contains("apikey=MockSecret1234"));
+                if q.contains("t=search"){
+                    return format!(r#"<rss version="2.0"><channel><item><title>Demo</title><guid>different</guid><enclosure url="{origin}/api?t=get&amp;id=item123&amp;apikey=MockSecret1234" length="8192" type="application/x-nzb"/></item></channel></rss>"#);
+                }
+                assert!(q.contains("id=item123"));
+                if q.contains("t=details"){
+                    return r#"<rss><channel><item><title>Release MockSecret1234</title><link>private-url</link><newznab:attr name="grabs" value="101"/></item></channel></rss>"#.into()
+                }
+                assert!(q.contains("t=mediainfo")&&q.contains("o=json"));
+                r#"{"media":{"track":[{"@type":"Video","Format":"HEVC","Height":1080,"CompleteName":"private-path"}]}}"#.into()
+            }
+        }));
+        let _ = axum::serve(listener, app).await;
+    });
+    let api = TestApiHarness::with_custom_state(|state| {
+        state.engine.update_config(|cfg| {
+            cfg.search_enabled = true;
+            cfg.proxy.http_proxy = Some("http://127.0.0.1:1".into());
+            cfg.proxy.no_proxy.clear();
+        })
+    })
+    .await;
+    let set = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "example"),
+                ("url", &format!("{base}/api")),
+                ("api_key", "MockSecret1234"),
+                ("enabled", "1"),
+                ("use_proxy", "0"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "3"),
+            ],
+        )
+        .await;
+    assert_eq!(set["status"], true, "{set}");
+    let query = "mode=search_indexers&q=demo";
+    let first = api.get_json(query).await;
+    let cached = api.get_json(query).await;
+    assert_eq!(cached["search"]["cached"], true, "{cached}");
+    let token = |data: &serde_json::Value| {
+        data["search"]["items"][0]["download_token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let tok = token(&cached);
+    let mode = "mode=release_metadata";
+    let form = [
+        ("kind", "details"),
+        ("download_token", tok.as_str()),
+        ("id", "attacker"),
+    ];
+    let details = api.post_form_json(mode, &form).await;
+    assert_eq!(details["status"], true, "{details}");
+    assert!(
+        details.to_string().contains("101")
+            && !details.to_string().contains("MockSecret1234")
+            && !details.to_string().contains("private-url")
+    );
+    let media = api
+        .post_form_json(mode, &[("kind", "mediainfo"), ("download_token", &tok)])
+        .await;
+    assert!(
+        media.to_string().contains("HEVC") && !media.to_string().contains("private-path"),
+        "{media}"
+    );
+    assert_eq!(
+        api.post_form_resp(mode, &form).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        api.get_resp(mode).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    api.engine
+        .update_config(|cfg| cfg.indexers[0].credential_version += 1);
+    assert_eq!(
+        api.post_form_resp(
+            mode,
+            &[("kind", "details"), ("download_token", &token(&first))]
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    server.abort();
+}

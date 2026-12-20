@@ -213,6 +213,7 @@ pub struct SearchTokenEntry {
     pub indexer_id: String,
     pub credential_version: u64,
     pub resource: TokenResourceRef,
+    pub release_id: Option<String>,
     pub created_at: i64,
 }
 
@@ -230,7 +231,40 @@ impl Default for SearchTokenStore {
     }
 }
 
+fn release_id(resource: &TokenResourceRef, guid: &str) -> Option<String> {
+    fn valid(id: &str) -> Option<String> {
+        (!id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+        .then(|| id.to_owned())
+    }
+    let source = match resource {
+        TokenResourceRef::KeylessIndexerResource {
+            base_url_without_key,
+            ..
+        } => base_url_without_key,
+        TokenResourceRef::ExternalUrl(_) => return valid(guid),
+    };
+    Url::parse(source)
+        .ok()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k.eq_ignore_ascii_case("id"))
+                .and_then(|(_, id)| valid(&id))
+        })
+        .or_else(|| valid(guid))
+}
+
 impl SearchTokenStore {
+    pub(crate) fn lookup_valid(&self, token: &str, now: i64) -> Option<SearchTokenEntry> {
+        self.entries
+            .get(token)
+            .filter(|v| now.saturating_sub(v.created_at) < self.ttl_secs)
+            .cloned()
+    }
+
     pub fn new() -> Self {
         Self::with_limits(SEARCH_TOKEN_MAX_ENTRIES, SEARCH_TOKEN_TTL_SECS)
     }
@@ -275,12 +309,14 @@ impl SearchTokenStore {
         indexer_id: &str,
         credential_version: u64,
         resource: TokenResourceRef,
+        guid: &str,
         now_ts: i64,
     ) -> String {
         let token = format!("st_{}", Uuid::new_v4().simple());
         let entry = SearchTokenEntry {
             indexer_id: indexer_id.to_string(),
             credential_version,
+            release_id: release_id(&resource, guid),
             resource,
             created_at: now_ts,
         };
@@ -291,7 +327,13 @@ impl SearchTokenStore {
     /// Mint a fresh random token bound to `indexer.id` and `indexer.credential_version`.
     pub fn mint(&mut self, indexer: &IndexerConfig, download_url: &str, now_ts: i64) -> String {
         let resource = TokenResourceRef::from_download_url(indexer, download_url);
-        self.mint_from_resource(&indexer.id, indexer.credential_version, resource, now_ts)
+        self.mint_from_resource(
+            &indexer.id,
+            indexer.credential_version,
+            resource,
+            "",
+            now_ts,
+        )
     }
 
     /// Consume `token` once and return its entry if it has not expired.

@@ -1,4 +1,5 @@
 mod diagnostics;
+pub mod metadata;
 use crate::http_client::{
     parse_retry_after_header, read_bounded_response_text, send_http_get_scheduled_detailed,
 };

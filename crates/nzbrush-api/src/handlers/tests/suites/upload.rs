@@ -1357,6 +1357,7 @@ async fn test_search_download_token_scope_and_single_use() {
         store.insert_entry(
             "st_tok_1".into(),
             SearchTokenEntry {
+                release_id: None,
                 indexer_id: idx_id.clone(),
                 credential_version: idx_ver,
                 resource: TokenResourceRef::KeylessIndexerResource {
@@ -1370,6 +1371,7 @@ async fn test_search_download_token_scope_and_single_use() {
         store.insert_entry(
             "st_tok_expired".into(),
             SearchTokenEntry {
+                release_id: None,
                 indexer_id: idx_id,
                 credential_version: idx_ver,
                 resource: TokenResourceRef::ExternalUrl("http://127.0.0.1:1/old.nzb".into()),

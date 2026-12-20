@@ -234,6 +234,7 @@ async fn search_response(
                         &item.indexer_id,
                         item.credential_version,
                         item.resource,
+                        &item.guid,
                         now_ts,
                     );
                     safe_items.push(json!({
@@ -363,6 +364,7 @@ async fn search_response(
                 &live_idx.id,
                 live_idx.credential_version,
                 resource.clone(),
+                &sanitize_search_guid(&it.guid, &item_secrets),
                 now_ts,
             );
             let safe_indexer = sanitize_upstream_field(&it.indexer, &item_secrets);
@@ -908,3 +910,60 @@ fn category_tree(categories: &Value) -> Vec<Value> {
 
 #[cfg(test)]
 mod nzbsearch_tests;
+
+pub(super) async fn handle_release_metadata(
+    state: &ApiState,
+    params: &HashMap<String, String>,
+    scope: KeyScope,
+) -> (StatusCode, Value) {
+    use nzbrush_engine::indexer::metadata::{LookupError, ReleaseLookup};
+    let fail = |status, code: &str| (status, json!({"status":false,"error":code}));
+    if scope != KeyScope::ApiKey {
+        return fail(StatusCode::FORBIDDEN, "access_denied");
+    }
+    let kind = match params.get("kind").map(String::as_str) {
+        Some("details") => ReleaseLookup::Details,
+        Some("mediainfo") => ReleaseLookup::MediaInfo,
+        _ => return fail(StatusCode::BAD_REQUEST, "invalid_kind"),
+    };
+    let invalid = || fail(StatusCode::BAD_REQUEST, "expired_result");
+    let Some(tok) = params.get("download_token") else {
+        return invalid();
+    };
+    let Some(entry) = state
+        .search_tokens
+        .lock()
+        .lookup_valid(tok, jiff::Timestamp::now().as_second())
+    else {
+        return invalid();
+    };
+    let cfg = state.engine.config_snapshot();
+    let Some(idx) = find_valid_indexer_for_entry(&entry, &cfg) else {
+        return invalid();
+    };
+    let Some(id) = entry.release_id.as_deref() else {
+        return fail(StatusCode::NOT_FOUND, "no_release_id");
+    };
+    let rows = match state.engine.lookup_release(idx, kind, id).await {
+        Ok(rows) => rows,
+        Err(LookupError::Quota) => return fail(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
+        Err(LookupError::Changed) => return invalid(),
+        Err(LookupError::Unavailable) => {
+            return fail(StatusCode::BAD_GATEWAY, "metadata_unavailable")
+        }
+    };
+    let now = state.engine.config_snapshot();
+    if !now.search_enabled || find_valid_indexer_for_entry(&entry, &now) != Some(idx) {
+        return invalid();
+    }
+    let mut secrets = collect_indexer_secrets(&cfg.indexers);
+    secrets.extend(collect_url_secret_values(&idx.url));
+    if let Ok(url) = entry.resource.materialize(idx) {
+        secrets.extend(collect_url_secret_values(&url));
+    }
+    let fields: Vec<_> = rows
+        .into_iter()
+        .map(|(k, v)| (k, sanitize_upstream_field(&v, &secrets)))
+        .collect();
+    (StatusCode::OK, json!({"status":true,"fields":fields}))
+}

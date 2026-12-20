@@ -687,6 +687,7 @@ async fn test_search_tokens_invalidated_on_key_url_disable_delete_recreate_and_s
     api.state.search_tokens.lock().insert_entry(
         "st_expired_unit".into(),
         SearchTokenEntry {
+            release_id: None,
             indexer_id: live.id.clone(),
             credential_version: live.credential_version,
             resource: TokenResourceRef::KeylessIndexerResource {

@@ -1742,3 +1742,56 @@ fn rss_candidates_rank_stably_in_place_before_fetching_any_urls() {
     });
     assert_eq!(items.map(|(_, _, id)| id), [3, 5, 6, 4, 2, 1]);
 }
+
+impl NzbEngine {
+    pub async fn lookup_release(
+        &self,
+        idx: &IndexerConfig,
+        kind: crate::indexer::metadata::ReleaseLookup,
+        id: &str,
+    ) -> std::result::Result<Vec<(String, String)>, crate::indexer::metadata::LookupError> {
+        use crate::indexer::metadata::{self, LookupError};
+        let cfg = self.config_snapshot();
+        let live = Arc::clone(&self.config);
+        let shutdown = Arc::clone(&self.shutdown_requested);
+        let expected = idx.clone();
+        let check: crate::http_redirect::PreSendCheck = Arc::new(move || {
+            let cfg = live.lock();
+            if !shutdown.load(Ordering::SeqCst)
+                && cfg.search_enabled
+                && expected.enabled
+                && cfg.indexers.contains(&expected)
+            {
+                Ok(())
+            } else {
+                Err(crate::fetch_source::MANAGED_INDEXER_CHANGED_MSG.into())
+            }
+        });
+        check().map_err(|_| LookupError::Changed)?;
+        let store = Arc::clone(&self.store);
+        let reservation = store
+            .try_reserve_indexer_api_call(
+                &idx.id,
+                idx.api_limit_count,
+                idx.api_limit_window_hours
+                    .unwrap_or(DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS),
+                kind.operation(),
+                Timestamp::now().as_second(),
+            )
+            .map_err(|_| LookupError::Unavailable)?;
+        let IndexerApiQuotaReservation::Allowed { row_id, .. } = reservation else {
+            return Err(LookupError::Quota);
+        };
+        let req = metadata::MetadataRequest {
+            cfg: &cfg,
+            idx,
+            scheduler: &self.http_scheduler,
+            cancel: &self.shutdown_notify,
+            check,
+            on_abort: Box::new(move || {
+                let _ = store.release_indexer_api_call(row_id);
+            }),
+        };
+        metadata::lookup(req, kind, id).await
+    }
+}

@@ -240,6 +240,7 @@ pub(super) async fn dispatch_api(
             | "restore_uploaded_backup"
             | "preview_backup_restore"
             | "network_selftest"
+            | "release_metadata"
             | "sqlite_maintenance"
     ) {
         if !is_post {
@@ -249,7 +250,9 @@ pub(super) async fn dispatch_api(
                 StatusCode::METHOD_NOT_ALLOWED,
                 req_start,
             );
-            let err_msg = if mode == "network_selftest" {
+            let err_msg = if mode == "release_metadata" {
+                "Release metadata requires HTTP POST"
+            } else if mode == "network_selftest" {
                 "Network diagnostics require HTTP POST"
             } else if mode == "sqlite_maintenance" {
                 "SQLite maintenance actions require HTTP POST"
@@ -914,6 +917,9 @@ async fn route_api_mode_inner(
                 .cloned()
                 .unwrap_or_default();
             backups::sqlite_maintenance(engine, &cfg, &client, action).await
+        }
+        "release_metadata" => {
+            super::super::search::handle_release_metadata(&state, &params, scope).await
         }
         "indexer_caps" => handle_indexer_caps(&state, &cfg, &params).await,
         "nzbsearch" => handle_nzbsearch(&state, &cfg, &params).await,

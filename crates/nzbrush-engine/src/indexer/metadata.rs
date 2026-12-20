@@ -1,0 +1,283 @@
+use super::*;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy)]
+pub enum ReleaseLookup {
+    Details,
+    MediaInfo,
+}
+impl ReleaseLookup {
+    pub fn operation(self) -> &'static str {
+        match self {
+            Self::Details => "details",
+            Self::MediaInfo => "mediainfo",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LookupError {
+    Quota,
+    Unavailable,
+    Changed,
+}
+
+pub(crate) struct MetadataRequest<'a> {
+    pub cfg: &'a Config,
+    pub idx: &'a IndexerConfig,
+    pub scheduler: &'a OriginHttpScheduler,
+    pub cancel: &'a Arc<Notify>,
+    pub check: PreSendCheck,
+    pub on_abort: Box<dyn FnOnce() + Send>,
+}
+
+pub(crate) async fn lookup(
+    req: MetadataRequest<'_>,
+    kind: ReleaseLookup,
+    id: &str,
+) -> Result<Vec<(String, String)>, LookupError> {
+    let guard = LocalAbortGuard::new(Some(req.on_abort));
+    let idx = req.idx;
+    let mut url = Url::parse(&idx.url).map_err(|_| LookupError::Unavailable)?;
+    let credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
+    validate_credentialed_http_scheme(&url, credentials).map_err(|_| LookupError::Unavailable)?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("t", kind.operation())
+            .append_pair("id", id);
+        if matches!(kind, ReleaseLookup::MediaInfo) {
+            pairs.append_pair("o", "json");
+        }
+        if !idx.api_key.is_empty() {
+            pairs.append_pair("apikey", &idx.api_key);
+        }
+    }
+    let scope = AuthScopeKey::for_indexer(&idx.id, &idx.name, idx.credential_version);
+    let (body, permit) = fetch_indexer_xml_scheduled(
+        req.cfg,
+        idx,
+        url,
+        credentials,
+        Some(req.scheduler),
+        Some(req.cancel),
+        Some(scope),
+        Some(req.check.clone()),
+        guard,
+        None,
+    )
+    .await
+    .map_err(|_| LookupError::Unavailable)?;
+    if let Some(p) = permit {
+        p.finish_success();
+    }
+    (req.check)().map_err(|_| LookupError::Changed)?;
+    if body.len() > 1024 * 1024 {
+        return Err(LookupError::Unavailable);
+    }
+    let rows = tokio::task::spawn_blocking(move || parse(&body))
+        .await
+        .map_err(|_| LookupError::Unavailable)?;
+    if rows.is_empty() {
+        Err(LookupError::Unavailable)
+    } else {
+        Ok(rows)
+    }
+}
+
+// Only export recognized scalars. Never return URL, raw metadata, local paths,
+// NFO/description HTML, attributes supplied as labels, or diagnostics.
+fn push(rows: &mut Vec<(String, String)>, key: &str, value: &str) {
+    let v = value.trim();
+    if rows.len() >= 128
+        || key.len() > 48
+        || v.is_empty()
+        || v.len() > 512
+        || v.contains(['<', '>', '\\', '?', '='])
+        || v.contains("://")
+        || v.starts_with('/')
+        || v.chars().any(char::is_control)
+    {
+        return;
+    }
+    let key = key.to_ascii_lowercase().replace(['_', '-', ' ', '@'], "");
+    if matches!(
+        key.as_str(),
+        "title"
+            | "category"
+            | "pubdate"
+            | "group"
+            | "size"
+            | "date"
+            | "grabs"
+            | "comments"
+            | "imdb"
+            | "imdbid"
+            | "tvdbid"
+            | "tmdbid"
+            | "season"
+            | "episode"
+            | "resolution"
+            | "codec"
+            | "videocodec"
+            | "audiocodec"
+            | "videobitrate"
+            | "audiobitrate"
+            | "audiochannels"
+            | "audiolanguage"
+            | "audiolanguages"
+            | "video"
+            | "audio"
+            | "subtitles"
+            | "subtitle"
+            | "language"
+            | "languages"
+            | "format"
+            | "formatprofile"
+            | "duration"
+            | "filesize"
+            | "overallbitrate"
+            | "bitrate"
+            | "framerate"
+            | "width"
+            | "height"
+            | "bitdepth"
+            | "channels"
+            | "channelcount"
+            | "channellayout"
+            | "displayaspectratio"
+            | "hdrformat"
+            | "samplingrate"
+            | "type"
+            | "codecid"
+            | "default"
+            | "forced"
+    ) {
+        rows.push((key, v.into()));
+    }
+}
+
+fn json_fields(rows: &mut Vec<(String, String)>, name: &str, val: &Value) {
+    if rows.len() >= 128 {
+        return;
+    }
+    match val {
+        Value::Array(items) => {
+            for v in items {
+                json_fields(rows, name, v)
+            }
+        }
+        Value::Object(obj) => {
+            for (k, v) in obj {
+                if k == "@type" {
+                    json_fields(rows, k, v)
+                }
+            }
+            for (k, v) in obj {
+                if k != "@type" {
+                    json_fields(rows, k, v)
+                }
+            }
+        }
+        Value::String(v) => push(rows, name, v),
+        Value::Number(_) | Value::Bool(_) => push(rows, name, &val.to_string()),
+        _ => {}
+    }
+}
+fn parse(body: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    if body.trim_start().starts_with(['{', '[']) {
+        if let Ok(v) = serde_json::from_str::<Value>(body) {
+            if v.get("error").is_none() {
+                json_fields(&mut rows, "", &v)
+            }
+        }
+        return rows;
+    }
+    let mut reader = Reader::from_str(body);
+    let mut field = String::new();
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                if matches!(ev, Event::Start(_)) {
+                    depth += 1;
+                }
+                if depth > 64 {
+                    return Vec::new();
+                }
+                let (Event::Start(ref tag) | Event::Empty(ref tag)) = ev else {
+                    unreachable!()
+                };
+                field = String::from_utf8_lossy(tag.local_name().as_ref()).to_ascii_lowercase();
+                if matches!(field.as_str(), "html" | "error") {
+                    return Vec::new();
+                }
+                let attr = |key: &[u8]| {
+                    tag.try_get_attribute(key)
+                        .ok()
+                        .flatten()
+                        .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+                };
+                if field == "attr" {
+                    if let (Some(k), Some(v)) = (attr(b"name"), attr(b"value")) {
+                        push(&mut rows, &k, &v)
+                    }
+                } else if field == "track" {
+                    if let Some(t) = attr(b"type") {
+                        push(&mut rows, "type", &t)
+                    }
+                }
+                if matches!(ev, Event::Empty(_)) {
+                    field.clear();
+                }
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                field.clear();
+            }
+            Ok(Event::Text(t)) => {
+                if let Ok(v) = t.unescape() {
+                    push(&mut rows, &field, &v)
+                }
+            }
+            Ok(Event::CData(t)) => push(&mut rows, &field, &String::from_utf8_lossy(&t)),
+            Ok(Event::Eof) if depth == 0 => break,
+            Err(_) | Ok(Event::Eof | Event::DocType(_)) => return Vec::new(),
+            _ => {}
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restrict_untrusted_metadata_to_bounded_fields() {
+        for body in [
+            r#"<html><title>login</title></html>"#,
+            r#"<error code="300" description="Not available"/>"#,
+            r#"{"error":{"title":"private"}}"#,
+            "<item><title>truncated",
+            "<title>https://example.invalid</title>",
+        ] {
+            assert!(parse(body).is_empty());
+        }
+        let rows = parse(
+            r#"<MediaInfo><track type="Audio"><Format>AAC</Format><Language><![CDATA[en]]></Language></track></MediaInfo>"#,
+        );
+        assert_eq!(
+            rows,
+            vec![
+                ("type".into(), "Audio".into()),
+                ("format".into(), "AAC".into()),
+                ("language".into(), "en".into())
+            ]
+        );
+        assert_eq!(
+            parse(&format!("<rss>{}</rss>", "<title>item</title>".repeat(500))).len(),
+            128
+        );
+    }
+}
