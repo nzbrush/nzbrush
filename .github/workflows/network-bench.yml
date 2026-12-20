@@ -59,11 +59,11 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/deslop-please
-          key: deslop-please-0.2.0-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}
+          key: deslop-please-0.3.0-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}
       - name: Install deslop-please
         run: |
           if [ ! -x "$HOME/.cargo/bin/deslop-please" ]; then
-            cargo install --locked deslop-please --version 0.2.0
+            cargo install --locked deslop-please --version 0.3.0
           fi
       - name: Run deslop-please guard
         run: deslop-please
