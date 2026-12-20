@@ -490,10 +490,11 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             return Some(row);
         }
         for job in jobs {
-            let waiting = standby.contains(&job.nzo_id);
+            let paused = standby.contains(&job.nzo_id)
+                || job.status == nzbrush_core::state::JobStatus::Paused;
             keys.push(job.nzo_id);
             let status = match job.status.as_str() {
-                _ if waiting => "PAUSED",
+                _ if paused => "PAUSED",
                 "Fetching" => "FETCHING",
                 "Verifying" => "VERIFYING_SOURCES",
                 "RunningScript" => "EXECUTING_SCRIPT",
@@ -501,15 +502,17 @@ fn read_rpc(engine: &Arc<NzbEngine>, method: &str, hidden: bool) -> Option<Value
             };
             let mut row = json!({"Kind":"NZB","NZBName":clean(&job.name),"NZBNicename":clean(&job.name),"Category":clean(&job.category),"Status":status.to_ascii_uppercase(),"Priority":match job.priority.as_i32(){2=>900,1=>50,-1=>-50,_=>0}});
             sizes(&mut row, "FileSize", job.bytes_total);
-            sizes(
-                &mut row,
-                "RemainingSize",
-                job.bytes_total.saturating_sub(job.bytes_downloaded),
-            );
+            let remaining = job.bytes_total.saturating_sub(job.bytes_downloaded);
+            sizes(&mut row, "RemainingSize", remaining);
+            // Arr clients compare the paused byte count to the remaining bytes.
+            sizes(&mut row, "PausedSize", if paused { remaining } else { 0 });
             rows.push(row);
         }
     }
     for (row, id) in rows.iter_mut().zip(engine.rpc_job_ids(&keys).ok()?) {
+        // Both group and history readers enumerate Parameters. Do not project
+        // job passwords, URLs or arbitrary submission metadata into this array.
+        row["Parameters"] = json!([]);
         row["NZBID"] = json!(id);
         row["ID"] = json!(id);
     }
@@ -706,6 +709,14 @@ mod tests {
                 true
             );
             let groups = rpc("listgroups", json!([])).await;
+            let group = &groups["result"][0];
+            assert_eq!(group["Parameters"], json!([]));
+            assert_eq!(
+                group["PausedSizeLo"],
+                if status == "PAUSED" { 61440 } else { 0 }
+            );
+            assert_eq!(group["PausedSizeHi"], 0);
+            assert_eq!(group["PausedSizeMB"], 0);
             assert_eq!(groups["result"][0]["Status"], status);
             assert_eq!(groups["result"][0]["NZBID"], *id);
         }
@@ -717,5 +728,32 @@ mod tests {
                 paused
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_paused_size_counts_only_remaining_bytes_and_history_parameters_are_safe() {
+        let api = TestApiHarness::new(false).await;
+        let engine = &api.engine;
+        let added = engine
+            .add_nzb_bytes("large.nzb", sample_nzb().as_bytes(), Default::default())
+            .await
+            .unwrap();
+        let mut job = engine.get_job(&added.nzo_ids[0]).unwrap().unwrap();
+        job.bytes_total = (1_u64 << 32) + 65536;
+        job.bytes_downloaded = 1024;
+        job.status = nzbrush_core::state::JobStatus::Paused;
+        job.paused = true;
+        engine.update_job_record(&job).unwrap();
+        let groups = read_rpc(engine, "listgroups", false).unwrap();
+        assert_eq!(groups[0]["PausedSizeHi"], 1);
+        assert_eq!(groups[0]["PausedSizeLo"], 64512);
+        assert_eq!(groups[0]["PausedSizeMB"], 4096);
+        let mut rec =
+            crate::handlers::tests::test_history_record("done", "sample", "Completed", 1700000000);
+        rec.password = Some("synthetic-secret".into());
+        engine.upsert_history_record(&rec).unwrap();
+        let history = read_rpc(engine, "history", false).unwrap();
+        assert_eq!(history[0]["Parameters"], json!([]));
+        assert!(!history.to_string().contains("synthetic-secret"));
     }
 }
