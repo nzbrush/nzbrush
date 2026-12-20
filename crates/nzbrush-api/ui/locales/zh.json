@@ -1582,5 +1582,21 @@
   "Changes apply to new downloads": "从下一个下载任务开始生效",
   "Use global proxy settings for NNTP": "NNTP 使用全局代理设置",
   "Category aliases (* and ?)": "分类别名（支持 * 和 ?）",
-  "Run a program from the scripts directory": "运行脚本目录中的程序"
+  "Run a program from the scripts directory": "运行脚本目录中的程序",
+  "Each lookup uses one indexer API request.": "每次展开新栏目会消耗 1 次索引器 API 请求。",
+  "Release details": "资源详情",
+  "Media information": "媒体信息",
+  "Search again to refresh this result.": "请重新搜索以刷新此结果。",
+  "No metadata available from this indexer.": "该索引器未能提供相关信息。",
+  "Video": "视频",
+  "Audio": "音频",
+  "Subtitles": "字幕",
+  "Duration": "时长",
+  "Format": "格式",
+  "Bitrate": "码率",
+  "Frame rate": "帧率",
+  "Width": "宽度",
+  "Height": "高度",
+  "Channels": "声道",
+  "Downloads": "下载次数"
 }

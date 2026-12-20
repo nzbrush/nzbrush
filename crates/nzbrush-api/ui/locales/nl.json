@@ -1582,5 +1582,21 @@
   "Changes apply to new downloads": "Wijzigingen gelden voor nieuwe downloads",
   "Use global proxy settings for NNTP": "Algemene proxyinstellingen gebruiken voor NNTP",
   "Category aliases (* and ?)": "Categorie-aliassen (* en ?)",
-  "Run a program from the scripts directory": "Programma uit de scriptmap uitvoeren"
+  "Run a program from the scripts directory": "Programma uit de scriptmap uitvoeren",
+  "Each lookup uses one indexer API request.": "Elke opvraag kost één API-aanroep bij de indexer.",
+  "Release details": "Releasedetails",
+  "Media information": "Media-informatie",
+  "Search again to refresh this result.": "Zoek opnieuw om dit resultaat te vernieuwen.",
+  "No metadata available from this indexer.": "Geen metadata beschikbaar bij deze indexer.",
+  "Video": "Video",
+  "Audio": "Audio",
+  "Subtitles": "Ondertiteling",
+  "Duration": "Duur",
+  "Format": "Formaat",
+  "Bitrate": "Bitsnelheid",
+  "Frame rate": "Beeldsnelheid",
+  "Width": "Breedte",
+  "Height": "Hoogte",
+  "Channels": "Kanalen",
+  "Downloads": "Downloads"
 }

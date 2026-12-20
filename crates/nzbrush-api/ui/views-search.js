@@ -539,7 +539,8 @@
               typeof it.thumbnail_url === "string" && thumbSchemeRe.test(it.thumbnail_url)
                 ? it.thumbnail_url
                 : "";
-            const titleBody = `<span class="search-title-wrap"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}</span>`;
+            const details = isQueued ? "" : `<button type="button" class="secondary sm" data-search-details="${esc(tok)}" aria-label="${esc(I18N.t("Details"))} · ${esc(it.title)}">${esc(I18N.t("Details"))}</button>`;
+            const titleBody = `<span class="search-title-wrap"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}${details}</span>`;
             const titleCell = thumb
               ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" />${titleBody}</div>`
               : titleBody;
@@ -696,6 +697,83 @@
     }
   }
 
+  // Keep the search summary available without spending quota. Only explicit
+  // requests load metadata. Reopening a loaded section costs nothing.
+  let releasePanel = null;
+  function openReleasePanel(item, triggerEl) {
+    const identity = APP.getIdentitySeq();
+    const panel = document.createElement("div");
+    panel.className = "release-panel";
+    const name = document.createElement("strong");
+    name.textContent = item.title;
+    const summary = document.createElement("div");
+    summary.className = "muted";
+    summary.textContent = [item.indexer, item.category, I18N.formatBytes(item.size_bytes), I18N.formatTimestamp(item.pub_date)].filter(Boolean).join(" · ");
+    const hint = document.createElement("small");
+    hint.className = "muted";
+    hint.textContent = I18N.t("Each lookup uses one indexer API request.");
+    panel.append(name, summary, hint);
+    const labels = {
+      title: I18N.t("Title"), category: I18N.t("Category"), language: I18N.t("Language"),
+      size: I18N.t("Size"), pubdate: I18N.t("Published"), imdbid: "IMDb", tvdbid: "TVDB",
+      tmdbid: "TMDB", codecid: "Codec ID", hdrformat: "HDR", displayaspectratio: "DAR",
+      formatprofile: "Format profile", overallbitrate: "Overall bitrate", bitdepth: "Bit depth",
+      samplingrate: "Sampling rate", channellayout: "Channel layout",
+      video: I18N.t("Video"),
+      audio: I18N.t("Audio"),
+      subtitles: I18N.t("Subtitles"),
+      duration: I18N.t("Duration"),
+      resolution: I18N.t("Resolution"),
+      format: I18N.t("Format"),
+      bitrate: I18N.t("Bitrate"),
+      framerate: I18N.t("Frame rate"),
+      width: I18N.t("Width"),
+      height: I18N.t("Height"),
+      channels: I18N.t("Channels"),
+      grabs: I18N.t("Downloads"),
+      type: I18N.t("Type"),
+    };
+    for (const [kind, label] of [["details", I18N.t("Release details")], ["mediainfo", I18N.t("Media information")]]) {
+      const section = document.createElement("details");
+      const header = document.createElement("summary");
+      header.textContent = label;
+      const body = document.createElement("div");
+      body.setAttribute("aria-live", "polite");
+      section.append(header, body);
+      panel.appendChild(section);
+      let loaded = false;
+      section.addEventListener("toggle", async () => {
+        if (!section.open || loaded || panel !== releasePanel || identity !== APP.getIdentitySeq()) return;
+        loaded = true;
+        body.textContent = I18N.t("Loading...");
+        const res = await APP.apiRequest("release_metadata", { download_token: item.download_token, kind }, { method: "POST" });
+        if (panel !== releasePanel || res.stale || identity !== APP.getIdentitySeq()) return;
+        if (!res.ok || !res.data?.fields?.length) {
+          loaded = false;
+          body.textContent = res.httpStatus === 429 ? I18N.t("Quota reached")
+            : res.data?.error === "expired_result" ? I18N.t("Search again to refresh this result.")
+            : I18N.t("No metadata available from this indexer.");
+          return;
+        }
+        const fields = document.createElement("dl");
+        for (const [key, value] of res.data.fields) {
+          const term = document.createElement("dt");
+          term.textContent = labels[key] || key.charAt(0).toUpperCase() + key.slice(1);
+          const description = document.createElement("dd");
+          description.textContent = value;
+          fields.append(term, description);
+        }
+        body.replaceChildren(fields);
+      });
+    }
+    APP.openModal({
+      title: I18N.t("Details"), bodyEl: panel, triggerEl,
+      actions: [{ label: I18N.t("close") }],
+      onClose: () => { releasePanel = null; },
+    });
+    releasePanel = panel;
+  }
+
   function bindSearchControls() {
     document.getElementById("search-empty-cta").addEventListener("click", () => APP.navigate("config", "nzbsearch"));
     document.getElementById("search-type").addEventListener("change", (ev) => {
@@ -805,6 +883,12 @@
     });
     document.getElementById("search-body").addEventListener("click", async (ev) => {
       if (APP.state.searchLoading || APP.state.searchError || !APP.state.searchData) return;
+      const details = ev.target.closest("button[data-search-details]");
+      if (details) {
+        const item = APP.state.searchData.items.find(it => it.download_token === details.dataset.searchDetails);
+        if (item) openReleasePanel(item, details);
+        return;
+      }
       const btn = ev.target.closest("button[data-search-add]");
       if (!btn || btn.disabled) return;
       btn.disabled = true;
@@ -832,6 +916,7 @@
   }
 
   SHARED.registerReset(() => {
+    if (releasePanel) APP.closeModal(true);
     stopSearch();
     cancelled = false;
     searchRun = null;

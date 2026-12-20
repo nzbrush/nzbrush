@@ -4052,3 +4052,26 @@ tr.q-drop-invalid td {
   box-shadow: var(--shadow);
   font: .9rem/1.45 var(--font-ui);
 }
+
+.release-panel {
+  display: grid;
+  gap: .65rem;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.release-panel details {
+  border-top: 1px solid var(--card-border);
+  padding-top: .65rem;
+}
+.release-panel summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.release-panel dl {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: .4rem .75rem;
+  margin: .65rem 0 0;
+}
+.release-panel dt { color: var(--muted); }
+.release-panel dd { margin: 0; }

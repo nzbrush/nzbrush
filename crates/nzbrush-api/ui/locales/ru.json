@@ -1582,5 +1582,21 @@
   "Changes apply to new downloads": "Изменения действуют для новых загрузок",
   "Use global proxy settings for NNTP": "Использовать общие настройки прокси для NNTP",
   "Category aliases (* and ?)": "Псевдонимы категории (* и ?)",
-  "Run a program from the scripts directory": "Запустить программу из каталога скриптов"
+  "Run a program from the scripts directory": "Запустить программу из каталога скриптов",
+  "Each lookup uses one indexer API request.": "Каждый запрос использует одно обращение к API индексатора.",
+  "Release details": "Сведения о раздаче",
+  "Media information": "Медиаинформация",
+  "Search again to refresh this result.": "Повторите поиск, чтобы обновить результат.",
+  "No metadata available from this indexer.": "Индексатор не предоставил метаданные.",
+  "Video": "Видео",
+  "Audio": "Аудио",
+  "Subtitles": "Субтитры",
+  "Duration": "Длительность",
+  "Format": "Формат",
+  "Bitrate": "Битрейт",
+  "Frame rate": "Частота кадров",
+  "Width": "Ширина",
+  "Height": "Высота",
+  "Channels": "Каналы",
+  "Downloads": "Загрузки"
 }

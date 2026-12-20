@@ -1582,5 +1582,21 @@
   "Changes apply to new downloads": "As alterações se aplicam a novos downloads",
   "Use global proxy settings for NNTP": "Usar as configurações globais de proxy para NNTP",
   "Category aliases (* and ?)": "Apelidos da categoria (* e ?)",
-  "Run a program from the scripts directory": "Executar um programa da pasta de scripts"
+  "Run a program from the scripts directory": "Executar um programa da pasta de scripts",
+  "Each lookup uses one indexer API request.": "Cada consulta utiliza uma solicitação à API do indexador.",
+  "Release details": "Detalhes do lançamento",
+  "Media information": "Informações de mídia",
+  "Search again to refresh this result.": "Pesquise novamente para atualizar este resultado.",
+  "No metadata available from this indexer.": "Não há metadados disponíveis neste indexador.",
+  "Video": "Vídeo",
+  "Audio": "Áudio",
+  "Subtitles": "Legendas",
+  "Duration": "Duração",
+  "Format": "Formato",
+  "Bitrate": "Taxa de bits",
+  "Frame rate": "Taxa de quadros",
+  "Width": "Largura",
+  "Height": "Altura",
+  "Channels": "Canais",
+  "Downloads": "Downloads"
 }

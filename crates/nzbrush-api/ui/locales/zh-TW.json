@@ -1582,5 +1582,21 @@
   "Changes apply to new downloads": "從下一個下載任務開始生效",
   "Use global proxy settings for NNTP": "NNTP 使用全域代理設定",
   "Category aliases (* and ?)": "分類別名（支援 * 和 ?）",
-  "Run a program from the scripts directory": "執行指令碼目錄中的程式"
+  "Run a program from the scripts directory": "執行指令碼目錄中的程式",
+  "Each lookup uses one indexer API request.": "每次查詢會使用 1 次索引器 API 額度。",
+  "Release details": "資源詳情",
+  "Media information": "媒體資訊",
+  "Search again to refresh this result.": "請重新搜尋以更新此結果。",
+  "No metadata available from this indexer.": "此索引器無法提供相關資訊。",
+  "Video": "影片",
+  "Audio": "音訊",
+  "Subtitles": "字幕",
+  "Duration": "片長",
+  "Format": "格式",
+  "Bitrate": "位元率",
+  "Frame rate": "影格率",
+  "Width": "寬度",
+  "Height": "高度",
+  "Channels": "聲道",
+  "Downloads": "下載次數"
 }

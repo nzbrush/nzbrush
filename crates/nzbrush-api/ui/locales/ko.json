@@ -1582,5 +1582,21 @@
   "Changes apply to new downloads": "새 다운로드부터 적용",
   "Use global proxy settings for NNTP": "NNTP에 전역 프록시 설정 사용",
   "Category aliases (* and ?)": "카테고리 별칭 (* 및 ?)",
-  "Run a program from the scripts directory": "스크립트 폴더의 프로그램 실행"
+  "Run a program from the scripts directory": "스크립트 폴더의 프로그램 실행",
+  "Each lookup uses one indexer API request.": "조회할 때마다 인덱서 API 요청 1회를 사용합니다.",
+  "Release details": "릴리스 세부 정보",
+  "Media information": "미디어 정보",
+  "Search again to refresh this result.": "결과를 새로 고치려면 다시 검색하세요.",
+  "No metadata available from this indexer.": "이 인덱서에서 메타데이터를 가져올 수 없습니다.",
+  "Video": "비디오",
+  "Audio": "오디오",
+  "Subtitles": "자막",
+  "Duration": "재생 시간",
+  "Format": "형식",
+  "Bitrate": "비트 전송률",
+  "Frame rate": "프레임 속도",
+  "Width": "너비",
+  "Height": "높이",
+  "Channels": "채널",
+  "Downloads": "다운로드 수"
 }

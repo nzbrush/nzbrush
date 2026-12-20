@@ -1582,5 +1582,21 @@
   "Changes apply to new downloads": "変更は次のダウンロードから適用",
   "Use global proxy settings for NNTP": "NNTP に全体のプロキシ設定を使用",
   "Category aliases (* and ?)": "カテゴリの別名（* と ?）",
-  "Run a program from the scripts directory": "スクリプトディレクトリのプログラムを実行"
+  "Run a program from the scripts directory": "スクリプトディレクトリのプログラムを実行",
+  "Each lookup uses one indexer API request.": "照会ごとにインデクサーの API リクエストを 1 回消費します。",
+  "Release details": "リリースの詳細",
+  "Media information": "メディア情報",
+  "Search again to refresh this result.": "再検索して結果を更新してください。",
+  "No metadata available from this indexer.": "このインデクサーからメタデータを取得できません。",
+  "Video": "映像",
+  "Audio": "音声",
+  "Subtitles": "字幕",
+  "Duration": "再生時間",
+  "Format": "形式",
+  "Bitrate": "ビットレート",
+  "Frame rate": "フレームレート",
+  "Width": "幅",
+  "Height": "高さ",
+  "Channels": "チャンネル",
+  "Downloads": "ダウンロード数"
 }

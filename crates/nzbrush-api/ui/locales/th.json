@@ -1582,5 +1582,21 @@
   "Changes apply to new downloads": "การเปลี่ยนแปลงมีผลกับการดาวน์โหลดใหม่",
   "Use global proxy settings for NNTP": "ใช้การตั้งค่าพร็อกซีส่วนกลางสำหรับ NNTP",
   "Category aliases (* and ?)": "ชื่อเรียกอื่นของหมวดหมู่ (* และ ?)",
-  "Run a program from the scripts directory": "เรียกใช้โปรแกรมจากโฟลเดอร์สคริปต์"
+  "Run a program from the scripts directory": "เรียกใช้โปรแกรมจากโฟลเดอร์สคริปต์",
+  "Each lookup uses one indexer API request.": "การค้นข้อมูลแต่ละครั้งใช้โควตา API ของตัวทำดัชนี 1 ครั้ง",
+  "Release details": "รายละเอียดรายการ",
+  "Media information": "ข้อมูลสื่อ",
+  "Search again to refresh this result.": "ค้นหาอีกครั้งเพื่ออัปเดตผลลัพธ์นี้",
+  "No metadata available from this indexer.": "ไม่มีข้อมูลเมตาจากตัวทำดัชนีนี้",
+  "Video": "วิดีโอ",
+  "Audio": "เสียง",
+  "Subtitles": "คำบรรยาย",
+  "Duration": "ระยะเวลา",
+  "Format": "รูปแบบ",
+  "Bitrate": "บิตเรต",
+  "Frame rate": "อัตราเฟรม",
+  "Width": "ความกว้าง",
+  "Height": "ความสูง",
+  "Channels": "ช่องเสียง",
+  "Downloads": "ดาวน์โหลด"
 }

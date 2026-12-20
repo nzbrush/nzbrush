@@ -2653,3 +2653,33 @@ test("archive-first history cleanup keeps waiting jobs out of archive requests",
   assert.doesNotMatch(modal.optionsHtml, /h-del-soft/);
   assert.equal(modal.buildParams().archived_only, "1");
 });
+
+test("release metadata loads on demand without consuming the result or rendering HTML", async () => {
+  const { window, document, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  app.state.searchData = { items: [{ title: "demo", download_token: "st_test", size_bytes: 8192 }] };
+  const sections = [], values = [], calls = [];
+  const create = document.createElement;
+  document.createElement = tag => {
+    const el = create(tag);
+    if (tag === "details") sections.push(el);
+    if (tag === "dd") values.push(el);
+    return el;
+  };
+  app.openModal = () => {};
+  app.apiRequest = async (mode, params, opts) => {
+    calls.push([mode, params.kind, params.download_token, opts.method]);
+    return { ok: true, data: { fields: [["format", "<b>HEVC</b>"]] } };
+  };
+  await getEl("search-body").dispatch("click", { target: { closest: () => ({ dataset: { searchDetails: "st_test" } }) } });
+  assert.equal(calls.length, 0);
+  assert.equal(sections.length, 2);
+  for (const el of sections) {
+    el.open = true;
+    await Promise.all([el.dispatch("toggle"), el.dispatch("toggle")]);
+  }
+  assert.deepEqual(calls, [["release_metadata", "details", "st_test", "POST"], ["release_metadata", "mediainfo", "st_test", "POST"]]);
+  assert.equal(values[0].textContent, "<b>HEVC</b>");
+  assert.equal(values[0].innerHTML, "");
+});
