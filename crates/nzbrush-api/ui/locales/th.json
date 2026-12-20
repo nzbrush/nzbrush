@@ -1606,5 +1606,7 @@
   "Channels": "ช่องเสียง",
   "Downloads": "ดาวน์โหลด",
   "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "ดูตัวอย่างผ่านฮาร์ดลิงก์ในโฟลเดอร์ปลายทาง (เขียนโดยตรงบนดิสก์เดียวกัน) การแก้ไขตัวอย่างจะเปลี่ยนไฟล์ที่ดาวน์โหลด",
-  "Skip preview links for these extensions (comma-separated, # matches a digit)": "นามสกุลที่ไม่สร้างลิงก์ตัวอย่าง (คั่นด้วยจุลภาค # แทนตัวเลขหนึ่งหลัก)"
+  "Skip preview links for these extensions (comma-separated, # matches a digit)": "นามสกุลที่ไม่สร้างลิงก์ตัวอย่าง (คั่นด้วยจุลภาค # แทนตัวเลขหนึ่งหลัก)",
+  "Allow different releases": "อนุญาตรุ่นที่แตกต่างกัน",
+  "Skip duplicate checks": "ข้ามการตรวจหารายการซ้ำ"
 }

@@ -1606,5 +1606,7 @@
   "Channels": "Canaux",
   "Downloads": "Téléchargements",
   "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "Prévisualiser les téléchargements via des liens physiques dans le dossier de destination (écriture directe, même disque). Modifier l’aperçu modifie le téléchargement.",
-  "Skip preview links for these extensions (comma-separated, # matches a digit)": "Extensions sans aperçu (séparées par des virgules, # représente un chiffre)"
+  "Skip preview links for these extensions (comma-separated, # matches a digit)": "Extensions sans aperçu (séparées par des virgules, # représente un chiffre)",
+  "Allow different releases": "Autoriser les versions différentes",
+  "Skip duplicate checks": "Ignorer les doublons lors du contrôle"
 }

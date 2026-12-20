@@ -1606,5 +1606,7 @@
   "Channels": "Kanäle",
   "Downloads": "Downloads",
   "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.": "Downloads per Hardlink im Zielordner ansehen (Direct Write, gleiches Dateisystem). Änderungen an der Vorschau ändern den Download.",
-  "Skip preview links for these extensions (comma-separated, # matches a digit)": "Keine Vorschau für diese Endungen (kommagetrennt, # steht für eine Ziffer)"
+  "Skip preview links for these extensions (comma-separated, # matches a digit)": "Keine Vorschau für diese Endungen (kommagetrennt, # steht für eine Ziffer)",
+  "Allow different releases": "Verschiedene Releases zulassen",
+  "Skip duplicate checks": "Duplikatprüfung überspringen"
 }
