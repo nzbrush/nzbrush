@@ -719,3 +719,137 @@ fn disk_writer_offloads_fallback_crc32_without_blocking_concurrent_writes_and_wa
     );
     assert_eq!(writer.open_handle_count(), 0);
 }
+
+// Replay the identical backlog through the real writer. Gate the initial event so
+// writer/producer scheduling cannot change the available lookahead between arms.
+fn replay_write_backlog(rotational: bool, bytes: usize) -> usize {
+    const FILES: usize = 6;
+    const BATCHES: usize = 48;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |i: usize| dir.path().join(i.to_string());
+    let metrics = Arc::new(StorageMetrics::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (start, wait) = std::sync::mpsc::channel();
+    let mut writer = DiskWriter::spawn_with_sink(metrics.clone(), None, move |event| {
+        if matches!(event, DiskWriteEvent::OpCompleted { op_id: 0, .. }) {
+            wait.recv().unwrap();
+        } else {
+            tx.send(event).unwrap();
+        }
+    })
+    .unwrap();
+    let barrier = |op_id| DiskWriteCommand::FlushBarrier {
+        op_id,
+        file_index: 0,
+        close_handle: true,
+    };
+    writer.send(barrier(0)).unwrap();
+    for i in 0..BATCHES {
+        let file = i % FILES;
+        let offset = (i / FILES * bytes) as u64;
+        metrics.record_cache_add(bytes);
+        let mut batch = DiskWriteBatch::new(
+            file,
+            file.to_string(),
+            path(file),
+            None,
+            vec![DiskWriteRun {
+                start: offset,
+                end: offset + bytes as u64,
+                segs: vec![(offset, vec![i as u8; bytes])],
+                permits: vec![],
+            }],
+            vec![],
+            bytes,
+            metrics.clone(),
+        );
+        batch.rotational = rotational;
+        writer.send(DiskWriteCommand::WriteBatch(batch)).unwrap();
+        if [21, BATCHES].contains(&(i + 1)) {
+            writer.send(barrier((i + 1) as u64)).unwrap();
+        }
+    }
+    let began = Instant::now();
+    start.send(()).unwrap();
+    writer.begin_graceful_shutdown().unwrap().join().unwrap();
+    for file in 0..FILES {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path(file))
+            .unwrap()
+            .sync_data()
+            .unwrap();
+    }
+    let elapsed = began.elapsed();
+    let mut completed = 0usize;
+    let mut fences = Vec::new();
+    let mut per_file = [0usize; FILES];
+    let mut last = None;
+    let mut switches = 0;
+    let mut max_lag = 0;
+    for event in rx {
+        match event {
+            DiskWriteEvent::BatchFlushed {
+                file_index,
+                written_runs,
+                ..
+            } => {
+                let offset = per_file[file_index] * bytes;
+                assert_eq!(written_runs, [(offset as u64, (offset + bytes) as u64)]);
+                let submitted = per_file[file_index] * FILES + file_index;
+                assert_eq!(submitted < 21, completed < 21, "crossed flush barrier");
+                max_lag = max_lag.max(completed.saturating_sub(submitted));
+                if last
+                    .replace(file_index)
+                    .is_some_and(|prev| prev != file_index)
+                {
+                    switches += 1;
+                }
+                per_file[file_index] += 1;
+                completed += 1;
+            }
+            DiskWriteEvent::OpCompleted {
+                op_id,
+                outcome: DiskOpOutcome::Flushed { file_len, .. },
+                ..
+            } => {
+                assert_eq!(op_id as usize, completed);
+                assert_eq!(file_len, Some((per_file[0] * bytes) as u64));
+                fences.push(completed);
+            }
+            other => panic!("unexpected writer event: {other:?}"),
+        }
+    }
+    assert_eq!(fences, [21, BATCHES]);
+    assert_eq!(per_file, [BATCHES / FILES; FILES]);
+    assert!(max_lag <= if rotational { 15 } else { 0 });
+    assert_eq!(metrics.current_cache_bytes.load(Ordering::Relaxed), 0);
+    for file in 0..FILES {
+        let data = std::fs::read(path(file)).unwrap();
+        assert_eq!(data.len(), bytes * BATCHES / FILES);
+        for (i, buf) in data.chunks_exact(bytes).enumerate() {
+            assert!(buf.iter().all(|&b| b as usize == i * FILES + file));
+        }
+    }
+    eprintln!("rotational={rotational} batch_bytes={bytes} switches={switches} max_lag_batches={max_lag} write_and_sync={elapsed:?}");
+    switches
+}
+
+#[test]
+fn hdd_backlog_has_bounded_reordering_and_preserves_flush_barriers() {
+    let _guard = POOL_TEST_LOCK.lock();
+    let fifo = replay_write_backlog(false, 4096);
+    assert!(replay_write_backlog(true, 4096) < fifo);
+}
+
+#[test]
+#[ignore = "manual disk locality A/B, set TMPDIR to the target filesystem"]
+fn hdd_locality_ab() {
+    let _guard = POOL_TEST_LOCK.lock();
+    // Reverse the order on alternating rounds. Only assert deterministic metrics.
+    for grouped_first in [false, true, false, true] {
+        let first = replay_write_backlog(grouped_first, 2 << 20);
+        let second = replay_write_backlog(!grouped_first, 2 << 20);
+        assert_eq!(first < second, grouped_first);
+    }
+}
