@@ -145,27 +145,8 @@ impl<'a> FeedOptions<'a> {
             return None;
         }
         for opt in opts.split(',').map(str::trim) {
-            let (k, v) = opt
-                .split_once(':')
-                .or_else(|| opt.split_once('='))
-                .unwrap_or(("category", opt));
-            let v = v.trim();
-            if v.is_empty() || v.len() > 256 || v.chars().any(char::is_control) {
-                return None;
-            }
-            if v.contains("://") || v.contains(['?', '&', '/', '\\']) {
-                return None;
-            }
-            let mut rest = v;
-            while let Some((_, tail)) = rest.split_once("${") {
-                let (name, next) = tail.split_once('}')?;
-                if !matches!(name, "season" | "episode")
-                    && !name.parse::<u8>().is_ok_and(|n| (1..=32).contains(&n))
-                {
-                    return None;
-                }
-                rest = next;
-            }
+            let (k, v) = Self::option_pair(opt)?;
+            Self::validate_template(v)?;
             match k.trim().to_ascii_lowercase().as_str() {
                 "category" | "cat" | "c" => o.category = Some(v),
                 "priority" | "pr" | "r" => {
@@ -220,5 +201,51 @@ impl<'a> FeedOptions<'a> {
             0 => Priority::Normal,
             _ => Priority::Low,
         }
+    }
+}
+
+impl<'a> FeedOptions<'a> {
+    fn option_pair(opt: &'a str) -> Option<(&'a str, &'a str)> {
+        let (k, v) = opt.split_once([':', '=']).unwrap_or(("category", opt));
+        let v = v.trim();
+        if v.is_empty() || v.len() > 256 || v.chars().any(char::is_control) {
+            return None;
+        }
+        if v.contains("://") || v.contains(['?', '&', '/', '\\']) {
+            return None;
+        }
+        Some((k, v))
+    }
+
+    fn validate_template(v: &str) -> Option<()> {
+        let mut rest = v;
+        while let Some((_, tail)) = rest.split_once("${") {
+            let (name, next) = tail.split_once('}')?;
+            if !matches!(name, "season" | "episode")
+                && !name.parse::<u8>().is_ok_and(|n| (1..=32).contains(&n))
+            {
+                return None;
+            }
+            rest = next;
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn feed_option_preserves_key_components_and_validates_placeholders() {
+    assert_eq!(
+        FeedOptions::parse("k=episode:${season}:${1}").unwrap().key,
+        Some("episode:${season}:${1}")
+    );
+    for invalid in [
+        "k:${0}",
+        "k:${33}",
+        "k:${x}",
+        "k:${1",
+        "k=https://example.invalid",
+    ] {
+        assert!(FeedOptions::parse(invalid).is_none());
     }
 }
