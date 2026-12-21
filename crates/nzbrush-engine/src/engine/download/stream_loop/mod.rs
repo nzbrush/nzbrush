@@ -376,7 +376,7 @@ impl NzbEngine {
         let mut corrupt_warns = CorruptWarnTracker::new(job.nzo_id.clone());
         let pause_drain_grace = self.pause_drain_grace();
         let mut pause_drain_started_at: Option<Instant> = None;
-        let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
+        let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut last_space_check = Instant::now();
@@ -390,7 +390,10 @@ impl NzbEngine {
                     decode_budget.used_bytes(),
                     decode_budget.capacity_bytes(),
                     telemetry.accepted_bytes,
-                    decode_budget.budget().wait_stats().0,
+                    (
+                        decode_budget.budget().wait_stats().0,
+                        decode_budget.max_waiting_bytes() > 0,
+                    ),
                 );
                 decode_budget.set_refill_percent(pressure.refill_percent());
             }
@@ -1829,7 +1832,7 @@ impl NzbEngine {
                         &mut stats_dirty_segs,
                         &mut last_flushed_warnings_len,
                         &mut last_db_flush,
-                        pipeline_limits.inflight_byte_budget,
+                        pressure.spill_budget(pipeline_limits.inflight_byte_budget),
                         DB_BATCH_SIZE,
                         DB_FLUSH_INTERVAL,
                     )

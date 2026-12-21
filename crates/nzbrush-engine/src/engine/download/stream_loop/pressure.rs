@@ -44,11 +44,12 @@ impl Pressure {
         resident: usize,
         capacity: usize,
         bytes: u64,
-        waits: u64,
+        wait: (u64, bool),
     ) {
         let elapsed = now.saturating_sub(self.last).as_millis().max(1);
         let arrived = bytes.saturating_sub(self.last_bytes);
-        let blocked = waits != self.last_waits;
+        let (waits, active_waiter) = wait;
+        let blocked = active_waiter || waits != self.last_waits;
         self.last = now;
         self.last_bytes = bytes;
         self.last_waits = waits;
@@ -91,10 +92,12 @@ impl Pressure {
         // permit stalls. Restore the normal 75% spill watermark gradually.
         let headroom = (u128::from(arrived) * 50 / elapsed).min((capacity / 2) as u128) as usize;
         if blocked {
-            self.soft = capacity
-                .saturating_sub(headroom.max(capacity / 4))
+            // Keep 37.5–50% headroom even when a blocked reader delivers zero bytes.
+            let target = capacity
+                .saturating_sub(headroom.max(capacity / 8 * 3))
                 .saturating_mul(4)
                 / 3;
+            self.soft = self.soft.min(target);
         } else {
             self.soft = self.soft.saturating_add(capacity / 16).min(capacity);
         }
@@ -133,7 +136,7 @@ fn pressure_requires_sustained_load_and_recovers_gradually() {
                 cap,
                 cap,
                 i * cap as u64,
-                i,
+                (i, false),
             );
             assert!((1..=ceiling).contains(&p.limit()));
             if i < 3 {
@@ -152,7 +155,7 @@ fn pressure_requires_sustained_load_and_recovers_gradually() {
                 0,
                 cap,
                 12 * cap as u64,
-                12,
+                (12, false),
             );
             if i == 13 {
                 assert_eq!(p.refill_percent(), 25);
@@ -163,4 +166,24 @@ fn pressure_requires_sustained_load_and_recovers_gradually() {
             (100, ceiling, cap)
         );
     }
+}
+
+#[test]
+fn a_long_wait_without_arrivals_cannot_raise_the_spill_watermark() {
+    let cap = 64 << 20;
+    let mut p = Pressure::new(Duration::ZERO, 512, 32, cap);
+    for (i, bytes) in [10, 80, 80, 80].into_iter().enumerate() {
+        let prev = p.spill_budget(cap);
+        p.sample(
+            Duration::from_millis(100 * (i as u64 + 1)),
+            0,
+            cap,
+            cap,
+            bytes << 20,
+            (1, true),
+        );
+        assert!(p.spill_budget(cap) <= prev);
+        assert!(p.spill_budget(cap) < cap);
+    }
+    assert!(p.limit() < 512);
 }
