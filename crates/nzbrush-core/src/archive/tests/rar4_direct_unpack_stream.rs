@@ -1547,33 +1547,61 @@ fn test_late_par2_backfill_buffer_o1_caps_overwrite_and_fifo_backfill() {
 
 const DIRECT_UNPACK_SCALING_LIMIT: f64 = 14.0;
 
-fn direct_unpack_scaling_ratio(
-    before: [Duration; 4],
-    large: Duration,
-    after: [Duration; 4],
-) -> f64 {
+// DirectUnpacker runs synchronously. Count only this test thread's CPU work
+// on Windows, where waits for file creation can dominate an entire sample.
+#[cfg(windows)]
+fn direct_unpack_thread_cycles() -> u64 {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn QueryThreadCycleTime(thread: *mut c_void, cycles: *mut u64) -> i32;
+    }
+
+    let mut cycles = 0;
+    // SAFETY: the pseudo-handle refers to the caller, and cycles is writable
+    // for the entire call. The pseudo-handle requires no cleanup.
+    let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    assert_ne!(
+        ok,
+        0,
+        "QueryThreadCycleTime: {}",
+        std::io::Error::last_os_error()
+    );
+    cycles
+}
+
+fn direct_unpack_scaling_ratio(before: [f64; 4], large: f64, after: [f64; 4]) -> f64 {
     // Reject isolated stalls on either side, then interpolate the cost of a
     // 512-file unpack at the midpoint of the 4096-file measurement.
-    let median = |mut times: [Duration; 4]| {
-        times.sort_unstable();
-        (times[1] + times[2]) / 2
+    let median = |mut samples: [f64; 4]| {
+        samples.sort_unstable_by(f64::total_cmp);
+        (samples[1] + samples[2]) / 2.0
     };
-    large.div_duration_f64((median(before) + median(after)) / 2)
+    large / ((median(before) + median(after)) / 2.0)
 }
 
 #[test]
 fn direct_unpack_scaling_distinguishes_io_drift_from_quadratic_growth() {
-    let fast = Duration::from_millis(10);
-    let slow = fast * 2;
-    let before = [fast, fast, Duration::from_secs(1), fast];
+    let fast = 10.0;
+    let slow = fast * 2.0;
+    let before = [fast, fast, 1000.0, fast];
     let after = [slow; 4];
     // Even the slower linear run must pass, and the faster quadratic run must fail.
-    assert!(direct_unpack_scaling_ratio(before, slow * 8, after) < DIRECT_UNPACK_SCALING_LIMIT);
-    assert!(direct_unpack_scaling_ratio(before, fast * 64, after) >= DIRECT_UNPACK_SCALING_LIMIT);
+    assert!(direct_unpack_scaling_ratio(before, slow * 8.0, after) < DIRECT_UNPACK_SCALING_LIMIT);
+    assert!(direct_unpack_scaling_ratio(before, fast * 64.0, after) >= DIRECT_UNPACK_SCALING_LIMIT);
 }
 
 #[test]
 fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
+    #[derive(Clone, Copy)]
+    struct Sample {
+        elapsed: Duration,
+        #[cfg(windows)]
+        thread_cycles: u64,
+    }
+
     const FILE_LEN: usize = 1024;
     const COUNTS: [usize; 4] = [512, 1024, 2048, 4096];
 
@@ -1624,12 +1652,23 @@ fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
             let unpack = |idx: usize, unpack_dir: PathBuf| {
                 let (n, vol_path) = &built_vols[idx];
                 let t0 = nzbrush_test_support::Stopwatch::start();
+                #[cfg(windows)]
+                let start_cycles = direct_unpack_thread_cycles();
                 let mut du = DirectUnpacker::new(unpack_dir, false);
                 assert!(du.feed_volume(vol_path).unwrap());
                 let rep = du.finish().expect("DirectUnpacker must finish cleanly");
-                let elapsed = t0.elapsed();
+                let sample = Sample {
+                    elapsed: t0.elapsed(),
+                    #[cfg(windows)]
+                    thread_cycles: direct_unpack_thread_cycles()
+                        .checked_sub(start_cycles)
+                        .filter(|&delta| delta > 0)
+                        .unwrap_or_else(|| {
+                            panic!("{label} {n} files: thread cycle counter did not advance")
+                        }),
+                };
                 assert_eq!(rep.extracted_files.len(), *n);
-                elapsed
+                sample
             };
             let t1024 = unpack(1, run_tmp.path().join("unpack_1024"));
             let t2048 = unpack(2, run_tmp.path().join("unpack_2048"));
@@ -1654,12 +1693,28 @@ fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
                     );
                 }
             }
-            let ratio = direct_unpack_scaling_ratio(before, t4096, after);
-            eprintln!(
-                "[P2-03 DirectUnpacker {label} 1KiB scaling] 1024={t1024:.2?}, 2048={t2048:.2?}, \
-                 512 before={before:.2?}, 4096={t4096:.2?}, 512 after={after:.2?} (4096/512 = {ratio:.2}x)"
-            );
-            ratio
+            let report = |unit: &str, value: fn(Sample) -> f64| {
+                let before = before.map(value);
+                let after = after.map(value);
+                let large = value(t4096);
+                let ratio = direct_unpack_scaling_ratio(before, large, after);
+                eprintln!(
+                    "[P2-03 DirectUnpacker {label} 1KiB scaling, {unit}] 1024={:.2}, 2048={:.2}, \
+                     512 before={before:.2?}, 4096={large:.2}, 512 after={after:.2?} (4096/512 = {ratio:.2}x)",
+                    value(t1024), value(t2048)
+                );
+                ratio
+            };
+            let wall_ratio = report("elapsed ms", |s| s.elapsed.as_secs_f64() * 1000.0);
+            #[cfg(windows)]
+            {
+                // Compare cycle counts directly. They are not a duration.
+                let cpu_ratio = report("thread CPU cycles", |s| s.thread_cycles as f64);
+                eprintln!("{label} checking {cpu_ratio:.2}x CPU growth (elapsed {wall_ratio:.2}x)");
+                cpu_ratio
+            }
+            #[cfg(not(windows))]
+            wall_ratio
         };
         let mut ratio = measure(true);
         if ratio >= DIRECT_UNPACK_SCALING_LIMIT {
