@@ -1,0 +1,166 @@
+use std::time::{Duration, Instant};
+
+/// Stream-local feedback. Never recalls submitted work or changes the hard
+/// reservation limit. The soft budget controls assembler spilling only.
+pub(super) struct Pressure {
+    last: Instant,
+    ceiling: usize,
+    floor: usize,
+    limit: usize,
+    refill: usize,
+    consecutive: u8,
+    last_bytes: u64,
+    last_waits: u64,
+    soft: usize,
+    min_limit: usize,
+    min_refill: usize,
+    min_spill: usize,
+}
+impl Pressure {
+    pub(super) fn new(now: Instant, ceiling: usize, connections: usize, capacity: usize) -> Self {
+        let ceiling = ceiling.max(1);
+        Self {
+            last: now,
+            ceiling,
+            floor: connections.saturating_mul(2).clamp(1, ceiling),
+            limit: ceiling,
+            refill: 100,
+            consecutive: 0,
+            last_bytes: 0,
+            last_waits: 0,
+            soft: capacity,
+            min_limit: ceiling,
+            min_refill: 100,
+            min_spill: capacity / 4 * 3,
+        }
+    }
+    pub(super) fn due(&self, now: Instant) -> bool {
+        now.duration_since(self.last) >= Duration::from_millis(100)
+    }
+    pub(super) fn sample(
+        &mut self,
+        now: Instant,
+        queued: usize,
+        resident: usize,
+        capacity: usize,
+        bytes: u64,
+        waits: u64,
+    ) {
+        let elapsed = now.duration_since(self.last).as_millis().max(1);
+        let arrived = bytes.saturating_sub(self.last_bytes);
+        let blocked = waits != self.last_waits;
+        self.last = now;
+        self.last_bytes = bytes;
+        self.last_waits = waits;
+        let used = queued.max(resident).saturating_mul(100) / capacity.max(1);
+        let desired = match used {
+            90.. => 15,
+            75.. => 50,
+            50.. if queued >= capacity / 2 || blocked => 75,
+            _ if blocked => 75,
+            _ => 100,
+        };
+        self.refill = if desired < self.refill {
+            self.refill.saturating_sub(25).max(desired)
+        } else {
+            (self.refill + 10).min(desired)
+        };
+        self.min_refill = self.min_refill.min(self.refill);
+        if desired < 100 {
+            self.consecutive = self.consecutive.saturating_add(1);
+            if self.consecutive >= 3 {
+                let target = (self.ceiling.saturating_mul(desired) / 100).max(self.floor);
+                if self.limit > target {
+                    self.limit = (self.limit - self.limit.div_ceil(4)).max(target);
+                } else {
+                    self.limit = self
+                        .limit
+                        .saturating_add(self.ceiling.div_ceil(16))
+                        .min(target);
+                }
+            }
+        } else {
+            self.consecutive = 0;
+            self.limit = self
+                .limit
+                .saturating_add(self.ceiling.div_ceil(16))
+                .min(self.ceiling);
+        }
+        self.min_limit = self.min_limit.min(self.limit);
+        // Reserve up to half the cache for the next 50 ms of payloads after
+        // permit stalls. Restore the normal 75% spill watermark gradually.
+        let headroom = (u128::from(arrived) * 50 / elapsed).min((capacity / 2) as u128) as usize;
+        if blocked {
+            self.soft = capacity
+                .saturating_sub(headroom.max(capacity / 4))
+                .saturating_mul(4)
+                / 3;
+        } else {
+            self.soft = self.soft.saturating_add(capacity / 16).min(capacity);
+        }
+        self.min_spill = self.min_spill.min(self.soft / 4 * 3);
+    }
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
+    pub(super) fn refill_percent(&self) -> usize {
+        self.refill
+    }
+    pub(super) fn min_limit(&self) -> usize {
+        self.min_limit
+    }
+    pub(super) fn min_refill(&self) -> usize {
+        self.min_refill
+    }
+    pub(super) fn min_spill_threshold(&self) -> usize {
+        self.min_spill
+    }
+    pub(super) fn spill_budget(&self, hard: usize) -> usize {
+        self.soft.min(hard)
+    }
+}
+
+#[test]
+fn pressure_requires_sustained_load_and_recovers_gradually() {
+    let now = Instant::now();
+    let cap = 64 << 20;
+    for ceiling in [1, 2, 32, 512] {
+        let mut p = Pressure::new(now, ceiling, 32, cap);
+        for i in 1..=12 {
+            p.sample(
+                now + Duration::from_millis(i * 100),
+                cap,
+                cap,
+                cap,
+                i * cap as u64,
+                i,
+            );
+            assert!((1..=ceiling).contains(&p.limit()));
+            if i < 3 {
+                assert_eq!(p.limit(), ceiling);
+            }
+            if i == 1 {
+                assert_eq!(p.refill_percent(), 75);
+            }
+        }
+        assert_eq!(p.limit(), ceiling.min(64.max(ceiling * 15 / 100)));
+        assert!(p.spill_budget(cap) < cap);
+        for i in 13..=32 {
+            p.sample(
+                now + Duration::from_millis(i * 100),
+                0,
+                0,
+                cap,
+                12 * cap as u64,
+                12,
+            );
+            if i == 13 {
+                assert_eq!(p.refill_percent(), 25);
+            }
+        }
+        assert_eq!(
+            (p.refill_percent(), p.limit(), p.spill_budget(cap)),
+            (100, ceiling, cap)
+        );
+    }
+}

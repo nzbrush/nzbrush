@@ -1,4 +1,5 @@
 mod decoded;
+mod pressure;
 
 use super::super::checkpoint::{
     file_has_par2_recovery_slices_intact, may_hide_obfuscated_recovery, ActiveFileState,
@@ -270,6 +271,13 @@ impl NzbEngine {
             .min(max_inflight)
             .max(1);
         let decode_budget = AsyncDecodeBudget::new(pipeline_limits.inflight_byte_budget);
+        let mut pressure = pressure::Pressure::new(
+            Instant::now(),
+            wire_max_inflight,
+            effective_max_conns,
+            pipeline_limits.inflight_byte_budget,
+        );
+        decode_budget.set_refill_percent(100);
         let writer_probe = self.faults.storage_fault_probe();
         #[cfg(test)]
         let writer_probe = self.disk_writer_probe.lock().take().unwrap_or(writer_probe);
@@ -373,6 +381,20 @@ impl NzbEngine {
 
         let mut last_space_check = Instant::now();
         loop {
+            let now = Instant::now();
+            if pressure.due(now) {
+                let queued = disk_coord.queue_budget(false).queued_bytes;
+                pressure.sample(
+                    now,
+                    queued,
+                    decode_budget.used_bytes(),
+                    decode_budget.capacity_bytes(),
+                    telemetry.accepted_bytes,
+                    decode_budget.budget().wait_stats().0,
+                );
+                decode_budget.set_refill_percent(pressure.refill_percent());
+            }
+            let wire_max_inflight = pressure.limit();
             if floor != 0
                 && last_space_check.elapsed() >= Duration::from_secs(2)
                 && !control.is_stop_sending()
@@ -499,7 +521,7 @@ impl NzbEngine {
             if !control.is_abort_reads() {
                 disk_coord.spill_assemblers_under_memory_pressure(
                     &mut active_files,
-                    pipeline_limits.inflight_byte_budget,
+                    pressure.spill_budget(pipeline_limits.inflight_byte_budget),
                 )?;
             }
 
@@ -939,7 +961,7 @@ impl NzbEngine {
             if !control.is_abort_reads() {
                 disk_coord.spill_assemblers_under_memory_pressure(
                     &mut active_files,
-                    pipeline_limits.inflight_byte_budget,
+                    pressure.spill_budget(pipeline_limits.inflight_byte_budget),
                 )?;
             }
 
@@ -1850,6 +1872,7 @@ impl NzbEngine {
             && summary.cancelled_items.is_empty()
             && !control.is_stop_sending();
         hedges.reconcile_deferral(&mut summary, drained && segments_missing == 0);
+        tracing::info!(job_id=%job.nzo_id, min_request_limit=pressure.min_limit(), min_refill_percent=pressure.min_refill(), min_spill_threshold_bytes=pressure.min_spill_threshold(), "Stream pressure control");
         telemetry.permit_wait = decode_budget.budget().wait_stats();
         telemetry.finish_stream(&summary, &tail_metrics, drained, &du_session);
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);

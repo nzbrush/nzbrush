@@ -381,6 +381,8 @@ impl nzbrush_core::storage::DecodePermitWaker for TokioNotifyPermitWaker {
 /// budget and downstream assemblers wake immediately when a large reservation blocks.
 #[derive(Debug, Clone)]
 pub struct AsyncDecodeBudget {
+    // Zero denotes an unmanaged stream, which still observes the pool-wide clamp.
+    refill_percent: Arc<AtomicUsize>,
     budget: Arc<nzbrush_core::storage::DecodeMemoryBudget>,
     notify: Arc<Notify>,
     pressure_notify: Arc<Notify>,
@@ -397,9 +399,27 @@ impl AsyncDecodeBudget {
         let budget = nzbrush_core::storage::DecodeMemoryBudget::new(capacity_bytes, waker);
         Self {
             budget,
+            refill_percent: Arc::default(),
             notify,
             pressure_notify,
         }
+    }
+
+    #[inline]
+    pub fn set_refill_percent(&self, percent: usize) {
+        self.refill_percent
+            .store(percent.clamp(1, 100), Ordering::Relaxed);
+    }
+
+    fn refill_cap(&self, target: usize) -> Option<usize> {
+        let percent = self.refill_percent.load(Ordering::Relaxed);
+        (percent != 0).then(|| {
+            target
+                .saturating_mul(percent)
+                .div_ceil(100)
+                .max(2)
+                .min(target)
+        })
     }
 
     #[inline]
@@ -493,6 +513,19 @@ impl AsyncDecodeBudget {
                 _ = notified => {}
             }
         }
+    }
+}
+
+#[test]
+fn stream_refill_never_lifts_error_backoff_or_affects_another_stream() {
+    let a = AsyncDecodeBudget::new(65536);
+    let b = AsyncDecodeBudget::new(65536);
+    let worker = a.clone();
+    for (percent, depth) in [(100, 12), (75, 9), (50, 6), (15, 2)] {
+        a.set_refill_percent(percent);
+        assert_eq!(worker.refill_cap(12), Some(depth));
+        assert_eq!(worker.refill_cap(1), Some(1));
+        assert_eq!(b.refill_cap(12), None);
     }
 }
 
