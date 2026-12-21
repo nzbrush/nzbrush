@@ -1,13 +1,13 @@
 use super::*;
 use crate::config::DupeMode;
 fn parse(text: &str) -> (Config, MigrationReport) {
-    import_legacy_ini(text, PathBuf::from("/tmp/nzbget-fixture")).unwrap()
+    import_legacy_ini(text, std::env::temp_dir().join("nzbget-fixture")).unwrap()
 }
 #[test]
 fn nzbget_conf_imports_indexed_entities_and_units_without_script_execution() {
-    let source = r#"# synthetic nzbget.conf
-MainDir=/library
-InterDir=${MainDir}/incomplete
+    // MainDir must be absolute on the importing OS, including a drive on Windows.
+    let library = std::env::temp_dir().join("library");
+    let source = r#"InterDir=${MainDir}/incomplete
 DestDir=${MainDir}/finished
 NzbDir=${MainDir}/watch
 ControlPassword=never-print
@@ -52,7 +52,7 @@ ParTimeLimit=12
 DirectWrite=no
 DiskSpace=500
 "#;
-    let (cfg, r) = parse(source);
+    let (cfg, r) = parse(&format!("MainDir={}\n{source}", library.display()));
     assert_eq!(cfg.servers.len(), 2);
     assert!(cfg.servers[0].optional);
     assert_eq!(cfg.servers[0].ip_version, IpVersion::V6Only);
@@ -60,7 +60,9 @@ DiskSpace=500
     assert_eq!(cfg.servers[1].priority, 9);
     assert_eq!(cfg.servers[1].server_group, 3);
     assert!(cfg.servers[1].send_group);
-    assert_eq!(cfg.complete_dir, PathBuf::from("/library/finished"));
+    assert_eq!(cfg.complete_dir, library.join("finished"));
+    assert_eq!(cfg.download_dir, library.join("incomplete"));
+    assert_eq!(cfg.watch_dir, Some(library.join("watch")));
     let cat = cfg.categories.iter().find(|c| c.name == "TV").unwrap();
     assert_eq!(cat.aliases, ["series*", "Shows", "Episode"]);
     assert_eq!(cat.dir, "TV");
