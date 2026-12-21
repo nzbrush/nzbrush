@@ -1658,5 +1658,6 @@
   "Scanning for PAR2 blocks": "Поиск блоков PAR2",
   "Rebuilding files": "Восстановление файлов",
   "Current step": "Текущий шаг",
-  "Stage elapsed: {time}": "Прошло на этом этапе: {time}"
+  "Stage elapsed: {time}": "Прошло на этом этапе: {time}",
+  "{order} · Automatic sorting may override manual moves.": "{order} · Автосортировка может изменить порядок, заданный вручную."
 }

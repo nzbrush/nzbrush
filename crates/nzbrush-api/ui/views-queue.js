@@ -164,6 +164,16 @@
     const prefs = window.NZB_PREFS.get();
     const tbody = document.getElementById("queue-body");
     const summaryEl = document.getElementById("queue-summary");
+    const sortHint = document.getElementById("queue-auto-sort");
+    if (sortHint) {
+      const mode = q?.auto_sort;
+      const order = mode === "remaining asc" ? I18N.t("Most progress first (every 30 s)")
+        : mode === "remaining_bytes asc" ? I18N.t("Least remaining data first (every 30 s)") : "";
+      const show = order && (q.noofslots_total ?? q.slots?.length ?? 0) > 1;
+      sortHint.hidden = !show;
+      const text = show ? I18N.t("{order} · Automatic sorting may override manual moves.", { order }) : "";
+      if (sortHint.textContent !== text) sortHint.textContent = text;
+    }
     const live = document.getElementById("queue-postproc");
     if (live) {
       const rows = q?.postproc_progress || [];

@@ -654,6 +654,9 @@ fn handle_queue_sync(
         .collect();
     qobj.extend(json_map! {
         "postproc_progress": active_progress,
+        "auto_sort": if nzbrush_core::config::valid_auto_sort(&cfg_snap.auto_sort) {
+            cfg_snap.auto_sort.as_str()
+        } else { "" },
         "status": queue_status,
         "activity": activity,
         "pp_waiting": pp_waiting,

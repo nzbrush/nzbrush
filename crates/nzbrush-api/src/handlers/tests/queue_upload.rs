@@ -715,6 +715,8 @@ async fn test_queue_and_history_limit_zero_and_start_semantics() {
     hist_rec.content_hash = "hash1".into();
     api.engine.upsert_history_record(&hist_rec).unwrap();
 
+    api.engine
+        .update_config(|cfg| cfg.auto_sort = "remaining asc".into());
     // 1..=3. queue (no params, limit=0, start=1&limit=0) -> 3 slots, noofslots=3, noofslots_total=3
     for q_str in [
         "mode=queue",
@@ -725,6 +727,7 @@ async fn test_queue_and_history_limit_zero_and_start_semantics() {
         assert_eq!(q["queue"]["slots"].as_array().unwrap().len(), 3, "{q_str}");
         assert_eq!(q["queue"]["noofslots"], 3, "{q_str}");
         assert_eq!(q["queue"]["noofslots_total"], 3, "{q_str}");
+        assert_eq!(q["queue"]["auto_sort"], "remaining asc", "{q_str}");
     }
 
     // 4. queue&limit=2 -> 2 slots, noofslots=3 (filtered total), noofslots_total=3

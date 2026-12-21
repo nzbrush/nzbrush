@@ -2781,3 +2781,25 @@ test("post-processing reports measured work only and clears finished claims", ()
   assert.equal(live.hidden, true);
   assert.equal(live.innerHTML, "");
 });
+
+test("queue explains when progress sorting can override manual moves", () => {
+  const { window, getEl } = createWebUiHarness();
+  const st = window.NZB_APP.state;
+  st.authStatus = "authenticated";
+  getEl("panel-queue").hidden = false;
+  const hint = getEl("queue-auto-sort");
+  st.queue = { slots: [], noofslots_total: 3 };
+  for (const [mode, text] of [["remaining asc", "Most progress"], ["remaining_bytes asc", "Least remaining data"]]) {
+    st.queue.auto_sort = mode;
+    window.NZB_VIEWS_MAIN.renderQueue();
+    assert.equal(hint.hidden, false);
+    assert.ok(hint.textContent.startsWith(text));
+    assert.match(hint.textContent, /30 s.*manual moves/);
+  }
+  for (const [mode, count] of [["name asc", 3], ["", 3], ["remaining asc", 1]]) {
+    Object.assign(st.queue, { auto_sort: mode, noofslots_total: count });
+    window.NZB_VIEWS_MAIN.renderQueue();
+    assert.ok(hint.hidden);
+    assert.equal(hint.textContent, "");
+  }
+});

@@ -1658,5 +1658,6 @@
   "Scanning for PAR2 blocks": "PAR2 ブロックをスキャン中",
   "Rebuilding files": "ファイルを再構築中",
   "Current step": "現在のステップ",
-  "Stage elapsed: {time}": "この段階の経過時間：{time}"
+  "Stage elapsed: {time}": "この段階の経過時間：{time}",
+  "{order} · Automatic sorting may override manual moves.": "{order} · 自動並べ替えにより、手動で変更した順序が変わる場合があります。"
 }

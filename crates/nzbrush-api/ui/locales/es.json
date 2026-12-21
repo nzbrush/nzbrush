@@ -1658,5 +1658,6 @@
   "Scanning for PAR2 blocks": "Buscando bloques PAR2",
   "Rebuilding files": "Reconstruyendo archivos",
   "Current step": "Paso actual",
-  "Stage elapsed: {time}": "Tiempo de esta fase: {time}"
+  "Stage elapsed: {time}": "Tiempo de esta fase: {time}",
+  "{order} · Automatic sorting may override manual moves.": "{order} · La ordenación automática puede cambiar el orden manual."
 }

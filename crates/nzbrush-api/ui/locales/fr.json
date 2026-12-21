@@ -1658,5 +1658,6 @@
   "Scanning for PAR2 blocks": "Recherche de blocs PAR2",
   "Rebuilding files": "Reconstruction des fichiers",
   "Current step": "Étape en cours",
-  "Stage elapsed: {time}": "Temps écoulé dans cette phase : {time}"
+  "Stage elapsed: {time}": "Temps écoulé dans cette phase : {time}",
+  "{order} · Automatic sorting may override manual moves.": "{order} · Le tri automatique peut modifier l’ordre défini manuellement."
 }

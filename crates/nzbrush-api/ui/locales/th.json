@@ -1658,5 +1658,6 @@
   "Scanning for PAR2 blocks": "กำลังสแกนหาบล็อก PAR2",
   "Rebuilding files": "กำลังสร้างไฟล์ใหม่",
   "Current step": "ขั้นตอนปัจจุบัน",
-  "Stage elapsed: {time}": "เวลาที่ใช้ในขั้นตอนนี้: {time}"
+  "Stage elapsed: {time}": "เวลาที่ใช้ในขั้นตอนนี้: {time}",
+  "{order} · Automatic sorting may override manual moves.": "{order} · การจัดเรียงอัตโนมัติอาจเปลี่ยนลำดับที่จัดไว้ด้วยตนเอง"
 }

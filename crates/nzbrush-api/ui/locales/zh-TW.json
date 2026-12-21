@@ -1658,5 +1658,6 @@
   "Scanning for PAR2 blocks": "掃描 PAR2 資料區塊",
   "Rebuilding files": "重建檔案",
   "Current step": "目前步驟",
-  "Stage elapsed: {time}": "此階段已用時 {time}"
+  "Stage elapsed: {time}": "此階段已用時 {time}",
+  "{order} · Automatic sorting may override manual moves.": "{order} · 自動排序可能改變手動調整的順序。"
 }
