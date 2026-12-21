@@ -33,6 +33,10 @@ pub(super) struct Reading {
     pub decode_bytes: usize,
     pub decode_limit: usize,
     pub remaining: u64,
+    #[serde(flatten)]
+    pub writer: nzbrush_core::storage::WriterTimings,
+    pub decode_permit_wait_count: u64,
+    pub decode_permit_wait_conn_sum_us: u64,
     pub disk_p95_ms: Option<u64>,
     pub response_gap_ms: Option<u64>,
 }

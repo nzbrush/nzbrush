@@ -859,7 +859,7 @@ impl NzbEngine {
             inflight_limit_blocked_ms = telemetry.inflight_limit_blocked_us / 1000,
             wire_bytes_blocked_ms = telemetry.wire_bytes_blocked_us / 1000,
             decode_permit_wait_count = telemetry.permit_wait.0,
-            decode_permit_wait_sum_ms = telemetry.permit_wait.1 / 1000,
+            decode_permit_wait_conn_sum_us = telemetry.permit_wait.1,
             decode_memory_blocked_ms = telemetry.decode_memory_blocked_us / 1000,
             disk_queue_blocked_ms = telemetry.disk_queue_blocked_us / 1000,
             file_admission_blocked_ms = telemetry.file_admission_blocked_us / 1000,

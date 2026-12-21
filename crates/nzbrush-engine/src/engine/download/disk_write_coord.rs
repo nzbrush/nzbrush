@@ -294,6 +294,13 @@ impl DiskWriteCoordinator {
         })
     }
 
+    pub(super) fn timings(&self) -> nzbrush_core::storage::WriterTimings {
+        self.writer
+            .as_ref()
+            .map(DiskWriter::timings)
+            .unwrap_or_default()
+    }
+
     pub(super) fn queue_budget(&self, awaiting_fail_fast_finalize: bool) -> DiskQueueBudget {
         let has_pending_work = self.pending_batches > 0 || self.pending_ops > 0;
         let can_dispatch_work =

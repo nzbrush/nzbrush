@@ -4,6 +4,8 @@ pub struct DiskWriteHistogram {
     buckets: [u32; 192],
     total_ops: u64,
     max_ms: u64,
+    max_us: u64,
+    sub_ms: [u32; 64],
 }
 
 impl Default for DiskWriteHistogram {
@@ -12,6 +14,8 @@ impl Default for DiskWriteHistogram {
             buckets: [0; 192],
             total_ops: 0,
             max_ms: 0,
+            max_us: 0,
+            sub_ms: [0; 64],
         }
     }
 }
@@ -52,6 +56,16 @@ impl DiskWriteHistogram {
     #[inline]
     pub fn record(&mut self, elapsed: Duration) {
         let ms = elapsed.as_millis() as u64;
+        let us = elapsed.as_micros() as u64;
+        self.max_us = self.max_us.max(us);
+        if ms == 0 {
+            let i = if us < 32 {
+                us as usize
+            } else {
+                32 + ((us - 32) / 32) as usize
+            };
+            self.sub_ms[i] = self.sub_ms[i].saturating_add(1);
+        }
         if ms > self.max_ms {
             self.max_ms = ms;
         }
@@ -65,6 +79,25 @@ impl DiskWriteHistogram {
     }
     pub fn max_ms(&self) -> u64 {
         self.max_ms
+    }
+    pub(super) fn max_us(&self) -> u64 {
+        self.max_us
+    }
+    pub(super) fn p95_us(&self) -> u64 {
+        let ms = self.p95_ms();
+        if ms > 0 {
+            return (ms * 1000 + 999).min(self.max_us);
+        }
+        let rank = self.total_ops.saturating_mul(95).div_ceil(100);
+        let mut seen = 0u64;
+        for (i, &count) in self.sub_ms.iter().enumerate() {
+            seen += u64::from(count);
+            if seen >= rank {
+                let upper = if i < 32 { i } else { (i - 31) * 32 + 31 };
+                return self.max_us.min(upper as u64);
+            }
+        }
+        self.max_us
     }
     pub fn p95_ms(&self) -> u64 {
         if self.total_ops == 0 {
@@ -93,4 +126,14 @@ fn tail_and_worst_reservation_are_distinct() {
     }
     hist.record(Duration::from_millis(432));
     assert_eq!((hist.count(), hist.p95_ms(), hist.max_ms()), (20, 10, 432));
+}
+
+#[test]
+fn microsecond_waits_do_not_disappear() {
+    let mut h = DiskWriteHistogram::default();
+    for _ in 0..19 {
+        h.record(Duration::from_micros(12));
+    }
+    h.record(Duration::from_micros(999));
+    assert_eq!((h.p95_us(), h.max_us()), (12, 999));
 }

@@ -233,6 +233,7 @@ struct OpenDiskFile {
 /// Dedicated OS-thread worker owning open target file handles and executing all physical disk
 /// writes, preallocations, truncations, and finalizations off the async NNTP download coordinator.
 pub struct DiskWriter {
+    timing: Arc<Mutex<WriterTimings>>,
     cmd_tx: Option<mpsc::Sender<DiskWriteCommand>>,
     abort_flag: Arc<AtomicBool>,
     write_delay_ms: Arc<AtomicU64>,
@@ -242,7 +243,21 @@ pub struct DiskWriter {
     join_handle: Option<JoinHandle<()>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct WriterTimings {
+    pub prealloc_attempts: u64,
+    pub prealloc_successes: u64,
+    pub prealloc_sum_us: u64,
+    pub prealloc_max_us: u64,
+    pub prealloc_p95_us: u64,
+    pub batch_queue_sum_us: u64,
+    pub batch_queue_max_us: u64,
+    pub batch_queue_p95_us: u64,
+}
 impl DiskWriter {
+    pub fn timings(&self) -> WriterTimings {
+        *self.timing.lock()
+    }
     pub fn spawn_with_sink<F>(
         metrics: Arc<StorageMetrics>,
         fault_probe: Option<StorageFaultProbe>,
@@ -264,6 +279,8 @@ impl DiskWriter {
         F: Fn(DiskWriteEvent) + Send + 'static,
     {
         let job = nzo_id.to_owned();
+        let timing = Arc::new(Mutex::new(WriterTimings::default()));
+        let worker_timing = Arc::clone(&timing);
         let (cmd_tx, cmd_rx) = mpsc::channel::<DiskWriteCommand>();
         let abort_flag = Arc::new(AtomicBool::new(false));
         let write_delay_ms = Arc::new(AtomicU64::new(0));
@@ -280,6 +297,7 @@ impl DiskWriter {
             .spawn(move || {
                 run_disk_writer_loop(
                     &job,
+                    worker_timing,
                     cmd_rx,
                     metrics,
                     fault_probe,
@@ -293,6 +311,7 @@ impl DiskWriter {
             .map_err(|e| NzbError::Storage(format!("Failed spawning disk writer thread: {e}")))?;
 
         Ok(Self {
+            timing,
             cmd_tx: Some(cmd_tx),
             abort_flag,
             write_delay_ms,
@@ -805,40 +824,50 @@ fn next_command(
 #[cfg(test)]
 #[test]
 fn hdd_groups_files_without_crossing_a_barrier() {
-    let (tx, rx) = mpsc::channel();
-    let mut ready = VecDeque::new();
-    for (idx, k) in [1, 2, 1, 3, 2, 0, 2, 1].into_iter().enumerate() {
-        tx.send(if k == 0 {
-            DiskWriteCommand::FlushBarrier {
-                op_id: 0,
-                file_index: 2,
-                close_handle: false,
-            }
-        } else {
-            let mut batch = DiskWriteBatch::new(
-                k,
-                idx.to_string(),
-                PathBuf::new(),
-                None,
-                vec![],
-                vec![],
-                0,
-                Arc::default(),
-            );
-            batch.rotational = true;
-            DiskWriteCommand::WriteBatch(batch)
-        })
-        .unwrap();
+    for fence in [
+        DiskWriteCommand::FlushFile {
+            op_id: 0,
+            file_index: 2,
+            close_handle: false,
+        },
+        DiskWriteCommand::FlushBarrier {
+            op_id: 0,
+            file_index: 2,
+            close_handle: false,
+        },
+    ] {
+        let mut fence = Some(fence);
+        let (tx, rx) = mpsc::channel();
+        let mut ready = VecDeque::new();
+        for (idx, k) in [1, 2, 1, 3, 2, 0, 2, 1].into_iter().enumerate() {
+            tx.send(if k == 0 {
+                fence.take().unwrap()
+            } else {
+                let mut batch = DiskWriteBatch::new(
+                    k,
+                    idx.to_string(),
+                    PathBuf::new(),
+                    None,
+                    vec![],
+                    vec![],
+                    0,
+                    Arc::default(),
+                );
+                batch.rotational = true;
+                DiskWriteCommand::WriteBatch(batch)
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let mut got = Vec::new();
+        while let Some(cmd) = next_command(&rx, &mut ready, None) {
+            got.push(match cmd {
+                DiskWriteCommand::WriteBatch(b) => b.filename.parse::<usize>().unwrap(),
+                _ => 99,
+            });
+        }
+        assert_eq!(got, [0, 2, 1, 4, 3, 99, 6, 7]);
     }
-    drop(tx);
-    let mut got = Vec::new();
-    while let Some(cmd) = next_command(&rx, &mut ready, None) {
-        got.push(match cmd {
-            DiskWriteCommand::WriteBatch(b) => b.filename.parse::<usize>().unwrap(),
-            _ => 99,
-        });
-    }
-    assert_eq!(got, [0, 2, 1, 4, 3, 99, 6, 7]);
 }
 
 #[test]
@@ -888,6 +917,7 @@ fn hdd_window_affinity_reduces_switches_without_reordering_file_batches() {
 #[allow(clippy::too_many_arguments)]
 fn run_disk_writer_loop<F>(
     nzo_id: &str,
+    timing: Arc<Mutex<WriterTimings>>,
     cmd_rx: mpsc::Receiver<DiskWriteCommand>,
     metrics: Arc<StorageMetrics>,
     fault_probe: Option<StorageFaultProbe>,
@@ -1119,9 +1149,23 @@ fn run_disk_writer_loop<F>(
                 completed_batches += 1;
                 queue_wait += wait;
                 queue_hist.record(wait);
+                let reservation_time = reservations.elapsed.saturating_sub(reserved_before);
                 service += elapsed;
-                write_service +=
-                    elapsed.saturating_sub(reservations.elapsed.saturating_sub(reserved_before));
+                let elapsed = elapsed.saturating_sub(reservation_time);
+                {
+                    let mut live = timing.lock();
+                    live.batch_queue_sum_us = queue_wait.as_micros() as u64;
+                    live.batch_queue_max_us = queue_hist.max_us();
+                    live.batch_queue_p95_us = queue_hist.p95_us();
+                    if live.prealloc_attempts != reservations.latency.count() {
+                        live.prealloc_attempts = reservations.latency.count();
+                        live.prealloc_successes = reservations.reserved;
+                        live.prealloc_sum_us = reservations.elapsed.as_micros() as u64;
+                        live.prealloc_max_us = reservations.latency.max_us();
+                        live.prealloc_p95_us = reservations.latency.p95_us();
+                    }
+                }
+                write_service += elapsed;
                 if last_file
                     .replace(file_index)
                     .is_some_and(|last| last != file_index)
@@ -1439,6 +1483,10 @@ fn run_disk_writer_loop<F>(
             completed_batches,
             file_switches = switches,
             batch_queue_sum_ms = queue_wait.as_millis() as u64,
+            batch_queue_max_us = queue_hist.max_us(),
+            batch_queue_p95_us = queue_hist.p95_us(),
+            prealloc_max_us = reservations.latency.max_us(),
+            prealloc_p95_us = reservations.latency.p95_us(),
             batch_queue_max_ms = queue_hist.max_ms(),
             batch_queue_p95_ms = queue_hist.p95_ms(),
             prealloc_attempts = reservations.latency.count(),

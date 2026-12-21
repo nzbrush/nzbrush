@@ -15,7 +15,7 @@ pub use decode_budget::{
 pub use disk_writer::{
     register_path_write_delay, sha256_hex, DiskFinalizeResult, DiskOpOutcome, DiskWriteBatch,
     DiskWriteCommand, DiskWriteEvent, DiskWriteRun, DiskWriter, PathWriteDelayGuard,
-    StagedFinalizePlan,
+    StagedFinalizePlan, WriterTimings,
 };
 pub use fadvise::{advise_dontneed_safe, advise_sequential, advise_willneed};
 pub use io_profile::{

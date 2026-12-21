@@ -655,6 +655,12 @@ impl NzbEngine {
                                 Instant::now(),
                                 Reading {
                                     signal: Signal::Handles,
+                                    writer: disk_coord.timings(),
+                                    decode_permit_wait_count: decode_budget.budget().wait_stats().0,
+                                    decode_permit_wait_conn_sum_us: decode_budget
+                                        .budget()
+                                        .wait_stats()
+                                        .1,
                                     disk_p95_ms: telemetry.disk_p95_ms(),
                                     request_limit: wire_max_inflight,
                                     decode_bytes: decode_budget.used_bytes(),
@@ -1143,6 +1149,9 @@ impl NzbEngine {
                         remaining,
                         decode_bytes: resident_for_wait,
                         decode_limit: decode_budget.budget().capacity_bytes(),
+                        writer: disk_coord.timings(),
+                        decode_permit_wait_count: decode_budget.budget().wait_stats().0,
+                        decode_permit_wait_conn_sum_us: decode_budget.budget().wait_stats().1,
                         disk_p95_ms: telemetry.disk_p95_ms(),
                         response_gap_ms: telemetry.response_gap_ms(
                             select_started,
