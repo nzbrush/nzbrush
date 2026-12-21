@@ -411,8 +411,11 @@ impl AsyncDecodeBudget {
             .store(percent.clamp(1, 100), Ordering::Relaxed);
     }
 
-    fn refill_cap(&self, target: usize) -> Option<usize> {
+    fn refill_cap(&self, target: usize, pool_busy: bool) -> Option<usize> {
         let percent = self.refill_percent.load(Ordering::Relaxed);
+        // Shared storage pressure should slow a newly started peer too, without
+        // imposing the busiest stream's worst-case clamp on all writers.
+        let percent = if pool_busy { percent.min(75) } else { percent };
         (percent != 0).then(|| {
             target
                 .saturating_mul(percent)
@@ -521,11 +524,15 @@ fn stream_refill_never_lifts_error_backoff_or_affects_another_stream() {
     let a = AsyncDecodeBudget::new(65536);
     let b = AsyncDecodeBudget::new(65536);
     let worker = a.clone();
+    let peer = AsyncDecodeBudget::new(65536);
+    peer.set_refill_percent(100);
+    assert_eq!(peer.refill_cap(12, true), Some(9));
+    assert_eq!(peer.refill_cap(12, false), Some(12));
     for (percent, depth) in [(100, 12), (75, 9), (50, 6), (15, 2)] {
         a.set_refill_percent(percent);
-        assert_eq!(worker.refill_cap(12), Some(depth));
-        assert_eq!(worker.refill_cap(1), Some(1));
-        assert_eq!(b.refill_cap(12), None);
+        assert_eq!(worker.refill_cap(12, false), Some(depth));
+        assert_eq!(worker.refill_cap(1, false), Some(1));
+        assert_eq!(b.refill_cap(12, false), None);
     }
 }
 

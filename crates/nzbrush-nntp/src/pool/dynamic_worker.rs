@@ -278,11 +278,13 @@ impl ProviderPool {
         // A temporary feeder gap is not a tail. Use the job-wide remainder
         // and only sockets currently held by this stream in this priority tier.
         let refill_depth = |fair_cap: Option<usize>| {
-            // A managed stream sees its own writer pressure. Do not throttle unrelated
-            // streams or abruptly jump back to full depth at the low watermark.
-            let managed = decode_budget
-                .as_ref()
-                .and_then(|b| b.refill_cap(provider.target_pipeline_depth()));
+            // Managed streams combine proportional local and shared pressure caps.
+            let managed = decode_budget.as_ref().and_then(|b| {
+                b.refill_cap(
+                    provider.target_pipeline_depth(),
+                    self.is_downstream_backpressured(),
+                )
+            });
             let depth = match managed {
                 Some(cap) if provider.is_adaptive_pipeline() => provider.pipeline_depth_capped(
                     initial_depth,

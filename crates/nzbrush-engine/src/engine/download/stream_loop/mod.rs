@@ -393,7 +393,7 @@ impl NzbEngine {
                     decode_budget.capacity_bytes(),
                     telemetry.accepted_bytes,
                     (
-                        decode_budget.budget().wait_stats().0,
+                        decode_budget.budget().wait_stats().1,
                         decode_budget.max_waiting_bytes() > 0,
                     ),
                 );

@@ -10,7 +10,7 @@ pub(super) struct Pressure {
     refill: usize,
     consecutive: u8,
     last_bytes: u64,
-    last_waits: u64,
+    last_wait_us: u64,
     soft: usize,
     min_limit: usize,
     min_refill: usize,
@@ -27,7 +27,7 @@ impl Pressure {
             refill: 100,
             consecutive: 0,
             last_bytes: 0,
-            last_waits: 0,
+            last_wait_us: 0,
             soft: capacity,
             min_limit: ceiling,
             min_refill: 100,
@@ -48,11 +48,13 @@ impl Pressure {
     ) {
         let elapsed = now.saturating_sub(self.last).as_millis().max(1);
         let arrived = bytes.saturating_sub(self.last_bytes);
-        let (waits, active_waiter) = wait;
-        let blocked = active_waiter || waits != self.last_waits;
+        let (wait_us, active_waiter) = wait;
+        // Ignore transient acquisition races. Outstanding waiters are visible
+        // before their cumulative connection time is settled on drop.
+        let blocked = active_waiter || wait_us.saturating_sub(self.last_wait_us) >= 2000;
         self.last = now;
         self.last_bytes = bytes;
-        self.last_waits = waits;
+        self.last_wait_us = wait_us;
         let used = queued.max(resident).saturating_mul(100) / capacity.max(1);
         let desired = match used {
             90.. => 15,
@@ -61,7 +63,10 @@ impl Pressure {
             _ if blocked => 75,
             _ => 100,
         };
-        self.refill = if desired < self.refill {
+        let drained = queued == 0 && used < 25 && !blocked;
+        self.refill = if drained {
+            (self.refill + 30).min(100)
+        } else if desired < self.refill {
             self.refill.saturating_sub(25).max(desired)
         } else {
             (self.refill + 10).min(desired)
@@ -84,7 +89,7 @@ impl Pressure {
             self.consecutive = 0;
             self.limit = self
                 .limit
-                .saturating_add(self.ceiling.div_ceil(16))
+                .saturating_add(self.ceiling.div_ceil(if drained { 3 } else { 16 }))
                 .min(self.ceiling);
         }
         self.min_limit = self.min_limit.min(self.limit);
@@ -148,7 +153,7 @@ fn pressure_requires_sustained_load_and_recovers_gradually() {
         }
         assert_eq!(p.limit(), ceiling.min(64.max(ceiling * 15 / 100)));
         assert!(p.spill_budget(cap) < cap);
-        for i in 13..=32 {
+        for i in 13..=15 {
             p.sample(
                 now + Duration::from_millis(i * 100),
                 0,
@@ -158,7 +163,7 @@ fn pressure_requires_sustained_load_and_recovers_gradually() {
                 (12, false),
             );
             if i == 13 {
-                assert_eq!(p.refill_percent(), 25);
+                assert_eq!(p.refill_percent(), 45);
             }
         }
         assert_eq!(
@@ -198,4 +203,20 @@ fn next_deadline_tracks_off_phase_network_events() {
         assert_eq!(p.next_due(), at + Duration::from_millis(100));
     }
     assert!(p.limit() < 512);
+}
+
+#[test]
+fn isolated_short_permit_wait_does_not_throttle() {
+    let mut p = Pressure::new(Duration::ZERO, 512, 32, 64 << 20);
+    for i in 1..=4 {
+        p.sample(
+            Duration::from_millis(i * 100),
+            0,
+            1 << 20,
+            64 << 20,
+            0,
+            (i * 200, false),
+        );
+    }
+    assert_eq!((p.limit(), p.refill_percent()), (512, 100));
 }
