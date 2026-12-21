@@ -122,6 +122,20 @@ pub(super) fn auto_sort_in_tx(tx: &rusqlite::Transaction<'_>, mode: &str) -> Res
 }
 
 impl StateStore {
+    /// Reuse enqueue ordering under a single writer transaction. A manual
+    /// reorder stays in force for static modes until the next enqueue.
+    pub fn refresh_progress_order(&self, mode: &str) -> Result<bool> {
+        if !matches!(mode, "remaining asc" | "remaining_bytes asc") {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock();
+        let before = conn.total_changes();
+        let tx = conn.transaction().map_err(db_err)?;
+        auto_sort_in_tx(&tx, mode)?;
+        tx.commit().map_err(db_err)?;
+        Ok(conn.total_changes() != before)
+    }
+
     /// Sort active jobs by `name`, `size`, `avg_age`/`age`, `priority`, or `cat` and persist `queue_order`.
     pub fn sort_active_jobs(&self, sort_by: &str, ascending: bool) -> Result<bool> {
         let mut jobs = self.list_active_jobs()?;
@@ -538,6 +552,54 @@ mod tests {
             .replace_fetched_placeholder_sorted(&mut job, &empty_nzb(), None, "name asc")
             .unwrap());
         assert_eq!(movable_ids(&store), ["first", "two", "url", "three", "one"]);
+    }
+
+    #[test]
+    fn progress_refresh_only_moves_pending_slots_and_writes_changes_once() {
+        use JobStatus::*;
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        for (id, status, slot, total, done) in [
+            ("a", Queued, 1, 100, 5),
+            ("active", Downloading, 2, 50, 49),
+            ("b", Paused, 3, 1000, 900),
+            ("pp", Repairing, 4, 1, 1),
+            ("fetch", Fetching, 5, 0, 0),
+            ("high", Queued, 6, 40, 30),
+        ] {
+            let prio = if id == "high" {
+                Priority::High
+            } else {
+                Priority::Normal
+            };
+            seed_job(&store, dir.path(), id, prio, status, slot);
+            store
+                .conn
+                .lock()
+                .execute(
+                    "UPDATE jobs SET bytes_total=?2,bytes_downloaded=?3 WHERE nzo_id=?1",
+                    params![id, total, done],
+                )
+                .unwrap();
+        }
+        let order = || {
+            ["a", "active", "b", "pp", "fetch", "high"]
+                .map(|id| store.get_job(id).unwrap().unwrap().queue_order)
+        };
+        assert!(store.refresh_progress_order("remaining asc").unwrap());
+        assert_eq!(order(), [3, 2, 1, 4, 5, 6]);
+        for mode in ["remaining asc", "name asc", ""] {
+            assert!(!store.refresh_progress_order(mode).unwrap());
+        }
+        assert!(store.refresh_progress_order("remaining_bytes asc").unwrap());
+        assert_eq!(order(), [1, 2, 3, 4, 5, 6]);
+        store
+            .conn
+            .lock()
+            .execute("UPDATE jobs SET bytes_downloaded=990 WHERE nzo_id='b'", [])
+            .unwrap();
+        assert!(store.refresh_progress_order("remaining_bytes asc").unwrap());
+        assert_eq!(order(), [3, 2, 1, 4, 5, 6]);
     }
 
     #[test]

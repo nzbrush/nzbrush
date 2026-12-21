@@ -1150,6 +1150,33 @@ impl NzbEngine {
             }
         }));
 
+        // Keep progress-dependent ordering fresh even without schedules or new jobs.
+        // Wait again after each pass so a slow disk cannot queue catch-up writes.
+        let sorter = self.clone();
+        handles.push(tokio::spawn(async move {
+            while !sorter.sleep_until_shutdown(Duration::from_secs(30)).await {
+                if !matches!(
+                    sorter.config.lock().auto_sort.as_str(),
+                    "remaining asc" | "remaining_bytes asc"
+                ) {
+                    continue;
+                }
+                let engine = sorter.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let _gate = engine.restore_gate.read();
+                    let mode = engine.config.lock().auto_sort.clone();
+                    engine.store.refresh_progress_order(&mode)
+                })
+                .await
+                {
+                    Ok(Ok(true)) => sorter.notify_queue(),
+                    Ok(Ok(false)) => {}
+                    Ok(Err(e)) => tracing::warn!("Queue progress sort failed: {e}"),
+                    Err(e) => tracing::warn!("Queue progress sort worker failed: {e}"),
+                }
+            }
+        }));
+
         BackgroundLoops { handles }
     }
 }
