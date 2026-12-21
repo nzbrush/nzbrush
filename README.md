@@ -197,6 +197,40 @@ for lightweight jobs), or `parallel` (two standard workers plus the fast lane).
 The legacy `sequential_postproc=true` setting forces serial operation. The
 per-path extraction limit still applies.
 
+### Progress and file controls
+
+Open **Queue → Files** for verified, missing and failed part counts. Pause or
+resume selected files, change their order, or skip unneeded files. A live edit
+briefly drains that job to a checkpoint. **Download again** discards the selected
+file's local progress and keeps the other files. A separately paused job stays
+paused. If only held data files remain, resuming one also restarts the job.
+PAR2 recovery volumes are managed separately.
+
+In **Config → Switches**, the two progress-based automatic sort modes reorder
+waiting jobs every 30 seconds within each priority. This can override manual
+moves. Active transfers keep their positions.
+
+Queue and History show the current processing step. The percentage and ETA
+refer to that step and can reset for a new pass or nested archive. Scripts show
+elapsed time. A stalled step has no ETA until measurable progress resumes.
+
+### Measure NNTP throughput
+
+Open **Status → NNTP speed test** or the menu of a completed History item
+with a saved NZB. Choose all enabled servers or a single server and connection
+limit. Tests fetch real BODY articles and **consume quota**. They do not publish
+files or enqueue a download. Choose a recent, large release for a full sample.
+A small release or missing articles can yield a partial result. The rate is
+decoded payload divided by elapsed time, including connection setup.
+
+The test requires configuration write access and an idle download and
+post-processing queue. Closing the dialog requests cancellation. A run also
+stops when work starts or after 90 seconds. For API use, POST
+`mode=nntp_benchmark&name=start&value=<job-id>&size_mib=100`. Valid sizes are
+100, 1024 and 10240 MiB. Set `server` to the provider ID to specify a
+`connections` limit. Use the returned `benchmark.id` as `value` with
+`name=status` or `name=cancel` on the same mode.
+
 ### Alternative releases and queue operations
 
 To keep different releases of the same episode in reserve, submit each NZB separately
