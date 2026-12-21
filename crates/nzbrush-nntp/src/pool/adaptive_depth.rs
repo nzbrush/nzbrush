@@ -564,7 +564,7 @@ struct RollingWindow {
     prev_window_bps: u64,
     prev_window_avg_sojourn_us: u64,
     prev_per_article_wall_us: u64,
-    plateau_active: bool,
+    previous_depth: usize,
     gain_hold_depth: Option<usize>,
     plateau_baseline_bps: u64,
     plateau_baseline_sojourn_us: u64,
@@ -597,7 +597,7 @@ impl RollingWindow {
             prev_window_bps: 0,
             prev_window_avg_sojourn_us: 0,
             prev_per_article_wall_us: 0,
-            plateau_active: false,
+            previous_depth: 0,
             gain_hold_depth: None,
             plateau_baseline_bps: 0,
             plateau_baseline_sojourn_us: 0,
@@ -633,7 +633,7 @@ impl RollingWindow {
     }
 
     fn clear_plateau(&mut self) {
-        self.plateau_active = false;
+        self.previous_depth = 0;
         self.gain_hold_depth = None;
         self.plateau_baseline_bps = 0;
         self.plateau_baseline_sojourn_us = 0;
@@ -1199,13 +1199,9 @@ impl AdaptivePipelineController {
                 .record("pipeline", "congestion", cur, next, window_bps, true);
             self.current_depth.store(next, Ordering::Relaxed);
             win.clear_plateau();
-        } else if win.plateau_active {
+        } else if let Some(held) = win.gain_hold_depth {
             let recovered = win.plateau_baseline_bps > 0
-                && if win.gain_hold_depth.is_some() {
-                    worth_deepening(win.plateau_baseline_bps, window_bps)
-                } else {
-                    window_bps >= win.plateau_baseline_bps
-                }
+                && worth_deepening(win.plateau_baseline_bps, window_bps)
                 && (win.plateau_baseline_sojourn_us == 0
                     || window_avg_sojourn_us.saturating_mul(100)
                         <= win.plateau_baseline_sojourn_us.saturating_mul(120));
@@ -1213,7 +1209,7 @@ impl AdaptivePipelineController {
                 win.clear_plateau();
                 allow_normal_ramp = true;
             } else {
-                if let Some(held) = win.gain_hold_depth.filter(|&held| cur > held) {
+                if cur > held {
                     self.current_depth.store(held, Ordering::Relaxed);
                     win.log
                         .record("pipeline", "plateau_hold", cur, held, window_bps, true);
@@ -1232,10 +1228,23 @@ impl AdaptivePipelineController {
                 update_prev_metrics = false;
             }
         } else if diminishing_returns || expensive_plateau {
-            win.gain_hold_depth = expensive_plateau.then_some(cur);
-            win.log
-                .record("pipeline", "plateau_hold", cur, cur, window_bps, false);
-            win.plateau_active = true;
+            // The healthy window may have preceded a +2/+4 fast-start step.
+            // Return to its actual depth and probe from there, even for shallow pipes.
+            let held = if win.previous_depth > 0 {
+                win.previous_depth.min(cur)
+            } else {
+                cur
+            };
+            win.gain_hold_depth = Some(held);
+            self.current_depth.store(held, Ordering::Relaxed);
+            win.log.record(
+                "pipeline",
+                "plateau_hold",
+                cur,
+                held,
+                window_bps,
+                held < cur,
+            );
             win.plateau_baseline_bps = win.prev_window_bps;
             win.plateau_baseline_sojourn_us = win.prev_window_avg_sojourn_us;
             win.plateau_hold_windows = 1;
@@ -1278,6 +1287,7 @@ impl AdaptivePipelineController {
         }
 
         if update_prev_metrics {
+            win.previous_depth = cur;
             win.prev_window_bps = window_bps;
             win.prev_window_avg_sojourn_us = window_avg_sojourn_us;
             win.prev_per_article_wall_us = per_article_wall_us;

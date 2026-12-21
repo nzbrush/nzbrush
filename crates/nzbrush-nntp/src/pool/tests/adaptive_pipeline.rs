@@ -1341,69 +1341,16 @@ fn adaptive_pipeline_diminishing_returns_plateau_holds_depth() {
         }
     }
 
-    // 1. Sustained degradation (W2..W5) stays held at 4 instead of ramping on W3+, and
-    // 2. Sustained flat below baseline triggers a single +1 probe after 6 plateau windows
-    //    (W2..W7 -> 4 -> 5) and holds again at 5 if throughput/sojourn remain below baseline.
+    // After a failed +2 ramp, return to the depth that supplied the healthy
+    // baseline. Every sixth window still probes +1, but a failed probe never sticks.
     let sustained = AdaptivePipelineController::new(2, true, 12);
-    // W1 healthy at base=2: ramps 2 -> 4 and establishes healthy baseline (sojourn 100 ms).
     record_window(&sustained, 4, 4, 512 * 1024, 100);
     assert_eq!(sustained.target_depth(), 4);
-
-    // W2..W6 (5 consecutive degraded windows): throughput well below W1 baseline and sojourn
-    // elevated (> 135% initially, then flat at 210 ms which is still > 120% of 100 ms baseline).
-    for (window_idx, sojourn_ms) in [(2usize, 220u64), (3, 210), (4, 215), (5, 210), (6, 205)] {
-        record_window(&sustained, 4, 8, 128 * 1024, sojourn_ms);
-        assert_eq!(
-            sustained.target_depth(),
-            4,
-            "plateau guard must hold depth at 4 across sustained degradation window W{window_idx}"
-        );
+    for window in 2..=20 {
+        record_window(&sustained, 4, 8, 128 * 1024, 205);
+        let expected = if matches!(window, 7 | 13 | 19) { 3 } else { 2 };
+        assert_eq!(sustained.target_depth(), expected, "window {window}");
     }
-
-    // W7 (6th consecutive non-congested plateau window == PLATEAU_PROBE_INTERVAL_WINDOWS):
-    // issues ONE small +1 probe (4 -> 5) while keeping the healthy baseline intact.
-    record_window(&sustained, 4, 8, 128 * 1024, 205);
-    assert_eq!(
-        sustained.target_depth(),
-        5,
-        "after 6 non-congested plateau windows, controller must issue a single +1 probe (4 -> 5)"
-    );
-
-    // W8..W12 at cur=5 (5 held windows after first probe): stays held at 5 until W13.
-    for window_idx in 8usize..=12 {
-        record_window(&sustained, 5, 8, 128 * 1024, 205);
-        assert_eq!(
-            sustained.target_depth(),
-            5,
-            "after 1st +1 probe without recovery, must hold at 5 across W{window_idx} (exact 6-window cadence)"
-        );
-    }
-
-    // W13 (exact 6th window after W7 probe): 2nd +1 probe (5 -> 6).
-    record_window(&sustained, 5, 8, 128 * 1024, 205);
-    assert_eq!(
-        sustained.target_depth(),
-        6,
-        "2nd plateau probe must fire exactly 6 windows after W7 on W13 (5 -> 6)"
-    );
-
-    // W14..W18 at cur=6 (5 held windows after 2nd probe): stays held at 6 until W19.
-    for window_idx in 14usize..=18 {
-        record_window(&sustained, 6, 8, 128 * 1024, 205);
-        assert_eq!(
-            sustained.target_depth(),
-            6,
-            "after 2nd +1 probe without recovery, must hold at 6 across W{window_idx} (exact 6-window cadence)"
-        );
-    }
-
-    // W19 (exact 6th window after W13 probe): 3rd +1 probe (6 -> 7).
-    record_window(&sustained, 6, 8, 128 * 1024, 205);
-    assert_eq!(
-        sustained.target_depth(),
-        7,
-        "3rd plateau probe must fire exactly 6 windows after W13 on W19 (6 -> 7)"
-    );
 
     // 3. Recovery against the saved healthy baseline exits plateau and resumes normal scaling.
     let recovering = AdaptivePipelineController::new(2, true, 12);
@@ -1411,37 +1358,19 @@ fn adaptive_pipeline_diminishing_returns_plateau_holds_depth() {
     record_window(&recovering, 4, 4, 512 * 1024, 100);
     assert_eq!(recovering.target_depth(), 4);
 
-    // W2..W3 degraded: enters and stays in plateau at 4.
-    record_window(&recovering, 4, 8, 128 * 1024, 220);
-    assert_eq!(recovering.target_depth(), 4);
-    record_window(&recovering, 4, 8, 128 * 1024, 210);
-    assert_eq!(recovering.target_depth(), 4);
-
-    // W4 partial recovery: throughput >= baseline, but sojourn 180 ms (> 120% of 100 ms baseline)
-    // must NOT exit plateau yet.
-    record_window(&recovering, 4, 2, 2 * 1024 * 1024, 180);
-    assert_eq!(
-        recovering.target_depth(),
-        4,
-        "elevated sojourn (> 120% of healthy baseline) must keep controller in plateau"
-    );
-
-    // W5 full recovery: throughput >= baseline AND sojourn 115 ms (<= 120% of 100 ms baseline)
-    // exits plateau and ramps normally (4 -> 6 with 30 ms first-byte RTT).
-    record_window(&recovering, 4, 2, 2 * 1024 * 1024, 115);
-    assert_eq!(
-        recovering.target_depth(),
-        6,
-        "full throughput + sojourn recovery must exit plateau and resume normal +2 scaling"
-    );
-
-    // W6 healthy at cur=6 (eval_threshold=6): continues normal scaling (6 -> 8).
-    record_window(&recovering, 6, 2, 2 * 1024 * 1024, 115);
-    assert_eq!(
-        recovering.target_depth(),
-        8,
-        "normal scaling must continue on subsequent healthy windows after leaving plateau"
-    );
+    // Hold the baseline until both throughput and sojourn recover.
+    for (size, delay, sojourn) in [
+        (128 * 1024, 8, 220),
+        (128 * 1024, 8, 210),
+        (2 * 1024 * 1024, 2, 180),
+    ] {
+        record_window(&recovering, 4, delay, size, sojourn);
+        assert_eq!(recovering.target_depth(), 2);
+    }
+    for expected in [4, 6] {
+        record_window(&recovering, 4, 2, 2 * 1024 * 1024, 115);
+        assert_eq!(recovering.target_depth(), expected);
+    }
 }
 
 #[test]
