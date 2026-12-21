@@ -77,6 +77,11 @@ fn writer_head_start(
 }
 
 impl Gate {
+    #[cfg(test)]
+    pub(super) fn requested_turns(&self) -> u64 {
+        self.state.lock().next
+    }
+
     pub(crate) fn for_config(cfg: &Config) -> Arc<Self> {
         Self::for_root(cfg, &cfg.download_dir)
     }

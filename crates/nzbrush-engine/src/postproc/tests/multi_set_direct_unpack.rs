@@ -77,6 +77,8 @@ async fn clean_multi_set_season_pack_full_reuse_e2e() {
     ));
     let (nzb, bodies) =
         build_e2e_nzb_and_yenc_articles("season_full", &all_files, 32 * 1024, &HashSet::new());
+    // Keep the gate for this job's private download root alive across the handoff.
+    let mut unpack_gate = None;
     let (eng, nzo_id, hist) = run_e2e_direct_unpack_job(
         tmp.path().join("data"),
         Arc::new(bodies),
@@ -88,7 +90,7 @@ async fn clean_multi_set_season_pack_full_reuse_e2e() {
             password: Some("season-pw-2026".into()),
             ..Default::default()
         },
-        |_| {},
+        |cfg| unpack_gate = Some(crate::unpack_io::Gate::for_config(cfg)),
     )
     .await;
     assert_eq!(
@@ -107,7 +109,19 @@ async fn clean_multi_set_season_pack_full_reuse_e2e() {
         .collect();
     assert_eq!(fed_orders, vec![0, 1, 2, 3, 4, 5]);
 
-    // Verify postproc took `FullReuse` (zero re-extraction, near-zero `unpack_ms`, fast dir rename).
+    // Each direct volume requests one turn. Fresh extraction (serial or parallel)
+    // would request another turn per archive from the same download-root gate.
+    let unpack_gate = unpack_gate.unwrap();
+    assert!(Arc::ptr_eq(
+        &unpack_gate,
+        &crate::unpack_io::Gate::for_config(&eng.config_snapshot())
+    ));
+    assert_eq!(
+        unpack_gate.requested_turns(),
+        fed_orders.len() as u64,
+        "FullReuse must not schedule additional extractions after download"
+    );
+
     let unpack_stage = hist
         .stage_log
         .iter()
@@ -130,11 +144,6 @@ async fn clean_multi_set_season_pack_full_reuse_e2e() {
         unpack_stage.actions
     );
     let perf = hist.perf_telemetry.as_ref().expect("perf_telemetry");
-    assert!(
-        perf.unpack_ms <= 50,
-        "expected near-zero unpack_ms on FullReuse, got {} ms",
-        perf.unpack_ms
-    );
     assert_eq!(
         perf.publish_method.as_deref(),
         Some("direct_unpack_dir_rename")
