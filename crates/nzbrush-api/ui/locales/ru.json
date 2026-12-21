@@ -1635,5 +1635,12 @@
   "Wait for an unchanged file before automatic import (seconds)": "Время без изменений файла до автоимпорта (секунды)",
   "NNTP reconnect delay (ms)": "Пауза перед переподключением NNTP (мс)",
   "Maximum NNTP read size (KiB, 0 = automatic)": "Размер чтения NNTP (КиБ, 0 = авто)",
-  "Apprise API or direct services": "API Apprise или прямые подключения"
+  "Apprise API or direct services": "API Apprise или прямые подключения",
+  "Pause files": "Приостановить файлы",
+  "Resume files": "Возобновить загрузку файлов",
+  "Discard the downloaded parts of {file} and download just this file again?": "Удалить загруженные части «{file}» и скачать заново только этот файл?",
+  "Verified parts: {done}/{total}": "Проверено частей: {done}/{total}",
+  "Missing: {missing} · Failed: {failed}": "Отсутствуют: {missing} · Ошибки: {failed}",
+  "On demand": "По запросу",
+  "The job or selection changed. Check the file list and try again.": "Задание или выбор изменились. Проверьте список файлов и повторите попытку."
 }

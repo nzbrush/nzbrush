@@ -2329,10 +2329,11 @@
       }
 
       if (tab === "queue" && state.openFilesJobId) {
+        const id = state.openFilesJobId;
         tasks.push(
-          apiRequest("get_files", { value: state.openFilesJobId }, { channel: "files" }).then((r) => {
-            if (!r.stale && r.ok) {
-              state.openFilesData = r.data.files || [];
+          apiRequest("get_files", { value: id }, { channel: "files" }).then((r) => {
+            if (!r.stale && state.openFilesJobId === id) {
+              state.openFilesData = r.ok ? r.data.files || [] : [];
             }
           })
         );

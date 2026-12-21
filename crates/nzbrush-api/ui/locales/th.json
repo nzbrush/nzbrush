@@ -1635,5 +1635,12 @@
   "Wait for an unchanged file before automatic import (seconds)": "ระยะเวลาที่ไฟล์ต้องไม่เปลี่ยนแปลงก่อนนำเข้าอัตโนมัติ (วินาที)",
   "NNTP reconnect delay (ms)": "เวลารอเชื่อมต่อ NNTP ใหม่ (มิลลิวินาที)",
   "Maximum NNTP read size (KiB, 0 = automatic)": "ขนาดอ่าน NNTP สูงสุด (KiB, 0 = อัตโนมัติ)",
-  "Apprise API or direct services": "Apprise API หรือบริการโดยตรง"
+  "Apprise API or direct services": "Apprise API หรือบริการโดยตรง",
+  "Pause files": "พักไฟล์ที่เลือก",
+  "Resume files": "ดาวน์โหลดไฟล์ที่เลือกต่อ",
+  "Discard the downloaded parts of {file} and download just this file again?": "ทิ้งส่วนที่ดาวน์โหลดแล้วของ “{file}” และดาวน์โหลดใหม่เฉพาะไฟล์นี้หรือไม่",
+  "Verified parts: {done}/{total}": "ตรวจสอบแล้ว {done}/{total} ส่วน",
+  "Missing: {missing} · Failed: {failed}": "ขาด {missing} · ล้มเหลว {failed}",
+  "On demand": "เมื่อจำเป็น",
+  "The job or selection changed. Check the file list and try again.": "งานหรือรายการที่เลือกเปลี่ยนไป โปรดตรวจสอบรายการไฟล์แล้วลองอีกครั้ง"
 }

@@ -1635,5 +1635,12 @@
   "Wait for an unchanged file before automatic import (seconds)": "자동 가져오기 전 파일 변경 대기 시간(초)",
   "NNTP reconnect delay (ms)": "NNTP 재연결 대기 시간(ms)",
   "Maximum NNTP read size (KiB, 0 = automatic)": "NNTP 최대 읽기 크기(KiB, 0 = 자동)",
-  "Apprise API or direct services": "Apprise API 또는 서비스 직접 연결"
+  "Apprise API or direct services": "Apprise API 또는 서비스 직접 연결",
+  "Pause files": "파일 일시 중지",
+  "Resume files": "파일 재개",
+  "Discard the downloaded parts of {file} and download just this file again?": "‘{file}’의 다운로드된 부분을 삭제하고 이 파일만 다시 다운로드할까요?",
+  "Verified parts: {done}/{total}": "검증된 조각 {done}/{total}",
+  "Missing: {missing} · Failed: {failed}": "누락 {missing} · 실패 {failed}",
+  "On demand": "필요 시",
+  "The job or selection changed. Check the file list and try again.": "작업 또는 선택이 변경되었습니다. 파일 목록을 확인하고 다시 시도하세요."
 }

@@ -1635,5 +1635,12 @@
   "Wait for an unchanged file before automatic import (seconds)": "Délai sans modification avant import automatique (secondes)",
   "NNTP reconnect delay (ms)": "Délai de reconnexion NNTP (ms)",
   "Maximum NNTP read size (KiB, 0 = automatic)": "Taille de lecture NNTP maximale (Kio, 0 = automatique)",
-  "Apprise API or direct services": "API Apprise ou services directs"
+  "Apprise API or direct services": "API Apprise ou services directs",
+  "Pause files": "Suspendre les fichiers",
+  "Resume files": "Reprendre les fichiers",
+  "Discard the downloaded parts of {file} and download just this file again?": "Supprimer les parties téléchargées de « {file} » et ne télécharger à nouveau que ce fichier ?",
+  "Verified parts: {done}/{total}": "Segments vérifiés : {done}/{total}",
+  "Missing: {missing} · Failed: {failed}": "Manquants : {missing} · Échecs : {failed}",
+  "On demand": "À la demande",
+  "The job or selection changed. Check the file list and try again.": "La tâche ou la sélection a changé. Vérifiez la liste et réessayez."
 }

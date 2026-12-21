@@ -2726,3 +2726,31 @@ test("release metadata loads on demand without consuming the result or rendering
   assert.equal(viewer.textContent, "  <b>title</b>");
   assert.equal(viewer.innerHTML, "");
 });
+
+test("queue file controls show verified parts and discard stale selections", () => {
+  const { window, getEl } = createWebUiHarness();
+  const st = window.NZB_APP.state;
+  st.authStatus = "authenticated";
+  getEl("panel-queue").hidden = false;
+  st.queue = { slots: [] };
+  const file = { editable: true, nzf_id: "j_1", filename: "<one>", segments_total: 7, segments_verified: 2, segments_missing: 1, segments_failed: 0, paused: true };
+  st.openFilesJobId = "j";
+  st.openFilesData = [file];
+  st.selectedFileIds.add("j_1");
+  st.selectedFileIds.add("old_2");
+  const body = getEl("files-body");
+  window.NZB_VIEWS_MAIN.renderQueue();
+  assert.deepEqual([...st.selectedFileIds], ["j_1"]);
+  assert.match(body.innerHTML, /Verified parts: 2\/7/);
+  assert.match(body.innerHTML, /Missing: 1/);
+  assert.match(body.innerHTML, /&lt;one&gt;/);
+  assert.match(body.innerHTML, /data-f-act="resume"/);
+  assert.match(body.innerHTML, /data-f-act="retry"/);
+  assert.equal(getEl("btn-files-resume").disabled, false);
+  assert.equal(getEl("btn-files-pause").disabled, true);
+  assert.equal(getEl("btn-files-delete-sel").disabled, true);
+  file.editable = false;
+  window.NZB_VIEWS_MAIN.renderQueue();
+  assert.doesNotMatch(body.innerHTML, /data-f-act=/);
+  assert.equal(getEl("btn-files-resume").disabled, true);
+});

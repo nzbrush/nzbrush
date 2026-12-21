@@ -1635,5 +1635,12 @@
   "Wait for an unchanged file before automatic import (seconds)": "自動匯入前檔案需維持不變的時間（秒）",
   "NNTP reconnect delay (ms)": "NNTP 重連間隔（毫秒）",
   "Maximum NNTP read size (KiB, 0 = automatic)": "NNTP 單次讀取上限（KiB，0 為自動）",
-  "Apprise API or direct services": "Apprise API 或直接連接通知服務"
+  "Apprise API or direct services": "Apprise API 或直接連接通知服務",
+  "Pause files": "暫停所選檔案",
+  "Resume files": "繼續所選檔案",
+  "Discard the downloaded parts of {file} and download just this file again?": "捨棄「{file}」已下載的分段，只重新下載這個檔案？",
+  "Verified parts: {done}/{total}": "已驗證分段 {done}/{total}",
+  "Missing: {missing} · Failed: {failed}": "缺少 {missing} · 失敗 {failed}",
+  "On demand": "按需下載",
+  "The job or selection changed. Check the file list and try again.": "工作或所選檔案已變更，請檢查檔案清單後再試。"
 }

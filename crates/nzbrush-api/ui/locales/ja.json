@@ -1635,5 +1635,12 @@
   "Wait for an unchanged file before automatic import (seconds)": "自動取り込み前にファイルの変更がないことを確認する時間（秒）",
   "NNTP reconnect delay (ms)": "NNTP 再接続の待ち時間（ミリ秒）",
   "Maximum NNTP read size (KiB, 0 = automatic)": "NNTP の最大読み取りサイズ（KiB、0 = 自動）",
-  "Apprise API or direct services": "Apprise API または各サービスに直接送信"
+  "Apprise API or direct services": "Apprise API または各サービスに直接送信",
+  "Pause files": "ファイルを一時停止",
+  "Resume files": "ファイルを再開",
+  "Discard the downloaded parts of {file} and download just this file again?": "「{file}」のダウンロード済み部分を破棄し、このファイルだけを再ダウンロードしますか？",
+  "Verified parts: {done}/{total}": "検証済みのパート {done}/{total}",
+  "Missing: {missing} · Failed: {failed}": "欠落 {missing} · 失敗 {failed}",
+  "On demand": "必要時のみ",
+  "The job or selection changed. Check the file list and try again.": "ジョブまたは選択が変わりました。ファイル一覧を確認して再試行してください。"
 }

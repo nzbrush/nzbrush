@@ -371,11 +371,59 @@
     renderFilesDrawer();
   }
 
+  let pendingFileEdit = null;
+
+  function supportsFileAction(f, action) {
+    if (!f.editable) return false;
+    if (action === "retry") return !f.is_par2_recovery && (f.status === "finished" || f.segments_verified || f.segments_failed || f.segments_missing);
+    if (f.status === "finished") return false;
+    if (action === "pause") return !f.paused && !f.is_par2_recovery;
+    if (action === "resume") return f.paused;
+    return true;
+  }
+
   function syncSplitAction() {
-    const button = document.getElementById("btn-files-split");
-    if (!button) return;
-    const count = APP.state.selectedFileIds.size;
-    button.disabled = !count || count >= (APP.state.openFilesData || []).length;
+    const files = APP.state.openFilesData || [];
+    const selected = files.filter(f => APP.state.selectedFileIds.has(f.nzf_id));
+    const disable = (name, condition) => {
+      const btn = document.getElementById("btn-files-" + name);
+      if (btn) btn.disabled = !!pendingFileEdit || !selected.length || condition;
+    };
+    disable("split", selected.length >= files.length || selected.some(f => !f.editable || f.status === "finished"));
+    disable("move-top", selected.some(f => !supportsFileAction(f, "top")));
+    disable("delete-sel", selected.length >= files.length || selected.some(f => !supportsFileAction(f, "del")));
+    for (const act of ["pause", "resume"]) disable(act, !selected.some(f => supportsFileAction(f, act)));
+  }
+
+  async function editFiles(jobId, ids, action) {
+    if (!jobId || jobId !== APP.state.openFilesJobId || pendingFileEdit || !ids.length) return;
+    const token = {};
+    pendingFileEdit = token;
+    renderFilesDrawer();
+    try {
+      const moving = ["top", "up", "down"].includes(action);
+      const r = moving
+        ? await APP.apiRequest("move_nzf_bulk", { value: jobId, nzf_ids: ids.join(","), dir: action, size: 1 }, { method: "POST" })
+        : await APP.apiRequest("queue", { name: action + "_nzf", value: jobId, value2: ids.join(",") }, { method: "POST" });
+      if (pendingFileEdit !== token || r.stale || APP.state.openFilesJobId !== jobId) return;
+      if (!r.ok) APP.showToast(r.data?.code === "file_edit_conflict" ? I18N.t("The job or selection changed. Check the file list and try again.") : r.error, "danger", true);
+      else ids.forEach(id => APP.state.selectedFileIds.delete(id));
+      await APP.refreshActiveView(true);
+    } finally {
+      if (pendingFileEdit === token) {
+        pendingFileEdit = null;
+        renderFilesDrawer();
+      }
+    }
+  }
+
+  function fileStatus(f) {
+    const label = f.status === "finished" ? "Completed" : f.paused ? "Paused" : f.on_demand ? "On demand" : "";
+    const status = label ? `<span class="pill">${esc(I18N.t(label))}</span>` : "";
+    const parts = f.segments_total ? `<div class="muted">${esc(I18N.t("Verified parts: {done}/{total}", { done: f.segments_verified, total: f.segments_total }))}</div>` : "";
+    const errors = f.segments_missing || f.segments_failed
+      ? `<div class="warn">${esc(I18N.t("Missing: {missing} · Failed: {failed}", { missing: f.segments_missing, failed: f.segments_failed }))}</div>` : "";
+    return status + parts + errors || "—";
   }
 
   function renderFilesDrawer() {
@@ -387,32 +435,41 @@
       return;
     }
     drawer.hidden = false;
+    const valid = new Set((st.openFilesData || []).map(f => f.nzf_id));
+    for (const id of st.selectedFileIds) if (!valid.has(id)) st.selectedFileIds.delete(id);
+    drawer.setAttribute("aria-busy", String(!!pendingFileEdit || !st.openFilesData));
     syncSplitAction();
     const titleEl = document.getElementById("files-job-id");
-    if (titleEl) titleEl.textContent = st.openFilesJobId;
+    if (titleEl) titleEl.textContent = st.queue?.slots?.find(item => item.nzo_id === st.openFilesJobId)?.filename || st.openFilesJobId;
     const skipSel = document.getElementById("btn-files-delete-sel");
     if (skipSel) skipSel.title = I18N.t("fileSkipHint");
     const tbody = document.getElementById("files-body");
     const files = st.openFilesData || [];
     if (!tbody) return;
     const nextFilesHtml = !files.length
-      ? `<tr><td colspan="6" class="muted">${esc(I18N.t("No active files for this job."))}</td></tr>`
+      ? `<tr><td colspan="6" class="muted">${esc(I18N.t(st.openFilesData ? "No active files for this job." : "loading"))}</td></tr>`
       : files
           .map((f, idx) => {
             const checked = st.selectedFileIds.has(f.nzf_id);
+            const action = (key, label, disabled = false, icon = "") => {
+              if (!supportsFileAction(f, key)) return "";
+              const title = esc(I18N.t(label));
+              const hint = key === "del" ? esc(I18N.t("fileSkipHint")) : title;
+              return `<button type="button" class="secondary sm${key === "del" ? " danger" : ""}" data-f-act="${key}" data-nzf="${esc(f.nzf_id)}" title="${hint}" aria-label="${title} · ${esc(f.filename)}" ${disabled || pendingFileEdit ? "disabled" : ""}>${icon || title}</button>`;
+            };
             return `
               <tr>
-                <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="f-select" data-nzf-id="${esc(f.nzf_id)}" aria-label="${esc(I18N.t("Select"))} ${esc(f.filename)}" ${checked ? "checked" : ""} /></td>
+                <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="f-select" ${!f.editable || pendingFileEdit ? "disabled" : ""} data-nzf-id="${esc(f.nzf_id)}" aria-label="${esc(I18N.t("Select"))} ${esc(f.filename)}" ${checked ? "checked" : ""} /></td>
                 <td data-label="${esc(I18N.t("Filename"))}" class="mono">${esc(f.filename)}</td>
                 <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.bytes))}</td>
                 <td data-label="${esc(I18N.t("transferRemaining"))}">${esc(I18N.formatBytes(f.bytes_left))}</td>
-                <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill">${esc(f.status)}</span></td>
+                <td data-label="${esc(I18N.t("metricStatus"))}"><div class="file-progress">${fileStatus(f)}</div></td>
                 <td data-label="${esc(I18N.t("Actions"))}">
                   <div class="action-group">
-                    <button type="button" class="secondary sm" data-f-act="top" data-nzf="${esc(f.nzf_id)}">${esc(I18N.t("Top"))}</button>
-                    <button type="button" class="secondary sm" data-f-act="up" data-nzf="${esc(f.nzf_id)}" data-pos="${Math.max(0, idx - 1)}">↑</button>
-                    <button type="button" class="secondary sm" data-f-act="down" data-nzf="${esc(f.nzf_id)}" data-pos="${idx + 1}">↓</button>
-                    <button type="button" class="secondary danger sm" data-f-act="del" data-nzf="${esc(f.nzf_id)}" title="${esc(I18N.t("fileSkipHint"))}">${esc(I18N.t("fileSkip"))}</button>
+                    ${action("pause", "Pause")}${action("resume", "Resume")}
+                    ${action("top", "Top", !idx)}${action("up", "Move up", !idx, "↑")}${action("down", "Move down", idx === files.length - 1, "↓")}
+                    ${action("retry", "Download again")}
+                    ${action("del", "fileSkip", files.length < 2)}
                   </div>
                 </td>
               </tr>
@@ -532,13 +589,18 @@
     } else if (act === "files") {
       APP.state.openFilesJobId = id;
       APP.state.selectedFileIds.clear();
+      APP.state.openFilesData = null;
+      renderFilesDrawer();
       const r = await APP.apiRequest("get_files", { value: id }, { channel: "files" });
+      if (r.stale || APP.state.openFilesJobId !== id) return;
       if (r.ok) {
         APP.state.openFilesData = r.data.files || [];
         renderFilesDrawer();
         const drawer = document.getElementById("files-drawer");
-        if (drawer) drawer.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        if (drawer) drawer.scrollIntoView({ block: "start", behavior: "smooth" });
       } else {
+        APP.state.openFilesJobId = null;
+        renderFilesDrawer();
         APP.showToast(r.error, "danger", true);
       }
     } else if (act === "up" || act === "down" || act === "top" || act === "bottom") {
@@ -1015,13 +1077,13 @@
       APP.state.openFilesData = null;
       renderFilesDrawer();
     });
-    document.getElementById("btn-files-move-top").addEventListener("click", async () => {
-      const ids = Array.from(APP.state.selectedFileIds);
-      if (!ids.length || !APP.state.openFilesJobId) return;
-      const r = await APP.apiRequest("move_nzf_bulk", { value: APP.state.openFilesJobId, nzf_ids: ids.join(","), pos: 0 }, { method: "POST" });
-      if (!r.ok) APP.showToast(r.error, "danger", true);
-      await APP.refreshActiveView(true);
-    });
+    for (const action of ["top", "pause", "resume"]) {
+      document.getElementById("btn-files-" + (action === "top" ? "move-top" : action))?.addEventListener("click", () => {
+        const st = APP.state;
+        const ids = (st.openFilesData || []).filter(f => st.selectedFileIds.has(f.nzf_id) && supportsFileAction(f, action)).map(f => f.nzf_id);
+        return editFiles(st.openFilesJobId, ids, action);
+      });
+    }
     // "Skip" is delete_nzf: the file leaves the job, is never downloaded, and any
     // part already fetched is discarded. Not undoable, so it asks first.
     function confirmSkipFiles(ids, triggerEl) {
@@ -1039,12 +1101,7 @@
           {
             label: I18N.t("fileSkip"),
             className: "secondary danger",
-            onClick: async () => {
-              const r = await APP.apiRequest("queue", { name: "delete_nzf", value: jobId, value2: ids.join(",") }, { method: "POST" });
-              if (!r.ok) APP.showToast(r.error, "danger", true);
-              else ids.forEach((id) => APP.state.selectedFileIds.delete(id));
-              await APP.refreshActiveView(true);
-            },
+            onClick: () => editFiles(jobId, ids, "delete"),
           },
         ],
       });
@@ -1064,19 +1121,28 @@
       if (!btn || !APP.state.openFilesJobId) return;
       const act = btn.dataset.fAct;
       const nzf = btn.dataset.nzf;
-      if (act === "top" || act === "up" || act === "down") {
-        const pos = act === "top" ? 0 : Number(btn.dataset.pos || 0);
-        const r = await APP.apiRequest("move_nzf_bulk", { value: APP.state.openFilesJobId, nzf_ids: nzf, pos }, { method: "POST" });
-        if (!r.ok) APP.showToast(r.error, "danger", true);
-      } else if (act === "del") {
-        confirmSkipFiles([nzf], btn);
+      const id = APP.state.openFilesJobId;
+      if (act === "del") return confirmSkipFiles([nzf], btn);
+      if (act === "retry") {
+        const file = APP.state.openFilesData?.find(f => f.nzf_id === nzf);
+        if (!file) return;
+        const body = document.createElement("p");
+        body.textContent = I18N.t("Discard the downloaded parts of {file} and download just this file again?", { file: file.filename });
+        APP.openModal({
+          title: I18N.t("Download again"), bodyEl: body, triggerEl: btn,
+          actions: [
+            { label: I18N.t("cancel"), className: "secondary" },
+            { label: I18N.t("Download again"), className: "secondary danger", onClick: () => editFiles(id, [nzf], act) },
+          ],
+        });
         return;
       }
-      await APP.refreshActiveView(true);
+      await editFiles(id, [nzf], act);
     });
   }
 
   SHARED.registerReset(() => {
+    pendingFileEdit = null;
     lastQueueBodyHtml = null;
     lastFilesBodyHtml = null;
     activeQueueDrag = null;

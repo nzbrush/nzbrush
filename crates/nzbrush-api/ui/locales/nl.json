@@ -1635,5 +1635,12 @@
   "Wait for an unchanged file before automatic import (seconds)": "Wachttijd zonder wijzigingen voor automatisch importeren (seconden)",
   "NNTP reconnect delay (ms)": "Wachttijd voor NNTP-herverbinding (ms)",
   "Maximum NNTP read size (KiB, 0 = automatic)": "Maximale NNTP-leesgrootte (KiB, 0 = automatisch)",
-  "Apprise API or direct services": "Apprise API of directe diensten"
+  "Apprise API or direct services": "Apprise API of directe diensten",
+  "Pause files": "Bestanden pauzeren",
+  "Resume files": "Bestanden hervatten",
+  "Discard the downloaded parts of {file} and download just this file again?": "Gedownloade delen van ‘{file}’ wissen en alleen dit bestand opnieuw downloaden?",
+  "Verified parts: {done}/{total}": "Gecontroleerde delen: {done}/{total}",
+  "Missing: {missing} · Failed: {failed}": "Ontbrekend: {missing} · Mislukt: {failed}",
+  "On demand": "Op aanvraag",
+  "The job or selection changed. Check the file list and try again.": "Taak of selectie gewijzigd. Controleer de bestanden en probeer opnieuw."
 }
