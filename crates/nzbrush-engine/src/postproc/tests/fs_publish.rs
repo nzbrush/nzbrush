@@ -1358,6 +1358,15 @@ async fn publish_conflict_matrix_keeps_unrelated_files_and_tracks_only_new_outpu
                 assert_eq!(final_dir, folder);
                 assert!(saved.published);
                 assert_eq!(saved.final_dir.as_ref(), Some(&folder));
+                let refs = h
+                    .store
+                    .rpc_job_refs(std::slice::from_ref(&saved.nzo_id))
+                    .unwrap();
+                assert_eq!(
+                    refs[0].shared_output,
+                    final_dir == dest,
+                    "only a newly renamed job folder is exclusive (flat={flat}, cross={cross}, policy={policy:?})"
+                );
                 let mut expected = vec![folder.join("a.bin")];
                 if policy != Skip {
                     expected.push(folder.join(if flat && policy == Rename {

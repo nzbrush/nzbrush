@@ -1612,8 +1612,7 @@ pub(super) async fn stage_and_publish_output(
             }
         };
         let skipped = publication.as_ref().map_or(0, |batch| batch.skipped);
-        #[cfg(unix)]
-        let shared = publication.as_ref().is_some_and(|batch| batch.shared);
+        let shared_output = omit_subdir || publication.as_ref().is_some_and(|batch| batch.shared);
         if final_files.len() + skipped < expected_publish_count {
             if publication.is_some() {
                 return Err(NzbError::Storage("Incomplete publication".into()));
@@ -1656,7 +1655,7 @@ pub(super) async fn stage_and_publish_output(
             job_snap.status = JobStatus::RunningScript;
         }
         let db_commit_start = Instant::now();
-        if let Err(db_err) = store_pub.update_published_job(&job_snap, &final_files,omit_subdir || shared) {
+        if let Err(db_err) = store_pub.update_published_job(&job_snap, &final_files, shared_output) {
             if used_direct_work_dir_rename && std::fs::rename(&dest_c, &work_dir_c).is_ok() {
                 restore_work_dir_stash(&stashed_moves, &stash_dir);
             }
@@ -1708,7 +1707,7 @@ pub(super) async fn stage_and_publish_output(
             if !used_direct_work_dir_rename {
                 let _ = std::fs::remove_dir_all(&work_dir_c);
             }
-            super::fs_ops::permissions::apply(&dest_c, &final_files, omit_subdir || shared, mode);
+            super::fs_ops::permissions::apply(&dest_c, &final_files, shared_output, mode);
         }
         if publish_mode.is_none() {
             super::async_gc::retire_work_dir_after_publish(&work_dir_c, Some(&target_base_c));
