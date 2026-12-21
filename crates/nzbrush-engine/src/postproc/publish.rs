@@ -587,6 +587,10 @@ pub(super) async fn maybe_run_pp_script(
     if names.is_empty() {
         return None;
     }
+    // The publication worker has no Tokio task-local meter. Switch here so
+    // success and failure hooks both start a fresh elapsed clock, but a
+    // skipped or unconfigured script never appears as a live stage.
+    crate::postproc::priority::stage(JobStatus::RunningScript);
     let _hold = crate::postproc::hold_downloads(cfg.pause_on_script);
     let mut log: Option<ScriptLogRecord> = None;
     let mut context = ctx.clone();
@@ -1650,7 +1654,6 @@ pub(super) async fn stage_and_publish_output(
         job_snap.stage_log.extend(all_stages);
         if has_script && (skipped == 0 || !final_files.is_empty()) {
             job_snap.status = JobStatus::RunningScript;
-            crate::postproc::priority::stage(job_snap.status);
         }
         let db_commit_start = Instant::now();
         if let Err(db_err) = store_pub.update_published_job(&job_snap, &final_files,omit_subdir || shared) {

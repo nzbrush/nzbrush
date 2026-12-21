@@ -1557,14 +1557,52 @@ async fn ordered_postproc_hooks_run_once_after_job_script() {
     h.sync_job();
     h.write_work_file("movie.mkv", b"new");
     h.mark_all_completed(&["movie.mkv"]);
+    let meter = nzbrush_core::logging::work_progress::Meter::default();
     let PostProcResult::Completed {
         script_log: Some(log),
         ..
-    } = h.run_ok().await
+    } = with_progress(meter.clone(), h.run_ok()).await
     else {
         panic!()
     };
+    assert_eq!(meter.snapshot().stage, "RunningScript");
     assert_eq!(log.script_name, "one -> two");
     assert_eq!(log.exit_code, 0);
     assert!(log.output.contains("one") && log.output.contains("two"));
+}
+
+#[tokio::test]
+async fn failed_processing_only_reports_the_script_stage_for_configured_hooks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = PostProcTestHarness::new(tmp.path(), "failed", &["movie.mkv"]);
+    let meter = nzbrush_core::logging::work_progress::Meter::default();
+    for enabled in [false, true] {
+        if enabled {
+            h.cfg.postproc_failure_scripts = vec!["missing".into()];
+        }
+        meter.set_stage("Repairing");
+        let result = with_progress(
+            meter.clone(),
+            fail_postproc_with_script(
+                &h.cfg,
+                &mut h.job,
+                1,
+                "",
+                &Default::default(),
+                &h.faults,
+                "repair failed".into(),
+                vec![],
+            ),
+        )
+        .await;
+        assert!(matches!(result, PostProcResult::Failed { .. }));
+        assert_eq!(
+            meter.snapshot().stage,
+            if enabled {
+                "RunningScript"
+            } else {
+                "Repairing"
+            }
+        );
+    }
 }
