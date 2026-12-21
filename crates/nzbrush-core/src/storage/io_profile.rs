@@ -218,6 +218,13 @@ fn is_btrfs_magic_linux(existing_path: &Path) -> bool {
     ((st.f_type as u64) & 0xffff_ffff) == BTRFS_SUPER_MAGIC
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn sysfs_device_path(sys_root: &Path, major: u32, minor: u32) -> PathBuf {
+    // Only the simulated sysfs tree on Windows needs a legal substitute for ':'.
+    let separator = if cfg!(all(test, windows)) { '_' } else { ':' };
+    sys_root.join(format!("dev/block/{major}{separator}{minor}"))
+}
+
 /// Inspect `<sys_root>/dev/block/<major>:<minor>` (recursively traversing `slaves/*` for
 /// `md`/`dm`/LVM RAID and walking from partition nodes up to their parent whole-disk node) to
 /// determine whether any underlying block spindle is rotational (`queue/rotational == 1`).
@@ -227,7 +234,7 @@ pub(super) fn resolve_sysfs_dev_rotational(
     major: u32,
     minor: u32,
 ) -> Option<bool> {
-    let dev_block = sys_root.join(format!("dev/block/{major}:{minor}"));
+    let dev_block = sysfs_device_path(sys_root, major, minor);
     if !dev_block.exists() {
         return None;
     }

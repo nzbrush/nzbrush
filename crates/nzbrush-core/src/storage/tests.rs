@@ -1545,7 +1545,7 @@ fn storage_profile_params_and_effective_spill_bytes_memory_invariant() {
 fn linux_sysfs_rotational_md_dm_slave_and_btrfs_mountinfo_parsers() {
     use super::io_profile::{
         linux_dev_major, linux_dev_minor, nearest_existing_ancestor,
-        resolve_btrfs_or_mount_rotational, resolve_sysfs_dev_rotational,
+        resolve_btrfs_or_mount_rotational, resolve_sysfs_dev_rotational, sysfs_device_path,
     };
     use crate::config::StorageIoProfile;
 
@@ -1579,19 +1579,22 @@ fn linux_sysfs_rotational_md_dm_slave_and_btrfs_mountinfo_parsers() {
 
     // 1. Direct rotational HDD (`8:0`) and non-rotational NVMe SSD (`259:0`), plus partition `8:1` -> `sda`.
     std::fs::create_dir_all(sys.join("block/sda/sda1")).unwrap();
-    std::fs::write(sys.join("block/sda/queue_placeholder"), "").ok();
     std::fs::create_dir_all(sys.join("block/sda/queue")).unwrap();
     std::fs::write(sys.join("block/sda/queue/rotational"), "1\n").unwrap();
     std::fs::write(sys.join("block/sda/sda1/partition"), "1\n").unwrap();
-    std::fs::create_dir_all(sys.join("dev/block/8:0/queue")).unwrap();
-    std::fs::write(sys.join("dev/block/8:0/queue/rotational"), "1\n").unwrap();
-    std::fs::create_dir_all(sys.join("dev/block/8:1")).unwrap();
-    std::fs::write(sys.join("dev/block/8:1/partition"), "1\n").unwrap();
-    // Copy partition layout under `block/sdb/sdb1` for direct parent-directory resolution too.
+    let sda = sysfs_device_path(&sys, 8, 0);
+    #[cfg(unix)]
+    assert_eq!(sda, sys.join("dev/block/8:0"));
+    std::fs::create_dir_all(sda.join("queue")).unwrap();
+    std::fs::write(sda.join("queue/rotational"), "1\n").unwrap();
+    let sda1 = sysfs_device_path(&sys, 8, 1);
+    std::fs::create_dir_all(&sda1).unwrap();
+    std::fs::write(sda1.join("partition"), "1\n").unwrap();
     std::fs::create_dir_all(sys.join("block/nvme0n1/queue")).unwrap();
     std::fs::write(sys.join("block/nvme0n1/queue/rotational"), "0\n").unwrap();
-    std::fs::create_dir_all(sys.join("dev/block/259:0/queue")).unwrap();
-    std::fs::write(sys.join("dev/block/259:0/queue/rotational"), "0\n").unwrap();
+    let nvme = sysfs_device_path(&sys, 259, 0);
+    std::fs::create_dir_all(nvme.join("queue")).unwrap();
+    std::fs::write(nvme.join("queue/rotational"), "0\n").unwrap();
 
     assert_eq!(resolve_sysfs_dev_rotational(&sys, 8, 0), Some(true));
     assert_eq!(resolve_sysfs_dev_rotational(&sys, 259, 0), Some(false));
@@ -1599,9 +1602,10 @@ fn linux_sysfs_rotational_md_dm_slave_and_btrfs_mountinfo_parsers() {
 
     // 2. Virtual `dm-1` (`253:1`) reporting `queue/rotational = 0` but backed by `slaves/md2` ->
     //    `slaves/sda1` -> parent disk `block/sda` (`rotational = 1`), matching Synology/Linux LVM-on-MDRAID.
-    std::fs::create_dir_all(sys.join("dev/block/253:1/queue")).unwrap();
-    std::fs::write(sys.join("dev/block/253:1/queue/rotational"), "0\n").unwrap();
-    std::fs::create_dir_all(sys.join("dev/block/253:1/slaves/md2")).unwrap();
+    let dm1 = sysfs_device_path(&sys, 253, 1);
+    std::fs::create_dir_all(dm1.join("queue")).unwrap();
+    std::fs::write(dm1.join("queue/rotational"), "0\n").unwrap();
+    std::fs::create_dir_all(dm1.join("slaves/md2")).unwrap();
     std::fs::create_dir_all(sys.join("block/md2/queue")).unwrap();
     std::fs::write(sys.join("block/md2/queue/rotational"), "0\n").unwrap();
     std::fs::create_dir_all(sys.join("block/md2/slaves/sda1")).unwrap();
@@ -1612,7 +1616,8 @@ fn linux_sysfs_rotational_md_dm_slave_and_btrfs_mountinfo_parsers() {
     );
 
     // Pure NVMe MD array (`253:2` -> `slaves/nvme0n1p1` -> `block/nvme0n1` `rotational = 0`).
-    std::fs::create_dir_all(sys.join("dev/block/253:2/slaves/nvme0n1p1")).unwrap();
+    let dm2 = sysfs_device_path(&sys, 253, 2);
+    std::fs::create_dir_all(dm2.join("slaves/nvme0n1p1")).unwrap();
     assert_eq!(resolve_sysfs_dev_rotational(&sys, 253, 2), Some(false));
 
     // 3. Btrfs multi-device HDD RAID5 (`/volume2`, anonymous `0:42` and subvolume `0:43`) alongside
