@@ -141,7 +141,7 @@ fn pressure_requires_sustained_load_and_recovers_gradually() {
                 cap,
                 cap,
                 i * cap as u64,
-                (i, false),
+                (i * 2_000, false),
             );
             assert!((1..=ceiling).contains(&p.limit()));
             if i < 3 {
@@ -153,15 +153,21 @@ fn pressure_requires_sustained_load_and_recovers_gradually() {
         }
         assert_eq!(p.limit(), ceiling.min(64.max(ceiling * 15 / 100)));
         assert!(p.spill_budget(cap) < cap);
-        for i in 13..=15 {
+        // Refill and wire recover in three samples. The spill budget
+        // recovers more cautiously from 2/3 capacity at 1/16 per sample.
+        for i in 13..=18 {
             p.sample(
                 now + Duration::from_millis(i * 100),
                 0,
                 0,
                 cap,
                 12 * cap as u64,
-                (12, false),
+                (12 * 2_000, false),
             );
+            if i == 15 {
+                assert_eq!((p.refill_percent(), p.limit()), (100, ceiling));
+                assert!(p.spill_budget(cap) < cap);
+            }
             if i == 13 {
                 assert_eq!(p.refill_percent(), 45);
             }
