@@ -59,17 +59,6 @@ fn try_preallocate_file_os(file: &File, size: u64) -> bool {
     if cur_len >= size {
         return true;
     }
-    // Memory-backed filesystems allocate pages synchronously on reservation.
-    // Let writes fault them in incrementally instead of stalling the writer per volume.
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: the descriptor stays live and statfs is read only on success.
-    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } == 0 {
-        let magic = unsafe { stat.assume_init() }.f_type as u32;
-        if matches!(magic, 0x0102_1994 | 0x8584_58f6) {
-            // TMPFS_MAGIC / RAMFS_MAGIC
-            return false;
-        }
-    }
     let Ok(len) = libc::off_t::try_from(size - cur_len) else {
         return false;
     };
