@@ -8,6 +8,9 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from xml.sax.saxutils import escape
+
+from media_samples import documented_difference, expanded_titles
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -38,6 +41,8 @@ for title in ("Copper.River", "La.Lumière", "白夜", "Новая.Земля", 
         "1986.720p.BluRay.x264.mkv", "2021.2160p.WEB-DL.HDR.HEVC.mkv",
         "2015.1080p.REPACK.BluRay.mkv",
     ))
+NAMES.extend(expanded_titles())
+assert len(NAMES) == len(set(NAMES))
 RULES = ["orbit 1080p -sample", "orbit ( 720p | 2160p )",
          "Reject: sample % Accept(category:TV): orbit S##E##",
          "A(c:Films): 2020 1080p % A(c:HD): orbit 720p",
@@ -50,10 +55,10 @@ from guessit import guessit
 def read(s):
     x=guessit(s)
     if x["type"]=="movie":
-        return ["movie",x["title"],str(x.get("year"))]
+        return ["movie",x.get("title"),str(x.get("year"))]
     if "date" in x:
-        return ["episode",x["title"],str(x["date"])]
-    return ["episode",x["title"],x.get("season"),x.get("episode")]
+        return ["episode",x.get("title"),str(x["date"])]
+    return ["episode",x.get("title"),x.get("season"),x.get("episode")]
 print(json.dumps(list(map(read,json.load(sys.stdin)))))
 """
 
@@ -67,6 +72,7 @@ def oracle(image, code, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--filters", type=Path)
+    parser.add_argument("--strict", action="store_true", help="Fail even on documented title differences")
     parser.add_argument("--archives", action="store_true")
     parser.add_argument("--seven", default="7zz")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/examples")
@@ -74,7 +80,7 @@ def main():
     rules = RULES.copy()
     if args.filters:
         rules.extend(s.strip() for s in args.filters.read_text().splitlines() if s.strip())
-    items = "".join(f"<item><title>{s}</title><guid>{i}</guid><link>https://example.test/{i}.nzb</link>"
+    items = "".join(f"<item><title>{escape(s)}</title><guid>{i}</guid><link>https://example.test/{i}.nzb</link>"
                     f'<enclosure url="https://example.test/{i}.nzb" length="2147483648" '
                     'type="application/x-nzb"/></item>' for i, s in enumerate(NAMES))
     cases = [dict(filter=r, xml=f'<rss version="2.0"><channel><title>Sample</title>{items}</channel></rss>') for r in rules]
@@ -83,13 +89,17 @@ def main():
     media = oracle("lscr.io/linuxserver/sabnzbd:5.2.0", GUESS, NAMES)
     data = "".join(json.dumps(x) + "\n" for x in NAMES + cases)
     rows = subprocess.check_output([args.bin / "parity_probe"], input=data, text=True)
-    failed = 0
+    failed = known = 0
     for i, (name, expect, row) in enumerate(zip(NAMES + rules, media + ref, rows.splitlines(), strict=True)):
         actual = json.loads(row)
         if (actual != expect if i < len(NAMES) else sorted(actual) != sorted(expect)):
+            if i < len(NAMES) and documented_difference(name, expect, actual):
+                known += 1
+                if not args.strict:
+                    continue
             failed += 1
             print(f"DIFF {i} {name}: reference={expect}, NZBrush={actual}")
-    print(f"Compared {len(NAMES)} titles and {len(rules)*len(NAMES)} RSS decisions, {failed} mismatching cases")
+    print(f"Compared {len(NAMES)} titles and {len(rules)*len(NAMES)} RSS decisions, {known} documented differences, {failed} failures")
     if args.archives:
         for file, extra in [("rar_diff.py", []), ("zip_7z_diff.py", ["--seven", args.seven])]:
             subprocess.run([sys.executable, "-B", HERE.parent / "archive" / file, "--probe",

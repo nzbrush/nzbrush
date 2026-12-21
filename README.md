@@ -328,7 +328,10 @@ before changing its download endpoint.
 
 Use Python 3.14+, a local Docker runtime and cached test images. The checks
 use disposable data and run outside CI. Pass `--filters FILE` to the
-differential tool to include your own NZBGet rules, one per line.
+differential tool to include your own NZBGet rules, one per line. The media
+matrix checks type, title, year/date, season and episode numbers across 544
+synthetic releases. It reports bilingual title and year-policy differences
+separately. Use `--strict` to print and fail on every difference.
 
 ```sh
 cargo build --locked -p nzbrush-testkit --examples
