@@ -1642,5 +1642,17 @@
   "Verified parts: {done}/{total}": "已校验分段 {done}/{total}",
   "Missing: {missing} · Failed: {failed}": "缺失 {missing} · 失败 {failed}",
   "On demand": "按需下载",
-  "The job or selection changed. Check the file list and try again.": "任务或所选文件已变化，请检查文件列表后再试。"
+  "The job or selection changed. Check the file list and try again.": "任务或所选文件已变化，请检查文件列表后再试。",
+  "NNTP speed test": "NNTP 下载测速",
+  "Stop test": "停止测速",
+  "Downloads real articles using your server settings. Counts towards quotas. No files are saved. Stops after 90 seconds or when a job starts.": "按现有服务商设置重新下载部分分段，消耗流量配额，不保存文件。最多测试 90 秒，有任务开始时自动停止。",
+  "Choose a completed job with a saved NZB.": "请选择保留了 NZB 的已完成任务。",
+  "All enabled servers": "所有已启用的服务商",
+  "Sample size": "测速数据量",
+  "Average throughput": "平均下载速度",
+  "First article": "首个分段耗时",
+  "The queue and other tests must be idle.": "请等下载、后处理和其他测速结束后再试。",
+  "Partial sample": "样本不足，显示实测结果",
+  "Test stopped": "测速已停止",
+  "No usable articles. Check server availability and retention.": "未取到可用分段，请检查服务商连接与文章保留时间。"
 }

@@ -1642,5 +1642,17 @@
   "Verified parts: {done}/{total}": "ตรวจสอบแล้ว {done}/{total} ส่วน",
   "Missing: {missing} · Failed: {failed}": "ขาด {missing} · ล้มเหลว {failed}",
   "On demand": "เมื่อจำเป็น",
-  "The job or selection changed. Check the file list and try again.": "งานหรือรายการที่เลือกเปลี่ยนไป โปรดตรวจสอบรายการไฟล์แล้วลองอีกครั้ง"
+  "The job or selection changed. Check the file list and try again.": "งานหรือรายการที่เลือกเปลี่ยนไป โปรดตรวจสอบรายการไฟล์แล้วลองอีกครั้ง",
+  "NNTP speed test": "ทดสอบความเร็ว NNTP",
+  "Stop test": "หยุดทดสอบ",
+  "Downloads real articles using your server settings. Counts towards quotas. No files are saved. Stops after 90 seconds or when a job starts.": "ดาวน์โหลดบางส่วนตามการตั้งค่าเซิร์ฟเวอร์ ใช้โควตาแต่ไม่บันทึกไฟล์ หยุดหลัง 90 วินาทีหรือเมื่องานเริ่ม",
+  "Choose a completed job with a saved NZB.": "เลือกงานที่เสร็จแล้วและมี NZB เก็บไว้",
+  "All enabled servers": "เซิร์ฟเวอร์ที่เปิดใช้ทั้งหมด",
+  "Sample size": "ขนาดตัวอย่าง",
+  "Average throughput": "ความเร็วเฉลี่ย",
+  "First article": "เวลารับส่วนแรก",
+  "The queue and other tests must be idle.": "รอให้ดาวน์โหลด ประมวลผล และทดสอบอื่น ๆ เสร็จก่อน",
+  "Partial sample": "ตัวอย่างไม่ครบ",
+  "Test stopped": "หยุดทดสอบแล้ว",
+  "No usable articles. Check server availability and retention.": "ไม่มีส่วนที่ใช้ได้ ตรวจสอบการเชื่อมต่อเซิร์ฟเวอร์และระยะเวลาเก็บข้อมูล"
 }

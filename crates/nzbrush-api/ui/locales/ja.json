@@ -1642,5 +1642,17 @@
   "Verified parts: {done}/{total}": "検証済みのパート {done}/{total}",
   "Missing: {missing} · Failed: {failed}": "欠落 {missing} · 失敗 {failed}",
   "On demand": "必要時のみ",
-  "The job or selection changed. Check the file list and try again.": "ジョブまたは選択が変わりました。ファイル一覧を確認して再試行してください。"
+  "The job or selection changed. Check the file list and try again.": "ジョブまたは選択が変わりました。ファイル一覧を確認して再試行してください。",
+  "NNTP speed test": "NNTP 速度テスト",
+  "Stop test": "テストを停止",
+  "Downloads real articles using your server settings. Counts towards quotas. No files are saved. Stops after 90 seconds or when a job starts.": "現在のサーバー設定で一部を再取得します。通信量に計上され、ファイルは保存されません。90 秒後またはジョブ開始時に停止します。",
+  "Choose a completed job with a saved NZB.": "NZB が保存されている完了済みジョブを選択してください。",
+  "All enabled servers": "すべての有効なサーバー",
+  "Sample size": "サンプルサイズ",
+  "Average throughput": "平均スループット",
+  "First article": "最初のパートの取得時間",
+  "The queue and other tests must be idle.": "ダウンロード、後処理、他のテストの完了を待ってください。",
+  "Partial sample": "サンプル不足（実測値）",
+  "Test stopped": "テスト停止",
+  "No usable articles. Check server availability and retention.": "有効なパートがありません。サーバーの接続と保存期間を確認してください。"
 }

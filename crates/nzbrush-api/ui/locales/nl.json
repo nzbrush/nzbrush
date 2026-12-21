@@ -1642,5 +1642,17 @@
   "Verified parts: {done}/{total}": "Gecontroleerde delen: {done}/{total}",
   "Missing: {missing} · Failed: {failed}": "Ontbrekend: {missing} · Mislukt: {failed}",
   "On demand": "Op aanvraag",
-  "The job or selection changed. Check the file list and try again.": "Taak of selectie gewijzigd. Controleer de bestanden en probeer opnieuw."
+  "The job or selection changed. Check the file list and try again.": "Taak of selectie gewijzigd. Controleer de bestanden en probeer opnieuw.",
+  "NNTP speed test": "NNTP-snelheidstest",
+  "Stop test": "Test stoppen",
+  "Downloads real articles using your server settings. Counts towards quotas. No files are saved. Stops after 90 seconds or when a job starts.": "Downloadt artikelen met de huidige instellingen. Telt mee voor het quotum en slaat geen bestanden op. Stopt na 90 seconden of zodra een taak start.",
+  "Choose a completed job with a saved NZB.": "Kies een voltooide taak met bewaarde NZB.",
+  "All enabled servers": "Alle ingeschakelde servers",
+  "Sample size": "Steekproefgrootte",
+  "Average throughput": "Gemiddelde doorvoer",
+  "First article": "Eerste artikel",
+  "The queue and other tests must be idle.": "Wacht tot downloads, nabewerking en tests klaar zijn.",
+  "Partial sample": "Gedeeltelijke meting",
+  "Test stopped": "Test gestopt",
+  "No usable articles. Check server availability and retention.": "Geen bruikbare artikelen. Controleer de servers en bewaartermijn."
 }

@@ -1642,5 +1642,17 @@
   "Verified parts: {done}/{total}": "Partes verificadas: {done}/{total}",
   "Missing: {missing} · Failed: {failed}": "Faltantes: {missing} · Fallidas: {failed}",
   "On demand": "Bajo demanda",
-  "The job or selection changed. Check the file list and try again.": "La tarea o la selección ha cambiado. Revisa los archivos e inténtalo de nuevo."
+  "The job or selection changed. Check the file list and try again.": "La tarea o la selección ha cambiado. Revisa los archivos e inténtalo de nuevo.",
+  "NNTP speed test": "Prueba de velocidad NNTP",
+  "Stop test": "Detener prueba",
+  "Downloads real articles using your server settings. Counts towards quotas. No files are saved. Stops after 90 seconds or when a job starts.": "Descarga artículos con los ajustes actuales. Consume cuota y no guarda archivos. Se detiene a los 90 segundos o al iniciar otra tarea.",
+  "Choose a completed job with a saved NZB.": "Elige una tarea completada con un NZB guardado.",
+  "All enabled servers": "Todos los servidores activos",
+  "Sample size": "Tamaño de la muestra",
+  "Average throughput": "Velocidad media",
+  "First article": "Primer artículo",
+  "The queue and other tests must be idle.": "Espera a que terminen las descargas, el posprocesamiento y las pruebas.",
+  "Partial sample": "Muestra parcial",
+  "Test stopped": "Prueba detenida",
+  "No usable articles. Check server availability and retention.": "No hay artículos válidos. Revisa los servidores y la retención."
 }

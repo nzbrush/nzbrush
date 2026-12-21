@@ -930,6 +930,8 @@
           } },
         ],
       });
+    } else if (act === "nntp-bench") {
+      if (item?.has_saved_nzb && item.status === "Completed") return window.NZB_VIEWS_STATUS.openNntpBenchmark(trigger, item);
     } else if (act === "rerun" || act === "export-nzb") {
       if (!item?.has_saved_nzb) return;
       const identity = APP.getIdentitySeq();
@@ -1035,6 +1037,8 @@
       !isActive && { label: isFailed ? I18N.t("Diagnose failure") : I18N.t("Files at publication"), onSelect: run("inspect") },
       { label: expanded ? I18N.t("hideDetails") : I18N.t("showDetails"), onSelect: run("toggle") },
       !isActive && item.can_mark_bad && { label: I18N.t("Reject version"), onSelect: run("mark-bad") },
+      item.has_saved_nzb && item.status === "Completed" && window.NZB_VIEWS_STATUS?.canBenchmark?.() &&
+        { label: I18N.t("NNTP speed test"), onSelect: run("nntp-bench") },
       !isActive && { label: I18N.t("Download again"), disabled: !item.has_saved_nzb, onSelect: run("rerun") },
       !isActive && { label: I18N.t("Export NZB"), disabled: !item.has_saved_nzb, hint: item.has_saved_nzb ? "" : I18N.t("NZB unavailable"), onSelect: run("export-nzb") },
       isFailed && item.can_repostprocess && { label: I18N.t("Run post-processing again"), onSelect: run("repostprocess") },

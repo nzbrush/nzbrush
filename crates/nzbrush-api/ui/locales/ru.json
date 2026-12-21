@@ -1642,5 +1642,17 @@
   "Verified parts: {done}/{total}": "Проверено частей: {done}/{total}",
   "Missing: {missing} · Failed: {failed}": "Отсутствуют: {missing} · Ошибки: {failed}",
   "On demand": "По запросу",
-  "The job or selection changed. Check the file list and try again.": "Задание или выбор изменились. Проверьте список файлов и повторите попытку."
+  "The job or selection changed. Check the file list and try again.": "Задание или выбор изменились. Проверьте список файлов и повторите попытку.",
+  "NNTP speed test": "Тест скорости NNTP",
+  "Stop test": "Остановить тест",
+  "Downloads real articles using your server settings. Counts towards quotas. No files are saved. Stops after 90 seconds or when a job starts.": "Скачивает части с текущими настройками серверов. Расходует квоту, файлы не сохраняет. Завершается через 90 секунд или при запуске задания.",
+  "Choose a completed job with a saved NZB.": "Выберите завершённое задание с сохранённым NZB.",
+  "All enabled servers": "Все включённые серверы",
+  "Sample size": "Объём выборки",
+  "Average throughput": "Средняя скорость",
+  "First article": "До первой части",
+  "The queue and other tests must be idle.": "Дождитесь завершения загрузок, обработки и других тестов.",
+  "Partial sample": "Неполная выборка",
+  "Test stopped": "Тест остановлен",
+  "No usable articles. Check server availability and retention.": "Нет доступных частей. Проверьте серверы и срок хранения."
 }

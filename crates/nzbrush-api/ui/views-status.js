@@ -9,6 +9,134 @@
       : I18N.t("notMeasured");
   }
 
+  const testStates = {
+    running: "Testing…", completed: "Completed", partial: "Partial sample",
+    interrupted: "Test stopped", cancelled: "Test stopped", quota: "Quota reached", timeout: "Timeout",
+    unavailable: "No usable articles. Check server availability and retention.",
+  };
+
+  function benchmarkResult(r, servers) {
+    const show = (label, text) => `<div><div class="muted">${esc(I18N.t(label))}</div><strong class="mono">${esc(text)}</strong></div>`;
+    const counts = I18N.t("Missing: {missing} · Failed: {failed}", { missing: r.articles_missing, failed: r.articles_failed });
+    const providers = Object.entries(r.by_server_bytes || {}).map(([key, bytes]) => {
+      const name = servers.find(s => s.servername === key)?.displayname || key;
+      return `<div class="row-between"><span>${esc(name)}</span><span class="mono">${esc(I18N.formatBytes(bytes))}</span></div>`;
+    }).join("");
+    return `<strong>${esc(I18N.t(testStates[r.state] || "Unknown"))}</strong>
+      <div class="grid-2">
+        ${show("Average throughput", r.bytes_per_sec == null ? "—" : I18N.formatSpeed(r.bytes_per_sec))}
+        ${show("Download", I18N.formatBytes(r.payload_bytes) + " / " + I18N.formatBytes(r.target_bytes))}
+        ${show("First article", r.first_article_ms == null ? "—" : r.first_article_ms + " ms")}
+        ${show("Duration", (r.elapsed_ms / 1000).toFixed(2) + " s")}
+      </div>
+      <div class="muted">${esc(counts)}</div>${providers}`;
+  }
+
+  async function openNntpBenchmark(triggerEl, selected) {
+    if (!getSqliteWritePerm().canWriteConfig) return;
+    const identity = APP.getIdentitySeq();
+    const body = document.createElement("div");
+    body.className = "stack";
+    body.textContent = I18N.t("loading");
+    let closed = false;
+    let runId = "";
+    let timer;
+    const current = () => identity === APP.getIdentitySeq();
+    const alive = () => current() && !closed && body.isConnected;
+    const request = (name, value, params = {}) => APP.apiRequest("nntp_benchmark", { name, value, ...params }, { method: "POST" });
+    const cancel = () => {
+      clearTimeout(timer);
+      if (runId && current()) void request("cancel", runId);
+      runId = "";
+    };
+    const action = { id: "nntp-bench-submit", className: "primary", label: I18N.t("Test speed"), onClick: async () => true };
+    APP.openModal({
+      title: I18N.t("NNTP speed test"), bodyEl: body, triggerEl,
+      actions: [{ label: I18N.t("Close"), className: "secondary" }, action],
+      onClose: () => { closed = true; cancel(); },
+    });
+    const submit = document.getElementById(action.id);
+    submit.disabled = true;
+    const [status, history] = await Promise.all([
+      APP.apiRequest("fullstatus"),
+      selected ? null : APP.apiRequest("history", { status: "Completed", limit: 100 }),
+    ]);
+    if (!alive()) return;
+    if (!status.ok || history && !history.ok) {
+      body.textContent = status.error || history?.error || I18N.t("Sync failed");
+      return;
+    }
+    const servers = APP.byServerPriority(status.data.status.servers || [], s => s.serverpriority, s => s.serveractive).filter(s => s.serveractive);
+    const jobs = (selected ? [selected] : history.data.history?.slots || []).filter(item => item.has_saved_nzb && item.status === "Completed");
+    if (!jobs.length || !servers.length) {
+      body.textContent = I18N.t(!servers.length ? "No servers configured." : "Choose a completed job with a saved NZB.");
+      return;
+    }
+    body.innerHTML = `<p class="muted">${esc(I18N.t("Downloads real articles using your server settings. Counts towards quotas. No files are saved. Stops after 90 seconds or when a job starts."))}</p>
+      ${APP.uiSelect({ id: "nntp-source", label: I18N.t("Job"), options: jobs.map(j => [j.nzo_id, j.name]) })}
+      ${APP.uiSelect({ id: "nntp-server", label: I18N.t("Server"), options: [["", I18N.t("All enabled servers")], ...servers.map(s => [s.servername, s.displayname || s.servername])] })}
+      <div class="grid-2">
+        ${APP.uiSelect({ id: "nntp-sample", label: I18N.t("Sample size"), options: [[100, "100 MiB"], [1024, "1 GiB"], [10240, "10 GiB"]] })}
+        ${APP.uiSelect({ id: "nntp-connections", label: I18N.t("Connections"), options: [] })}
+      </div>
+      <div id="nntp-result" class="stack" role="status" aria-atomic="true"></div>`;
+    const server = body.querySelector("#nntp-server");
+    const connections = body.querySelector("#nntp-connections");
+    const result = body.querySelector("#nntp-result");
+    const syncConnections = () => {
+      const limit = Number(servers.find(s => s.servername === server.value)?.servertotalconn) || 0;
+      connections.disabled = !limit;
+      const choices = [1, 2, 4, 8, 16, 32, 64, 128].filter(n => n < limit);
+      connections.innerHTML = uiOptions([[0, I18N.t("Default") + (limit ? " (" + limit + ")" : "")], ...choices]);
+    };
+    server.addEventListener("change", syncConnections);
+    syncConnections();
+    submit.disabled = false;
+    const busy = running => {
+      body.querySelectorAll("select").forEach(el => { el.disabled = running || el === connections && !server.value; });
+      submit.textContent = I18N.t(running ? "Stop test" : "Test speed");
+      submit.className = running ? "secondary" : "primary";
+    };
+    const render = r => {
+      if (r.stale || !current()) return;
+      const report = r.data?.benchmark;
+      if (!alive()) {
+        if (report?.state === "running") void request("cancel", report.id);
+        return;
+      }
+      if (!r.ok || !report) {
+        const reason = { benchmark_busy: "The queue and other tests must be idle.", no_benchmark_sample: "Choose a completed job with a saved NZB.", benchmark_quota: "Quota reached" }[r.data?.code];
+        result.textContent = reason ? I18N.t(reason) : r.error || I18N.t("Sync failed");
+        cancel();
+        busy(false);
+        return;
+      }
+      result.innerHTML = benchmarkResult(report, servers);
+      runId = report.state === "running" ? report.id : "";
+      busy(!!runId);
+      if (runId) timer = setTimeout(async () => {
+        const id = runId;
+        if (!alive()) return cancel();
+        const r = await request("status", id);
+        if (runId === id) render(r);
+      }, 600);
+    };
+    action.onClick = async () => {
+      if (runId) {
+        clearTimeout(timer);
+        const id = runId;
+        runId = "";
+        render(await request("cancel", id));
+      } else {
+        result.textContent = I18N.t("Testing…");
+        const params = { server: server.value, size_mib: body.querySelector("#nntp-sample").value, connections: connections.value };
+        busy(true);
+        render(await request("start", body.querySelector("#nntp-source").value, params));
+      }
+      return true;
+    };
+  }
+
   let lastStatusShellKey = null;
   let lastTelemetryHtml = null;
   let lastQualityHtml = null;
@@ -530,6 +658,7 @@
             <h2>${esc(I18N.t("Daemon & Runtime Diagnostics"))}</h2>
             <div class="table-wrap"><table class="kv-table"><tbody id="st-diag-tbody"></tbody></table></div>
             <div class="btn-grid">
+              <button type="button" class="secondary" id="st-nntp-bench">${esc(I18N.t("NNTP speed test"))}</button>
               <button type="button" class="secondary" id="st-disconnect">${esc(I18N.t("Disconnect Idle Sockets"))}</button>
               <button type="button" class="secondary" id="st-repair">${esc(I18N.t("Repair Queue"))}</button>
               <button type="button" class="secondary caution" id="st-restart">${esc(I18N.t("Restart Daemon"))}</button>
@@ -672,6 +801,7 @@
       };
 
       APP.bindActionButtons(host, [
+        { selector: "#st-nntp-bench", onClick: btn => openNntpBenchmark(btn) },
         { selector: "#st-disconnect", mode: "disconnect", okMsg: I18N.t("Disconnected idle NNTP sockets.") },
         {
           selector: "#st-repair",
@@ -794,6 +924,12 @@
       }
     }
 
+    const testBtn = document.getElementById("st-nntp-bench");
+    if (testBtn) {
+      const perm = getSqliteWritePerm();
+      testBtn.disabled = !perm.canWriteConfig;
+      testBtn.title = perm.reason;
+    }
     refreshVolumes(document.getElementById("st-volumes"), servers);
     const telemetry = st.telemetryHistory;
     const telemetrySamples = telemetry && Array.isArray(telemetry.samples) ? telemetry.samples : [];
@@ -958,6 +1094,7 @@
   }
 
   window.NZB_VIEWS_STATUS = {
-    renderStatus,
+    renderStatus, openNntpBenchmark,
+    canBenchmark: () => getSqliteWritePerm().canWriteConfig,
   };
 })();
