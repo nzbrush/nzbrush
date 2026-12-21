@@ -1695,7 +1695,7 @@ tbody tr.selected-row:hover {
 .pp-readout { min-width: 0; font-variant-numeric: tabular-nums; }
 .pp-readout .progress-bar { min-width: 0; }
 .pp-stats, .pp-elapsed { font-size: .9em; }
-.pp-stats strong { color: var(--accent); }
+.pp-stats strong { color: var(--text-strong); }
 #history-body .pp-readout { margin-block-start: .4rem; }
 @container (max-width: 48rem) {
   .pp-live-item { grid-template-columns: minmax(0, 1fr); }
