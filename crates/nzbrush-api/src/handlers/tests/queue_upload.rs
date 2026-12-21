@@ -1724,3 +1724,80 @@ async fn reshape_queue_is_post_only_and_file_ids_must_match() {
         .await;
     assert_eq!(merged["nzo_ids"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn queue_file_controls_preserve_siblings_and_explicit_pause() {
+    use nzbrush_core::state::{JobStatus, SegmentState};
+    let api = TestApiHarness::new(false).await;
+    api.engine.pause_global(None).await;
+    let id = api
+        .engine
+        .add_nzb_bytes(
+            "sample.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let query = format!("mode=get_files&value={id}");
+    let edit = |action: &str, index: usize| {
+        format!("mode=queue&name={action}_nzf&value={id}&value2={id}_{index}")
+    };
+    let store = api.engine.state_store();
+    let job = api.engine.get_job(&id).unwrap().unwrap();
+    api.engine.pause_job(&id).unwrap();
+    assert_eq!(api.get_status(&edit("pause", 0)).await, 405);
+    assert_eq!(
+        api.post_resp(&format!(
+            "mode=queue&name=pause_nzf&value={id}&value2=foreign_0"
+        ))
+        .await
+        .status(),
+        409
+    );
+    assert_eq!(api.post_resp(&edit("pause", 0)).await.status(), 200);
+    let data = api.get_json(&query).await;
+    assert_eq!(data["files"][0]["paused"], true);
+    assert_eq!(data["files"][0]["segments_total"], 1);
+    assert_eq!(data["files"][1]["paused"], false);
+    assert_eq!(api.post_resp(&edit("resume", 0)).await.status(), 200);
+    assert_eq!(
+        api.engine.get_job(&id).unwrap().unwrap().status,
+        JobStatus::Paused
+    );
+    store
+        .mark_segment_verified(&id, 0, 1, 0, 10240, 123)
+        .unwrap();
+    store
+        .mark_segments_state_batch(&id, 1, &[(1, SegmentState::Missing, 2)])
+        .unwrap();
+    let data = api.get_json(&query).await;
+    assert_eq!(data["files"][0]["segments_verified"], 1);
+    assert_eq!(data["files"][1]["segments_missing"], 1);
+    assert_eq!(data["files"][1]["attempts"], 2);
+    let path = job
+        .work_dir
+        .join(data["files"][1]["filename"].as_str().unwrap());
+    std::fs::create_dir_all(&job.work_dir).unwrap();
+    std::fs::write(&path, b"broken").unwrap();
+    assert_eq!(api.post_resp(&edit("retry", 1)).await.status(), 200);
+    let data = api.get_json(&query).await;
+    assert_eq!(data["files"][0]["segments_verified"], 1);
+    assert_eq!(data["files"][1]["segments_missing"], 0);
+    assert_eq!(data["files"][1]["attempts"], 0);
+    assert!(!path.exists());
+    assert_eq!(
+        api.engine.get_job(&id).unwrap().unwrap().status,
+        JobStatus::Paused
+    );
+    assert_eq!(api.post_resp(&edit("delete", 1)).await.status(), 200);
+    assert_eq!(
+        api.get_json(&query).await["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

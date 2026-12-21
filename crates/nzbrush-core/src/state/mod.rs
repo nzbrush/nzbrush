@@ -16,7 +16,7 @@ pub use batch::{
     DownloadDbFlushBatch, FileDbFlushUpdate, SqliteMaintenanceReport, SqliteStorageMetrics,
 };
 pub use history_page::{HistoryFilter, HistoryPage};
-pub use jobs::{QueueMoveReport, QueueMoveTarget};
+pub use jobs::{QueueFileDetail, QueueMoveReport, QueueMoveTarget};
 pub use perf::{DownloadInterval, DownloadTailTelemetry, JobPerfTelemetry, StageTimings};
 pub use records::{IndexerApiQuotaReservation, IndexerApiQuotaStatus};
 pub use segments::FileSegmentSummary;

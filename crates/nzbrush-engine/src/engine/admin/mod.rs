@@ -1,5 +1,6 @@
 mod auto_backup;
 mod diagnostics;
+mod file_controls;
 mod retry;
 mod rpc;
 mod updates;
@@ -226,14 +227,7 @@ impl NzbEngine {
             .split(',')
             .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
             .collect();
-        let dropped_du = {
-            let mut guard = self.paused_direct_unpack_cache.lock();
-            guard.remove(nzo_id).map(|mut st| {
-                st.unpacker.detach_unpack_dir();
-                st
-            })
-        };
-        drop(dropped_du);
+        self.discard_paused_unpack(nzo_id);
         self.store.reorder_job_files(nzo_id, &indices, target_pos)
     }
 
@@ -249,14 +243,7 @@ impl NzbEngine {
             .split(',')
             .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
             .collect();
-        let dropped_du = {
-            let mut guard = self.paused_direct_unpack_cache.lock();
-            guard.remove(nzo_id).map(|mut st| {
-                st.unpacker.detach_unpack_dir();
-                st
-            })
-        };
-        drop(dropped_du);
+        self.discard_paused_unpack(nzo_id);
         self.store
             .move_job_files_direction(nzo_id, &indices, direction, size)
     }
@@ -1074,14 +1061,7 @@ impl NzbEngine {
             .lock()
             .remove(&(nzo_id.to_string(), file_index));
         self.clean_par2_cache.lock().remove(nzo_id);
-        let dropped_du = {
-            let mut guard = self.paused_direct_unpack_cache.lock();
-            guard.remove(nzo_id).map(|mut st| {
-                st.unpacker.detach_unpack_dir();
-                st
-            })
-        };
-        drop(dropped_du);
+        self.discard_paused_unpack(nzo_id);
         let files = self.store.get_job_files(nzo_id)?;
         if let Some(f) = files.into_iter().find(|f| f.file_index == file_index) {
             self.store.mark_job_file_deleted(nzo_id, file_index)?;

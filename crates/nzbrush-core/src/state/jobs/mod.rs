@@ -1,4 +1,6 @@
 mod candidates;
+mod file_controls;
+pub use file_controls::QueueFileDetail;
 mod ordering;
 mod reshape;
 mod retry;

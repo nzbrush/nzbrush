@@ -289,6 +289,11 @@ impl NzbEngine {
             .lock()
             .retain(|(id, _), _| id != nzo_id);
         self.clean_par2_cache.lock().remove(nzo_id);
+        self.discard_paused_unpack(nzo_id);
+        let _ = self.store.clear_clean_restart_state(nzo_id);
+    }
+
+    pub(super) fn discard_paused_unpack(&self, nzo_id: &str) {
         let dropped_du = {
             let mut guard = self.paused_direct_unpack_cache.lock();
             guard.remove(nzo_id).map(|mut st| {
@@ -297,7 +302,6 @@ impl NzbEngine {
             })
         };
         drop(dropped_du);
-        let _ = self.store.clear_clean_restart_state(nzo_id);
     }
 
     fn precheck_postproc_resume(&self, job: &JobRecord) -> Result<PostProcResumePrecheck> {

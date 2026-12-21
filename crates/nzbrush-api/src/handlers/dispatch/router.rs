@@ -200,19 +200,27 @@ pub(super) async fn dispatch_api(
         );
     }
 
+    let file_edit = mode == "queue"
+        && params.get("name").is_some_and(|name| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "pause_nzf" | "resume_nzf" | "retry_nzf"
+            )
+        });
     if !is_post
-        && matches!(
-            mode.as_str(),
-            "create_client"
-                | "update_client"
-                | "revoke_client"
-                | "reshape_queue"
-                | "migrate_preview"
-                | "migrate_apply"
-                | "preflight_https"
-                | "set_https"
-                | "reload_https"
-        )
+        && (file_edit
+            || matches!(
+                mode.as_str(),
+                "create_client"
+                    | "update_client"
+                    | "revoke_client"
+                    | "reshape_queue"
+                    | "migrate_preview"
+                    | "migrate_apply"
+                    | "preflight_https"
+                    | "set_https"
+                    | "reload_https"
+            ))
     {
         emit_api_audit_log(
             api_logging,
@@ -227,7 +235,7 @@ pub(super) async fn dispatch_api(
             StatusCode::METHOD_NOT_ALLOWED,
             if mode.ends_with("_client") {
                 "Client changes require HTTP POST"
-            } else if mode == "reshape_queue" {
+            } else if file_edit || mode == "reshape_queue" {
                 "Queue changes require HTTP POST"
             } else if mode.starts_with("migrate_") {
                 "Migration endpoints require HTTP POST"

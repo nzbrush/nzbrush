@@ -282,16 +282,20 @@ fn handle_queue_sync(
                 engine.cancel_timed_pause();
                 return (StatusCode::OK, json!({ "status": true }));
             }
-            "delete_nzf" => {
-                let target_ids = if !value2.is_empty() {
-                    value2
+            "pause_nzf" | "resume_nzf" | "retry_nzf" | "delete_nzf" => {
+                let files = if value2.is_empty() {
+                    params.get("nzf_ids").map(String::as_str).unwrap_or("")
                 } else {
-                    params.get("nzf_ids").map(|s| s.as_str()).unwrap_or("")
+                    value2
                 };
-                let ok = engine
-                    .delete_job_files_by_nzf_ids(value, target_ids)
-                    .unwrap_or(false);
-                return (StatusCode::OK, json!({ "status": ok }));
+                return match engine.edit_download_files(value, files, &action, 1) {
+                    Ok(true) => (StatusCode::OK, json!({"status":true})),
+                    _ if action == "delete_nzf" => (StatusCode::OK, json!({"status":false})),
+                    _ => (
+                        StatusCode::CONFLICT,
+                        json!({"status":false,"error":"File selection is unavailable or the job is busy","code":"file_edit_conflict"}),
+                    ),
+                };
             }
             "sort" => {
                 let sort_by = params
@@ -838,9 +842,12 @@ fn handle_move_nzf_bulk_sync(
                 .max(1)
         };
 
-    let ok = engine
-        .move_job_files_direction(nzo_id, nzf_ids, direction, size)
-        .unwrap_or(false);
+    let dir = direction.trim().to_ascii_lowercase();
+    let ok = (matches!(dir.as_str(), "top" | "bottom" | "up" | "down")
+        || dir.parse::<usize>().is_ok())
+        && engine
+            .edit_download_files(nzo_id, nzf_ids, &dir, size)
+            .unwrap_or(false);
     let current_nzf_ids: Vec<String> = engine
         .get_job_files(nzo_id)
         .unwrap_or_default()
@@ -894,31 +901,44 @@ fn handle_get_files_sync(
     let published = job
         .as_ref()
         .is_some_and(|j| j.status == JobStatus::Completed && j.published);
-    let files = engine.get_job_files(nzo_id).unwrap_or_default();
+    let editable = job.as_ref().is_some_and(|j| {
+        !j.published
+            && matches!(
+                j.status,
+                JobStatus::Queued | JobStatus::Paused | JobStatus::Downloading
+            )
+    }) && matches!(
+        engine.state_store().get_postproc_checkpoint(nzo_id),
+        Ok(None)
+    );
+    let cfg = engine.config_snapshot();
+    let Ok(files) = engine.state_store().queue_file_details(nzo_id) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"status":false,"error":"Cannot read file progress"}),
+        );
+    };
     let list: Vec<Value> = files
         .into_iter()
-        .filter(|f| !f.deleted)
-        .map(|f| {
-            // A repaired file can still lack the download-stage completion flag.
-            // Optional PAR2 volumes may never have been fetched.
+        .map(|d| {
+            let f = d.file;
             let finished = f.completed || (published && !f.is_par2_recovery);
             let bytes_left = if finished {
-                0u64
+                0
             } else {
-                let verified_bytes: u64 = engine
-                    .get_file_segments(&f.nzo_id, f.file_index)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|s| s.state == nzbrush_core::state::SegmentState::Verified)
-                    .map(|s| s.decoded_len.unwrap_or(s.declared_bytes))
-                    .sum();
-                f.declared_bytes.saturating_sub(verified_bytes)
+                f.declared_bytes.saturating_sub(d.verified_bytes)
             };
             json!({
                 "id": f.file_index,
                 "nzf_id": format!("{}_{}", f.nzo_id, f.file_index),
                 "filename": f.filename,
-                "status": if finished { "finished" } else { "active" },
+                "status": if finished { "finished" } else if d.held { "paused" } else { "active" },
+                "editable": editable, "paused": !finished && d.held,
+                "is_par2_recovery": f.is_par2_recovery,
+                "on_demand": f.is_par2_recovery && !cfg.enable_all_par && cfg.enable_par_cleanup,
+                "segments_total": d.total, "segments_verified": d.verified,
+                "segments_missing": d.missing, "segments_failed": d.failed,
+                "attempts": d.attempts, "verified_bytes": d.verified_bytes,
                 "bytes": format!("{}.00", f.declared_bytes),
                 "bytes_left": bytes_left,
                 "mb": wire_mb(f.declared_bytes),

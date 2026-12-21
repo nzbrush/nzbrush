@@ -897,3 +897,56 @@ async fn lookahead_replay_stays_within_the_blocking_decode_limit() {
         );
     }
 }
+
+#[tokio::test]
+async fn live_file_hold_drains_only_the_target_and_releases_at_the_last_file() {
+    let data = deterministic_payload(33, 8192);
+    let (xml, bodies, mids) = build_yenc_nzb(
+        "livehold",
+        &[("one.bin", &data, 4096), ("two.bin", &data, 4096)],
+    );
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids(vec![mids[0][0].clone()])
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .serial_server(&srv)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .configure(|cfg| cfg.max_inflight_articles = 1)
+        .build();
+    let id = engine
+        .add_nzb("hold.nzb", &xml, AddJobOptions::default())
+        .await;
+    let bg = Arc::<NzbEngine>::clone(&engine);
+    let task = tokio::spawn(async move { bg.download_next_job().await });
+    tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(&mids[0][0]))
+        .await
+        .unwrap();
+    let bg = Arc::<NzbEngine>::clone(&engine);
+    let key = id.clone();
+    let edit =
+        tokio::task::spawn_blocking(move || bg.edit_download_files(&key, "1", "pause_nzf", 1));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !engine.rpc_draining.contains(&id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    srv.release_all();
+    assert!(edit.await.unwrap().unwrap());
+    task.await.unwrap().unwrap();
+    engine.run_until_idle().await.unwrap();
+    assert_eq!(engine.job(&id).status, JobStatus::Paused);
+    assert_eq!(srv.request_count_for(&mids[1][0]), 0);
+    assert!(engine
+        .edit_download_files(&id, "1", "resume_nzf", 1)
+        .unwrap());
+    assert_eq!(engine.job(&id).status, JobStatus::Queued);
+    let before = srv.request_count_for(&mids[0][0]);
+    engine.run_until_idle().await.unwrap();
+    engine.assert_history_completed(&id);
+    assert_eq!(before, srv.request_count_for(&mids[0][0]));
+    assert_eq!(srv.request_count_for(&mids[1][0]), 1);
+}
