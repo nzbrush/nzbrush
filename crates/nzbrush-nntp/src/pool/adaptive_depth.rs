@@ -546,6 +546,44 @@ impl StreamPipelineTelemetry {
     }
 }
 
+#[derive(Default)]
+struct ProbeBaseline {
+    bps: u64,
+    sojourn_us: u64,
+    slow_windows: usize,
+}
+impl ProbeBaseline {
+    fn new(bps: u64, sojourn_us: u64) -> Self {
+        Self {
+            bps,
+            sojourn_us,
+            slow_windows: 0,
+        }
+    }
+    fn recovered(&self, bps: u64, sojourn_us: u64) -> bool {
+        self.bps > 0
+            && worth_deepening(self.bps, bps)
+            && (self.sojourn_us == 0
+                || u128::from(sojourn_us) * 100 <= u128::from(self.sojourn_us) * 120)
+    }
+    // A durable rate or RTT change makes the original baseline unreachable.
+    // Only rebase on held-depth windows, never on a speculative probe.
+    fn age_baseline(&mut self, bps: u64, sojourn: u64) {
+        if u128::from(bps) * 100 < u128::from(self.bps) * 95
+            || u128::from(sojourn) * 100 > u128::from(self.sojourn_us) * 120
+        {
+            self.slow_windows += 1;
+            if self.slow_windows >= PLATEAU_PROBE_INTERVAL_WINDOWS * 2 {
+                self.bps = bps.max(1);
+                self.sojourn_us = sojourn;
+                self.slow_windows = 0;
+            }
+        } else {
+            self.slow_windows = 0;
+        }
+    }
+}
+
 struct RollingWindow {
     log: super::DecisionLog,
     last_completion_at: Option<Instant>,
@@ -566,10 +604,8 @@ struct RollingWindow {
     prev_per_article_wall_us: u64,
     previous_depth: usize,
     gain_hold_depth: Option<usize>,
-    plateau_baseline_bps: u64,
-    plateau_baseline_sojourn_us: u64,
+    baseline: ProbeBaseline,
     plateau_hold_windows: usize,
-    slow_windows: usize,
     cooldown_until: Option<Instant>,
     cooldown_healthy_articles: usize,
     cooldown_errors: usize,
@@ -600,10 +636,8 @@ impl RollingWindow {
             prev_per_article_wall_us: 0,
             previous_depth: 0,
             gain_hold_depth: None,
-            plateau_baseline_bps: 0,
-            plateau_baseline_sojourn_us: 0,
+            baseline: ProbeBaseline::default(),
             plateau_hold_windows: 0,
-            slow_windows: 0,
             cooldown_until: None,
             cooldown_healthy_articles: 0,
             cooldown_errors: 0,
@@ -634,30 +668,11 @@ impl RollingWindow {
         self.bps_window_wire_bytes = 0;
     }
 
-    // A durable rate or RTT change makes the original baseline unreachable.
-    // Only rebase on held-depth windows, never on a speculative probe.
-    fn age_baseline(&mut self, bps: u64, sojourn: u64) {
-        if u128::from(bps) * 100 < u128::from(self.plateau_baseline_bps) * 95
-            || u128::from(sojourn) * 100 > u128::from(self.plateau_baseline_sojourn_us) * 120
-        {
-            self.slow_windows += 1;
-            if self.slow_windows >= PLATEAU_PROBE_INTERVAL_WINDOWS * 2 {
-                self.plateau_baseline_bps = bps.max(1);
-                self.plateau_baseline_sojourn_us = sojourn;
-                self.slow_windows = 0;
-            }
-        } else {
-            self.slow_windows = 0;
-        }
-    }
-
     fn clear_plateau(&mut self) {
         self.previous_depth = 0;
         self.gain_hold_depth = None;
-        self.plateau_baseline_bps = 0;
-        self.plateau_baseline_sojourn_us = 0;
+        self.baseline = ProbeBaseline::default();
         self.plateau_hold_windows = 0;
-        self.slow_windows = 0;
     }
 }
 
@@ -667,17 +682,14 @@ fn worth_deepening(before: u64, after: u64) -> bool {
 
 #[test]
 fn sustained_link_change_refreshes_the_probe_baseline() {
-    let ctrl = AdaptivePipelineController::new(2, true, 12);
-    let mut w = ctrl.window.lock();
-    w.plateau_baseline_bps = 100;
-    w.plateau_baseline_sojourn_us = 100;
+    let mut w = ProbeBaseline::new(100, 100);
+    assert!(!w.recovered(65, 150));
     for _ in 1..PLATEAU_PROBE_INTERVAL_WINDOWS * 2 {
         w.age_baseline(60, 150);
     }
-    assert_eq!(w.plateau_baseline_bps, 100);
+    assert!(!w.recovered(65, 150));
     w.age_baseline(60, 150);
-    assert!(worth_deepening(w.plateau_baseline_bps, 65));
-    assert_eq!(w.plateau_baseline_sojourn_us, 150);
+    assert!(w.recovered(65, 150));
 }
 
 #[test]
@@ -1235,11 +1247,7 @@ impl AdaptivePipelineController {
             self.current_depth.store(next, Ordering::Relaxed);
             win.clear_plateau();
         } else if let Some(held) = win.gain_hold_depth {
-            let recovered = win.plateau_baseline_bps > 0
-                && worth_deepening(win.plateau_baseline_bps, window_bps)
-                && (win.plateau_baseline_sojourn_us == 0
-                    || window_avg_sojourn_us.saturating_mul(100)
-                        <= win.plateau_baseline_sojourn_us.saturating_mul(120));
+            let recovered = win.baseline.recovered(window_bps, window_avg_sojourn_us);
             if recovered {
                 win.clear_plateau();
                 allow_normal_ramp = true;
@@ -1250,7 +1258,7 @@ impl AdaptivePipelineController {
                         .record("pipeline", "plateau_hold", cur, held, window_bps, true);
                 }
                 if cur == held {
-                    win.age_baseline(window_bps, window_avg_sojourn_us);
+                    win.baseline.age_baseline(window_bps, window_avg_sojourn_us);
                 }
                 win.plateau_hold_windows = win.plateau_hold_windows.saturating_add(1);
                 if win.plateau_hold_windows >= PLATEAU_PROBE_INTERVAL_WINDOWS
@@ -1283,8 +1291,7 @@ impl AdaptivePipelineController {
                 window_bps,
                 held < cur,
             );
-            win.plateau_baseline_bps = win.prev_window_bps;
-            win.plateau_baseline_sojourn_us = win.prev_window_avg_sojourn_us;
+            win.baseline = ProbeBaseline::new(win.prev_window_bps, win.prev_window_avg_sojourn_us);
             win.plateau_hold_windows = 1;
             update_prev_metrics = false;
         } else {
