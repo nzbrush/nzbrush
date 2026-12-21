@@ -702,6 +702,8 @@ pub struct NzbEngine {
     #[cfg(test)]
     pub(super) propagation_post_date_fail_query: AtomicBool,
     #[cfg(test)]
+    disk_writer_probe: Mutex<Option<nzbrush_core::storage::StorageFaultProbe>>,
+    #[cfg(test)]
     pub(super) direct_unpack_before_volume_hook: Mutex<Option<DirectUnpackVolumeHook>>,
     #[cfg(test)]
     pub(super) direct_unpack_after_volume_hook: Mutex<Option<DirectUnpackVolumeHook>>,

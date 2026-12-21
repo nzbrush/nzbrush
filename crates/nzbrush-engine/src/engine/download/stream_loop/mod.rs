@@ -270,6 +270,9 @@ impl NzbEngine {
             .min(max_inflight)
             .max(1);
         let decode_budget = AsyncDecodeBudget::new(pipeline_limits.inflight_byte_budget);
+        let writer_probe = self.faults.storage_fault_probe();
+        #[cfg(test)]
+        let writer_probe = self.disk_writer_probe.lock().take().unwrap_or(writer_probe);
         let mut disk_coord = DiskWriteCoordinator::spawn(
             &job.nzo_id,
             &job.work_dir,
@@ -278,7 +281,7 @@ impl NzbEngine {
             self.pool.clone(),
             Arc::clone(decode_budget.budget()),
             self.limiter.metrics.clone(),
-            self.faults.storage_fault_probe(),
+            writer_probe,
         )?;
         let mut db_writer =
             DownloadDbWriter::spawn(Arc::clone(&self.store), &job.nzo_id, control.clone())?;

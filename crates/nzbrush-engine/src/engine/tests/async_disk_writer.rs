@@ -193,33 +193,34 @@ async fn slow_disk_writer_enforces_byte_cap_and_downstream_backpressure_without_
         // 4 MiB flush batch, 32 MiB queue cap (`bp_high = 24 MiB`, `bp_low = 16 MiB`).
         cfg.article_cache_limit_bytes = 4 * 1024 * 1024;
     });
-    let _delay_guard = register_path_write_delay(
-        builder.config_ref().download_dir.clone(),
-        Duration::from_millis(70),
-    );
     let engine = builder.build();
+    let (resume_writer, wait) = std::sync::mpsc::channel();
+    let first_write = Mutex::new(Some(wait));
+    *engine.disk_writer_probe.lock() = Some(Arc::new(move || {
+        let pending = first_write.lock().take();
+        if let Some(wait) = pending {
+            // Only the dedicated writer waits. Dropping the sender also unblocks it.
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+        }
+        None
+    }));
     let nzo_id = engine
         .add_nzb("slow_bp.nzb", &xml, AddJobOptions::default())
         .await;
 
-    let observed_pool_bp = Arc::new(AtomicBool::new(false));
-    let stop_poller = Arc::new(AtomicBool::new(false));
-    let eng_poll = Arc::<NzbEngine>::clone(&engine);
-    let obs_clone = Arc::clone(&observed_pool_bp);
-    let stop_clone = Arc::clone(&stop_poller);
-    let poller = tokio::spawn(async move {
-        let mut ticker = nzbrush_test_support::sampler(Duration::from_millis(5));
-        while !stop_clone.load(Ordering::Acquire) {
-            if eng_poll.pool.is_downstream_backpressured() {
-                obs_clone.store(true, Ordering::Release);
-            }
-            ticker.tick().await;
-        }
+    // Keep the first batch outstanding until the actual pool signal arrives. A
+    // fixed write delay can let the disk outpace decoding on busy CI runners.
+    let (result, observed_pool_bp) = tokio::join!(engine.run_until_idle(), async {
+        let observed = nzbrush_test_support::until(Duration::from_secs(15), || {
+            engine.pool.is_downstream_backpressured()
+        })
+        .await;
+        resume_writer
+            .send(())
+            .expect("disk writer must still be waiting");
+        observed
     });
-
-    engine.run_until_idle().await.unwrap();
-    stop_poller.store(true, Ordering::Release);
-    let _ = poller.await;
+    result.unwrap();
 
     assert!(
         !engine.pool.is_downstream_backpressured(),
@@ -238,7 +239,7 @@ async fn slow_disk_writer_enforces_byte_cap_and_downstream_backpressure_without_
         snap.peak_queued_bytes
     );
     assert!(
-        snap.saw_downstream_backpressure && observed_pool_bp.load(Ordering::Acquire),
+        snap.saw_downstream_backpressure && observed_pool_bp,
         "high disk backlog must trigger pool.set_downstream_backpressure(true)"
     );
 

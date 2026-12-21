@@ -417,6 +417,8 @@ impl NzbEngine {
             #[cfg(test)]
             propagation_post_date_fail_query: AtomicBool::new(false),
             #[cfg(test)]
+            disk_writer_probe: Mutex::new(None),
+            #[cfg(test)]
             direct_unpack_before_volume_hook: Mutex::new(None),
             #[cfg(test)]
             direct_unpack_after_volume_hook: Mutex::new(None),
