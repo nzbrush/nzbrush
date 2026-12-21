@@ -7,6 +7,11 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
     use nzbrush_core::par2::create_par2_set;
     use std::sync::Mutex;
 
+    #[cfg(windows)]
+    const SCRIPT: &str = "on_done.cmd";
+    #[cfg(not(windows))]
+    const SCRIPT: &str = "on_done.sh";
+
     struct LiveEditDuringPar2Fetcher {
         store: Arc<StateStore>,
         nzo_id: String,
@@ -32,7 +37,7 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
             fresh.category = "movies".into();
             fresh.priority = Priority::Force;
             fresh.pp_level = PostProcessLevel::Delete;
-            fresh.script = "on_done.sh".into();
+            fresh.script = SCRIPT.into();
             fresh.password = Some("s3cr3t-live-pw".into());
             fresh.queue_order = 777;
             self.store.update_job(&fresh).unwrap();
@@ -66,7 +71,14 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
     std::fs::create_dir_all(&script_dir).unwrap();
     h.cfg.script_dir = Some(script_dir.clone());
     let marker_file = tmp.path().join("live_edits/script_ran.txt");
-    let script_path = script_dir.join("on_done.sh");
+    let script_path = script_dir.join(SCRIPT);
+    #[cfg(windows)]
+    std::fs::write(
+        &script_path,
+        "@echo off\r\n> \"%~dp0..\\script_ran.txt\" echo %NZBRUSH_FINAL_NAME%^|%NZBRUSH_CAT%\r\n",
+    )
+    .unwrap();
+    #[cfg(not(windows))]
     std::fs::write(
         &script_path,
         format!(
@@ -146,9 +158,13 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
             // Live `pp_level = Delete` edit took effect: source RAR volumes were deleted!
             assert!(!final_dir.join("enc.part1.rar").exists());
             assert!(!final_dir.join("enc.part2.rar").exists());
-            assert!(script_log.is_some(), "live script edit must execute");
+            let log = script_log.expect("live script edit must execute");
+            assert_eq!(log.script_name, SCRIPT);
+            assert_eq!(log.exit_code, 0, "{}", log.output);
             assert_eq!(
-                std::fs::read_to_string(&marker_file).unwrap(),
+                std::fs::read_to_string(&marker_file)
+                    .unwrap()
+                    .trim_end_matches(['\r', '\n']),
                 "Live.Renamed.Release.2025|movies"
             );
         }
@@ -162,7 +178,7 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
     assert_eq!(persisted.category, "movies");
     assert_eq!(persisted.priority, Priority::Force);
     assert_eq!(persisted.pp_level, PostProcessLevel::Delete);
-    assert_eq!(persisted.script, "on_done.sh");
+    assert_eq!(persisted.script, SCRIPT);
     assert_eq!(persisted.password.as_deref(), Some("s3cr3t-live-pw"));
     assert_eq!(persisted.queue_order, 777);
     assert!(persisted.published);
