@@ -26,11 +26,17 @@ async fn publish_permissions_apply_to_job_directory_and_data_only() {
 
 #[tokio::test]
 async fn wait_ext_drive_retries_a_temporarily_inaccessible_parent() {
+    use std::io::ErrorKind;
+
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = Config::with_base_dir(tmp.path());
     let parent = cfg.complete_dir.clone();
     let dest = parent.join("movies");
     std::fs::write(&parent, b"unavailable").unwrap();
+    // create_dir_all returns AlreadyExists for the blocked ancestor on Windows.
+    assert!(retry_publish_target(&dest, ErrorKind::AlreadyExists));
+    assert!(!retry_publish_target(&parent, ErrorKind::AlreadyExists));
+    assert!(!retry_publish_target(&dest, ErrorKind::PermissionDenied));
     let cancel = AtomicBool::new(false);
     cfg.wait_ext_drive = 1;
     assert!(ensure_publish_target(&cfg, &dest, &cancel).await.is_err());

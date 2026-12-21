@@ -503,6 +503,20 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     .await
 }
 
+fn retry_publish_target(target: &std::path::Path, kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::PermissionDenied => false,
+        // Windows create_dir_all can report ERROR_ALREADY_EXISTS for a blocked
+        // ancestor. Retry only when the leaf is absent, never on a file or link
+        // occupying the destination itself.
+        ErrorKind::AlreadyExists => target
+            .symlink_metadata()
+            .is_err_and(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)),
+        _ => true,
+    }
+}
+
 /// A sleeping destination can fail the first directory operation. Retry before
 /// the commit boundary, checking the path again after each wake-up.
 async fn ensure_publish_target(
@@ -517,25 +531,21 @@ async fn ensure_publish_target(
         }
         let dir = target.to_owned();
         let roots = cfg.effective_root_dirs();
-        let result = crate::postproc::priority::spawn_blocking(move || {
-            nzbrush_core::sorting::assert_within_allowed_roots(&dir, &roots)?;
-            Ok(std::fs::create_dir_all(&dir)?)
+        let (result, retry) = crate::postproc::priority::spawn_blocking(move || {
+            let result = nzbrush_core::sorting::assert_within_allowed_roots(&dir, &roots)
+                .and_then(|()| std::fs::create_dir_all(&dir).map_err(Into::into));
+            let retry = attempts > 1
+                && matches!(&result, Err(nzbrush_core::error::NzbError::Io(e))
+                    if retry_publish_target(&dir, e.kind()));
+            (result, retry)
         })
         .await
         .map_err(|e| nzbrush_core::error::NzbError::Storage(e.to_string()))?;
-        match result {
-            Err(nzbrush_core::error::NzbError::Io(ref e))
-                if attempts > 1
-                    && !matches!(
-                        e.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
-                    ) =>
-            {
-                attempts -= 1;
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            other => return other,
+        if !retry {
+            return result;
         }
+        attempts -= 1;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
