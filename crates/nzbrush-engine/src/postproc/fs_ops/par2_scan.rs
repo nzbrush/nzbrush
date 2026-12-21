@@ -512,6 +512,20 @@ impl VisitedCheckpoints {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CHAIN_READS_LEFT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Count logical reads independently of the scanner's step budget. Fail immediately
+/// on excess work so a quadratic regression can't run for hours.
+#[cfg(test)]
+pub(in crate::postproc) fn count_par2_chain_reads(path: &Path, limit: u64) -> (bool, u64) {
+    CHAIN_READS_LEFT.set(Some(limit));
+    let detected = is_par2_file_path(path);
+    (detected, limit - CHAIN_READS_LEFT.take().unwrap())
+}
+
 /// Lightweight 64 KiB buffered sequential forward reader for packet headers and tiny EOF tails.
 /// Persists its buffered window in `Par2ScanState` across candidate verifications so adjacent
 /// candidates are served from memory with zero syscalls; any direct `File` access via `file_mut()`
@@ -563,6 +577,15 @@ impl<'a> ChainReader<'a> {
 
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> bool {
         use std::io::{Read, Seek, SeekFrom};
+
+        #[cfg(test)]
+        if let Some(left) = CHAIN_READS_LEFT.take() {
+            assert!(
+                left > 0,
+                "PAR2 chain read limit exceeded at offset {offset}"
+            );
+            CHAIN_READS_LEFT.set(Some(left - 1));
+        }
 
         if out.is_empty() {
             return true;

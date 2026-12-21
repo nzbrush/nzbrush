@@ -15,6 +15,8 @@ pub(super) use fast_copy::{
 pub(super) use fast_copy::{copy_remaining_read_write, try_copy_via_range_fn, RangeCopyOutcome};
 
 pub(super) use par2_scan::collect_intact_prefix_paths_with_summaries;
+#[cfg(test)]
+pub(super) use par2_scan::count_par2_chain_reads;
 pub(crate) use par2_scan::{
     collect_intact_prefix_paths, collect_intact_prefix_paths_for_files, is_par2_file_path,
     is_primary_par2_file_path,

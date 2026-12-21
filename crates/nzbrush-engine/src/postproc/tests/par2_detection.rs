@@ -1552,8 +1552,8 @@ fn par2_detection_rejects_ext4_gpt_btrfs_disk_images() {
 
 #[test]
 fn par2_detection_bounds_over_2m_chained_packets_linear_time() {
+    use super::fs_ops::count_par2_chain_reads;
     use std::io::{Seek, SeekFrom, Write};
-    use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let p_2m = dir.path().join("dc_2m_plus_60000");
@@ -1588,17 +1588,17 @@ fn par2_detection_bounds_over_2m_chained_packets_linear_time() {
         f.write_all(&[0xDEu8; 64]).unwrap();
     }
 
-    let start_dead = nzbrush_test_support::Stopwatch::start();
-
-    let detected_dead = is_par2_file_path(&p_2m);
-    let elapsed_dead = start_dead.elapsed();
+    // The documented file_len / 32 budget allows two logical header reads per
+    // 64-byte packet, including cache hits while checking failed suffixes.
+    let dead_len = std::fs::metadata(&p_2m).unwrap().len();
+    let (detected_dead, dead_reads) = count_par2_chain_reads(&p_2m, dead_len / 32);
     assert!(
         !detected_dead,
         "2,060,000 chained 64-byte PAR2 packets ending in garbage must be rejected"
     );
     assert!(
-        elapsed_dead < Duration::from_secs(3),
-        "2,060,000-packet dead chain must reject in linear time (< 3s debug), took {elapsed_dead:?}"
+        dead_reads > PKT_COUNT as u64,
+        "expected at least one probe per packet plus the garbage tail, got {dead_reads} reads"
     );
 
     // Truncate off the trailing garbage: a valid 2,060,000-packet chain must still be accepted
@@ -1607,16 +1607,13 @@ fn par2_detection_bounds_over_2m_chained_packets_linear_time() {
         let f = std::fs::OpenOptions::new().write(true).open(&p_2m).unwrap();
         f.set_len(valid_end_len).unwrap();
     }
-    let start_valid = nzbrush_test_support::Stopwatch::start();
-
-    let detected_valid = is_par2_file_path(&p_2m);
-    let elapsed_valid = start_valid.elapsed();
+    let (detected_valid, valid_reads) = count_par2_chain_reads(&p_2m, valid_end_len / 32);
     assert!(
         detected_valid,
         "valid 2,060,000-packet zero-prefixed PAR2 chain must still be accepted"
     );
-    assert!(
-        elapsed_valid < Duration::from_secs(3),
-        "valid 2,060,000-packet PAR2 chain must complete in < 3s (debug), took {elapsed_valid:?}"
+    assert_eq!(
+        valid_reads, PKT_COUNT as u64,
+        "valid chain should verify each packet once"
     );
 }
