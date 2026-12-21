@@ -685,11 +685,17 @@ async fn test_set_loglevel_and_get_logs_filtering() {
         .await;
     assert_eq!(enable_audit["status"], true);
 
-    assert_eq!(
-        api.get_status("mode=pause&apikey=super-secret-wrong-key-98765")
-            .await,
-        401
-    );
+    // Other API tests can exhaust the process-wide loopback WARN budget.
+    // Use a dedicated test client so only this rejection can satisfy the assertion.
+    let audit_ip = "203.0.113.44";
+    engine.update_config(|cfg| cfg.xff_trusted_hosts = vec!["127.0.0.1".into()]);
+    let rejected = api
+        .raw_get("mode=pause&apikey=super-secret-wrong-key-98765")
+        .header("x-forwarded-for", audit_ip)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 401);
 
     let _ = api.get_resp("mode=version").await;
     let _ = api.get_resp("mode=pause").await;
@@ -698,14 +704,17 @@ async fn test_set_loglevel_and_get_logs_filtering() {
         .get_json("mode=get_logs&component=api&level=3&limit=200")
         .await;
     let api_entries = api_logs["entries"].as_array().unwrap();
+    let client_field = format!("client_ip={audit_ip}");
     assert!(
         api_entries.iter().any(|e| {
             e["level_name"] == "WARNING"
-                && e["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("status=401") && m.contains("mode=pause"))
+                && e["message"].as_str().is_some_and(|m| {
+                    m.contains(&client_field)
+                        && m.contains("status=401")
+                        && m.contains("mode=pause")
+                })
         }),
-        "expected WARNING auth rejection log entry, got: {api_entries:?}"
+        "expected WARNING for the rejected pause request from {audit_ip}"
     );
     assert!(
         api_entries.iter().all(|e| {
