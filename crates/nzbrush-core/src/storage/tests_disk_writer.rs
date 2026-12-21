@@ -603,9 +603,24 @@ fn disk_writer_offloads_fallback_crc32_without_blocking_concurrent_writes_and_wa
     writer.send(DiskWriteCommand::WriteBatch(batch1)).unwrap();
     writer.send(DiskWriteCommand::WriteBatch(batch2)).unwrap();
 
+    writer
+        .send(DiskWriteCommand::FlushFile {
+            op_id: 9,
+            file_index: 1,
+            close_handle: false,
+        })
+        .unwrap();
     // Both WriteBatch events MUST complete BEFORE File 0's 140ms background CRC32 finishes!
     let ev1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let ev2 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        DiskWriteEvent::OpCompleted {
+            op_id: 9,
+            file_index: 1,
+            outcome: DiskOpOutcome::Flushed { .. }
+        }
+    ));
     match (&ev1, &ev2) {
         (
             DiskWriteEvent::BatchFlushed {

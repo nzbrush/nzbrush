@@ -439,7 +439,7 @@ impl DiskWriteCoordinator {
         let Some(ref writer) = self.writer else {
             return Err(NzbError::Storage("Disk writer already shut down".into()));
         };
-        writer.send(DiskWriteCommand::FlushBarrier {
+        writer.send(DiskWriteCommand::FlushFile {
             op_id,
             file_index: af.file.file_index,
             close_handle: af.deferred_segments > 0,
@@ -933,7 +933,7 @@ impl DiskWriteCoordinator {
                 let Some(ref writer) = self.writer else {
                     return Err(NzbError::Storage("Disk writer already shut down".into()));
                 };
-                writer.send(DiskWriteCommand::FlushBarrier {
+                writer.send(DiskWriteCommand::FlushFile {
                     op_id,
                     file_index,
                     close_handle: false,

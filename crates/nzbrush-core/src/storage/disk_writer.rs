@@ -182,6 +182,13 @@ pub enum DiskWriteEvent {
 
 pub enum DiskWriteCommand {
     WriteBatch(DiskWriteBatch),
+    /// Wait for preceding writes and this file's CRC only.
+    FlushFile {
+        op_id: u64,
+        file_index: usize,
+        close_handle: bool,
+    },
+    /// Global CRC drain, including unrelated files.
     FlushBarrier {
         op_id: u64,
         file_index: usize,
@@ -690,7 +697,8 @@ fn execute_crc_job(
 // Only carry a scheduling hint to the *next* closed window, never a command.
 fn affinity_after_fence(previous: Option<usize>, cmd: &DiskWriteCommand) -> Option<usize> {
     match cmd {
-        DiskWriteCommand::FlushBarrier { file_index, .. }
+        DiskWriteCommand::FlushFile { file_index, .. }
+        | DiskWriteCommand::FlushBarrier { file_index, .. }
         | DiskWriteCommand::CloseFile { file_index, .. } => {
             previous.filter(|last| last != file_index)
         }
@@ -1117,13 +1125,22 @@ fn run_disk_writer_loop<F>(
                 );
             }
 
-            DiskWriteCommand::FlushBarrier {
+            DiskWriteCommand::FlushFile {
+                op_id,
+                file_index,
+                close_handle,
+            }
+            | DiskWriteCommand::FlushBarrier {
                 op_id,
                 file_index,
                 close_handle,
             } => {
                 let started = Instant::now();
-                crc_pool.wait_all();
+                if matches!(cmd, DiskWriteCommand::FlushFile { .. }) {
+                    crc_pool.wait_file(file_index);
+                } else {
+                    crc_pool.wait_all();
+                }
                 let mut file_len = None;
                 if close_handle {
                     if let Some(mut entry) =
