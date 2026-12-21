@@ -656,6 +656,9 @@ impl NzbEngine {
                                 Reading {
                                     signal: Signal::Handles,
                                     writer: disk_coord.timings(),
+                                    decode_permit_active_waiters: decode_budget
+                                        .budget()
+                                        .active_waiters(),
                                     decode_permit_wait_count: decode_budget.budget().wait_stats().0,
                                     decode_permit_wait_conn_sum_us: decode_budget
                                         .budget()
@@ -1150,6 +1153,7 @@ impl NzbEngine {
                         decode_bytes: resident_for_wait,
                         decode_limit: decode_budget.budget().capacity_bytes(),
                         writer: disk_coord.timings(),
+                        decode_permit_active_waiters: decode_budget.budget().active_waiters(),
                         decode_permit_wait_count: decode_budget.budget().wait_stats().0,
                         decode_permit_wait_conn_sum_us: decode_budget.budget().wait_stats().1,
                         disk_p95_ms: telemetry.disk_p95_ms(),

@@ -130,10 +130,15 @@ impl DecodeMemoryBudget {
         )
     }
 
+    /// In-flight waits are visible here before their duration is settled on drop.
+    pub fn active_waiters(&self) -> usize {
+        self.waiter_count.load(Ordering::Acquire)
+    }
+
     /// Largest active blocked reservation demand in bytes, or `0` when no waiters are blocked.
     #[inline]
     pub fn max_waiting_bytes(&self) -> usize {
-        if self.waiter_count.load(Ordering::Acquire) == 0 {
+        if self.active_waiters() == 0 {
             return 0;
         }
         self.waiters
@@ -257,7 +262,11 @@ mod tests {
         let waker = Arc::new(CountingWaker::default());
         let budget = DecodeMemoryBudget::new(64 * 1024, waker.clone());
         assert_eq!(budget.wait_stats(), (0, 0));
-        drop(budget.register_waiter(100));
+        let waiter = budget.register_waiter(100);
+        assert_eq!(budget.active_waiters(), 1);
+        assert_eq!(budget.wait_stats(), (1, 0));
+        drop(waiter);
+        assert_eq!(budget.active_waiters(), 0);
         assert_eq!(budget.wait_stats().0, 1);
         assert_eq!(budget.capacity_bytes(), 64 * 1024);
         assert_eq!(budget.used_bytes(), 0);
