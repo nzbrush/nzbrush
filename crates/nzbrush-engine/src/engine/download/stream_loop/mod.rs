@@ -1874,7 +1874,7 @@ impl NzbEngine {
             && summary.cancelled_items.is_empty()
             && !control.is_stop_sending();
         hedges.reconcile_deferral(&mut summary, drained && segments_missing == 0);
-        tracing::info!(job_id=%job.nzo_id, min_request_limit=pressure.min_limit(), min_refill_percent=pressure.min_refill(), min_spill_threshold_bytes=pressure.min_spill_threshold(), "Stream pressure control");
+        tracing::info!(nzo_id=%job.nzo_id, min_request_limit=pressure.min_limit(), min_refill_percent=pressure.min_refill(), min_spill_threshold_bytes=pressure.min_spill_threshold(), "Stream pressure control");
         telemetry.finish_stream(
             decode_budget.budget().wait_stats(),
             &summary,

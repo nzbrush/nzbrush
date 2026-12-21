@@ -160,15 +160,12 @@ impl DiskWriteCoordinator {
         metrics: Arc<StorageMetrics>,
         fault_probe: StorageFaultProbe,
     ) -> Result<Self> {
-        #[cfg(not(test))]
-        let _ = nzo_id;
-
         let base_io_profile = detect_storage_io_profile(work_dir, cfg.storage_io_profile);
         let write_latency_monitor =
             AdaptiveWriteLatencyMonitor::new(cfg.storage_io_profile, base_io_profile.profile);
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let (previews, sink) = crate::engine::hard_links::pair(cfg, work_dir);
-        let writer = DiskWriter::spawn_with_sink(metrics, Some(fault_probe), move |ev| {
+        let writer = DiskWriter::spawn_for_job(nzo_id, metrics, Some(fault_probe), move |ev| {
             if let (Some(sink), DiskWriteEvent::BatchFlushed { file_index, .. }) = (&sink, &ev) {
                 sink.flushed(*file_index);
             }

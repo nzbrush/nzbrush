@@ -251,6 +251,19 @@ impl DiskWriter {
     where
         F: Fn(DiskWriteEvent) + Send + 'static,
     {
+        Self::spawn_for_job("", metrics, fault_probe, event_sink)
+    }
+
+    pub fn spawn_for_job<F>(
+        nzo_id: &str,
+        metrics: Arc<StorageMetrics>,
+        fault_probe: Option<StorageFaultProbe>,
+        event_sink: F,
+    ) -> Result<Self>
+    where
+        F: Fn(DiskWriteEvent) + Send + 'static,
+    {
+        let job = nzo_id.to_owned();
         let (cmd_tx, cmd_rx) = mpsc::channel::<DiskWriteCommand>();
         let abort_flag = Arc::new(AtomicBool::new(false));
         let write_delay_ms = Arc::new(AtomicU64::new(0));
@@ -266,6 +279,7 @@ impl DiskWriter {
             .name("nzbrush-disk-writer".into())
             .spawn(move || {
                 run_disk_writer_loop(
+                    &job,
                     cmd_rx,
                     metrics,
                     fault_probe,
@@ -873,6 +887,7 @@ fn hdd_window_affinity_reduces_switches_without_reordering_file_batches() {
 
 #[allow(clippy::too_many_arguments)]
 fn run_disk_writer_loop<F>(
+    nzo_id: &str,
     cmd_rx: mpsc::Receiver<DiskWriteCommand>,
     metrics: Arc<StorageMetrics>,
     fault_probe: Option<StorageFaultProbe>,
@@ -903,6 +918,7 @@ fn run_disk_writer_loop<F>(
     let mut queue_hist = super::DiskWriteHistogram::default();
     let mut reservations = Reservations::default();
     let mut service = Duration::ZERO;
+    let mut write_service = Duration::ZERO;
     while let Some(cmd) = next_command(&cmd_rx, &mut ready, preferred) {
         preferred = affinity_after_fence(preferred, &cmd);
         match cmd {
@@ -975,6 +991,7 @@ fn run_disk_writer_loop<F>(
                     }
                 }
 
+                let reserved_before = reservations.elapsed;
                 let entry = match ensure_open_disk_file(
                     &mut reservations,
                     &mut open_files,
@@ -1103,6 +1120,8 @@ fn run_disk_writer_loop<F>(
                 queue_wait += wait;
                 queue_hist.record(wait);
                 service += elapsed;
+                write_service +=
+                    elapsed.saturating_sub(reservations.elapsed.saturating_sub(reserved_before));
                 if last_file
                     .replace(file_index)
                     .is_some_and(|last| last != file_index)
@@ -1416,6 +1435,7 @@ fn run_disk_writer_loop<F>(
         // time blocked behind CRC fences and synthetic slow-disk test delays.
         tracing::info!(
             component = "storage",
+            nzo_id,
             completed_batches,
             file_switches = switches,
             batch_queue_sum_ms = queue_wait.as_millis() as u64,
@@ -1426,6 +1446,7 @@ fn run_disk_writer_loop<F>(
             prealloc_sum_us = reservations.elapsed.as_micros() as u64,
             prealloc_max_ms = reservations.latency.max_ms(),
             prealloc_p95_ms = reservations.latency.p95_ms(),
+            batch_service_excl_prealloc_ms = write_service.as_millis() as u64,
             batch_service_sum_ms = service.as_millis() as u64,
             "Disk writer batch timings"
         );
