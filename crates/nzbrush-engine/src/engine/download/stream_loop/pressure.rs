@@ -34,8 +34,8 @@ impl Pressure {
             min_spill: capacity / 4 * 3,
         }
     }
-    pub(super) fn due(&self, now: Duration) -> bool {
-        now.saturating_sub(self.last) >= Duration::from_millis(100)
+    pub(super) fn next_due(&self) -> Duration {
+        self.last.saturating_add(Duration::from_millis(100))
     }
     pub(super) fn sample(
         &mut self,
@@ -184,6 +184,18 @@ fn a_long_wait_without_arrivals_cannot_raise_the_spill_watermark() {
         );
         assert!(p.spill_budget(cap) <= prev);
         assert!(p.spill_budget(cap) < cap);
+    }
+    assert!(p.limit() < 512);
+}
+
+#[test]
+fn next_deadline_tracks_off_phase_network_events() {
+    let mut p = Pressure::new(Duration::ZERO, 512, 32, 64 << 20);
+    for us in [100_300, 200_300, 300_300] {
+        let at = Duration::from_micros(us);
+        assert!(at >= p.next_due());
+        p.sample(at, 0, 64 << 20, 64 << 20, 0, (1, true));
+        assert_eq!(p.next_due(), at + Duration::from_millis(100));
     }
     assert!(p.limit() < 512);
 }

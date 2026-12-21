@@ -376,13 +376,15 @@ impl NzbEngine {
         let mut corrupt_warns = CorruptWarnTracker::new(job.nzo_id.clone());
         let pause_drain_grace = self.pause_drain_grace();
         let mut pause_drain_started_at: Option<Instant> = None;
-        let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
-        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Wake at the same deadline as event-driven sampling. A separate interval
+        // can arrive just before the next sample and silently skip a whole period.
+        let poll_tick = tokio::time::sleep_until((dl_start + pressure.next_due()).into());
+        tokio::pin!(poll_tick);
 
         let mut last_space_check = Instant::now();
         loop {
             let now = dl_start.elapsed();
-            if pressure.due(now) {
+            if now >= pressure.next_due() {
                 let queued = disk_coord.queue_budget(false).queued_bytes;
                 pressure.sample(
                     now,
@@ -396,6 +398,9 @@ impl NzbEngine {
                     ),
                 );
                 decode_budget.set_refill_percent(pressure.refill_percent());
+                poll_tick
+                    .as_mut()
+                    .reset((dl_start + pressure.next_due()).into());
             }
             let wire_max_inflight = pressure.limit();
             if floor != 0
@@ -1212,7 +1217,7 @@ impl NzbEngine {
                     {
                         StepEvent::Tick
                     }
-                    _ = poll_tick.tick() => StepEvent::Tick,
+                    _ = &mut poll_tick => StepEvent::Tick,
                 }
             };
             telemetry.record(TelemetryEvent::SelectWait(select_started.elapsed()));
