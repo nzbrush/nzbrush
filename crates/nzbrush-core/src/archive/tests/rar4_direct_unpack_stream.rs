@@ -8,6 +8,7 @@ use super::rar::{
 };
 use super::*;
 use ring::digest::{digest, SHA256};
+use std::time::Duration;
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     digest(&SHA256, data).as_ref().try_into().unwrap()
@@ -1544,10 +1545,35 @@ fn test_late_par2_backfill_buffer_o1_caps_overwrite_and_fifo_backfill() {
     );
 }
 
+const DIRECT_UNPACK_SCALING_LIMIT: f64 = 14.0;
+
+fn direct_unpack_scaling_ratio(
+    before: [Duration; 4],
+    large: Duration,
+    after: [Duration; 4],
+) -> f64 {
+    // Reject isolated stalls on either side, then interpolate the cost of a
+    // 512-file unpack at the midpoint of the 4096-file measurement.
+    let median = |mut times: [Duration; 4]| {
+        times.sort_unstable();
+        (times[1] + times[2]) / 2
+    };
+    large.div_duration_f64((median(before) + median(after)) / 2)
+}
+
+#[test]
+fn direct_unpack_scaling_distinguishes_io_drift_from_quadratic_growth() {
+    let fast = Duration::from_millis(10);
+    let slow = fast * 2;
+    let before = [fast, fast, Duration::from_secs(1), fast];
+    let after = [slow; 4];
+    // Even the slower linear run must pass, and the faster quadratic run must fail.
+    assert!(direct_unpack_scaling_ratio(before, slow * 8, after) < DIRECT_UNPACK_SCALING_LIMIT);
+    assert!(direct_unpack_scaling_ratio(before, fast * 64, after) >= DIRECT_UNPACK_SCALING_LIMIT);
+}
+
 #[test]
 fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
-    use std::time::Duration;
-
     const FILE_LEN: usize = 1024;
     const COUNTS: [usize; 4] = [512, 1024, 2048, 4096];
 
@@ -1566,7 +1592,7 @@ fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
         })
         .collect();
 
-    let measure_format = |is_rar5: bool| -> Vec<(usize, Duration)> {
+    let measure_format = |is_rar5: bool| {
         let label = if is_rar5 { "RAR5" } else { "RAR4" };
         // Pre-build the 512..4096 single-volume stored archives once so timing isolates DirectUnpacker.
         let build_tmp = tempdir().unwrap();
@@ -1593,61 +1619,60 @@ fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
             assert_eq!(warm_du.finish().unwrap().extracted_files.len(), COUNTS[0]);
         }
 
-        let mut best_timings = Vec::new();
-        for attempt in 0..2 {
+        let measure = |verify_payloads: bool| {
             let run_tmp = tempdir().unwrap();
-            let mut timings = Vec::with_capacity(COUNTS.len());
-            for &(n, ref vol_path) in &built_vols {
-                let unpack_dir = run_tmp.path().join(format!("unpack_{n}"));
+            let unpack = |idx: usize, unpack_dir: PathBuf| {
+                let (n, vol_path) = &built_vols[idx];
                 let t0 = nzbrush_test_support::Stopwatch::start();
-
-                let mut du = DirectUnpacker::new(unpack_dir.clone(), false);
+                let mut du = DirectUnpacker::new(unpack_dir, false);
                 assert!(du.feed_volume(vol_path).unwrap());
                 let rep = du.finish().expect("DirectUnpacker must finish cleanly");
                 let elapsed = t0.elapsed();
-                assert_eq!(rep.extracted_files.len(), n);
+                assert_eq!(rep.extracted_files.len(), *n);
+                elapsed
+            };
+            let t1024 = unpack(1, run_tmp.path().join("unpack_1024"));
+            let t2048 = unpack(2, run_tmp.path().join("unpack_2048"));
 
-                if n == max_n && attempt == 0 {
-                    // Verify all 4,096 extracted files match their exact 1 KiB payloads.
-                    for check_idx in 0..max_n {
-                        let out_p = unpack_dir.join(&names[check_idx]);
-                        assert_eq!(
-                            std::fs::read(&out_p).unwrap(),
-                            payloads[check_idx],
-                            "{label} mismatch at file {check_idx}"
-                        );
-                    }
+            // Match the large run's total file count with independent small unpacks.
+            // Bracket it so a change in filesystem throughput doesn't favor the small run.
+            let sample_small = |side: &str| {
+                std::array::from_fn(|i| unpack(0, run_tmp.path().join(format!("{side}_{i}"))))
+            };
+            let unpack_dir = run_tmp.path().join("unpack_4096");
+            let before = sample_small("before");
+            let t4096 = unpack(3, unpack_dir.clone());
+            let after = sample_small("after");
+
+            if verify_payloads {
+                for check_idx in 0..max_n {
+                    let out_p = unpack_dir.join(&names[check_idx]);
+                    assert_eq!(
+                        std::fs::read(&out_p).unwrap(),
+                        payloads[check_idx],
+                        "{label} mismatch at file {check_idx}"
+                    );
                 }
-                timings.push((n, elapsed));
             }
-            let ratio = timings[3].1.as_secs_f64() / timings[0].1.as_secs_f64().max(1e-6);
-            best_timings = timings;
-            if ratio < 14.0 {
-                break;
-            }
+            let ratio = direct_unpack_scaling_ratio(before, t4096, after);
+            eprintln!(
+                "[P2-03 DirectUnpacker {label} 1KiB scaling] 1024={t1024:.2?}, 2048={t2048:.2?}, \
+                 512 before={before:.2?}, 4096={t4096:.2?}, 512 after={after:.2?} (4096/512 = {ratio:.2}x)"
+            );
+            ratio
+        };
+        let mut ratio = measure(true);
+        if ratio >= DIRECT_UNPACK_SCALING_LIMIT {
+            ratio = measure(false);
         }
-        let summary: Vec<String> = best_timings
-            .iter()
-            .map(|(n, d)| format!("{n}={:.2}ms", d.as_secs_f64() * 1000.0))
-            .collect();
-        let ratio_4096_512 =
-            best_timings[3].1.as_secs_f64() / best_timings[0].1.as_secs_f64().max(1e-6);
-        eprintln!(
-            "[P2-03 DirectUnpacker {label} 1KiB scaling] {} (4096/512 = {:.2}x)",
-            summary.join(", "),
-            ratio_4096_512
-        );
         assert!(
-            ratio_4096_512 < 14.0,
-            "{label} DirectUnpacker 4096 vs 512 1KiB scaling regressed quadratically: {} (ratio {:.2}x >= 14.0x)",
-            summary.join(", "),
-            ratio_4096_512
+            ratio < DIRECT_UNPACK_SCALING_LIMIT,
+            "{label} DirectUnpacker 4096 vs 512 1KiB scaling regressed: {ratio:.2}x >= {DIRECT_UNPACK_SCALING_LIMIT}x"
         );
-        best_timings
     };
 
-    let _rar4_timings = measure_format(false);
-    let _rar5_timings = measure_format(true);
+    measure_format(false);
+    measure_format(true);
 }
 
 #[test]
