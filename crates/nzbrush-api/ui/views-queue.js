@@ -6,7 +6,8 @@
   const { postAndRefresh, syncCatFilter, openCatFilterMenu, cssEsc, isPasswordFailure } = SHARED;
 
   let lastQueueBodyHtml = null;
-  let lastFilesBodyHtml = null;
+  let lastFilesLayout = null;
+  let lastFileProgress = [];
   const selectedQueueMeta = new Map();
   let activeQueueDrag = null;
   let pendingQueueRenderAfterDrag = false;
@@ -475,6 +476,26 @@
     const tbody = document.getElementById("files-body");
     const files = st.openFilesData || [];
     if (!tbody) return;
+    // Preserve row controls, selected filenames and keyboard focus on progress
+    // ticks. Rebuild only if the order, labels or available actions changed.
+    const layout = JSON.stringify([I18N.renderKey(), !!pendingFileEdit, !!st.openFilesData,
+      files.map(f => [f.nzf_id, f.filename, f.bytes, f.editable, f.status, f.paused,
+        f.is_par2_recovery, !!supportsFileAction(f, "retry")])]);
+    const progress = files.map(f => [I18N.formatBytes(f.bytes_left), fileStatus(f)]);
+    if (layout === lastFilesLayout && tbody.rows?.length === files.length) {
+      files.forEach((f, idx) => {
+        const cells = tbody.rows[idx].cells;
+        const select = cells[0].firstElementChild;
+        const checked = st.selectedFileIds.has(f.nzf_id);
+        if (select.checked !== checked) select.checked = checked;
+        if (lastFileProgress[idx][0] !== progress[idx][0]) cells[3].textContent = progress[idx][0];
+        if (lastFileProgress[idx][1] !== progress[idx][1]) cells[4].firstElementChild.innerHTML = progress[idx][1];
+      });
+      lastFileProgress = progress;
+      return;
+    }
+    const focused = document.activeElement;
+    const focus = focused && tbody.contains?.(focused) ? focused.dataset : null;
     const nextFilesHtml = !files.length
       ? `<tr><td colspan="6" class="muted">${esc(I18N.t(st.openFilesData ? "No active files for this job." : "loading"))}</td></tr>`
       : files
@@ -491,8 +512,8 @@
                 <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="f-select" ${!f.editable || pendingFileEdit ? "disabled" : ""} data-nzf-id="${esc(f.nzf_id)}" aria-label="${esc(I18N.t("Select"))} ${esc(f.filename)}" ${checked ? "checked" : ""} /></td>
                 <td data-label="${esc(I18N.t("Filename"))}" class="mono">${esc(f.filename)}</td>
                 <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.bytes))}</td>
-                <td data-label="${esc(I18N.t("transferRemaining"))}">${esc(I18N.formatBytes(f.bytes_left))}</td>
-                <td data-label="${esc(I18N.t("metricStatus"))}"><div class="file-progress">${fileStatus(f)}</div></td>
+                <td data-label="${esc(I18N.t("transferRemaining"))}">${esc(progress[idx][0])}</td>
+                <td data-label="${esc(I18N.t("metricStatus"))}"><div class="file-progress">${progress[idx][1]}</div></td>
                 <td data-label="${esc(I18N.t("Actions"))}">
                   <div class="action-group">
                     ${action("pause", "Pause")}${action("resume", "Resume")}
@@ -505,9 +526,16 @@
             `;
           })
           .join("");
-    if (nextFilesHtml !== lastFilesBodyHtml) {
-      lastFilesBodyHtml = nextFilesHtml;
-      tbody.innerHTML = nextFilesHtml;
+    tbody.innerHTML = nextFilesHtml;
+    lastFilesLayout = layout;
+    lastFileProgress = progress;
+    // A sibling finishing can change the action set. Follow the same file
+    // and action only if focus was already inside this table.
+    if (focus?.nzfId || focus?.nzf) {
+      const selector = focus.nzfId
+        ? `input[data-nzf-id="${cssEsc(focus.nzfId)}"]`
+        : `button[data-f-act="${cssEsc(focus.fAct)}"][data-nzf="${cssEsc(focus.nzf)}"]`;
+      tbody.querySelector(selector)?.focus({ preventScroll: true });
     }
   }
 
@@ -1173,7 +1201,8 @@
   SHARED.registerReset(() => {
     pendingFileEdit = null;
     lastQueueBodyHtml = null;
-    lastFilesBodyHtml = null;
+    lastFilesLayout = null;
+    lastFileProgress = [];
     activeQueueDrag = null;
     pendingQueueRenderAfterDrag = false;
     selectedQueueMeta.clear();

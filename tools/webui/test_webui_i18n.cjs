@@ -2749,6 +2749,15 @@ test("queue file controls show verified parts and discard stale selections", () 
   assert.equal(getEl("btn-files-resume").disabled, false);
   assert.equal(getEl("btn-files-pause").disabled, true);
   assert.equal(getEl("btn-files-delete-sel").disabled, true);
+  const cells = [{ firstElementChild: { checked: true } }, {}, {}, {}, { firstElementChild: {} }];
+  body.rows = [{ cells }];
+  const markup = body.innerHTML;
+  file.segments_verified++;
+  file.bytes_left = 123;
+  window.NZB_VIEWS_MAIN.renderQueue();
+  assert.equal(body.innerHTML, markup);
+  assert.match(cells[4].firstElementChild.innerHTML, /Verified parts: 3\/7/);
+  assert.match(cells[3].textContent, /123/);
   file.editable = false;
   window.NZB_VIEWS_MAIN.renderQueue();
   assert.doesNotMatch(body.innerHTML, /data-f-act=/);
