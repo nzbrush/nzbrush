@@ -1654,5 +1654,9 @@
   "The queue and other tests must be idle.": "Wacht tot downloads, nabewerking en tests klaar zijn.",
   "Partial sample": "Gedeeltelijke meting",
   "Test stopped": "Test gestopt",
-  "No usable articles. Check server availability and retention.": "Geen bruikbare artikelen. Controleer de servers en bewaartermijn."
+  "No usable articles. Check server availability and retention.": "Geen bruikbare artikelen. Controleer de servers en bewaartermijn.",
+  "Scanning for PAR2 blocks": "Zoeken naar PAR2-blokken",
+  "Rebuilding files": "Bestanden reconstrueren",
+  "Current step": "Huidige stap",
+  "Stage elapsed: {time}": "Verstreken tijd in deze fase: {time}"
 }

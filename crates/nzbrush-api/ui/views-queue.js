@@ -164,6 +164,18 @@
     const prefs = window.NZB_PREFS.get();
     const tbody = document.getElementById("queue-body");
     const summaryEl = document.getElementById("queue-summary");
+    const live = document.getElementById("queue-postproc");
+    if (live) {
+      const rows = q?.postproc_progress || [];
+      live.hidden = !rows.length;
+      live.innerHTML = rows.map(({ filename, progress }) => `
+        <div class="pp-live-item">
+          <div class="pp-job"><span class="pill info">${esc(I18N.stageLabel(progress.stage))}</span>
+            <strong dir="auto">${esc(filename)}</strong>
+          </div>
+          <div class="pp-readout">${SHARED.postprocReadout(progress)}</div>
+        </div>`).join("");
+    }
     const pagerEl = document.getElementById("queue-pager");
     const selBar = document.getElementById("queue-selection-bar");
 
@@ -284,6 +296,12 @@
                 else if (!unknownTotal && !s.rate && !q.paused && !q.quota_paused && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = I18N.formatEta(s.timeleft, q.etaSampleMs);
                 else if (activity === "Downloading" && (!s.rate || s.rate.etaBps != null)) etaText = I18N.t("etaUnknown");
               }
+              if (s.postproc_progress) {
+                // Recovery-volume fetching is a post-processing batch. The
+                // ordinary queue's ETA would include unrelated reserve volumes.
+                etaText = Number.isFinite(s.postproc_progress.eta_secs)
+                  ? I18N.formatEta(s.postproc_progress.eta_secs, q.etaSampleMs) : "";
+              }
               const prio = String(s.priority || "Normal");
               const prioHtml = prio !== "Normal" && prio !== "Paused" ? ` <span class="pill">${esc(I18N.priority(prio))}</span>` : "";
               const labelsHtml = (s.labels || []).map((l) => `<span class="pill warn">${esc(l)}</span>`).join(" ");
@@ -329,6 +347,7 @@
                   <td data-label="${esc(I18N.t("Category"))}"${s.cat && s.cat !== "*" ? "" : ` class="cell-empty"`}>${cat}</td>
                   <td data-label="${esc(I18N.t("Progress"))}">
                     <div>${esc(progressText)}</div>
+                    ${Number.isFinite(s.postproc_progress?.bytes_per_sec) ? `<div class="muted">${esc(I18N.formatSpeed(s.postproc_progress.bytes_per_sec))}</div>` : ""}
                     ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
                     ${activity === "Downloading" && speed !== "—" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
                     ${downloadHealthHtml(s.download_health)}

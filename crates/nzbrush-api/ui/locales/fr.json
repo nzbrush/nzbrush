@@ -1654,5 +1654,9 @@
   "The queue and other tests must be idle.": "Attendez la fin des téléchargements, du post-traitement et des tests.",
   "Partial sample": "Échantillon partiel",
   "Test stopped": "Test arrêté",
-  "No usable articles. Check server availability and retention.": "Aucun article utilisable. Vérifiez les serveurs et la rétention."
+  "No usable articles. Check server availability and retention.": "Aucun article utilisable. Vérifiez les serveurs et la rétention.",
+  "Scanning for PAR2 blocks": "Recherche de blocs PAR2",
+  "Rebuilding files": "Reconstruction des fichiers",
+  "Current step": "Étape en cours",
+  "Stage elapsed: {time}": "Temps écoulé dans cette phase : {time}"
 }

@@ -1654,5 +1654,9 @@
   "The queue and other tests must be idle.": "Дождитесь завершения загрузок, обработки и других тестов.",
   "Partial sample": "Неполная выборка",
   "Test stopped": "Тест остановлен",
-  "No usable articles. Check server availability and retention.": "Нет доступных частей. Проверьте серверы и срок хранения."
+  "No usable articles. Check server availability and retention.": "Нет доступных частей. Проверьте серверы и срок хранения.",
+  "Scanning for PAR2 blocks": "Поиск блоков PAR2",
+  "Rebuilding files": "Восстановление файлов",
+  "Current step": "Текущий шаг",
+  "Stage elapsed: {time}": "Прошло на этом этапе: {time}"
 }

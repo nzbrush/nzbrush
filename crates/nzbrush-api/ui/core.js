@@ -913,6 +913,7 @@
     // Immediately wipe sensitive DOM regions so no stale data from previous identity remains
     for (const id of [
       "queue-body",
+      "queue-postproc",
       "history-body",
       "search-body",
       "files-body",
@@ -2530,6 +2531,10 @@
     if (!prev) return;
     if (snap.config_revision !== prev.config_revision || snap.pending_restart !== prev.pending_restart) {
       sseChanges.add("config");
+    }
+    if (snap.pp_tick !== prev.pp_tick && snap.pp_running) {
+      if (state.route.tab === "queue") sseChanges.add("queue");
+      if (state.route.tab === "history" && state.history?.slots?.some(s => s.loaded)) sseChanges.add("history");
     }
     if (snap.history_seq !== prev.history_seq || snap.pp_running !== prev.pp_running ||
         (snap.pp_running && snap.state_seq !== prev.state_seq)) {

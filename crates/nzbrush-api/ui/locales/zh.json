@@ -1654,5 +1654,9 @@
   "The queue and other tests must be idle.": "请等下载、后处理和其他测速结束后再试。",
   "Partial sample": "样本不足，显示实测结果",
   "Test stopped": "测速已停止",
-  "No usable articles. Check server availability and retention.": "未取到可用分段，请检查服务商连接与文章保留时间。"
+  "No usable articles. Check server availability and retention.": "未取到可用分段，请检查服务商连接与文章保留时间。",
+  "Scanning for PAR2 blocks": "扫描 PAR2 数据块",
+  "Rebuilding files": "重建文件",
+  "Current step": "当前步骤",
+  "Stage elapsed: {time}": "本阶段已用时 {time}"
 }

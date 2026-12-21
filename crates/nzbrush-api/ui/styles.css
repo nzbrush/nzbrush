@@ -1672,6 +1672,35 @@ tbody tr.selected-row:hover {
   background: var(--row-selected);
 }
 
+/* Live post-processing uses the active theme's meter and status tokens.
+   The name and the measurements share a row until the card itself narrows. */
+#queue-postproc { container-type: inline-size; }
+.pp-live-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+  align-items: center;
+  gap: .5rem 1.25rem;
+  padding: .65rem 0;
+  border-block-end: 1px solid var(--border);
+}
+.pp-job, .pp-stats {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .25rem .8rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pp-job strong { flex: 1 1 12rem; min-width: 0; }
+.pp-readout { min-width: 0; font-variant-numeric: tabular-nums; }
+.pp-readout .progress-bar { min-width: 0; }
+.pp-stats, .pp-elapsed { font-size: .9em; }
+.pp-stats strong { color: var(--accent); }
+#history-body .pp-readout { margin-block-start: .4rem; }
+@container (max-width: 48rem) {
+  .pp-live-item { grid-template-columns: minmax(0, 1fr); }
+}
+
 .progress-bar {
   width: 100%;
   min-width: 72px;

@@ -2754,3 +2754,30 @@ test("queue file controls show verified parts and discard stale selections", () 
   assert.doesNotMatch(body.innerHTML, /data-f-act=/);
   assert.equal(getEl("btn-files-resume").disabled, true);
 });
+
+test("post-processing reports measured work only and clears finished claims", () => {
+  const { window, getEl } = createWebUiHarness();
+  const st = window.NZB_APP.state;
+  st.authStatus = "authenticated";
+  getEl("panel-queue").hidden = false;
+  const p = { stage: "Repairing", operation: "repair", done_bytes: 1024, total_bytes: 4096, percentage: 25, bytes_per_sec: 512, eta_secs: 6, elapsed_ms: 2000 };
+  st.queue = { slots: [], pp_running: 1, postproc_progress: [{ filename: "test<one>", progress: p }] };
+  const live = getEl("queue-postproc");
+  window.NZB_VIEWS_MAIN.renderQueue();
+  assert.match(live.innerHTML, /test&lt;one&gt;/);
+  assert.match(live.innerHTML, /Repairing/);
+  assert.match(live.innerHTML, /25%/);
+  assert.match(live.innerHTML, /512 B\/s/);
+  assert.match(live.innerHTML, /ETA 6s/);
+  Object.assign(p, { bytes_per_sec: 0, eta_secs: null });
+  window.NZB_VIEWS_MAIN.renderQueue();
+  assert.doesNotMatch(live.innerHTML, /ETA/);
+  Object.assign(p, { stage: "RunningScript", operation: null });
+  window.NZB_VIEWS_MAIN.renderQueue();
+  assert.doesNotMatch(live.innerHTML, /%|B\/s|ETA/);
+  assert.match(live.innerHTML, /Stage elapsed: 2s/);
+  st.queue = { slots: [] };
+  window.NZB_VIEWS_MAIN.renderQueue();
+  assert.equal(live.hidden, true);
+  assert.equal(live.innerHTML, "");
+});

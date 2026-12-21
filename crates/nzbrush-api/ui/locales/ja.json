@@ -1654,5 +1654,9 @@
   "The queue and other tests must be idle.": "ダウンロード、後処理、他のテストの完了を待ってください。",
   "Partial sample": "サンプル不足（実測値）",
   "Test stopped": "テスト停止",
-  "No usable articles. Check server availability and retention.": "有効なパートがありません。サーバーの接続と保存期間を確認してください。"
+  "No usable articles. Check server availability and retention.": "有効なパートがありません。サーバーの接続と保存期間を確認してください。",
+  "Scanning for PAR2 blocks": "PAR2 ブロックをスキャン中",
+  "Rebuilding files": "ファイルを再構築中",
+  "Current step": "現在のステップ",
+  "Stage elapsed: {time}": "この段階の経過時間：{time}"
 }

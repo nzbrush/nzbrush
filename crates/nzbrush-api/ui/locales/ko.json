@@ -1654,5 +1654,9 @@
   "The queue and other tests must be idle.": "다운로드, 후처리 및 다른 테스트가 끝날 때까지 기다리세요.",
   "Partial sample": "일부 샘플 측정",
   "Test stopped": "테스트 중지됨",
-  "No usable articles. Check server availability and retention.": "사용 가능한 조각이 없습니다. 서버 연결과 보존 기간을 확인하세요."
+  "No usable articles. Check server availability and retention.": "사용 가능한 조각이 없습니다. 서버 연결과 보존 기간을 확인하세요.",
+  "Scanning for PAR2 blocks": "PAR2 블록 검색 중",
+  "Rebuilding files": "파일 재구성 중",
+  "Current step": "현재 단계",
+  "Stage elapsed: {time}": "단계 경과 시간: {time}"
 }

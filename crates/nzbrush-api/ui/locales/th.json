@@ -1654,5 +1654,9 @@
   "The queue and other tests must be idle.": "รอให้ดาวน์โหลด ประมวลผล และทดสอบอื่น ๆ เสร็จก่อน",
   "Partial sample": "ตัวอย่างไม่ครบ",
   "Test stopped": "หยุดทดสอบแล้ว",
-  "No usable articles. Check server availability and retention.": "ไม่มีส่วนที่ใช้ได้ ตรวจสอบการเชื่อมต่อเซิร์ฟเวอร์และระยะเวลาเก็บข้อมูล"
+  "No usable articles. Check server availability and retention.": "ไม่มีส่วนที่ใช้ได้ ตรวจสอบการเชื่อมต่อเซิร์ฟเวอร์และระยะเวลาเก็บข้อมูล",
+  "Scanning for PAR2 blocks": "กำลังสแกนหาบล็อก PAR2",
+  "Rebuilding files": "กำลังสร้างไฟล์ใหม่",
+  "Current step": "ขั้นตอนปัจจุบัน",
+  "Stage elapsed: {time}": "เวลาที่ใช้ในขั้นตอนนี้: {time}"
 }

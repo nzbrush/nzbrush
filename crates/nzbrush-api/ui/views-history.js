@@ -371,6 +371,7 @@
                       <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron"/></svg><span class="job-title">${name}</span>
                     </button>
                     ${isFailed && item.fail_message ? `<div class="field-error">${esc(item.fail_message)}</div>` : ""}
+                    ${isActive && item.postproc_progress ? `<div class="pp-readout" data-pp-id="${esc(item.nzo_id)}"></div>` : ""}
                     ${inlinePwHtml}
                   </td>
                   <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ` <span class="pill">${esc(I18N.t("Archived"))}</span>` : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}${isActive && item.action_line ? `<div class="muted">${esc(item.action_line)}</div>` : ""}</td>
@@ -411,6 +412,10 @@
         });
         inlinePw.restoreSelection(tbody, savedPwSel);
       }
+      // A progress tick must not replace a row, steal focus or close details.
+      tbody.querySelectorAll("[data-pp-id]").forEach(el => {
+        el.innerHTML = SHARED.postprocReadout(slotById.get(el.dataset.ppId)?.postproc_progress);
+      });
     }
 
     if (pagerEl) {

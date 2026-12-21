@@ -14,6 +14,33 @@
   };
   void MODES;
 
+  // Work resets for each pass or archive set. Never show it as the percentage
+  // of an entire job, or turn an unknown denominator into a 0% bar.
+  function postprocReadout(p) {
+    if (!p) return "";
+    const step = {
+      scan: I18N.t("Scanning for PAR2 blocks"),
+      rebuild: I18N.t("Rebuilding files"),
+      hash: "MD5",
+      fetch: I18N.stageLabel("Fetching"),
+    }[p.operation] || I18N.t("Current step");
+    const elapsed = I18N.t("Stage elapsed: {time}", { time: I18N.formatDuration(p.elapsed_ms / 1000) });
+    if (!p.operation) return `<div class="muted pp-elapsed">${esc(elapsed)}</div>`;
+    const pct = Number.isFinite(p.percentage) && p.total_bytes > 0 ? Math.min(100, Math.max(0, p.percentage)) : null;
+    const sizes = [I18N.formatBytes(p.done_bytes)];
+    if (pct != null) sizes.push(I18N.formatBytes(p.total_bytes));
+    const speed = Number.isFinite(p.bytes_per_sec) ? I18N.formatSpeed(p.bytes_per_sec) : "";
+    const eta = pct != null && p.bytes_per_sec > 0 && Number.isFinite(p.eta_secs)
+      ? `${I18N.etaLabel()} ${I18N.formatEta(p.eta_secs)}` : "";
+    const percent = pct == null ? "" : `<strong>${esc(pct.toLocaleString(I18N.locale(), { maximumFractionDigits: 1 }))}%</strong>`;
+    return `<div class="pp-stats" title="${esc(elapsed)}">
+      <span>${esc(step)} ${percent}</span>
+      <span class="muted">${esc(sizes.join(" / "))}</span>
+      ${speed ? `<span>${esc(speed)}</span>` : ""}
+      ${eta ? `<span>${esc(eta)}</span>` : ""}
+    </div>${pct == null ? "" : `<div class="progress-bar" aria-hidden="true"><div class="progress-fill" style="width:${pct}%"></div></div>`}`;
+  }
+
   function setMetric(el, text, show) {
     if (!el) return;
     const tile = el.closest(".metric");
@@ -947,6 +974,7 @@
   window.addEventListener("DOMContentLoaded", bindShellControls);
   window.addEventListener("DOMContentLoaded", bindGlobalNzbDrop);
   window.NZB_VIEWS_SHARED = {
+    postprocReadout,
     postAndRefresh,
     syncCatFilter,
     openCatFilterMenu,
