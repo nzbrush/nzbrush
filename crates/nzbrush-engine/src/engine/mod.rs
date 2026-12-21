@@ -818,6 +818,12 @@ impl NzbEngine {
             .collect()
     }
 
+    fn has_active_workers(&self) -> bool {
+        self.active_download_workers.load(Ordering::SeqCst) > 0
+            || self.active_postproc_workers.load(Ordering::SeqCst) > 0
+            || self.nntp_benchmark.running()
+    }
+
     /// Progress belongs to a specific claim, never to a filename or a recycled job ID.
     pub fn postproc_progress(
         &self,

@@ -57,12 +57,6 @@ impl NzbEngine {
         }
     }
 
-    fn has_active_workers(&self) -> bool {
-        self.active_download_workers.load(Ordering::SeqCst) > 0
-            || self.active_postproc_workers.load(Ordering::SeqCst) > 0
-            || self.nntp_benchmark.running()
-    }
-
     /// Wait up to `timeout` for all active download AND post-processing workers to finish
     /// flushing article cache, completing in-flight post-processing, and committing SQLite state
     /// after `request_shutdown()`.

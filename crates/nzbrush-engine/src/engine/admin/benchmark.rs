@@ -105,6 +105,7 @@ impl Drop for Run {
             self.report.state = "interrupted";
         }
         self.engine.nntp_benchmark.publish(&self.report);
+        self.engine.flush_done_notify.notify_waiters();
         self.engine.queue_notify.notify_waiters();
     }
 }
@@ -396,11 +397,13 @@ mod tests {
     async fn finished(engine: &NzbEngine, id: &str) -> NntpBenchmarkReport {
         tokio::time::timeout(Duration::from_secs(6), async {
             loop {
+                // Arm before reading so a fast completion cannot race the waiter.
+                let finished = engine.wait_queue_notify();
                 let r = engine.nntp_benchmark_report(id, false).unwrap();
                 if r.state != "running" {
                     return r;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                finished.await;
             }
         })
         .await
