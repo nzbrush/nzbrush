@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod episodes;
 mod metadata;
 mod template;
 
@@ -629,6 +630,12 @@ pub fn normalize_name(name: &str, cfg: &Config) -> String {
 /// Parsed media title metadata for sorting templates.
 #[derive(Debug, Clone)]
 pub enum ParsedMedia {
+    /// Multi-episode file or explicit absolute numbering without a season.
+    Episodes {
+        show: String,
+        season: Option<u32>,
+        episodes: Vec<u32>,
+    },
     Tv {
         show: String,
         season: u32,
@@ -656,6 +663,17 @@ fn parse_standard_name(input: &str) -> Option<ParsedMedia> {
     static TV_PACK_RE: OnceLock<Regex> = OnceLock::new();
     static DATE_RE: OnceLock<Regex> = OnceLock::new();
     static MOVIE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let numbered = episodes::numbered(input);
+    if matches!(
+        numbered,
+        Some(ParsedMedia::Episodes {
+            season: Some(_),
+            ..
+        })
+    ) {
+        return numbered;
+    }
 
     let tv_ep = TV_EP_RE.get_or_init(|| {
         Regex::new(
@@ -696,6 +714,10 @@ fn parse_standard_name(input: &str) -> Option<ParsedMedia> {
             episode: None,
             ep_title: String::new(),
         });
+    }
+
+    if numbered.is_some() {
+        return numbered;
     }
 
     let date_re = DATE_RE.get_or_init(|| {

@@ -244,6 +244,14 @@ pub(super) fn handle_preview_sorting(
             "episode": episode,
             "ep_title": ep_title,
         }),
+        ParsedMedia::Episodes {
+            show,
+            season,
+            episodes,
+        } => json!({
+            "type": "tv", "show":show, "season":season, "episodes":episodes,
+            "episode":episodes.first(), "ep_title":"",
+        }),
         ParsedMedia::Date {
             show,
             year,

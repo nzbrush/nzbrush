@@ -6,32 +6,22 @@ use std::sync::LazyLock;
 // A pack may contain short episode filenames with a different release name or
 // just an episode marker. Keep the job's show and season for the entire pack.
 pub(super) fn media_for_sort(names: &Names<'_>, season_sorting: bool) -> Option<ParsedMedia> {
-    let job = names.job.raw;
     let file = names.file.raw;
-    static MULTI: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)^(.+?)[. _-]+(?:s([0-9]{1,2})e|([0-9]{1,2})x)",
-            r"[0-9]{1,3}(?:-e?|e)[0-9]{1,3}(?:e|[. _-]|$)"
-        ))
-        .unwrap()
-    });
-    let parsed = if let Some(c) = MULTI.captures(job) {
-        Some(ParsedMedia::Tv {
-            show: super::clean_title(&c[1]),
-            season: c.get(2).or_else(|| c.get(3))?.as_str().parse().ok()?,
-            episode: None,
-            ep_title: String::new(),
-        })
-    } else {
-        names.job.parse()
-    };
+    let parsed = names.job.parse();
     match parsed {
-        Some(ParsedMedia::Tv {
-            show,
-            season,
-            episode: None,
-            ..
-        }) if season_sorting => {
+        Some(
+            ParsedMedia::Tv {
+                ref show,
+                season,
+                episode: None,
+                ..
+            }
+            | ParsedMedia::Episodes {
+                ref show,
+                season: Some(season),
+                ..
+            },
+        ) if season_sorting => {
             static EPISODE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(
                     r"(?i)(?:^|[. _-])(?:s[0-9]{1,2}e|[0-9]{1,2}x|ep?)([0-9]{1,3})(?:[. _-]|$)",
@@ -44,13 +34,23 @@ pub(super) fn media_for_sort(names: &Names<'_>, season_sorting: bool) -> Option<
                     ep_title,
                     ..
                 }) => (Some(ep), ep_title),
+                Some(ParsedMedia::Episodes { episodes, .. }) => {
+                    return Some(ParsedMedia::Episodes {
+                        show: show.clone(),
+                        season: Some(season),
+                        episodes,
+                    })
+                }
                 _ => (
                     EPISODE.captures(file).and_then(|c| c[1].parse().ok()),
                     String::new(),
                 ),
             };
+            if episode.is_none() {
+                return parsed;
+            }
             Some(ParsedMedia::Tv {
-                show,
+                show: show.clone(),
                 season,
                 episode,
                 ep_title,
@@ -72,7 +72,10 @@ pub(super) fn render(
     if !matches!(
         (rule.sort_type, parsed),
         (SortType::Generic, _)
-            | (SortType::Tv, Some(ParsedMedia::Tv { .. }))
+            | (
+                SortType::Tv,
+                Some(ParsedMedia::Tv { .. } | ParsedMedia::Episodes { .. })
+            )
             | (SortType::Date, Some(ParsedMedia::Date { .. }))
             | (SortType::Movie, Some(ParsedMedia::Movie { .. }))
     ) {
@@ -87,6 +90,7 @@ pub(super) fn render(
     let mut day = "";
     let mut season = None;
     let mut episode = None;
+    let mut extra = &[][..];
     match parsed {
         Some(ParsedMedia::Tv {
             show,
@@ -98,6 +102,16 @@ pub(super) fn render(
             season = Some(*s);
             episode = *e;
             ep_title = ep;
+        }
+        Some(ParsedMedia::Episodes {
+            show,
+            season: s,
+            episodes,
+        }) => {
+            title = show;
+            season = *s;
+            episode = episodes.first().copied();
+            extra = episodes.get(1..).unwrap_or_default();
         }
         Some(ParsedMedia::Date {
             show,
@@ -138,6 +152,15 @@ pub(super) fn render(
         format!("{stem}.{ext}")
     };
     let template = rule.template.as_str();
+    // No season can be inferred from an absolute episode number.
+    if season.is_none()
+        && episode.is_some()
+        && KEY
+            .find_iter(template)
+            .any(|m| matches!(m.as_str(), "%s" | "%0s"))
+    {
+        return None;
+    }
     let last = template.rsplit('/').next()?.trim_end_matches('}');
     let filename = last.ends_with("%ext") || last.ends_with("%fn");
     // Do not invent SxxE00 for a pack whose files carry no episode marker.
@@ -182,8 +205,14 @@ pub(super) fn render(
                 "%e_n" => ep_title.replace(' ', "_"),
                 "%s" => season.unwrap_or_default().to_string(),
                 "%0s" => format!("{:02}", season.unwrap_or_default()),
-                "%e" => episode.unwrap_or_default().to_string(),
-                "%0e" => format!("{:02}", episode.unwrap_or_default()),
+                "%e" | "%0e" => {
+                    let width = if key == "%0e" { 2 } else { 0 };
+                    std::iter::once(episode.unwrap_or_default())
+                        .chain(extra.iter().copied())
+                        .map(|n| format!("{n:0width$}"))
+                        .collect::<Vec<_>>()
+                        .join("E")
+                }
                 "%r" => RESOLUTION
                     .captures(job)
                     .or_else(|| RESOLUTION.captures(stem))
@@ -382,6 +411,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn multiple_and_absolute_episode_names_keep_their_numbers() {
+        assert_eq!(
+            plan(
+                SortType::Tv,
+                "%sn/S%0sE%0e.%ext",
+                "Blue.S01E01-E03",
+                "clip.mkv",
+                100
+            ),
+            "Blue/S01E01E02E03.mkv"
+        );
+        assert_eq!(
+            plan(
+                SortType::Tv,
+                "%sn/%0e.%ext",
+                "[Team] 青い森 - 04 [720p]",
+                "clip.mkv",
+                100
+            ),
+            "青い森/04.mkv"
+        );
+        let names = Names::new("Blue.OVA.01", "clip.mkv");
+        let rule = SortingRule {
+            name: "absolute".into(),
+            enabled: true,
+            categories: vec![],
+            sort_type: SortType::Tv,
+            template: "%sn/S%0sE%0e.%ext".into(),
+            min_size_bytes: 0,
+            multipart_label: String::new(),
+        };
+        assert!(render(
+            &rule,
+            names.job.parse().as_ref(),
+            &names,
+            "clip",
+            "mkv",
+            true
+        )
+        .is_none());
     }
 
     #[test]

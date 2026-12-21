@@ -17,6 +17,19 @@ pub enum DupDecision {
 /// Compute a normalized smart-dedup key for Movie/Series/Date releases.
 pub fn smart_dedup_key(title: &str) -> Option<String> {
     match parse_media_name(title)? {
+        // Do not guess whether absolute episodes and OVAs belong to the same season.
+        ParsedMedia::Episodes {
+            show,
+            season,
+            episodes,
+        } => {
+            let suffix: String = episodes.iter().map(|e| format!("e{e:02}")).collect();
+            Some(format!(
+                "tv:{}:s{:02}{suffix}",
+                show.to_ascii_lowercase(),
+                season?
+            ))
+        }
         ParsedMedia::Tv {
             show,
             season,

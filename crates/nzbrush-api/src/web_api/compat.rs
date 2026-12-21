@@ -55,10 +55,12 @@ pub(super) fn eval_sort(mut cfg: Config, params: &HashMap<String, String>) -> (S
     let media = parse_media_name(job);
     if !matches!(
         media,
-        Some(ParsedMedia::Tv {
-            episode: Some(_),
-            ..
-        })
+        Some(
+            ParsedMedia::Tv {
+                episode: Some(_),
+                ..
+            } | ParsedMedia::Episodes { .. }
+        )
     ) {
         let mut fields = template.split('%');
         let mut filtered = fields.next().unwrap_or_default().to_owned();

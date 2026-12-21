@@ -13,6 +13,17 @@ fn main() {
                     episode,
                     ..
                 }) => json!(["episode", show, season, episode]),
+                Some(ParsedMedia::Episodes {
+                    show,
+                    season,
+                    episodes,
+                }) => {
+                    if episodes.len() == 1 {
+                        json!(["episode", show, season, episodes[0]])
+                    } else {
+                        json!(["episode", show, season, episodes])
+                    }
+                }
                 Some(ParsedMedia::Movie { title, year }) => json!(["movie", title, year]),
                 Some(ParsedMedia::Date {
                     show,
