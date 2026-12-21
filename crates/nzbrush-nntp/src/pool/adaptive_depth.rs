@@ -565,6 +565,7 @@ struct RollingWindow {
     prev_window_avg_sojourn_us: u64,
     prev_per_article_wall_us: u64,
     plateau_active: bool,
+    gain_hold_depth: Option<usize>,
     plateau_baseline_bps: u64,
     plateau_baseline_sojourn_us: u64,
     plateau_hold_windows: usize,
@@ -597,6 +598,7 @@ impl RollingWindow {
             prev_window_avg_sojourn_us: 0,
             prev_per_article_wall_us: 0,
             plateau_active: false,
+            gain_hold_depth: None,
             plateau_baseline_bps: 0,
             plateau_baseline_sojourn_us: 0,
             plateau_hold_windows: 0,
@@ -632,10 +634,52 @@ impl RollingWindow {
 
     fn clear_plateau(&mut self) {
         self.plateau_active = false;
+        self.gain_hold_depth = None;
         self.plateau_baseline_bps = 0;
         self.plateau_baseline_sojourn_us = 0;
         self.plateau_hold_windows = 0;
     }
+}
+
+fn worth_deepening(before: u64, after: u64) -> bool {
+    u128::from(after) * 100 >= u128::from(before) * 103
+}
+
+#[test]
+fn flat_goodput_does_not_pay_for_more_queued_commands() {
+    assert!(!worth_deepening(100, 102));
+    assert!(worth_deepening(100, 103));
+    assert!(!worth_deepening(u64::MAX, u64::MAX));
+}
+
+#[test]
+fn unprofitable_probe_returns_to_held_depth() {
+    let ctrl = AdaptivePipelineController::new(2, true, 12);
+    ctrl.current_depth.store(6, Ordering::Relaxed);
+    {
+        let mut w = ctrl.window.lock();
+        w.prev_window_bps = 100_000_000;
+        w.prev_window_avg_sojourn_us = 100_000;
+    }
+    let sample = || {
+        ctrl.record_command_sample(CommandMetricsSample {
+            batch_len: 8,
+            wire_bytes: 1,
+            sojourn: Duration::from_millis(8 * 120),
+            service_time: Some(Duration::from_millis(10)),
+            first_byte_rtt: Some(Duration::from_millis(30)),
+            active_workers: 1,
+            queue_has_backlog: true,
+        })
+    };
+    for _ in 0..PLATEAU_PROBE_INTERVAL_WINDOWS {
+        sample();
+    }
+    assert_eq!(ctrl.target_depth(), 7);
+    sample();
+    assert_eq!(ctrl.target_depth(), 6);
+    ctrl.record_error_or_timeout();
+    assert!(ctrl.window.lock().gain_hold_depth.is_none());
 }
 
 /// Per-provider adaptive NNTP command pipeline depth controller.
@@ -1135,6 +1179,16 @@ impl AdaptivePipelineController {
             && window_avg_sojourn_us.saturating_mul(100)
                 > win.prev_window_avg_sojourn_us.saturating_mul(135);
 
+        // A flat rate alone is inconclusive on a filling high-BDP pipe.
+        // Hold once a deeper pipeline also inflates time in flight.
+        let expensive_plateau = cur > base
+            && cur >= 6
+            && win.prev_window_bps > 0
+            && win.prev_window_avg_sojourn_us > 0
+            && !worth_deepening(win.prev_window_bps, window_bps)
+            && window_avg_sojourn_us.saturating_mul(100)
+                > win.prev_window_avg_sojourn_us.saturating_mul(115);
+
         let mut allow_normal_ramp = false;
         let mut update_prev_metrics = true;
 
@@ -1147,7 +1201,11 @@ impl AdaptivePipelineController {
             win.clear_plateau();
         } else if win.plateau_active {
             let recovered = win.plateau_baseline_bps > 0
-                && window_bps >= win.plateau_baseline_bps
+                && if win.gain_hold_depth.is_some() {
+                    worth_deepening(win.plateau_baseline_bps, window_bps)
+                } else {
+                    window_bps >= win.plateau_baseline_bps
+                }
                 && (win.plateau_baseline_sojourn_us == 0
                     || window_avg_sojourn_us.saturating_mul(100)
                         <= win.plateau_baseline_sojourn_us.saturating_mul(120));
@@ -1155,6 +1213,11 @@ impl AdaptivePipelineController {
                 win.clear_plateau();
                 allow_normal_ramp = true;
             } else {
+                if let Some(held) = win.gain_hold_depth.filter(|&held| cur > held) {
+                    self.current_depth.store(held, Ordering::Relaxed);
+                    win.log
+                        .record("pipeline", "plateau_hold", cur, held, window_bps, true);
+                }
                 win.plateau_hold_windows = win.plateau_hold_windows.saturating_add(1);
                 if win.plateau_hold_windows >= PLATEAU_PROBE_INTERVAL_WINDOWS
                     && !sojourn_high
@@ -1168,7 +1231,8 @@ impl AdaptivePipelineController {
                 }
                 update_prev_metrics = false;
             }
-        } else if diminishing_returns {
+        } else if diminishing_returns || expensive_plateau {
+            win.gain_hold_depth = expensive_plateau.then_some(cur);
             win.log
                 .record("pipeline", "plateau_hold", cur, cur, window_bps, false);
             win.plateau_active = true;
