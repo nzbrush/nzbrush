@@ -363,17 +363,18 @@ fn work_dir_path_normalizer_case_sensitivity_unit() {
     let work_dir = tmp.path().join("work_case_probe");
     std::fs::create_dir_all(&work_dir).unwrap();
 
-    // Verify `dir_is_case_insensitive` matches the real behavior of this volume.
-    let probe_lower = work_dir.join("case_probe_file.bin");
-    let probe_upper = work_dir.join("CASE_PROBE_FILE.BIN");
-    std::fs::write(&probe_lower, b"probe").unwrap();
-    let actual_ci = paths_refer_to_same_file(&probe_lower, &probe_upper);
     let detected_ci = dir_is_case_insensitive(&work_dir);
     #[cfg(any(target_os = "macos", windows))]
-    assert_eq!(
-        detected_ci, actual_ci,
-        "dir_is_case_insensitive must match actual volume case-sensitivity"
-    );
+    {
+        let probe_lower = work_dir.join("case_probe_file.bin");
+        let probe_upper = work_dir.join("CASE_PROBE_FILE.BIN");
+        std::fs::write(&probe_lower, b"probe").unwrap();
+        let actual_ci = paths_refer_to_same_file(&probe_lower, &probe_upper);
+        assert_eq!(
+            detected_ci, actual_ci,
+            "dir_is_case_insensitive must match actual volume case-sensitivity"
+        );
+    }
     #[cfg(not(any(target_os = "macos", windows)))]
     assert!(!detected_ci);
 
