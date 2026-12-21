@@ -975,15 +975,11 @@ fn run_disk_writer_loop<F>(
 
                 let runs = std::mem::take(&mut batch.runs);
                 let mut written_runs = Vec::with_capacity(runs.len());
-                let total_seg_bufs: usize = runs.iter().map(|r| r.segs.len()).sum();
-                let mut recycle_bufs = Vec::with_capacity(total_seg_bufs);
-                let mut permits_to_release = Vec::with_capacity(total_seg_bufs);
-                let mut written_bytes_total = 0usize;
                 let mut write_ops = 0u64;
                 let mut write_err: Option<NzbError> = None;
 
                 let mut runs_iter = runs.into_iter();
-                for mut run in &mut runs_iter {
+                for run in &mut runs_iter {
                     let run_start = run.start;
                     let run_end = run.end;
                     let run_bytes = (run_end - run_start) as usize;
@@ -1002,32 +998,25 @@ fn run_disk_writer_loop<F>(
                         if let Err(e) = res {
                             entry.cursor = None;
                             write_err = Some(map_disk_err(e));
-                            recycle_bufs.extend(run.segs.into_iter().map(|(_, buf)| buf));
-                            permits_to_release.append(&mut run.permits);
+                            release_article_bufs(run.segs.into_iter().map(|(_, buf)| buf));
                             break;
                         }
                         entry.cursor = Some(run_end);
                         written_runs.push((run_start, run_end));
                         write_ops += 1;
-                        written_bytes_total += run_bytes;
+                        metrics.record_cache_sub(run_bytes);
+                        batch.unaccounted_cache_bytes =
+                            batch.unaccounted_cache_bytes.saturating_sub(run_bytes);
                         metrics.record_write(run_bytes as u64);
                     }
-                    recycle_bufs.extend(run.segs.into_iter().map(|(_, buf)| buf));
-                    permits_to_release.append(&mut run.permits);
+                    // Recycle payloads before waking readers. A single batch may span
+                    // many non-contiguous writes, but durability remains batch-scoped.
+                    release_article_bufs(run.segs.into_iter().map(|(_, buf)| buf));
+                    drop(run.permits);
                 }
-                for mut rem_run in runs_iter {
-                    recycle_bufs.extend(rem_run.segs.into_iter().map(|(_, buf)| buf));
-                    permits_to_release.append(&mut rem_run.permits);
+                for remaining in runs_iter {
+                    release_article_bufs(remaining.segs.into_iter().map(|(_, buf)| buf));
                 }
-
-                release_article_bufs(recycle_bufs);
-                if written_bytes_total > 0 {
-                    metrics.record_cache_sub(written_bytes_total);
-                    batch.unaccounted_cache_bytes = batch
-                        .unaccounted_cache_bytes
-                        .saturating_sub(written_bytes_total);
-                }
-                drop(permits_to_release);
 
                 if let Some(err) = write_err {
                     let filename = std::mem::take(&mut batch.filename);
