@@ -20,6 +20,7 @@ pub struct DecodeMemoryBudget {
     peak_used_bytes: AtomicUsize,
     waiter_count: AtomicUsize,
     next_waiter_id: AtomicU64,
+    wait_us: AtomicU64,
     waiters: parking_lot::Mutex<Vec<(u64, usize)>>,
     waker: Arc<dyn DecodePermitWaker>,
 }
@@ -44,6 +45,7 @@ impl DecodeMemoryBudget {
             peak_used_bytes: AtomicUsize::new(0),
             waiter_count: AtomicUsize::new(0),
             next_waiter_id: AtomicU64::new(1),
+            wait_us: AtomicU64::new(0),
             waiters: parking_lot::Mutex::new(Vec::new()),
             waker,
         })
@@ -116,7 +118,16 @@ impl DecodeMemoryBudget {
         DecodeWaiterGuard {
             budget: Arc::clone(self),
             id,
+            started: std::time::Instant::now(),
         }
+    }
+
+    /// Reservation stalls and cumulative worker wait in microseconds (overlaps across connections).
+    pub fn wait_stats(&self) -> (u64, u64) {
+        (
+            self.next_waiter_id.load(Ordering::Relaxed).wrapping_sub(1),
+            self.wait_us.load(Ordering::Relaxed),
+        )
     }
 
     /// Largest active blocked reservation demand in bytes, or `0` when no waiters are blocked.
@@ -151,11 +162,15 @@ impl DecodeMemoryBudget {
 pub struct DecodeWaiterGuard {
     budget: Arc<DecodeMemoryBudget>,
     id: u64,
+    started: std::time::Instant,
 }
 
 impl Drop for DecodeWaiterGuard {
     fn drop(&mut self) {
         let mut waiters = self.budget.waiters.lock();
+        self.budget
+            .wait_us
+            .fetch_add(self.started.elapsed().as_micros() as u64, Ordering::Relaxed);
         if let Some(pos) = waiters.iter().position(|&(id, _)| id == self.id) {
             waiters.swap_remove(pos);
             self.budget.waiter_count.fetch_sub(1, Ordering::Release);
@@ -241,6 +256,9 @@ mod tests {
     fn budget_clamps_oversize_single_request_and_conserves_adjustments() {
         let waker = Arc::new(CountingWaker::default());
         let budget = DecodeMemoryBudget::new(64 * 1024, waker.clone());
+        assert_eq!(budget.wait_stats(), (0, 0));
+        drop(budget.register_waiter(100));
+        assert_eq!(budget.wait_stats().0, 1);
         assert_eq!(budget.capacity_bytes(), 64 * 1024);
         assert_eq!(budget.used_bytes(), 0);
 

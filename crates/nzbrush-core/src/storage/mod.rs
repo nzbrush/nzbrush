@@ -6,6 +6,8 @@ mod io_profile;
 mod pool;
 mod prealloc;
 mod range_set;
+mod timings;
+pub use timings::DiskWriteHistogram;
 
 pub use decode_budget::{
     DecodeMemoryBudget, DecodeMemoryPermit, DecodePermitWaker, DecodeWaiterGuard,

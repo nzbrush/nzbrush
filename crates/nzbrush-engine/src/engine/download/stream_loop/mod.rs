@@ -1850,6 +1850,7 @@ impl NzbEngine {
             && summary.cancelled_items.is_empty()
             && !control.is_stop_sending();
         hedges.reconcile_deferral(&mut summary, drained && segments_missing == 0);
+        telemetry.permit_wait = decode_budget.budget().wait_stats();
         telemetry.finish_stream(&summary, &tail_metrics, drained, &du_session);
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
         self.record_provider_warnings_for_job(job, &summary.provider_warnings);

@@ -377,7 +377,24 @@ fn sleep_interruptible(total: Duration, abort_flag: &AtomicBool) -> bool {
     }
 }
 
+#[derive(Default)]
+struct Reservations {
+    elapsed: Duration,
+    latency: super::DiskWriteHistogram,
+    reserved: u64,
+}
+impl Reservations {
+    fn attempt(&mut self, file: &File, target: u64) {
+        let start = Instant::now();
+        self.reserved += u64::from(try_preallocate_file(file, target));
+        let elapsed = start.elapsed();
+        self.elapsed += elapsed;
+        self.latency.record(elapsed);
+    }
+}
+
 fn ensure_open_disk_file<'a>(
+    reservations: &mut Reservations,
     open_files: &'a mut HashMap<usize, OpenDiskFile>,
     open_handle_count: &AtomicUsize,
     file_index: usize,
@@ -408,7 +425,7 @@ fn ensure_open_disk_file<'a>(
     };
     if let Some(target) = prealloc_target {
         if target > entry.preallocated_size {
-            try_preallocate_file(&entry.file, target);
+            reservations.attempt(&entry.file, target);
             entry.preallocated_size = target;
         }
     }
@@ -875,7 +892,8 @@ fn run_disk_writer_loop<F>(
     let mut switches = 0u64;
     let mut completed_batches = 0u64;
     let mut queue_wait = Duration::ZERO;
-    let mut queue_peak = Duration::ZERO;
+    let mut queue_hist = super::DiskWriteHistogram::default();
+    let mut reservations = Reservations::default();
     let mut service = Duration::ZERO;
     while let Some(cmd) = next_command(&cmd_rx, &mut ready, preferred) {
         preferred = affinity_after_fence(preferred, &cmd);
@@ -950,6 +968,7 @@ fn run_disk_writer_loop<F>(
                 }
 
                 let entry = match ensure_open_disk_file(
+                    &mut reservations,
                     &mut open_files,
                     &open_handle_count,
                     file_index,
@@ -1074,7 +1093,7 @@ fn run_disk_writer_loop<F>(
                 let elapsed = started.elapsed();
                 completed_batches += 1;
                 queue_wait += wait;
-                queue_peak = queue_peak.max(wait);
+                queue_hist.record(wait);
                 service += elapsed;
                 if last_file
                     .replace(file_index)
@@ -1152,6 +1171,7 @@ fn run_disk_writer_loop<F>(
                 let res = (|| -> Result<()> {
                     if open_files.contains_key(&file_index) || path.is_file() {
                         let entry = ensure_open_disk_file(
+                            &mut reservations,
                             &mut open_files,
                             &open_handle_count,
                             file_index,
@@ -1176,7 +1196,7 @@ fn run_disk_writer_loop<F>(
                         }
                         if let Some(target) = prealloc_target {
                             if target > entry.preallocated_size {
-                                try_preallocate_file(&entry.file, target);
+                                reservations.attempt(&entry.file, target);
                                 entry.preallocated_size = target;
                             }
                         }
@@ -1279,6 +1299,7 @@ fn run_disk_writer_loop<F>(
 
                     let mut did_write_op = false;
                     let _ = ensure_open_disk_file(
+                        &mut reservations,
                         &mut open_files,
                         &open_handle_count,
                         file_index,
@@ -1373,7 +1394,7 @@ fn run_disk_writer_loop<F>(
         }
     }
 
-    if completed_batches > 0 {
+    if completed_batches > 0 || reservations.latency.count() > 0 {
         // Sum of individual successful batch waits, not wall time. Service excludes
         // time blocked behind CRC fences and synthetic slow-disk test delays.
         tracing::info!(
@@ -1381,7 +1402,13 @@ fn run_disk_writer_loop<F>(
             completed_batches,
             file_switches = switches,
             batch_queue_sum_ms = queue_wait.as_millis() as u64,
-            batch_queue_max_ms = queue_peak.as_millis() as u64,
+            batch_queue_max_ms = queue_hist.max_ms(),
+            batch_queue_p95_ms = queue_hist.p95_ms(),
+            prealloc_attempts = reservations.latency.count(),
+            prealloc_successes = reservations.reserved,
+            prealloc_sum_us = reservations.elapsed.as_micros() as u64,
+            prealloc_max_ms = reservations.latency.max_ms(),
+            prealloc_p95_ms = reservations.latency.p95_ms(),
             batch_service_sum_ms = service.as_millis() as u64,
             "Disk writer batch timings"
         );
