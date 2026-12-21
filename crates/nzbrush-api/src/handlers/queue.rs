@@ -922,18 +922,8 @@ fn handle_get_files_sync(
     let published = job
         .as_ref()
         .is_some_and(|j| j.status == JobStatus::Completed && j.published);
-    let editable = job.as_ref().is_some_and(|j| {
-        !j.published
-            && matches!(
-                j.status,
-                JobStatus::Queued | JobStatus::Paused | JobStatus::Downloading
-            )
-    }) && matches!(
-        engine.state_store().get_postproc_checkpoint(nzo_id),
-        Ok(None)
-    );
     let cfg = engine.config_snapshot();
-    let Ok(files) = engine.state_store().queue_file_details(nzo_id) else {
+    let Ok((editable, files)) = engine.queue_file_details(nzo_id, job.as_ref()) else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({"status":false,"error":"Cannot read file progress"}),

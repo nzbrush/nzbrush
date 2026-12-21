@@ -14,6 +14,24 @@ fn selection(id: &str, csv: &str) -> Option<Vec<usize>> {
 }
 
 impl NzbEngine {
+    /// Mirror the authoritative edit checks without bringing message IDs or
+    /// the full NZB into the file drawer's refresh path.
+    pub fn queue_file_details(
+        &self,
+        id: &str,
+        job: Option<&JobRecord>,
+    ) -> Result<(bool, Vec<nzbrush_core::state::QueueFileDetail>)> {
+        let editable = job.is_some_and(|j| {
+            j.nzo_id == id
+                && !j.published
+                && matches!(
+                    j.status,
+                    JobStatus::Queued | JobStatus::Paused | JobStatus::Downloading
+                )
+        }) && self.store.get_postproc_checkpoint(id)?.is_none();
+        Ok((editable, self.store.queue_file_details(id)?))
+    }
+
     /// Quiesce just this download before changing the file admission list.
     /// A dropped/expired drain never consumes an explicit user pause.
     pub fn edit_download_files(
