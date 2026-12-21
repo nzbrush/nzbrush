@@ -888,8 +888,22 @@ impl NzbEngine {
         None
     }
 
-    fn apply_resume_job(&self, nzo_id: &str, resume_in_postproc: bool) -> Result<bool> {
-        let resumed = self.store.resume_job_tx(nzo_id, resume_in_postproc)?;
+    fn apply_resume_job(
+        &self,
+        nzo_id: &str,
+        resume_in_postproc: bool,
+        whole_group: bool,
+    ) -> Result<bool> {
+        let resumed = if whole_group {
+            self.store.resume_job_tx(nzo_id, resume_in_postproc)?
+        } else {
+            let include_recovery = {
+                let cfg = self.config.lock();
+                cfg.enable_all_par || !cfg.enable_par_cleanup
+            };
+            self.store
+                .resume_queue_job_tx(nzo_id, resume_in_postproc, include_recovery)?
+        };
         let cleared_server = self.clear_resume_pause_state(nzo_id);
         if !resumed {
             return Ok(false);
@@ -917,6 +931,15 @@ impl NzbEngine {
     }
 
     pub fn resume_job(&self, nzo_id: &str) -> Result<bool> {
+        self.resume_job_with_files(nzo_id, false)
+    }
+
+    /// NZBGet GroupResume explicitly releases the complete file group.
+    pub fn resume_group(&self, nzo_id: &str) -> Result<bool> {
+        self.resume_job_with_files(nzo_id, true)
+    }
+
+    fn resume_job_with_files(&self, nzo_id: &str, whole_group: bool) -> Result<bool> {
         let Some(job) = self.store.get_job(nzo_id)? else {
             self.clear_resume_pause_state(nzo_id);
             return Ok(false);
@@ -926,7 +949,7 @@ impl NzbEngine {
         } else {
             false
         };
-        self.apply_resume_job(nzo_id, resume_in_postproc)
+        self.apply_resume_job(nzo_id, resume_in_postproc, whole_group)
     }
 
     /// Non-blocking async variant of [`Self::resume_job`] for Tokio handlers and async engine
@@ -941,7 +964,7 @@ impl NzbEngine {
         } else {
             false
         };
-        self.apply_resume_job(nzo_id, resume_in_postproc)
+        self.apply_resume_job(nzo_id, resume_in_postproc, false)
     }
 
     #[inline]

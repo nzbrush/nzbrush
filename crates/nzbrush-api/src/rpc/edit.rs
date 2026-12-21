@@ -249,7 +249,7 @@ pub(super) fn apply(e: &Arc<NzbEngine>, edit: Edit, allow_post: bool) -> Option<
     for key in keys.iter().map(String::as_str) {
         let ok = match cmd {
             "grouppause" => e.pause_job(key).ok()?,
-            "groupresume" => e.resume_job(key).ok()?,
+            "groupresume" => e.resume_group(key).ok()?,
             "groupdelete" | "groupdupedelete" | "groupfinaldelete" => {
                 e.rpc_delete_group(key, cmd).ok()?
             }

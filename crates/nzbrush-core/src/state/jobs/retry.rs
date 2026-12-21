@@ -15,6 +15,12 @@ use super::super::sql::{
 use super::super::*;
 use std::collections::HashSet;
 
+enum FileResume {
+    WholeGroup,
+    Queue { include_recovery: bool },
+    Preserve,
+}
+
 impl StateStore {
     fn check_retry_eligible_in_tx(
         tx: &rusqlite::Transaction<'_>,
@@ -824,8 +830,24 @@ impl StateStore {
         self.resume_if_unchanged(nzo_id, resume_in_postproc, None)
     }
 
+    /// A queue resume should start the remaining runnable files without
+    /// silently undoing file selections made while the job was paused.
+    pub fn resume_queue_job_tx(
+        &self,
+        id: &str,
+        resume_in_postproc: bool,
+        include_recovery: bool,
+    ) -> Result<bool> {
+        self.resume_impl(
+            id,
+            resume_in_postproc,
+            None,
+            FileResume::Queue { include_recovery },
+        )
+    }
+
     pub fn resume_after_file_edit(&self, id: &str) -> Result<bool> {
-        self.resume_impl(id, false, None, false)
+        self.resume_impl(id, false, None, FileResume::Preserve)
     }
 
     /// Automatic recovery must not override a manual pause, cancellation, or category edit
@@ -836,7 +858,16 @@ impl StateStore {
         resume_in_postproc: bool,
         expected: Option<(&str, &str)>,
     ) -> Result<bool> {
-        self.resume_impl(nzo_id, resume_in_postproc, expected, expected.is_none())
+        self.resume_impl(
+            nzo_id,
+            resume_in_postproc,
+            expected,
+            if expected.is_some() {
+                FileResume::Preserve
+            } else {
+                FileResume::WholeGroup
+            },
+        )
     }
 
     fn resume_impl(
@@ -844,7 +875,7 @@ impl StateStore {
         nzo_id: &str,
         resume_in_postproc: bool,
         expected: Option<(&str, &str)>,
-        release_files: bool,
+        files: FileResume,
     ) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
@@ -866,6 +897,34 @@ impl StateStore {
             return Ok(false);
         }
 
+        let mut resume_in_postproc = resume_in_postproc;
+        let release_files = match files {
+            FileResume::WholeGroup => true,
+            FileResume::Preserve => false,
+            FileResume::Queue { include_recovery } => {
+                // Check holds and runnable siblings under the same lock as the
+                // status change. A group stalled solely on held files must
+                // still be resumable with the normal queue button.
+                let held: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM rpc_file_ids WHERE nzo_id=?1 AND paused<>0)",
+                        [nzo_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                resume_in_postproc &= !held;
+                let runnable = "SELECT EXISTS(SELECT 1 FROM job_files f
+                    WHERE f.nzo_id=?1 AND f.deleted=0 AND f.completed=0
+                      AND (?2 OR f.is_par2_recovery=0)
+                      AND NOT EXISTS(SELECT 1 FROM rpc_file_ids r
+                          WHERE r.nzo_id=f.nzo_id AND r.file_index=f.file_index AND r.paused<>0))";
+                held && !tx
+                    .query_row(runnable, params![nzo_id, include_recovery], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .map_err(db_err)?
+            }
+        };
         if !release_files && expected.is_none() {
             tx.execute(
                 "UPDATE rpc_file_ids SET paused=1 WHERE nzo_id=? AND paused=2",

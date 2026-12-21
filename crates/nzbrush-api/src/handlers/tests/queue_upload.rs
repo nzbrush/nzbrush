@@ -1762,6 +1762,22 @@ async fn queue_file_controls_preserve_siblings_and_explicit_pause() {
     assert_eq!(data["files"][0]["paused"], true);
     assert_eq!(data["files"][0]["segments_total"], 1);
     assert_eq!(data["files"][1]["paused"], false);
+    // A release added paused can be edited before its first transfer.
+    assert_eq!(
+        api.post_resp(&format!("mode=queue&name=resume&value={id}"))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        api.engine.get_job(&id).unwrap().unwrap().status,
+        JobStatus::Queued
+    );
+    assert_eq!(api.get_json(&query).await["files"][0]["paused"], true);
+    assert!(api.engine.resume_group(&id).unwrap());
+    assert_eq!(api.get_json(&query).await["files"][0]["paused"], false);
+    api.engine.pause_job(&id).unwrap();
+    assert_eq!(api.post_resp(&edit("pause", 0)).await.status(), 200);
     assert_eq!(api.post_resp(&edit("resume", 0)).await.status(), 200);
     assert_eq!(
         api.engine.get_job(&id).unwrap().unwrap().status,
