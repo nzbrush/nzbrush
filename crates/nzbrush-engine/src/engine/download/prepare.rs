@@ -409,7 +409,6 @@ impl NzbEngine {
         du_session.schedule_on(cfg);
         #[cfg(test)]
         du_session.install_engine_test_hooks(
-            &job.nzo_id,
             self.direct_unpack_before_volume_hook.lock().clone(),
             self.direct_unpack_after_volume_hook.lock().clone(),
             Arc::clone(&self.direct_unpack_fed_log),

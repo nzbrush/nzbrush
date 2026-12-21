@@ -463,7 +463,8 @@ type PropagationPostDateCache = HashMap<String, (u32, u64, Vec<i64>)>;
 type PostQueryHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[cfg(test)]
-pub(in crate::engine) type DirectUnpackVolumeHook = Arc<dyn Fn(&str, usize) + Send + Sync>;
+pub(in crate::engine) type DirectUnpackVolumeHook =
+    Arc<dyn Fn(&str, usize, &AtomicBool) + Send + Sync>;
 
 #[cfg(test)]
 pub(in crate::engine) type PostProcBeforeRunHook =

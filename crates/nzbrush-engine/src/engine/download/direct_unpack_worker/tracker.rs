@@ -221,9 +221,9 @@ pub(super) struct WorkerShared {
     #[cfg(test)]
     pub(super) test_fed_orders: Mutex<Vec<usize>>,
     #[cfg(test)]
-    pub(super) test_engine_before_volume: Mutex<Option<VolumeHook>>,
+    pub(super) test_engine_before_volume: Mutex<Option<DirectUnpackVolumeHook>>,
     #[cfg(test)]
-    pub(super) test_engine_after_volume: Mutex<Option<VolumeHook>>,
+    pub(super) test_engine_after_volume: Mutex<Option<DirectUnpackVolumeHook>>,
     #[cfg(test)]
     pub(super) test_engine_fed_log: Mutex<Option<EngineFedLog>>,
 }
@@ -438,7 +438,7 @@ pub(super) fn run_direct_unpack_worker(
                 }
                 #[cfg(test)]
                 if let Some(hook) = shared.test_engine_before_volume.lock().clone() {
-                    hook(order_idx);
+                    hook(&nzo_id, order_idx, &shared.stop_immediately);
                 }
                 apply_pending_aborts(&shared, &nzo_id, &mut du_opt, &mut du_tracker);
                 let ready = path.as_ref().zip(du_opt.as_ref()).is_some_and(|(p, du)| {
@@ -509,7 +509,7 @@ pub(super) fn run_direct_unpack_worker(
                 }
                 #[cfg(test)]
                 if let Some(hook) = shared.test_engine_after_volume.lock().clone() {
-                    hook(order_idx);
+                    hook(&nzo_id, order_idx, &shared.stop_immediately);
                 }
             }
         }

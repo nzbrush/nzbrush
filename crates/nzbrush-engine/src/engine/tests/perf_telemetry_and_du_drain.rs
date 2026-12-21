@@ -99,9 +99,27 @@ fn nzb_from_blobs(tag: &str, blobs: &[(String, Vec<u8>)], seg_size: usize) -> Bu
     build_yenc_nzb(tag, &refs)
 }
 
-async fn wait_for_du_drain_gate(eng: &NzbEngine, nzo_id: &str, gate: &Gate, msg: &str) {
+// Pause and delete notify the async drain coordinator. Keep the current volume
+// held until that coordinator has actually signalled the worker to stop.
+fn hold_volume_until_stop(eng: &NzbEngine, target: usize) -> Arc<AtomicBool> {
+    let reached = Arc::new(AtomicBool::new(false));
+    let arrived = Arc::clone(&reached);
+    *eng.direct_unpack_after_volume_hook.lock() = Some(Arc::new(move |_, idx, stop| {
+        if idx == target {
+            let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(15));
+            arrived.store(true, Ordering::Release);
+            while !stop.load(Ordering::Acquire) {
+                assert!(!deadline.expired(), "DirectUnpack did not receive stop");
+                deadline.retry_blocking();
+            }
+        }
+    }));
+    reached
+}
+
+async fn wait_for_du_drain_gate(eng: &NzbEngine, nzo_id: &str, reached: &AtomicBool, msg: &str) {
     let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(10));
-    while !(gate.has_arrived() && eng.local_unpack_jobs().contains(nzo_id)) {
+    while !(reached.load(Ordering::Acquire) && eng.local_unpack_jobs().contains(nzo_id)) {
         assert!(!deadline.expired(), "{msg}");
         deadline.retry().await;
     }
@@ -153,8 +171,7 @@ async fn direct_unpack_session_tracks_live_backlog_peaks_and_throughput_stats() 
         DirectUnpacker::with_password_strings(unpack_dir, false, vec!["du-stats-pw".to_string()]);
     let mut session = DirectUnpackSession::new_for_test("nzo-stats", Some(du), true, 3);
     session.install_engine_test_hooks(
-        "nzo-stats",
-        Some(Arc::new(move |_, idx| {
+        Some(Arc::new(move |_, idx, _| {
             if idx == 0 {
                 gate0_worker.arrive_and_wait();
             }
@@ -230,7 +247,7 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
 
     // ── Job A: Healthy DirectUnpack + zero-reread Streaming PAR2 ──────────────
     let eng_a = build_perf_engine(&srv, true);
-    *eng_a.direct_unpack_after_volume_hook.lock() = Some(Arc::new(|_, idx| {
+    *eng_a.direct_unpack_after_volume_hook.lock() = Some(Arc::new(|_, idx, _| {
         if idx == 0 {
             nzbrush_test_support::blocking_latency(Duration::from_millis(30));
         }
@@ -407,13 +424,7 @@ async fn run_pause_during_du_drain_case(case: PauseDuringDuDrainCase<'_>) -> His
     let srv = MockNntpTestServer::spawn(bodies).await;
 
     let eng = build_perf_engine(&srv, true);
-    let gate = Gate::new();
-    let gate_worker = Arc::clone(&gate);
-    *eng.direct_unpack_after_volume_hook.lock() = Some(Arc::new(move |_, idx| {
-        if idx == hook_vol_idx {
-            gate_worker.arrive_and_wait();
-        }
-    }));
+    let gate = hold_volume_until_stop(&eng, hook_vol_idx);
 
     let nzo_id = eng
         .add_nzb(
@@ -438,8 +449,6 @@ async fn run_pause_during_du_drain_case(case: PauseDuringDuDrainCase<'_>) -> His
     .await;
 
     assert!(eng.pause_job(&nzo_id).unwrap());
-
-    gate.release();
     assert!(dl_task.await.unwrap());
 
     let paused_job = eng.job(&nzo_id);
@@ -530,13 +539,7 @@ async fn e2e_cancel_during_direct_unpack_final_drain_cleans_up_unpack_and_work_d
 
     for del_files in [true, false] {
         eng.direct_unpack_fed_log.lock().clear();
-        let gate_vol0 = Gate::new();
-        let gate_worker = Arc::clone(&gate_vol0);
-        *eng.direct_unpack_after_volume_hook.lock() = Some(Arc::new(move |_, idx| {
-            if idx == 0 {
-                gate_worker.arrive_and_wait();
-            }
-        }));
+        let gate_vol0 = hold_volume_until_stop(&eng, 0);
 
         let nzo_id = eng
             .add_nzb(
@@ -559,8 +562,6 @@ async fn e2e_cancel_during_direct_unpack_final_drain_cleans_up_unpack_and_work_d
         .await;
 
         assert!(eng.delete_job(&nzo_id, del_files).unwrap());
-
-        gate_vol0.release();
         assert!(dl_task.await.unwrap());
         eng.await_direct_unpack_worker_exit(&nzo_id).await;
 

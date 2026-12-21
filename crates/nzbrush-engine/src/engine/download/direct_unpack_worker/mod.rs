@@ -190,20 +190,13 @@ impl DirectUnpackSession {
     #[cfg(test)]
     pub(in crate::engine) fn install_engine_test_hooks(
         &self,
-        nzo_id: &str,
         before: Option<super::super::DirectUnpackVolumeHook>,
         after: Option<super::super::DirectUnpackVolumeHook>,
         fed_log: EngineFedLog,
     ) {
         if let Some(ref w) = self.worker {
-            if let Some(b) = before {
-                let id = nzo_id.to_string();
-                *w.shared.test_engine_before_volume.lock() = Some(Arc::new(move |idx| b(&id, idx)));
-            }
-            if let Some(a) = after {
-                let id = nzo_id.to_string();
-                *w.shared.test_engine_after_volume.lock() = Some(Arc::new(move |idx| a(&id, idx)));
-            }
+            *w.shared.test_engine_before_volume.lock() = before;
+            *w.shared.test_engine_after_volume.lock() = after;
             *w.shared.test_engine_fed_log.lock() = Some(fed_log);
         }
     }
