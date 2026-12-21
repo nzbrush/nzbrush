@@ -327,6 +327,9 @@ fn handle_history_sync(
             slot["can_repostprocess"] = json!(false);
             slot["needs_password"] = json!(false);
             slot["action_line"] = json!(row.action_line);
+            if let Some(progress) = &row.progress {
+                slot["postproc_progress"] = json!(progress);
+            }
             slot
         })
         .chain(items.iter().map(|h| {

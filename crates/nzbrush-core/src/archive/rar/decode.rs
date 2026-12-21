@@ -205,6 +205,7 @@ impl<W: Write> Write for CrcCountingWriter<'_, '_, W> {
                 obs.on_write_chunk(&buf[..n]);
             }
             self.written += n as u64;
+            crate::logging::work_progress::advance(n as u64);
         }
         Ok(n)
     }

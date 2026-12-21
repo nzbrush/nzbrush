@@ -296,6 +296,7 @@ async fn run_timed_unpack(
         }
         if !fast_lane && job.status != JobStatus::Unpacking {
             job.status = JobStatus::Unpacking;
+            crate::postproc::priority::stage(job.status);
             let _ = store.update_job_progress(job);
         }
         let had_du_par2_cache = direct_unpack_report
@@ -384,6 +385,7 @@ async fn run_timed_unpack(
                         }
                         if job.status != JobStatus::Unpacking {
                             job.status = JobStatus::Unpacking;
+                            crate::postproc::priority::stage(job.status);
                             let _ = store.update_job_progress(job);
                         }
                     }
@@ -538,6 +540,7 @@ async fn run_timed_unpack(
                 );
                 if job.status != JobStatus::Repairing {
                     job.status = JobStatus::Repairing;
+                    crate::postproc::priority::stage(job.status);
                     let _ = store.update_job_progress(job);
                 }
                 let rrep = run_rar_recovery_in_dir(&job.work_dir, rar_cands, cancel).await?;
@@ -561,6 +564,7 @@ async fn run_timed_unpack(
                 }
                 if job.status != JobStatus::Unpacking {
                     job.status = JobStatus::Unpacking;
+                    crate::postproc::priority::stage(job.status);
                     let _ = store.update_job_progress(job);
                 }
             }

@@ -14,6 +14,7 @@ mod redaction;
 mod rotation;
 #[cfg(test)]
 mod tests;
+pub mod work_progress;
 
 use crate::config::{LogFormat, LoggingConfig};
 use format::sanitize_log_metadata;

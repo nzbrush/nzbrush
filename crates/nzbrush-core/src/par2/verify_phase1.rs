@@ -171,6 +171,7 @@ fn verify_phase1_slice_range(
     full_md5_verify: bool,
     buf: &mut Vec<u8>,
     cache_used: &AtomicUsize,
+    progress: &crate::logging::work_progress::Counter,
     cancel: Option<&AtomicBool>,
 ) -> Result<Phase1TaskOutcome> {
     let mut out = Phase1TaskOutcome::default();
@@ -217,6 +218,7 @@ fn verify_phase1_slice_range(
                 let (results, read_b, contiguous) =
                     verify_slice_group_at(reader, offset, slice_size, group, buf, cancel)?;
                 out.reread_bytes += read_b;
+                progress.add(read_b);
                 for (i, ok) in results.into_iter().enumerate() {
                     if ok {
                         out.ok_cnt += 1;
@@ -245,6 +247,7 @@ fn verify_phase1_slice_range(
         }
         reader.read_exact_at(offset, &mut buf[..want_len])?;
         out.reread_bytes += want_len as u64;
+        progress.add(want_len as u64);
 
         if let Some(csums) = plan.expected {
             if sidx < csums.len() {
@@ -381,7 +384,7 @@ pub(super) fn verify_par2_set_phase1_inner(
         let open_file = File::open(&fpath)?;
         advise_sequential_file(&open_file);
         let file_len = open_file.metadata()?.len();
-        let cached_ok_slices = cached_map
+        let cached_bytes = cached_map
             .map(|m| {
                 m.iter()
                     .filter(|&(&sidx, &ok)| {
@@ -392,13 +395,23 @@ pub(super) fn verify_par2_set_phase1_inner(
                         let want = (desc.length - off).min(set.slice_size);
                         off < file_len && (file_len - off) >= want
                     })
-                    .count()
+                    .map(|(&idx, _)| {
+                        (desc.length - idx as u64 * set.slice_size).min(set.slice_size)
+                    })
+                    .sum::<u64>()
             })
             .unwrap_or(0);
-        let readable_bytes = file_len.min(desc.length);
-        let approx_cached_bytes = (cached_ok_slices as u64).saturating_mul(set.slice_size);
-        uncached_disk_bytes =
-            uncached_disk_bytes.saturating_add(readable_bytes.saturating_sub(approx_cached_bytes));
+        // A truncated slice cannot be checked. Files without IFSC use a
+        // separate full-file hash pass below.
+        if expected.is_some() {
+            let readable_bytes = if file_len >= desc.length {
+                desc.length
+            } else {
+                file_len - file_len % set.slice_size
+            };
+            uncached_disk_bytes =
+                uncached_disk_bytes.saturating_add(readable_bytes.saturating_sub(cached_bytes));
+        }
         let initial_damaged =
             file_len < desc.length || cached_map.is_some_and(|m| m.values().any(|&ok| !ok));
 
@@ -450,6 +463,9 @@ pub(super) fn verify_par2_set_phase1_inner(
         let mut task_outcomes: Vec<Option<Phase1TaskOutcome>> =
             (0..tasks.len()).map(|_| None).collect();
 
+        let work = crate::logging::work_progress::track("verify", Some(uncached_disk_bytes));
+        let counter = crate::logging::work_progress::counter();
+        let progress = &counter;
         if active_threads <= 1 {
             let mut scratch = Vec::new();
             for (t_idx, &(df_idx, s0, s1)) in tasks.iter().enumerate() {
@@ -469,6 +485,7 @@ pub(super) fn verify_par2_set_phase1_inner(
                     full_md5_verify,
                     &mut scratch,
                     &cache_used,
+                    progress,
                     cancel,
                 )?;
                 task_outcomes[t_idx] = Some(out);
@@ -516,6 +533,7 @@ pub(super) fn verify_par2_set_phase1_inner(
                                         full_md5_verify,
                                         &mut scratch,
                                         cache_ref,
+                                        progress,
                                         cancel,
                                     )
                                 }
@@ -541,6 +559,7 @@ pub(super) fn verify_par2_set_phase1_inner(
                                                 full_md5_verify,
                                                 &mut scratch,
                                                 cache_ref,
+                                                progress,
                                                 cancel,
                                             )
                                         }
@@ -564,6 +583,8 @@ pub(super) fn verify_par2_set_phase1_inner(
             }
         }
 
+        drop(counter);
+        drop(work);
         let mut per_file_outcomes: Vec<Vec<Phase1TaskOutcome>> =
             (0..disk_files.len()).map(|_| Vec::new()).collect();
         for (t_idx, &(df_idx, _, _)) in tasks.iter().enumerate() {

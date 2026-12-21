@@ -1294,6 +1294,7 @@ pub(super) async fn stage_and_publish_output(
     }
     if job.status != JobStatus::Moving {
         job.status = JobStatus::Moving;
+        crate::postproc::priority::stage(job.status);
         let t_db = Instant::now();
         let _ = store.update_job_progress(job);
         let db_us = u64::try_from(t_db.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1649,6 +1650,7 @@ pub(super) async fn stage_and_publish_output(
         job_snap.stage_log.extend(all_stages);
         if has_script && (skipped == 0 || !final_files.is_empty()) {
             job_snap.status = JobStatus::RunningScript;
+            crate::postproc::priority::stage(job_snap.status);
         }
         let db_commit_start = Instant::now();
         if let Err(db_err) = store_pub.update_published_job(&job_snap, &final_files,omit_subdir || shared) {

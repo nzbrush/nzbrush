@@ -5,6 +5,7 @@ mod completeness;
 mod du_reuse;
 mod fs_ops;
 use fs_ops::priority;
+pub(crate) use priority::{measure, with_progress};
 mod par2_helpers;
 mod publish;
 mod snapshot;

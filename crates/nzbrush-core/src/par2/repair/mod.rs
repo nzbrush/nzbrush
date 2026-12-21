@@ -150,6 +150,14 @@ pub(super) fn create_staging_temp_file(
     Ok((tmp_path, file))
 }
 
+impl GlobalSlice {
+    fn data_len(&self, slice_size: u64) -> u64 {
+        self.file_len
+            .saturating_sub((self.local_idx as u64).saturating_mul(slice_size))
+            .min(slice_size)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_valid_file_slices(
     fid: &[u8; 16],
@@ -165,15 +173,19 @@ fn copy_valid_file_slices(
     disk_read_bytes: &mut u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
-    for gs in global_slices
+    let slices = global_slices
         .iter()
-        .filter(|g| g.file_id == *fid && g.valid)
-    {
+        .filter(|g| g.file_id == *fid && g.valid);
+    let total = slices
+        .clone()
+        .try_fold(0u64, |n, gs| n.checked_add(gs.data_len(slice_size)));
+    let _progress = crate::logging::work_progress::track("rebuild", total);
+    for gs in slices {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(NzbError::Cancelled);
         }
         let canonical_off = (gs.local_idx as u64) * slice_size;
-        let want_len = gs.file_len.saturating_sub(canonical_off).min(slice_size) as usize;
+        let want_len = gs.data_len(slice_size) as usize;
         let t_r_open = Instant::now();
         let (src_file, src_pos) = match open_ro_files.get_mut(&gs.source_path) {
             Some(entry) => entry,
@@ -213,6 +225,7 @@ fn copy_valid_file_slices(
             *src_pos = src_pos.saturating_add(chunk as u64);
             let t_write = Instant::now();
             dst_file.write_all(&copy_buf[..chunk])?;
+            crate::logging::work_progress::advance(chunk as u64);
             *write_dur += t_write.elapsed();
             if let Some(pos) = dst_pos.as_mut() {
                 *pos = pos.saturating_add(chunk as u64);
@@ -788,6 +801,12 @@ pub fn repair_par2_set_cancellable(
         }
     }
 
+    // Count each source slice once, on read for intact slices and on
+    // successful reconstruction for missing ones. Exclude stripe padding.
+    let total = global_slices
+        .iter()
+        .try_fold(0u64, |n, gs| n.checked_add(gs.data_len(set.slice_size)));
+    let progress = crate::logging::work_progress::track("repair", total);
     if use_single_slice_xor {
         xor_fast::repair_single_slice_xor(
             set,
@@ -1278,6 +1297,7 @@ pub fn repair_par2_set_cancellable(
                                 }
                                 *cur_pos = read_off + read_len as u64;
                                 disk_read_bytes += read_len as u64;
+                                crate::logging::work_progress::advance(read_len as u64);
                                 if read_len < stripe_len {
                                     buf[read_len..].fill(0);
                                 }
@@ -1437,6 +1457,7 @@ pub fn repair_par2_set_cancellable(
                     }
                     file.seek(SeekFrom::Start(abs_off))?;
                     file.write_all(&write_buf[..write_len])?;
+                    crate::logging::work_progress::advance(write_len as u64);
                     repaired_files_set.insert(gs.filename.clone());
                 }
             }
@@ -1457,6 +1478,8 @@ pub fn repair_par2_set_cancellable(
         }
         drop(rec_files);
     }
+
+    drop(progress);
 
     // For files requiring atomic reconstruction (renamed, missing, or byte-shifted), copy all
     // their valid slices from `(source_path, source_offset)` into the sibling staging temp file.

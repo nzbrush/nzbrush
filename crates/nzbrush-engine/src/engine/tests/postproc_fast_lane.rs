@@ -34,11 +34,24 @@ async fn postproc_strategy_adds_a_standard_worker_only_in_parallel_mode() {
         .unwrap();
     };
     wait_for_count(1).await;
+    let rows = engine.active_postproc_history().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.iter().filter(|r| r.progress.is_some()).count(), 1);
+    assert!(rows.iter().all(|r| r.running == r.progress.is_some()));
     assert!(engine.claim_next_postproc_job(false).unwrap().is_none());
     engine.update_config(|c| c.set_postproc_strategy(PostprocStrategy::Balanced));
     assert!(engine.claim_next_postproc_job(true).unwrap().is_none());
     engine.update_config(|c| c.set_postproc_strategy(PostprocStrategy::Parallel));
     wait_for_count(2).await;
+    assert_eq!(
+        engine
+            .active_postproc_history()
+            .unwrap()
+            .iter()
+            .filter(|r| r.progress.is_some())
+            .count(),
+        2
+    );
     hold.notify_waiters();
 }
 use std::collections::HashSet;

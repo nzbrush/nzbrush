@@ -14,6 +14,11 @@ pub(crate) fn visit<R: Read + Seek>(
     mut each: impl FnMut(&ArchiveEntry, &mut dyn Read) -> Result<bool, Error>,
 ) -> Result<(), Error> {
     let archive = read_archive(&mut source, &password, memory_kib)?;
+    let total = archive
+        .files
+        .iter()
+        .try_fold(0u64, |n, file| n.checked_add(file.size()));
+    let _progress = crate::logging::work_progress::track("unpack", total);
     for index in 0..archive.blocks.len() {
         visit_block(&archive, &password, index, &mut source, &mut each)?;
     }

@@ -230,6 +230,7 @@ pub(in crate::par2) fn hash_open_file_prefix_md5(
 ) -> Result<[u8; 16]> {
     let cap = (len as usize).clamp(1, super::super::packets::STREAM_MD5_CHUNK_LEN);
     let mut buf = vec![0u8; cap];
+    let _progress = crate::logging::work_progress::track("hash", Some(len));
     super::super::packets::stream_md5_file_range_cancellable(file, 0, len, &mut buf, cancel)
 }
 

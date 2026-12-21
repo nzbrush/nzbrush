@@ -169,6 +169,8 @@ pub struct ActiveHistoryRow {
     pub record: HistoryRecord,
     /// A PP worker owns the job; `false` means it is waiting for a PP slot.
     pub running: bool,
+    /// Live work for this claim only. Never stored in completed history.
+    pub progress: Option<nzbrush_core::logging::work_progress::ProgressSnapshot>,
     /// API `action_line`: what the worker is doing right now, empty when unknown.
     pub action_line: String,
     /// When the job was added, in Unix seconds. `record.completed` is 0 until it finishes.
@@ -475,6 +477,8 @@ pub struct UiEventSnapshot {
     pub pp_paused: bool,
     pub active_downloads: usize,
     pub pp_running: usize,
+    #[serde(default)]
+    pub pp_tick: i64,
     pub speed_bps: u64,
     #[serde(default)]
     pub download_counter: u64,
@@ -812,6 +816,15 @@ impl NzbEngine {
             .filter(|(_, (_, c))| c.fetch.active.load(Ordering::Acquire))
             .map(|(id, (_, c))| (id.clone(), c.fetch.snapshot()))
             .collect()
+    }
+
+    /// Progress belongs to a specific claim, never to a filename or a recycled job ID.
+    pub fn postproc_progress(
+        &self,
+        id: &str,
+    ) -> Option<nzbrush_core::logging::work_progress::ProgressSnapshot> {
+        let meter = self.postproc_cancel.lock().get(id)?.1.progress.clone();
+        Some(meter.snapshot())
     }
 
     /// IDs a post-processing worker currently owns. A job in `Verifying` that is not in
@@ -1193,12 +1206,18 @@ impl NzbEngine {
     /// Read-only compact fingerprint of engine state for real-time Web UI SSE updates.
     pub fn ui_event_fingerprint(&self) -> UiEventSnapshot {
         self.check_timed_pause_expiry();
+        let pp_running = self.active_postproc_ids.lock().len();
         UiEventSnapshot {
             paused: self.is_global_paused(),
             quota_paused: self.is_quota_paused(),
             pp_paused: self.is_pp_paused(),
             active_downloads: self.active_download_ids.lock().len(),
-            pp_running: self.active_postproc_ids.lock().len(),
+            pp_running,
+            pp_tick: if pp_running == 0 {
+                0
+            } else {
+                Timestamp::now().as_second()
+            },
             download_counter: self.pool.total_bytes_downloaded.load(Ordering::Relaxed),
             speed_bps: self.pool.current_bytes_per_sec().max(0.0).round() as u64,
             history_seq: self.history_update_seq(),
@@ -1421,13 +1440,18 @@ impl NzbEngine {
                 JobStatus::RunningScript if running => format!("Running script: {}", job.script),
                 _ => String::new(),
             };
-            let mut record = self.history_record_for(&job, 0, 0);
+            let progress = running
+                .then(|| self.postproc_progress(&job.nzo_id))
+                .flatten();
+            let elapsed = progress.as_ref().map_or(0, |p| p.total_ms / 1000);
+            let mut record = self.history_record_for(&job, 0, elapsed);
             record.status = status.to_string();
             // Not finished yet: no completion time.
             record.completed = 0;
             out.push(ActiveHistoryRow {
                 record,
                 running,
+                progress,
                 action_line,
                 time_added: job.created_at,
             });
@@ -1523,6 +1547,7 @@ struct PostProcCancel {
     stop: Arc<AtomicBool>,
     user: Arc<AtomicBool>,
     fetch: Arc<Par2FetchProgress>,
+    progress: nzbrush_core::logging::work_progress::Meter,
 }
 
 /// Live counters behind [`Par2FetchSnapshot`]; `active` is raised only while recovery

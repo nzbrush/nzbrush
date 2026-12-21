@@ -392,6 +392,7 @@ pub(super) fn repair_single_slice_xor(
                             }
                             *cur_pos = read_off + read_len as u64;
                             *disk_read_bytes += read_len as u64;
+                            crate::logging::work_progress::advance(read_len as u64);
                             if read_len < stripe_len {
                                 buf[read_len..].fill(0);
                             }
@@ -524,6 +525,7 @@ pub(super) fn repair_single_slice_xor(
             let write_len = ((gs.file_len - abs_off).min(stripe_len as u64)) as usize;
             file.seek(SeekFrom::Start(abs_off))?;
             file.write_all(&out_slice[..write_len])?;
+            crate::logging::work_progress::advance(write_len as u64);
             repaired_files_set.insert(gs.filename.clone());
         }
         *write_dur += t_write.elapsed();
@@ -591,9 +593,13 @@ mod tests {
 
             let vrep = verify_par2_set(set_exp0, dir.path(), None).unwrap();
             assert_eq!(vrep.missing_or_damaged_slices, 1);
-            let rrep =
-                repair_par2_set_cancellable(set_exp0, dir.path(), &vrep, true, 4, mem_mb, None)
-                    .unwrap();
+            let meter = crate::logging::work_progress::Meter::default();
+            let rrep = meter
+                .with_worker(|| {
+                    repair_par2_set_cancellable(set_exp0, dir.path(), &vrep, true, 4, mem_mb, None)
+                })
+                .unwrap();
+            meter.assert_finished("repair", (data1.len() + data2.len()) as u64);
             assert!(rrep.verified_after_repair);
             assert_eq!(rrep.repaired_slices, 1);
             assert!(
@@ -606,6 +612,10 @@ mod tests {
             }
             assert_eq!(fs::read(&f1).unwrap(), data1);
             assert_eq!(fs::read(&f2).unwrap(), data2);
+            meter
+                .with_worker(|| verify_par2_set(set_exp0, dir.path(), None))
+                .unwrap();
+            meter.assert_finished("verify", (data1.len() + data2.len()) as u64);
         }
         assert!(low_budget_stripes >= 3);
 

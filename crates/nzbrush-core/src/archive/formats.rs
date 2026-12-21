@@ -122,6 +122,7 @@ where
             .to_string_lossy()
             .into_owned();
         let expected_size = entry.size();
+        let _progress = crate::logging::work_progress::track("unpack", Some(expected_size));
         let desired_target = safe_join_extract_path(dest_dir, &path_str, options.flat)?;
         let (target, mut out) = create_writer(&desired_target).map_err(map_write_io_error)?;
         let was_renamed = target != desired_target;
@@ -407,7 +408,11 @@ fn extract_zip_plan(
     };
 
     let mut copy_buf = vec![0u8; COPY_CHUNK_BYTES];
+    let total = entry_meta
+        .iter()
+        .try_fold(0u64, |n, (_, size)| n.checked_add(*size));
     for pw_opt in try_list {
+        let _progress = crate::logging::work_progress::track("unpack", total);
         check_cancelled(cancel)?;
         let _ = fault_handle
             .lock()

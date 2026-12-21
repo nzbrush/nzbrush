@@ -2,8 +2,28 @@
 //! Only post-processing file operations opt in. Download workers, supplemental
 //! NNTP requests and concurrent jobs retain their own scheduling policy.
 use nzbrush_core::config::Config;
+use nzbrush_core::logging::work_progress::{Counter, Meter};
+use nzbrush_core::state::JobStatus;
 use std::future::Future;
 use tokio::task::JoinHandle;
+
+tokio::task_local! {
+    static PROGRESS: Meter;
+}
+
+pub(crate) async fn with_progress<F: Future>(meter: Meter, work: F) -> F::Output {
+    PROGRESS.scope(meter, work).await
+}
+
+pub(in crate::postproc) fn stage(status: JobStatus) {
+    let _ = PROGRESS.try_with(|p| p.set_stage(status.as_str()));
+}
+
+pub(crate) fn measure(operation: &'static str, bytes: u64) -> Counter {
+    PROGRESS
+        .try_with(|p| p.start(operation, Some(bytes)))
+        .unwrap_or_default()
+}
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -69,6 +89,11 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    let progress = PROGRESS.try_with(Clone::clone).ok();
+    let work = move || match progress {
+        Some(p) => p.with_worker(work),
+        None => work(),
+    };
     #[cfg(any(target_os = "linux", test))]
     {
         let policy = POLICY.try_with(|p| *p).unwrap_or_default();
@@ -161,5 +186,33 @@ mod tests {
         assert_eq!(mine, "nzbrush-postproc");
         assert_ne!(other, mine);
         assert_ne!(spawn_blocking(worker_name).await.unwrap(), mine);
+    }
+
+    #[tokio::test]
+    async fn claim_progress_survives_the_blocking_boundary_and_ends_with_the_worker() {
+        use nzbrush_core::logging::work_progress::{advance, track};
+        let meter = Meter::default();
+        let (sent, ready) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        with_progress(meter.clone(), async {
+            stage(JobStatus::Moving);
+            let handle = spawn_blocking(move || {
+                let _work = track("move", Some(123));
+                advance(41);
+                let _ = sent.send(());
+                hold.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            });
+            ready.await.unwrap();
+            let snapshot = meter.snapshot();
+            assert_eq!(
+                (snapshot.stage, snapshot.percentage),
+                ("Moving", Some(33.3))
+            );
+            release.send(()).unwrap();
+            handle.await.unwrap();
+            assert_eq!(meter.snapshot().operation, None);
+        })
+        .await;
     }
 }

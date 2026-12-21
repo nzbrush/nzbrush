@@ -269,6 +269,10 @@ impl NzbEngine {
                 fast_lane,
             )
             .instrument(pp_span);
+            // The stage future contains the whole verification and extraction
+            // state machine. Move it to the heap once before wrapping it in
+            // multiple task-local scopes, even on small-stack executors.
+            let pp = crate::postproc::with_progress(pp_cancel.progress.clone(), Box::pin(pp));
             let pp = self.scope_stage_pause(pp);
             tokio::pin!(pp);
             // The stages poll `stop` themselves; the post-processing script does not, so a

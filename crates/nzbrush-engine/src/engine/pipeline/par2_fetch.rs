@@ -307,6 +307,7 @@ impl EnginePar2Fetcher {
 
         if !work_items.is_empty() {
             let batch_bytes = selected_bytes;
+            let transfer = crate::postproc::measure("fetch", batch_bytes);
             progress
                 .selected_bytes
                 .fetch_add(batch_bytes, Ordering::Relaxed);
@@ -596,6 +597,7 @@ impl EnginePar2Fetcher {
                         None
                     }
                 };
+                transfer.add(meta.declared_bytes);
                 progress
                     .done_bytes
                     .fetch_add(meta.declared_bytes, Ordering::Relaxed);

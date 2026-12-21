@@ -738,6 +738,10 @@ fn extract_rar_volumes(
         let mut solid_chain_broken = false;
         let mut password_confirmed = header_pw_used.is_some();
 
+        let total = file_order.iter().try_fold(0u64, |n, key| {
+            n.checked_add(file_entries[key].spec.unpacked_size)
+        });
+        let _progress = crate::logging::work_progress::track("unpack", total);
         for fname in &file_order {
             if is_cancelled(cancel) {
                 std::mem::swap(&mut dec_state.key_cache, &mut key_cache);

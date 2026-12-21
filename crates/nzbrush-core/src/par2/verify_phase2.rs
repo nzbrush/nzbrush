@@ -310,6 +310,7 @@ pub(super) fn scan_file_range_sliding_window(
 
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(range_start))?;
+    let _progress = crate::logging::work_progress::track("scan", Some(range_len));
 
     let mut buf_file_off = range_start;
     let mut next_read_off = range_start;
@@ -360,6 +361,7 @@ pub(super) fn scan_file_range_sliding_window(
                 }
                 valid_len += n;
                 next_read_off += n as u64;
+                crate::logging::work_progress::advance(n as u64);
                 *disk_reread_bytes += n as u64;
             }
 

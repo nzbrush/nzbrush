@@ -626,6 +626,7 @@ pub(super) async fn run_verify_and_repair_stage<F: Par2VolumeFetcher>(
                     let repair = if vrep.needs_repair && vrep.repairable {
                         if job.status != JobStatus::Repairing {
                             job.status = JobStatus::Repairing;
+                            crate::postproc::priority::stage(job.status);
                             let t_db = Instant::now();
                             let _ = store.update_job_progress(job);
                             state.pp_db_commit_us = state

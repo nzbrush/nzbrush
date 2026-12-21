@@ -368,6 +368,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 let repair = if vrep.needs_repair && vrep.repairable {
                     if job.status != JobStatus::Repairing {
                         job.status = JobStatus::Repairing;
+                        crate::postproc::priority::stage(job.status);
                         let _ = store.update_job_progress(job);
                     }
                     let dir_rep = dir.clone();
@@ -420,6 +421,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     let repair_elapsed_ms = repair_start.elapsed().as_millis() as u64;
                     if job.status != JobStatus::Unpacking {
                         job.status = JobStatus::Unpacking;
+                        crate::postproc::priority::stage(job.status);
                         let _ = store.update_job_progress(job);
                     }
                     set = repaired_set;
@@ -590,6 +592,7 @@ pub(super) async fn try_rar_recovery_on_par2_shortfall(
     if let Some(store) = store_for_repairing_status {
         if job.status != JobStatus::Repairing {
             job.status = JobStatus::Repairing;
+            crate::postproc::priority::stage(job.status);
             let t_db = Instant::now();
             let _ = store.update_job_progress(job);
             db_elapsed = t_db.elapsed();

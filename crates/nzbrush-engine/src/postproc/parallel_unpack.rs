@@ -372,6 +372,7 @@ pub(super) async fn unpack_outer_archives_parallel(
             );
             if ctx.job.status != JobStatus::Repairing {
                 ctx.job.status = JobStatus::Repairing;
+                crate::postproc::priority::stage(ctx.job.status);
                 let _ = ctx.store.update_job_progress(ctx.job);
             }
             let rrep = match run_rar_recovery_in_dir(&ctx.job.work_dir, rar_cands, ctx.cancel).await
@@ -389,6 +390,7 @@ pub(super) async fn unpack_outer_archives_parallel(
             };
             if ctx.job.status != JobStatus::Unpacking {
                 ctx.job.status = JobStatus::Unpacking;
+                crate::postproc::priority::stage(ctx.job.status);
                 let _ = ctx.store.update_job_progress(ctx.job);
             }
             if rrep.did_repair() {

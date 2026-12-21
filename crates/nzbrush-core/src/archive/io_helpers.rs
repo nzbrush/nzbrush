@@ -146,6 +146,7 @@ pub(super) fn copy_cancellable_tracked<R: Read + ?Sized, W: Write + ?Sized>(
             }
             return Err(CopySideError::Write(e));
         }
+        crate::logging::work_progress::advance(n as u64);
         if obs_active {
             notify_extract_copy_chunk(&buf[..n]);
         }

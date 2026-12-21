@@ -123,6 +123,8 @@ fn crc32_file_cached(
         return Ok(cached);
     }
     let mut f = std::fs::File::open(path)?;
+    let _progress =
+        nzbrush_core::logging::work_progress::track("verify", f.metadata().ok().map(|m| m.len()));
     let mut hasher = crc32fast::Hasher::new();
     loop {
         let n = f.read(buf)?;
@@ -130,6 +132,7 @@ fn crc32_file_cached(
             break;
         }
         hasher.update(&buf[..n]);
+        nzbrush_core::logging::work_progress::advance(n as u64);
     }
     let crc = hasher.finalize();
     crc_cache.insert(key, crc);

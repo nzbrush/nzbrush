@@ -130,6 +130,7 @@ pub(super) async fn run_uncovered_rar_recovery(
     );
     if job.status != JobStatus::Repairing {
         job.status = JobStatus::Repairing;
+        crate::postproc::priority::stage(job.status);
         let t_db = Instant::now();
         let _ = store.update_job_progress(job);
         *pp_db_commit_us = pp_db_commit_us.saturating_add(duration_us(t_db.elapsed()));

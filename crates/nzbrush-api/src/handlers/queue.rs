@@ -527,14 +527,18 @@ fn handle_queue_sync(
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        jobs.retain(|(_, j)| cats.iter().any(|c| j.category.eq_ignore_ascii_case(c)));
+        let in_category = |j: &JobRecord| cats.iter().any(|c| j.category.eq_ignore_ascii_case(c));
+        jobs.retain(|(_, j)| in_category(j));
+        pp_jobs.retain(in_category);
     }
     if let Some(q) = params.get("search").filter(|s| !s.trim().is_empty()) {
         jobs.retain(|(_, j)| web_api::matches_queue_search(j, q));
+        pp_jobs.retain(|j| web_api::matches_queue_search(j, q));
     }
     if let Some(filter_ids) = params.get("nzo_ids").filter(|s| !s.is_empty()) {
         let set: std::collections::HashSet<&str> = filter_ids.split(',').collect();
         jobs.retain(|(_, j)| set.contains(j.nzo_id.as_str()));
+        pp_jobs.retain(|j| set.contains(j.nzo_id.as_str()));
     }
 
     let total_slots = jobs.len();
@@ -584,6 +588,7 @@ fn handle_queue_sync(
                 slot["activity"] = json!("Fetching");
                 slot["needs_password"] = json!(false);
                 slot["mbmissing"] = json!(wire_mb(p.missing_bytes));
+                slot["postproc_progress"] = json!(engine.postproc_progress(&j.nzo_id));
             }
             slot
         })
@@ -632,7 +637,23 @@ fn handle_queue_sync(
     let download_estimate = (transfer_total > 0)
         .then(|| json!({ "bytes_total": transfer_total, "bytes_left": transfer_left }));
 
+    // Running work is separate from download slots and their pagination.
+    // Preserve the request's filters and never expose a work path or password.
+    let pp_secrets = std::cell::OnceCell::new();
+    let active_progress: Vec<_> = pp_jobs
+        .iter()
+        .filter(|j| pp_running_ids.contains(&j.nzo_id))
+        .filter_map(|j| {
+            let progress = engine.postproc_progress(&j.nzo_id)?;
+            Some(json!({
+                "nzo_id": j.nzo_id,
+                "filename": scrub_secrets_in_text(&j.name, pp_secrets.get_or_init(|| collect_config_secrets(&cfg_snap))),
+                "progress": progress,
+            }))
+        })
+        .collect();
     qobj.extend(json_map! {
+        "postproc_progress": active_progress,
         "status": queue_status,
         "activity": activity,
         "pp_waiting": pp_waiting,

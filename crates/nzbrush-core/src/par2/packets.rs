@@ -350,6 +350,7 @@ pub(super) fn stream_md5_file_range_cancellable(
         let n = rem.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..n])?;
         hasher.update(&buf[..n]);
+        crate::logging::work_progress::advance(n as u64);
         rem -= n as u64;
     }
     Ok(hasher.finalize().into())

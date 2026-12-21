@@ -231,6 +231,7 @@ where
         match copy_chunk(reader, writer, COPY_CHUNK_BYTES) {
             RangeCopyOutcome::Transferred(n) if n > 0 => {
                 copied = copied.saturating_add(n as u64);
+                nzbrush_core::logging::work_progress::advance(n as u64);
                 first_call = false;
             }
             RangeCopyOutcome::Transferred(_) | RangeCopyOutcome::Eof => {
@@ -332,6 +333,7 @@ pub(in crate::postproc) fn copy_remaining_read_write(
             break;
         }
         writer.write_all(&buf[..n])?;
+        nzbrush_core::logging::work_progress::advance(n as u64);
     }
     Ok(())
 }
@@ -371,6 +373,7 @@ where
         if fd_reflink(&mut reader, &mut writer, src_len, cancel)? {
             return Ok(());
         }
+        let _progress = nzbrush_core::logging::work_progress::track("move", Some(src_len));
         let done_in_kernel = try_linux_copy_file_range(&mut reader, &mut writer, src_len, cancel)?;
         if !done_in_kernel {
             copy_remaining_read_write(&mut reader, &mut writer, cancel)?;

@@ -73,7 +73,14 @@ pub(super) fn read(e: &Arc<NzbEngine>, method: &str, args: &[Value]) -> Option<V
                     .map(entry)
                     .collect();
                 log.reverse();
-                out.push(json!({"ID":r.id,"NZBID":r.id,"NZBName":clean(&h.name),"NZBFilename":clean(&h.nzb_name),"InfoName":clean(&h.name),"Stage":stage,"ProgressLabel":clean(&j.action_line),"FileProgress":0,"StageProgress":0,"TotalTimeSec":h.postproc_time,"StageTimeSec":0,"Log":log}));
+                // NZBGet reports stage progress in thousandths.
+                let stage_progress = j
+                    .progress
+                    .as_ref()
+                    .and_then(|p| p.percentage)
+                    .map_or(0, |pct| (pct * 10.).round() as u64);
+                let stage_secs = j.progress.as_ref().map_or(0, |p| p.elapsed_ms / 1000);
+                out.push(json!({"ID":r.id,"NZBID":r.id,"NZBName":clean(&h.name),"NZBFilename":clean(&h.nzb_name),"InfoName":clean(&h.name),"Stage":stage,"ProgressLabel":clean(&j.action_line),"FileProgress":0,"StageProgress":stage_progress,"TotalTimeSec":h.postproc_time,"StageTimeSec":stage_secs,"Log":log}));
             }
         }
         _ => {

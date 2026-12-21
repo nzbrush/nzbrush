@@ -285,18 +285,23 @@ fn assert_cancellable_extract_pair(
     );
 
     let cancel_false = AtomicBool::new(false);
-    match extract_archive_set_cancellable(
-        &vols[0],
-        vols,
-        &base_dir.join(format!("out_{label}_ok")),
-        false,
-        pws,
-        Some(&cancel_false),
-    )
-    .unwrap()
+    let meter = crate::logging::work_progress::Meter::default();
+    match meter
+        .with_worker(|| {
+            extract_archive_set_cancellable(
+                &vols[0],
+                vols,
+                &base_dir.join(format!("out_{label}_ok")),
+                false,
+                pws,
+                Some(&cancel_false),
+            )
+        })
+        .unwrap()
     {
         ExtractOutcome::Success(r) => {
             assert_eq!(r.format, expected_format);
+            meter.assert_finished("unpack", expected_payload.len() as u64);
             assert_eq!(r.extracted_files.len(), 1);
             assert_eq!(
                 std::fs::read(&r.extracted_files[0]).unwrap(),
