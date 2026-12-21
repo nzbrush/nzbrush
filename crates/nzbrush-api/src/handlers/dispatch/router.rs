@@ -215,6 +215,7 @@ pub(super) async fn dispatch_api(
                     | "update_client"
                     | "revoke_client"
                     | "reshape_queue"
+                    | "nntp_benchmark"
                     | "migrate_preview"
                     | "migrate_apply"
                     | "preflight_https"
@@ -235,6 +236,8 @@ pub(super) async fn dispatch_api(
             StatusCode::METHOD_NOT_ALLOWED,
             if mode.ends_with("_client") {
                 "Client changes require HTTP POST"
+            } else if mode == "nntp_benchmark" {
+                "NNTP benchmarks require HTTP POST"
             } else if file_edit || mode == "reshape_queue" {
                 "Queue changes require HTTP POST"
             } else if mode.starts_with("migrate_") {
@@ -724,6 +727,7 @@ async fn route_api_mode_inner(
                 .collect();
             (StatusCode::OK, json!({ "status": true, "feeds": feeds }))
         }
+        "nntp_benchmark" => super::benchmark::dispatch(&engine, &params).await,
         "benchmark" => {
             let target = params
                 .get("target")

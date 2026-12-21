@@ -60,6 +60,7 @@ impl NzbEngine {
     fn has_active_workers(&self) -> bool {
         self.active_download_workers.load(Ordering::SeqCst) > 0
             || self.active_postproc_workers.load(Ordering::SeqCst) > 0
+            || self.nntp_benchmark.running()
     }
 
     /// Wait up to `timeout` for all active download AND post-processing workers to finish
@@ -350,6 +351,7 @@ impl NzbEngine {
             ui_state_seq: AtomicU64::new(0),
             download_claim_lock: Mutex::new(()),
             active_download_ids: Mutex::new(HashSet::new()),
+            nntp_benchmark: Default::default(),
             local_unpack_ids: Mutex::new(HashSet::new()),
             active_url_fetch_ids: Arc::new(Mutex::new(HashSet::new())),
             download_health: Mutex::new(HashMap::new()),

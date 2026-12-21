@@ -50,7 +50,8 @@ use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
 use crate::watch::{WatchScanReport, WatchScanner};
 pub use admin::{
     auto_backup_dir, AutoBackupFileInfo, AutoBackupKind, AutoBackupRunReport, AutoBackupStatus,
-    IndexerMutationError, IndexerSaveOutcome, RestoreConfigReport,
+    IndexerMutationError, IndexerSaveOutcome, NntpBenchmarkError, NntpBenchmarkReport,
+    RestoreConfigReport,
 };
 use checkpoint::CleanFileResumeState;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -582,6 +583,7 @@ pub struct NzbEngine {
     ui_state_seq: AtomicU64,
     /// Jobs currently being downloaded or post-processed (prevents double-picking across concurrent workers).
     active_download_ids: Mutex<HashSet<String>>,
+    nntp_benchmark: admin::BenchmarkSlot,
     /// Serialize selection and reservation without holding active IDs across store scans.
     download_claim_lock: Mutex<()>,
     /// Resumed jobs currently feeding a local RAR volume, before starting their NNTP stream.

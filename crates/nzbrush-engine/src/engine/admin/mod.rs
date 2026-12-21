@@ -1,4 +1,7 @@
 mod auto_backup;
+mod benchmark;
+pub(crate) use benchmark::BenchmarkSlot;
+pub use benchmark::{NntpBenchmarkError, NntpBenchmarkReport};
 mod diagnostics;
 mod file_controls;
 mod retry;

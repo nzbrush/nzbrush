@@ -1308,7 +1308,8 @@ impl NzbEngine {
     }
 
     fn has_active_maintenance_or_restore_work(&self) -> bool {
-        !self.active_download_ids.lock().is_empty()
+        self.nntp_benchmark.running()
+            || !self.active_download_ids.lock().is_empty()
             || !self.active_postproc_ids.lock().is_empty()
             || !self.local_unpack_ids.lock().is_empty()
             || !self.active_url_fetch_ids.lock().is_empty()

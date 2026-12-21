@@ -410,6 +410,7 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "browse"
             | "browse_dir"
             | "benchmark"
+            | "nntp_benchmark"
             | "restart"
             | "shutdown"
             | "backup"

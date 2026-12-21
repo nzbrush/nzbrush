@@ -323,7 +323,7 @@ impl NzbEngine {
             .await
     }
 
-    fn history_job(&self, id: &str) -> Result<Option<JobRecord>> {
+    pub(super) fn history_job(&self, id: &str) -> Result<Option<JobRecord>> {
         let Some(job) = self.store.get_job(id)? else {
             return Ok(None);
         };

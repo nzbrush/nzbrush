@@ -1801,3 +1801,26 @@ async fn queue_file_controls_preserve_siblings_and_explicit_pause() {
         2
     );
 }
+
+#[tokio::test]
+async fn nntp_benchmark_is_a_post_only_admin_diagnostic() {
+    let api = TestApiHarness::new(false).await;
+    let q = "mode=nntp_benchmark&name=start&value=nonexistent&size_mib=100";
+    assert_eq!(api.get_status(q).await, 405);
+    assert_eq!(api.post_resp(q).await.status(), 409);
+    for arg in [
+        "&server=not-configured",
+        "&connections=3",
+        "&server=sim1&connections=20",
+    ] {
+        assert_eq!(api.post_resp(&format!("{q}{arg}")).await.status(), 400);
+    }
+    assert_eq!(
+        api.post_resp("mode=nntp_benchmark&name=status&value=unknown")
+            .await
+            .status(),
+        404
+    );
+    api.engine.update_config(|cfg| cfg.config_lock = true);
+    assert_eq!(api.post_resp(q).await.status(), 403);
+}

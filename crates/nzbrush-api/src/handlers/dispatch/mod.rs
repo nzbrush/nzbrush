@@ -1,4 +1,5 @@
 mod auth_log;
+mod benchmark;
 mod post;
 mod router;
 

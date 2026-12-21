@@ -32,7 +32,7 @@ impl Drop for ExpiryDispatchGuard {
 }
 
 impl NzbEngine {
-    fn sync_pool_server_stats(&self) {
+    pub(super) fn sync_pool_server_stats(&self) {
         for st in self.pool.all_stats() {
             let _ = self.store.upsert_server_stats(&st);
         }
