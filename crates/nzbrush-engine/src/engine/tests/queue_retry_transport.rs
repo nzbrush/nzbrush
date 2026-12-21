@@ -345,6 +345,27 @@ async fn par2_fetch_propagates_disk_full_and_counts_distinct_verified_exponents(
     assert_eq!(read_published_file(&hist.storage, "data.raw"), payload);
 }
 
+async fn wait_for_fetched_job(eng: &TestEngine, id: &str) -> JobRecord {
+    // Recovery reuses the first URL's origin. Allow for its start interval before
+    // bounding the time to receive the response and replace the placeholder.
+    let budget = crate::origin_rate_limit::DEFAULT_MIN_START_INTERVAL + Duration::from_secs(4);
+    tokio::time::timeout(budget, async {
+        loop {
+            // Subscribe before inspecting SQLite so a concurrent replacement can't be missed.
+            let changed = eng.wait_queue_notify();
+            let job = eng.job(id);
+            if job.status != JobStatus::Fetching {
+                assert_eq!(job.status, JobStatus::Queued);
+                assert!(!eng.store.is_pending_fetch(id).unwrap());
+                return job;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for URL placeholder {id} to be replaced"))
+}
+
 #[tokio::test]
 async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore() {
     let eng = TestEngine::builder()
@@ -487,11 +508,14 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
         let mut gate_rx = Some(gate_rx);
         let body = stub_single_seg_nzb("fetched.txt", "fetched_seg_unique@state.test");
         while let Ok((mut sock, _)) = nzb_listener.accept().await {
-            http_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let hit = http_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
             let mut req_buf = [0u8; 1024];
             let _ = sock.read(&mut req_buf).await;
             if let Some(rx) = gate_rx.take() {
                 let _ = rx.await;
+            } else if hit == 2 {
+                // The recovery response arrives after the scheduler's start interval.
+                nzbrush_test_support::Pacer::latency(Duration::from_millis(80)).await;
             }
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nX-DNZB-Category: movies\r\nContent-Type: application/x-nzb\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -510,14 +534,7 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
     eng.change_job_options(&ph_id, None, None, None, Some("LiveFetchPw".into()))
         .unwrap();
     let _ = gate_tx.send(());
-    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(2000));
-    while !wait.expired() {
-        if eng.job(&ph_id).status != JobStatus::Fetching {
-            break;
-        }
-        wait.retry().await;
-    }
-    let resolved_ph = eng.job(&ph_id);
+    let resolved_ph = wait_for_fetched_job(&eng, &ph_id).await;
     assert_eq!(resolved_ph.category, "movies");
     assert_eq!(resolved_ph.priority, Priority::High);
     assert_eq!(resolved_ph.pp_level, PostProcessLevel::Repair);
@@ -544,14 +561,8 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
         )
         .unwrap();
     eng.recover_pending_fetches();
-    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(2000));
-    while !wait.expired() {
-        if eng.job(&ph_restart_id).status != JobStatus::Fetching {
-            break;
-        }
-        wait.retry().await;
-    }
-    let recovered_ph = eng.job(&ph_restart_id);
+    let recovered_ph = wait_for_fetched_job(&eng, &ph_restart_id).await;
+    assert_eq!(http_hits.load(Ordering::SeqCst), 2);
     assert_eq!(recovered_ph.category, "movies");
     assert_eq!(recovered_ph.priority, Priority::High);
     assert_eq!(recovered_ph.pp_level, PostProcessLevel::Repair);
