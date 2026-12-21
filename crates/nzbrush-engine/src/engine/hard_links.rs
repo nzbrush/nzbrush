@@ -26,13 +26,9 @@ fn identity(path: &Path, dir: bool) -> io::Result<Identity> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::{
-            fs::{MetadataExt, OpenOptionsExt},
-            io::AsRawHandle,
-        };
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         };
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -41,15 +37,7 @@ fn identity(path: &Path, dir: bool) -> io::Result<Identity> {
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: f owns the handle throughout the call, and info is writable.
-        if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok((
-            info.dwVolumeSerialNumber.into(),
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        ))
+        crate::postproc::windows_file_identity(&f)
     }
     #[cfg(not(any(unix, windows)))]
     {

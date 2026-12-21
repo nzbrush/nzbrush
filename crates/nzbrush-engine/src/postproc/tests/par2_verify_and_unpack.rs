@@ -224,9 +224,9 @@ fn sync_par2_renamed_job_files_checks_same_inode_and_skips_distinct_files() {
     // 2. Same underlying file (hardlink / case- or NFD/NFC-alias) -> MUST sync safely.
     let alias_src = h.write_work_file("alias_src.bin", b"payload-alias");
     let alias_dst = h.work_dir().join("alias_dst.bin");
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     std::fs::hard_link(&alias_src, &alias_dst).unwrap();
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     std::fs::write(&alias_dst, b"payload-alias").unwrap();
 
     // 3. Source already renamed away (`!src_path.exists()`) -> MUST sync.
@@ -281,12 +281,12 @@ fn sync_par2_renamed_job_files_checks_same_inode_and_skips_distinct_files() {
         names.iter().any(|n| n == "moved_dst.bin"),
         "renamed-away src_path must sync to canonical name: {names:?}"
     );
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         assert!(paths_refer_to_same_file(&alias_src, &alias_dst));
         assert!(
             names.iter().any(|n| n == "alias_dst.bin"),
-            "same-inode alias must sync to canonical name: {names:?}"
+            "hard link alias must sync to canonical name: {names:?}"
         );
         assert!(alias_src.is_file() && alias_dst.is_file());
     }

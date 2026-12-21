@@ -614,10 +614,12 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets_ex(
 
 #[derive(Default)]
 struct SourceIdentities {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     keys: HashSet<LogicalPathKey>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     files: HashSet<(u64, u64)>,
+    #[cfg(windows)]
+    incomplete: bool,
 }
 
 impl SourceIdentities {
@@ -634,10 +636,21 @@ impl SourceIdentities {
             return Err("direct_unpack_source_missing");
         };
         #[cfg(unix)]
-        {
+        let file_id = {
             use std::os::unix::fs::MetadataExt;
+            Some((_metadata.dev(), _metadata.ino()))
+        };
+        #[cfg(windows)]
+        let file_id = {
+            // After any unsupported file ID, the index alone cannot rule out aliases.
+            let id = super::fs_ops::regular_file_key(path);
+            self.incomplete |= id.is_none();
+            id.filter(|_| !self.incomplete)
+        };
+        #[cfg(any(unix, windows))]
+        if let Some(id) = file_id {
             let new_key = self.keys.insert(key.clone());
-            let new_file = self.files.insert((_metadata.dev(), _metadata.ino()));
+            let new_file = self.files.insert(id);
             if new_key && new_file {
                 return Ok(false);
             }

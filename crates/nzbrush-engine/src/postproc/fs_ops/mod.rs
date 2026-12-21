@@ -583,40 +583,70 @@ pub(super) fn path_matches_path_set(set: &HashSet<PathBuf>, path: &Path) -> bool
     false
 }
 
-/// O(1) membership index for matching filesystem paths by exact path, canonical path, or Unix
-/// `(dev, ino)` device+inode identity (avoiding `O(N * M)` linear `stat` scans in publish loops).
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns the handle throughout the call, and info is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber.into(),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+#[cfg(windows)]
+pub(super) fn regular_file_key(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    // Follow aliases like metadata() on Unix. Some shares don't supply a file ID.
+    let file = std::fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
+        .ok()?;
+    windows_file_identity(&file).ok().filter(|&(_, id)| id != 0)
+}
+
+#[cfg(unix)]
+fn regular_file_key(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file().then(|| (meta.dev(), meta.ino()))
+}
+
+/// O(1) membership by path or filesystem identity, including hard links.
 pub(crate) struct PathMatchIndex {
     exact: HashSet<PathBuf>,
-    #[cfg(unix)]
-    dev_inos: HashSet<(u64, u64)>,
+    #[cfg(any(unix, windows))]
+    file_ids: HashSet<(u64, u64)>,
 }
 
 impl PathMatchIndex {
     pub(crate) fn from_set(paths: &HashSet<PathBuf>) -> Self {
         let mut exact = HashSet::with_capacity(paths.len().saturating_mul(2));
-        #[cfg(unix)]
-        let mut dev_inos = HashSet::with_capacity(paths.len());
+        #[cfg(any(unix, windows))]
+        let mut file_ids = HashSet::with_capacity(paths.len());
 
         for p in paths {
             exact.insert(p.clone());
             if let Ok(canon) = std::fs::canonicalize(p) {
                 exact.insert(canon);
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if let Ok(meta) = std::fs::metadata(p) {
-                    if meta.is_file() {
-                        dev_inos.insert((meta.dev(), meta.ino()));
-                    }
-                }
+            #[cfg(any(unix, windows))]
+            if let Some(id) = regular_file_key(p) {
+                file_ids.insert(id);
             }
         }
 
         Self {
             exact,
-            #[cfg(unix)]
-            dev_inos,
+            #[cfg(any(unix, windows))]
+            file_ids,
         }
     }
 
@@ -627,27 +657,19 @@ impl PathMatchIndex {
         if self.exact.contains(path) {
             return true;
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
+        if !self.file_ids.is_empty()
+            && regular_file_key(path).is_some_and(|id| self.file_ids.contains(&id))
         {
-            use std::os::unix::fs::MetadataExt;
-            if !self.dev_inos.is_empty() {
-                if let Ok(meta) = std::fs::metadata(path) {
-                    if meta.is_file() && self.dev_inos.contains(&(meta.dev(), meta.ino())) {
-                        return true;
-                    }
-                }
-            }
-            false
+            return true;
         }
         #[cfg(not(unix))]
-        {
-            if let Ok(canon) = std::fs::canonicalize(path) {
-                if self.exact.contains(&canon) {
-                    return true;
-                }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            if self.exact.contains(&canon) {
+                return true;
             }
-            false
         }
+        false
     }
 }
 
@@ -685,6 +707,10 @@ pub(super) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        if let (Some(left), Some(right)) = (regular_file_key(a), regular_file_key(b)) {
+            return left == right;
+        }
         match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
             (Ok(ca), Ok(cb)) => ca == cb,
             _ => a

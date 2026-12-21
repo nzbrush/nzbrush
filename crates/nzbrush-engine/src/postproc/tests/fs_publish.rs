@@ -452,16 +452,19 @@ fn path_match_index_o1_lookup_unit() {
     // Non-normalized path with `./` hit.
     assert!(index.contains(&dir.join(".").join("release.part1.rar")));
 
-    // Hardlink & symlink hit on Unix via O(1) `(dev, ino)` lookup.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let hardlink = dir.join("hardlink_vol1.rar");
         std::fs::hard_link(&vol1, &hardlink).unwrap();
+        assert!(paths_refer_to_same_file(&vol1, &hardlink));
+        assert!(!paths_refer_to_same_file(&vol1, &distinct_same_bytes));
         assert!(
             index.contains(&hardlink),
-            "PathMatchIndex must match hardlinks sharing the same (dev, ino)"
+            "PathMatchIndex must match hardlinks sharing the same file identity"
         );
-
+    }
+    #[cfg(unix)]
+    {
         let symlink = dir.join("symlink_vol2.rar");
         std::os::unix::fs::symlink(&vol2, &symlink).unwrap();
         assert!(
