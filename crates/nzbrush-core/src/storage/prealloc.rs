@@ -24,6 +24,17 @@ pub fn try_preallocate_file(file: &File, size: u64) -> bool {
 fn try_preallocate_file_os(file: &File, size: u64) -> bool {
     use std::os::fd::AsRawFd;
 
+    // Memory-backed filesystems allocate pages synchronously on reservation.
+    // Let writes fault them in incrementally instead of stalling the writer per volume.
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor stays live and statfs is read only on success.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } == 0 {
+        let magic = unsafe { stat.assume_init() }.f_type as u32;
+        if matches!(magic, 0x0102_1994 | 0x8584_58f6) {
+            // TMPFS_MAGIC / RAMFS_MAGIC
+            return false;
+        }
+    }
     let Ok(len) = libc::off_t::try_from(size) else {
         return false;
     };
@@ -47,6 +58,17 @@ fn try_preallocate_file_os(file: &File, size: u64) -> bool {
     };
     if cur_len >= size {
         return true;
+    }
+    // Memory-backed filesystems allocate pages synchronously on reservation.
+    // Let writes fault them in incrementally instead of stalling the writer per volume.
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor stays live and statfs is read only on success.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } == 0 {
+        let magic = unsafe { stat.assume_init() }.f_type as u32;
+        if matches!(magic, 0x0102_1994 | 0x8584_58f6) {
+            // TMPFS_MAGIC / RAMFS_MAGIC
+            return false;
+        }
     }
     let Ok(len) = libc::off_t::try_from(size - cur_len) else {
         return false;
@@ -121,4 +143,18 @@ pub(super) fn set_len_and_trim_prealloc(
     let _ = (actual_len, preallocated_size);
 
     file.set_len(target_len)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn skip_memory_backed_reservation() {
+    use std::os::fd::FromRawFd;
+    // SAFETY: memfd_create returns a newly owned file descriptor on success.
+    let fd = unsafe { libc::memfd_create(c"prealloc".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return;
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    assert!(!try_preallocate_file(&file, 1024 * 1024));
+    assert_eq!(file.metadata().unwrap().len(), 0);
 }
