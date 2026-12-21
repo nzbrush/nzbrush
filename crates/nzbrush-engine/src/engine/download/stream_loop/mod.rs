@@ -272,7 +272,7 @@ impl NzbEngine {
             .max(1);
         let decode_budget = AsyncDecodeBudget::new(pipeline_limits.inflight_byte_budget);
         let mut pressure = pressure::Pressure::new(
-            Instant::now(),
+            dl_start.elapsed(),
             wire_max_inflight,
             effective_max_conns,
             pipeline_limits.inflight_byte_budget,
@@ -381,7 +381,7 @@ impl NzbEngine {
 
         let mut last_space_check = Instant::now();
         loop {
-            let now = Instant::now();
+            let now = dl_start.elapsed();
             if pressure.due(now) {
                 let queued = disk_coord.queue_budget(false).queued_bytes;
                 pressure.sample(
@@ -1848,8 +1848,7 @@ impl NzbEngine {
             telemetry.record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
         }
         let exit_now = Instant::now();
-        telemetry.flush_inflight(exit_now);
-        telemetry.flush_draining(exit_now);
+        telemetry.finish_sampling(exit_now);
         control.set_starvation_phase(StarvationPhase::TailDrain);
 
         // Clean shutdown of stream & decode tasks
@@ -1873,8 +1872,13 @@ impl NzbEngine {
             && !control.is_stop_sending();
         hedges.reconcile_deferral(&mut summary, drained && segments_missing == 0);
         tracing::info!(job_id=%job.nzo_id, min_request_limit=pressure.min_limit(), min_refill_percent=pressure.min_refill(), min_spill_threshold_bytes=pressure.min_spill_threshold(), "Stream pressure control");
-        telemetry.permit_wait = decode_budget.budget().wait_stats();
-        telemetry.finish_stream(&summary, &tail_metrics, drained, &du_session);
+        telemetry.finish_stream(
+            decode_budget.budget().wait_stats(),
+            &summary,
+            &tail_metrics,
+            drained,
+            &du_session,
+        );
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
         self.record_provider_warnings_for_job(job, &summary.provider_warnings);
 

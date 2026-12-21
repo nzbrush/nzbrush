@@ -1,9 +1,9 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Stream-local feedback. Never recalls submitted work or changes the hard
 /// reservation limit. The soft budget controls assembler spilling only.
 pub(super) struct Pressure {
-    last: Instant,
+    last: Duration,
     ceiling: usize,
     floor: usize,
     limit: usize,
@@ -17,7 +17,7 @@ pub(super) struct Pressure {
     min_spill: usize,
 }
 impl Pressure {
-    pub(super) fn new(now: Instant, ceiling: usize, connections: usize, capacity: usize) -> Self {
+    pub(super) fn new(now: Duration, ceiling: usize, connections: usize, capacity: usize) -> Self {
         let ceiling = ceiling.max(1);
         Self {
             last: now,
@@ -34,19 +34,19 @@ impl Pressure {
             min_spill: capacity / 4 * 3,
         }
     }
-    pub(super) fn due(&self, now: Instant) -> bool {
-        now.duration_since(self.last) >= Duration::from_millis(100)
+    pub(super) fn due(&self, now: Duration) -> bool {
+        now.saturating_sub(self.last) >= Duration::from_millis(100)
     }
     pub(super) fn sample(
         &mut self,
-        now: Instant,
+        now: Duration,
         queued: usize,
         resident: usize,
         capacity: usize,
         bytes: u64,
         waits: u64,
     ) {
-        let elapsed = now.duration_since(self.last).as_millis().max(1);
+        let elapsed = now.saturating_sub(self.last).as_millis().max(1);
         let arrived = bytes.saturating_sub(self.last_bytes);
         let blocked = waits != self.last_waits;
         self.last = now;
@@ -122,7 +122,7 @@ impl Pressure {
 
 #[test]
 fn pressure_requires_sustained_load_and_recovers_gradually() {
-    let now = Instant::now();
+    let now = Duration::ZERO;
     let cap = 64 << 20;
     for ceiling in [1, 2, 32, 512] {
         let mut p = Pressure::new(now, ceiling, 32, cap);

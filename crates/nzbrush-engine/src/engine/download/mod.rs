@@ -205,11 +205,13 @@ impl DownloadPipelineTelemetry {
     }
     fn finish_stream(
         &mut self,
+        permit_wait: (u64, u64),
         summary: &nzbrush_nntp::pool::FetchStreamSummary,
         metrics: &tail_metrics::TailMetrics,
         drained: bool,
         unpack: &DirectUnpackSession,
     ) {
+        self.permit_wait = permit_wait;
         self.nntp_pipeline = summary.pipeline_telemetry;
         self.tail = metrics.snapshot(drained);
         self.du_promoted_retries = unpack.promoted_retries();
@@ -266,6 +268,11 @@ impl DownloadPipelineTelemetry {
         self.inflight_last_changed_at = Some(now);
     }
 
+    fn finish_sampling(&mut self, now: Instant) {
+        self.flush_inflight(now);
+        self.flush_draining(now);
+    }
+
     fn flush_inflight(&mut self, now: Instant) {
         self.integrate_inflight_until(now);
         self.inflight_last_changed_at = None;
@@ -291,6 +298,14 @@ impl DownloadPipelineTelemetry {
     fn flush_draining(&mut self, now: Instant) {
         self.integrate_draining_until(now);
         self.draining_last_changed_at = None;
+    }
+
+    fn queue_averages(&self) -> (f64, f64, f64) {
+        (
+            self.avg_inflight_segs(),
+            self.inflight_saturation_ratio(),
+            self.avg_draining_files(),
+        )
     }
 
     fn avg_draining_files(&self) -> f64 {
@@ -805,9 +820,8 @@ impl NzbEngine {
             .misses
             .saturating_sub(telemetry.buf_pool_misses_at_start);
         let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        let avg_inflight_segs = telemetry.avg_inflight_segs();
-        let inflight_saturation_ratio = telemetry.inflight_saturation_ratio();
-        let draining_files_avg = telemetry.avg_draining_files();
+        let (avg_inflight_segs, inflight_saturation_ratio, draining_files_avg) =
+            telemetry.queue_averages();
         let avg_active_connections = nntp_tel.avg_active_connections(elapsed_us);
         let avg_effective_pipeline_depth = nntp_tel.avg_effective_pipeline_depth();
         let worker_starved_ratio = nntp_tel.worker_starved_ratio();
