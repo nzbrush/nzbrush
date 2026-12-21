@@ -141,9 +141,13 @@ fn skip_memory_backed_reservation() {
     // SAFETY: memfd_create returns a newly owned file descriptor on success.
     let fd = unsafe { libc::memfd_create(c"prealloc".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
+        eprintln!("Skipping memfd probe: {}", std::io::Error::last_os_error());
         return;
     }
     let file = unsafe { File::from_raw_fd(fd) };
     assert!(!try_preallocate_file(&file, 1024 * 1024));
-    assert_eq!(file.metadata().unwrap().len(), 0);
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().unwrap();
+    assert_eq!(meta.len(), 0);
+    assert_eq!(meta.blocks(), 0);
 }
