@@ -203,7 +203,7 @@ const BYTE_UNIT_MULTIPLIERS: [(&str, u64); 9] = [
 
 /// Parse a non-negative integer or unit-suffixed byte count (`K`/`KB`/`KiB`/`M`/`MB`/`MiB`/`G`/`GB`/`GiB`,
 /// plus optional trailing `B`). Rejects empty, negative, or `%` inputs.
-pub(super) fn parse_byte_size_with_units(raw: &str, allow_b_suffix: bool) -> Option<u64> {
+pub(crate) fn parse_byte_size_with_units(raw: &str, allow_b_suffix: bool) -> Option<u64> {
     let s = raw.trim();
     if s.is_empty() || s.starts_with('-') || s.ends_with('%') {
         return None;

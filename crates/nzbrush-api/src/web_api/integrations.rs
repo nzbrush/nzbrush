@@ -68,7 +68,7 @@ pub(super) fn handle_set_sorting(
                 .collect()
         })
         .unwrap_or_default();
-    let min_size_bytes = match parse_optional_u64_param(params, "min_size_bytes") {
+    let min_size_bytes = match parse_optional_size_param(params, "min_size_bytes") {
         Ok(n) => n.unwrap_or(0),
         Err(error) => {
             return (
@@ -203,7 +203,7 @@ pub(super) fn handle_preview_sorting(
             sort_type: draft_type,
             template: draft_tpl.clone(),
             categories: draft_cats,
-            min_size_bytes: match parse_optional_u64_param(params, "min_size_bytes") {
+            min_size_bytes: match parse_optional_size_param(params, "min_size_bytes") {
                 Ok(n) => n.unwrap_or(0),
                 Err(error) => {
                     return (
@@ -646,7 +646,12 @@ pub(super) fn handle_set_schedule(
         "pause_post_proc" | "pause_pp" => ScheduleAction::PausePostProc,
         "resume_post_proc" | "resume_pp" => ScheduleAction::ResumePostProc,
         "speed_limit" | "speedlimit" => {
-            let bps = arg.parse::<u64>().unwrap_or(0);
+            let Some(bps) = crate::handlers::parse_byte_size_with_units(arg, true) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({"status": false, "error": "Invalid speed limit: use bytes per second or a size such as 5M"}),
+                );
+            };
             ScheduleAction::SpeedLimit { bps }
         }
         "enable_server" => ScheduleAction::EnableServer {
@@ -1235,6 +1240,20 @@ fn parse_optional_bool_strict(
         Some(raw) => parse_bool_opt(Some(raw))
             .map(Some)
             .ok_or_else(|| format!("Invalid boolean value for '{key}'")),
+    }
+}
+
+/// A byte count, bare or with a unit such as `50M`; blank means none.
+fn parse_optional_size_param(
+    params: &HashMap<String, String>,
+    key: &str,
+) -> std::result::Result<Option<u64>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => crate::handlers::parse_byte_size_with_units(raw, true)
+            .map(Some)
+            .ok_or_else(|| format!("Invalid size for '{key}'")),
     }
 }
 
