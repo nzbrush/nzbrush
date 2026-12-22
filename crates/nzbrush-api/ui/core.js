@@ -80,6 +80,14 @@
     }, true);
     document.addEventListener("pointercancel", hide, true);
     document.addEventListener("click", e => {
+      const help = e.target.closest?.("button.field-help");
+      if (help) {
+        if (anchor !== help || !bubble) {
+          hide();
+          show(help, 0);
+        }
+        return;
+      }
       if (e.detail && suppress?.contains(e.target)) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -486,8 +494,8 @@
     "scheduling",
     "rss",
     "nzbsearch",
-    "special",
     "proxy",
+    "special",
   ];
 
   const state = {
@@ -1180,14 +1188,22 @@
     return uiOptions(opts, selected);
   }
 
+  function labeledField({ id, label = "", labelHtml = "", style, help }, input) {
+    const lblStyle = style ? ` style="${esc(style)}"` : "";
+    const spanHtml = `<span>${labelHtml || esc(label)}</span>`;
+    if (help && id) {
+      const button = `<button type="button" class="plain field-help" aria-label="${esc(label)} · ${esc(tr("Help"))}" title="${esc(help)}"><span aria-hidden="true">i</span></button>`;
+      return `<div class="field"${lblStyle}><span class="field-heading"><label for="${esc(id)}">${labelHtml || esc(label)}</label>${button}</span>${input}</div>`;
+    }
+    return `<label class="field"${lblStyle}>${spanHtml}${input}</label>`;
+  }
+
   function uiField(opts) {
     const {
       id,
-      label = "",
-      labelHtml = "",
       type = "text",
       value = "",
-      placeholder,
+      placeholder = opts.example ? tr("e.g. {example}", { example: opts.example }) : "",
       min,
       max,
       required = false,
@@ -1198,7 +1214,6 @@
       multiple = false,
       param,
       trim = false,
-      style,
       inputStyle,
     } = opts;
     const attrs = [];
@@ -1210,10 +1225,8 @@
     if (readonly) attrs.push("readonly");
     if (disabled) attrs.push("disabled");
     if (required) attrs.push("required");
-    const lblStyle = style ? ` style="${esc(style)}"` : "";
-    const spanHtml = `<span>${labelHtml || esc(label)}</span>`;
     if (type === "textarea") {
-      return `<label class="field"${lblStyle}>${spanHtml}<textarea ${attrs.join(" ")}>${esc(value)}</textarea></label>`;
+      return labeledField(opts, `<textarea ${attrs.join(" ")}>${esc(value)}</textarea>`);
     }
     attrs.splice(id ? 1 : 0, 0, `type="${esc(type)}"`);
     if (min !== undefined) attrs.push(`min="${esc(min)}"`);
@@ -1222,17 +1235,17 @@
     if (accept) attrs.push(`accept="${esc(accept)}"`);
     if (multiple) attrs.push("multiple");
     if (type !== "file") attrs.push(`value="${esc(value)}"`);
-    return `<label class="field"${lblStyle}>${spanHtml}<input ${attrs.join(" ")} /></label>`;
+    const input = `<input ${attrs.join(" ")} />`;
+    return labeledField(opts, input);
   }
 
   function uiSelect(opts) {
-    const { id, label = "", labelHtml = "", options, selected, optionsHtml, param, style } = opts;
+    const { id, options, selected, optionsHtml, param } = opts;
     const attrs = [];
     if (id) attrs.push(`id="${esc(id)}"`);
     if (param) attrs.push(`data-param="${esc(param)}"`);
-    const lblStyle = style ? ` style="${esc(style)}"` : "";
     const inner = optionsHtml != null ? optionsHtml : uiOptions(options, selected);
-    return `<label class="field"${lblStyle}><span>${labelHtml || esc(label)}</span><select ${attrs.join(" ")}>${inner}</select></label>`;
+    return labeledField(opts, `<select ${attrs.join(" ")}>${inner}</select>`);
   }
 
   function uiCheck(opts) {

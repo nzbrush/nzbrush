@@ -4,7 +4,7 @@
   const CFG = window.NZB_VIEWS_CONFIG_SHARED;
   const { esc, uiField, uiSelect, uiCheck, uiTable, bindPostForm } = APP;
   const {
-    listLabel,
+    listField,
     revealEditor,
     invalidateHash,
     invalidateAndRender,
@@ -16,7 +16,7 @@
     delBinding,
     saveMiscPair,
     bindSave,
-    timingBadge,
+    timingNote,
   } = CFG;
 
   const confirmProxyRemoval = btn => confirmChange(btn,
@@ -162,11 +162,11 @@
             ${uiField({ id: "srv-ciphers", param: "ssl_ciphers", trim: true, label: I18N.t("TLS Ciphers (optional)"), value: editing ? editing.ssl_ciphers || "" : "" })}
             ${uiSelect({ id: "srv-ipver", param: "ip_version", label: I18N.t("IP Version"), options: [["auto", I18N.t("Automatic")], ["v4_only", I18N.t("IPv4 Only")], ["v6_only", I18N.t("IPv6 Only")]], selected: editing && editing.ip_version ? editing.ip_version : "auto" })}
             ${uiField({ id: "srv-timeout", param: "timeout_secs", type: "number", min: 1, label: I18N.t("Timeout (seconds)"), value: editing ? editing.timeout || 30 : 30 })}
-            ${uiField({ id: "srv-group", param: "server_group", type: "number", min: 0, max: 65535, label: I18N.t("Shared article group (skip peers on 430, 0 = off)") + " · " + I18N.t("Changes apply to new downloads"), value: editing ? editing.server_group || 0 : 0 })}
+            ${uiField({ id: "srv-group", param: "server_group", type: "number", min: 0, max: 65535, label: I18N.t("Shared article group"), help: I18N.t("Shared article group (skip peers on 430, 0 = off)") + " · " + I18N.t("Changes apply to new downloads"), value: editing ? editing.server_group || 0 : 0 })}
             ${uiField({ id: "srv-retention", param: "retention_days", type: "number", min: 0, label: I18N.t("Retention (days, 0=unlimited)"), value: editing ? editing.retention || 0 : 0 })}
             ${uiField({ id: "srv-expire", param: "expire_date", trim: true, label: I18N.t("Expiry Date (YYYY-MM-DD)"), value: editing ? editing.expire_date || "" : "", placeholder: "YYYY-MM-DD" })}
-            ${uiField({ id: "srv-quota", param: "quota", trim: true, label: I18N.t("Quota (e.g. 500G or blank)"), value: editing ? editing.quota || "" : "" })}
-            ${uiField({ id: "srv-pipe", param: "articles_per_request", trim: true, type: "number", min: 1, max: 64, placeholder: inherit, label: I18N.t("Pipelining Override (blank=default)"), value: editing && editing.articles_per_request != null ? editing.articles_per_request : "" })}
+            ${uiField({ id: "srv-quota", param: "quota", trim: true, label: I18N.t("Quota"), help: I18N.t("Quota (e.g. 500G or blank)"), value: editing ? editing.quota || "" : "" })}
+            ${uiField({ id: "srv-pipe", param: "articles_per_request", trim: true, type: "number", min: 1, max: 64, placeholder: inherit, label: I18N.t("Pipelining Override"), help: I18N.t("Pipelining Override (blank=default)"), value: editing && editing.articles_per_request != null ? editing.articles_per_request : "" })}
             ${uiSelect({ id: "srv-adapt", param: "adaptive_pipeline", label: I18N.t("Adaptive pipeline"), options: policyOptions, selected: policy(editing?.adaptive_pipeline) })}
             ${uiField({ id: "srv-depth", param: "max_pipeline_depth", type: "number", min: 1, max: 64, placeholder: inherit, label: I18N.t("Maximum pipeline depth"), value: editing?.max_pipeline_depth || "" })}
             ${uiSelect({ id: "srv-conns-auto", param: "adaptive_connections", label: I18N.t("Adaptive connections"), options: policyOptions, selected: policy(editing?.adaptive_connections) })}
@@ -418,7 +418,6 @@
             ${uiCheck({ id: "idx-global-en", checked: m.search_enabled !== false, label: I18N.t("Enable Built-In Parallel Indexer Search") })}
           </div>
         </div>
-        ${timingBadge("http")}
         <p class="muted">${esc(I18N.t("Enabled indexers are queried in parallel so a slow or failing indexer never blocks results from fast indexers. API keys are redacted on display and never exposed in browser download links."))}</p>
         ${uiTable({
           headers: [I18N.t("Name"), "URL", I18N.t("API Key"), I18N.t("API Quota"), I18N.t("metricStatus"), I18N.t("Actions")],
@@ -488,7 +487,7 @@
         <form id="cfg-idx-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "idx-name", param: "name", trim: true, label: I18N.t("Name"), value: editing ? editing.name : "", readonly: !!editing, placeholder: I18N.t("e.g. my-indexer"), required: true })}
-            ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), value: editing ? editing.url : "", placeholder: "https://indexer.example/api", required: true })}
+            ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), value: editing ? editing.url : "", example: "https://indexer.example/api", required: true })}
             ${uiField({ id: "idx-key", type: "password", autocomplete: "new-password", label: keyLabel, value: "", placeholder: editingKeyConfigured ? I18N.t("Configured — leave blank to keep") : I18N.t("Optional API key") })}
           </div>
           <p class="muted" id="idx-url-hint">${esc(I18N.t("Enter the full API URL. NZBrush does not append /api."))}</p>
@@ -527,6 +526,7 @@
             </label>
           </div>
           <div id="idx-test-out" aria-live="polite"></div>
+          ${timingNote("http")}
           <div class="row form-actions">
             <button type="button" data-aux class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer (No Save)"))}</button>
             <button type="button" class="secondary" id="btn-idx-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
@@ -822,16 +822,16 @@
       ${lockBanner}
       <div class="card">
         <h2>${esc(I18N.t("HTTP(S) & SOCKS5 Proxy Configuration"))}</h2>
-        <div class="row">${timingBadge("connection", "NNTP")}${timingBadge("http")}</div>
-        <p class="muted">${esc(I18N.t("SOCKS5 takes precedence over HTTP and HTTPS proxies."))}
+        <p class="muted">${esc(I18N.t("Proxy changes apply to new connections and requests. Transfers in progress are unaffected."))}
+          ${esc(I18N.t("SOCKS5 takes precedence over HTTP and HTTPS proxies."))}
           ${esc(I18N.t("In Auto mode NNTP uses HTTP CONNECT with an http:// proxy. If only an https:// proxy is configured, NNTP connects directly."))}
           ${esc(I18N.t("Targets matching no_proxy connect directly. Saved credentials stay masked until you replace or clear them."))}</p>
         <form id="cfg-proxy-form" class="stack">
           <div class="grid-2">
-            ${uiField({ id: "px-socks5", param: "socks5_url", trim: true, labelHtml: `${esc(I18N.t("SOCKS5 Proxy URL"))} (<code>socks5://</code> ${esc(I18N.t("or"))} <code>socks5h://</code>)`, value: px.socks5_url || "", placeholder: "socks5://user:pass@127.0.0.1:1080" })}
-            ${uiField({ id: "px-http", param: "http_proxy", trim: true, label: I18N.t("HTTP Proxy URL"), value: px.http_proxy || "", placeholder: "http://127.0.0.1:8888" })}
-            ${uiField({ id: "px-https", param: "https_proxy", trim: true, label: I18N.t("HTTPS Proxy URL"), value: px.https_proxy || "", placeholder: "http://127.0.0.1:8888" })}
-            ${uiField({ id: "px-noproxy", param: "no_proxy", trim: true, label: listLabel(`${I18N.t("Bypass Rules")} · no_proxy`), value: (px.no_proxy || []).join(", "), placeholder: "localhost, 127.0.0.1, .internal" })}
+            ${uiField({ id: "px-socks5", param: "socks5_url", trim: true, label: I18N.t("SOCKS5 Proxy URL"), value: px.socks5_url || "", help: I18N.t("e.g. {example}", { example: "socks5://127.0.0.1:1080 · socks5h://127.0.0.1:1080" }) })}
+            ${uiField({ id: "px-http", param: "http_proxy", trim: true, label: I18N.t("HTTP Proxy URL"), value: px.http_proxy || "", help: I18N.t("e.g. {example}", { example: "http://127.0.0.1:8888" }) })}
+            ${uiField({ id: "px-https", param: "https_proxy", trim: true, label: I18N.t("HTTPS Proxy URL"), value: px.https_proxy || "", help: I18N.t("e.g. {example}", { example: "http://127.0.0.1:8888" }) })}
+            ${uiField({ id: "px-noproxy", param: "no_proxy", trim: true, ...listField(I18N.t("Bypass Rules"), I18N.t("e.g. {example}", { example: "localhost, 127.0.0.1, .internal" })), value: (px.no_proxy || []).join(", ") })}
           </div>
           ${uiSelect({
             id: "px-nntp-connect",
@@ -860,7 +860,7 @@
         <form id="cfg-named-proxy-form" class="stack">
           <div class="grid-2">
             ${uiField({ id: "px-name", param: "proxy_name", required: true, trim: true, label: I18N.t("Name") })}
-            ${uiField({ id: "px-url", param: "proxy_url", required: true, trim: true, type: "password", label: I18N.t("NNTP proxy") + " URL", placeholder: "socks5:// · socks5h:// · http://" })}
+            ${uiField({ id: "px-url", param: "proxy_url", required: true, trim: true, type: "password", label: I18N.t("NNTP proxy") + " URL", help: "socks5:// · socks5h:// · http://" })}
           </div>
           <div class="row form-actions"><button type="submit">${esc(I18N.t("save"))}</button></div>
         </form>
@@ -870,8 +870,8 @@
         <h2>${esc(I18N.t("Proxy diagnostics"))}</h2>
         <form id="cfg-proxy-explain-form" class="stack">
           <div class="grid-3">
-            ${uiField({ id: "px-test-url", param: "target_url", trim: true, type: "url", label: I18N.t("Target HTTP(S) URL (NZB / RSS / Indexer)"), value: "https://indexer.example.test/api", required: true })}
-            ${uiField({ id: "px-test-nntp", param: "nntp_host", trim: true, label: I18N.t("Target NNTP Host"), value: "news.example.test" })}
+            ${uiField({ id: "px-test-url", param: "target_url", trim: true, type: "url", label: I18N.t("Target HTTP(S) URL"), help: I18N.t("Target HTTP(S) URL (NZB / RSS / Indexer)"), example: "https://indexer.example.test/api" })}
+            ${uiField({ id: "px-test-nntp", param: "nntp_host", trim: true, label: I18N.t("Target NNTP Host"), example: "news.example.test" })}
             ${uiField({ id: "px-test-port", param: "nntp_port", type: "number", label: I18N.t("Target NNTP Port"), value: 563 })}
           </div>
           <div class="row">
@@ -894,6 +894,11 @@
     bindPostForm("cfg-proxy-form", "set_proxy", { okMsg: I18N.t("Proxy configuration saved.") });
 
     const explainForm = document.getElementById("cfg-proxy-explain-form");
+    const target = document.getElementById("px-test-url");
+    const probe = document.getElementById("btn-px-live-probe");
+    const syncProbe = () => { probe.disabled = !target.value.trim(); };
+    target.addEventListener("input", syncProbe);
+    syncProbe();
     const modes = new Map([
       ["direct", I18N.t("Direct")], ["error", I18N.t("Error")],
       ["http_connect", "HTTP CONNECT"], ["socks5", "SOCKS5"],
@@ -950,9 +955,10 @@
       {
         selector: "#btn-px-live-probe",
         onClick: async () => {
+          if (!target.value.trim() || !target.checkValidity()) return;
           const out = document.getElementById("px-explain-out");
           out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Probing target URL through effective route..."))}</span></div>`;
-          const r = await APP.apiRequest("proxy_test", { target_url: document.getElementById("px-test-url").value.trim() }, { method: "POST" });
+          const r = await APP.apiRequest("proxy_test", { target_url: target.value.trim() }, { method: "POST" });
           const rt = r.data && r.data.route;
           const mode = modes.get(rt?.mode) || rt?.mode || I18N.t("Unknown");
           const route = `<strong>${esc(mode)}</strong>${rt?.proxy_url ? ` (${esc(rt.proxy_url)})` : ""}`;

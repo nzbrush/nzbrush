@@ -214,7 +214,9 @@
       }
 
       // Sync global pause/resume button states
-      const btnPause = document.getElementById("btn-global-pause");
+      const btnPause = document.getElementById("pause-split");
+      const timer = document.getElementById("btn-pause-duration");
+      if (q.paused && timer?.getAttribute("aria-expanded") === "true") APP.closeMenu(false);
       const btnResume = document.getElementById("btn-global-resume");
       const btnPpResume = document.getElementById("btn-pp-resume");
       if (btnPause) btnPause.hidden = !!q.paused;
@@ -281,7 +283,6 @@
     const q = APP.state.queue || {};
     const timed = q.pause_int && q.pause_int !== "0";
     APP.openMenu(trigger, [
-      { label: `${I18N.t("Pause all downloads temporarily")}…`, onSelect: (t) => openTimedPauseModal(t) },
       timed && {
         label: I18N.t("cancelTimer"),
         onSelect: () => postAndRefresh("queue", { name: "cancel_timed_pause" }, I18N.t("Automatic resume cancelled. The queue is still paused.")),
@@ -406,44 +407,50 @@
     });
   }
 
+  function pauseFor(minutes) {
+    return postAndRefresh("pause", { value: String(minutes) }, I18N.t("Downloads paused for {n} minutes", { n: minutes }));
+  }
+
+  function openPauseMenu(trigger) {
+    APP.openMenu(trigger, [
+      ...[5, 15, 30, 60].map(n => ({
+        label: I18N.t("{n} min", { n }),
+        onSelect: () => pauseFor(n),
+      })),
+      { sep: true },
+      { label: `${I18N.t("Custom duration")}…`, onSelect: openTimedPauseModal },
+    ], { align: "start" });
+  }
+
   function openTimedPauseModal(triggerEl) {
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
-      <p class="muted">${esc(I18N.t("Pause global downloads for a preset or custom duration. Downloads resume automatically when the timer expires. Post-processing remains independent."))}</p>
-      <div class="row">${[5, 15, 30, 60].map((m) => `<button type="button" class="secondary" data-pause-mins="${m}">${esc(I18N.t("{n} min", { n: m }))}</button>`).join("")}</div>
       ${uiField({ id: "custom-pause-mins", type: "number", min: 1, max: 10080, label: I18N.t("Custom Duration (minutes)"), value: 10 })}
+      <span class="muted">${esc(I18N.t("Post-processing is unaffected."))}</span>
     `;
-    const dlg = APP.openModal({
-      title: I18N.t("Pause all downloads temporarily"),
+    const minutes = wrap.querySelector("#custom-pause-mins");
+    APP.openModal({
+      title: I18N.t("Custom duration"),
       bodyEl: wrap,
       triggerEl,
       actions: [
         { label: I18N.t("cancel"), className: "secondary" },
-        { label: I18N.t("Pause Indefinitely"), intent: "alternate", onClick: () => APP.postAction("pause", {}, { okMsg: I18N.t("Global downloads paused") }) },
         {
-          label: I18N.t("Start Timed Pause"),
+          label: I18N.t("Pause"),
           className: "primary",
           id: "modal-confirm-timed-pause",
           onClick: async () => {
-            const mins = Number(document.getElementById("custom-pause-mins").value || 0);
-            if (!Number.isFinite(mins) || mins < 1) {
-              APP.showToast(I18N.t("Enter a valid positive number of minutes"), "danger", true);
+            const m = minutes.valueAsNumber;
+            if (!Number.isInteger(m) || !minutes.validity.valid) {
+              minutes.focus();
+              APP.showToast(I18N.t("Enter 1–10080 whole minutes."), "danger", true);
               return true;
             }
-            const m = Math.floor(mins);
-            await APP.postAction("pause", { value: String(m) }, { okMsg: I18N.t("Downloads paused for {n} minutes", { n: m }) });
+            return !(await pauseFor(m)).ok;
           },
         },
       ],
-    });
-    dlg.querySelectorAll("[data-pause-mins]").forEach((btn) => {
-      btn.addEventListener("click", () =>
-        APP.postAction("pause", { value: btn.dataset.pauseMins }, {
-          okMsg: I18N.t("Downloads paused for {n} minutes", { n: btn.dataset.pauseMins }),
-          onSuccess: () => APP.closeModal(false),
-        })
-      );
     });
   }
 
@@ -817,6 +824,7 @@
     document.getElementById("btn-refresh-now").addEventListener("click", () => APP.refreshActiveView(true));
 
     document.getElementById("btn-global-pause").addEventListener("click", () => postAndRefresh("pause"));
+    document.getElementById("btn-pause-duration").addEventListener("click", (ev) => openPauseMenu(ev.currentTarget));
     document.getElementById("btn-global-resume").addEventListener("click", () => APP.postAction("resume"));
     document.getElementById("btn-pp-resume").addEventListener("click", () => postAndRefresh("resume_pp"));
     document.getElementById("btn-more-actions").addEventListener("click", (ev) => openMoreActionsMenu(ev.currentTarget));
@@ -841,7 +849,7 @@
       <div class="muted">${esc(max ? `100% = ${I18N.formatSpeed(max)}` : needsMax)}</div>
       <label for="speedlimit-val">${esc(I18N.t("Custom"))}</label>
       <div class="limit-input">
-        <input type="text" id="speedlimit-val" placeholder="5M / 50%" enterkeyhint="done" />
+        <input type="text" id="speedlimit-val" placeholder="${esc(I18N.t("e.g. {example}", { example: "5M / 50%" }))}" enterkeyhint="done" />
         <select aria-label="${esc(I18N.t("Speed limit"))}">
           <option value="">${esc(I18N.t("Automatic"))}</option>
           <option value="K">KiB/s</option><option value="M">MiB/s</option><option value="G">GiB/s</option>

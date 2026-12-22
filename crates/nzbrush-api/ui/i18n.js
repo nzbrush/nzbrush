@@ -192,8 +192,8 @@
       scheduling: "Schedules",
       rss: "RSS",
       nzbsearch: "Indexers",
-      special: "Special",
       proxy: "Proxy",
+      special: "Special",
     },
   };
 

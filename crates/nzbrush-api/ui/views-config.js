@@ -4,10 +4,11 @@
   const { esc, uiField, uiSelect, uiCheck, uiOptions, uiTable, bindPostForm } = APP;
 
   // The API splits these fields on literal commas. Line-based URL fields use separate labels.
-  const listLabel = (label, effect) => {
-    const text = I18N.t("{label} (comma-separated)", { label });
-    return effect ? `${text} · ${settingTiming(effect)}` : text;
-  };
+  const listField = (label, explanation = "") => ({
+    label,
+    help: [explanation, I18N.t("Separate multiple values with commas.")].filter(Boolean).join(" "),
+  });
+  const timed = (label, effect) => `${esc(label)} ${timingNote(effect, true)}`;
 
   // Keep canonical mode references explicit for contract checks
   const CFG_MODES = { setServer: "mode=set_server", setCat: "mode=set_category" };
@@ -68,7 +69,8 @@
   const confirmClear = (btn, detail = "") => confirmChange(btn, I18N.t("This cannot be undone."), detail);
 
   const {
-    bindClientKeys, bindNetworkTest, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
+    timingNote, settingTiming, hasTiming,
+    bindClientKeys, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, bindConfigValidation, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch,
   } = window.NZB_CONFIG_FIELDS(section => {
     creatingSection = section;
     invalidateAndRender();
@@ -234,30 +236,19 @@
         <h2>${esc(I18N.t("General, Network & Access"))}</h2>
         <form id="cfg-general-form" class="stack">
           <div class="grid-3">
-            ${uiField({ id: "g-host", param: hostOverridden ? undefined : "host", disabled: hostOverridden, trim: true, label: hostOverridden ? I18N.t("Listen Host (CLI/env override)") : I18N.t("Listen Host (Restart required)"), value: m.host || "127.0.0.1" })}
-            ${uiField({ id: "g-port", param: portOverridden ? undefined : "port", disabled: portOverridden, trim: true, type: "number", min: 1, max: 65535, label: portOverridden ? I18N.t("Listen Port (CLI/env override)") : I18N.t("Listen Port (Restart required)"), value: m.port || 8080 })}
-            ${uiField({ id: "g-urlbase", param: "url_base", trim: true, label: I18N.t("URL Base Prefix (Restart required)"), value: m.url_base || "", placeholder: "/nzbrush" })}
-            ${uiSelect({ id: "g-exposure", param: "inet_exposure", label: `${I18N.t("External Access")} · ${settingTiming("hot")}`, options: exposureOptions(), selected: Number(m.inet_exposure ?? 5) })}
-            ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: `${I18N.t("Max Line Speed (e.g. 100M)")} · ${settingTiming("hot")}`, value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
-            ${m.local_ranges ? uiField({ id: "g-local_ranges", param: "local_ranges", trim: true, label: listLabel(I18N.t("Local IPs or CIDRs (replaces private network defaults)"), "hot"), value: m.local_ranges.join(", ") }) : ""}
-            ${m.host_whitelist ? uiField({ id: "g-host_whitelist", param: "host_whitelist", trim: true, label: listLabel(I18N.t("Allowed hosts (include your current host, omit ports)"), "hot"), value: m.host_whitelist.join(", ") }) : ""}
-            ${m.selftest_host != null ? `<div class="stack">
-              ${uiField({id:"g-selftest",param:"selftest_host",trim:true,label:I18N.t("HTTPS test host (save first, bypasses proxies)"),value:m.selftest_host,placeholder:"ip.example.org"})}
-              <div class="row"><button type="button" class="secondary sm" id="g-test-ip">${esc(I18N.t("Test Connection"))}</button>${m.ipv6_staging ? `<button type="button" class="secondary sm" id="g-speed">${esc(I18N.t("Test speed"))}</button>` : ""}<output id="g-test-address"></output></div>
-            </div>` : ""}
-            ${m.selftest_path != null ? uiField({ id: "g-selftest_path", param: "selftest_path", label: I18N.t("Public speed test file path (at least 64 KiB)"), trim:true, value:m.selftest_path, placeholder:"/test.bin" }) : ""}
-            ${m.ssdp_broadcast_interval != null ? uiField({ type:"number", min:1, max:600, value:m.ssdp_broadcast_interval, id:"g-ssdp_broadcast_interval", param:"ssdp_broadcast_interval", label:I18N.t("SSDP interval (1–600 seconds)") }) : ""}
-            ${m.frame_ancestors ? uiField({ id: "g-frame_ancestors", param: "frame_ancestors", label: listLabel(I18N.t("Trusted HTTPS origins allowed to embed this interface")), trim:true, value:m.frame_ancestors.join(", "), placeholder:"https://dashboard.example.org" }) : ""}
-            ${m.xff_trusted_hosts != null ? uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: listLabel(I18N.t("Trusted proxy hosts and CIDR ranges"), "hot"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" }) : ""}
-            ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: listLabel(I18N.t("Script environment variable prefixes"), "next_use"), value: (m.script_env_prefixes || []).join(", ") })}
-            <div class="stack">
-              ${uiSelect({ id: "g-lang", param: "language", label: I18N.t("Default UI Language"), options: APP.LANG_OPTIONS, selected: I18N.normalize(m.language) })}
-              ${I18N.getLang() !== I18N.normalize(m.language) ? `<button type="button" class="secondary sm" id="g-follow-language">${esc(I18N.t("useServerDefault"))}</button>` : ""}
-            </div>
-            ${uiField({ id: "g-refresh", param: "ui_refresh_secs", type: "number", min: 0, max: 3600, label: I18N.t("Default UI Refresh (secs, 0=off)"), value: m.ui_refresh_secs ?? 2 })}
+            ${uiField({ id: "g-host", param: hostOverridden ? undefined : "host", disabled: hostOverridden, trim: true, labelHtml: hostOverridden ? esc(I18N.t("Listen Host (CLI/env override)")) : timed(I18N.t("Listen address"), "restart"), value: m.host || "127.0.0.1" })}
+            ${uiField({ id: "g-port", param: portOverridden ? undefined : "port", disabled: portOverridden, trim: true, type: "number", min: 1, max: 65535, labelHtml: portOverridden ? esc(I18N.t("Listen Port (CLI/env override)")) : timed(I18N.t("Listen port"), "restart"), value: m.port || 8080 })}
+            ${uiField({ id: "g-urlbase", param: "url_base", trim: true, labelHtml: timed(I18N.t("URL prefix"), "restart"), value: m.url_base || "", example: "/nzbrush" })}
+            ${uiSelect({ id: "g-exposure", param: "inet_exposure", label: I18N.t("External Access"), options: exposureOptions(), selected: Number(m.inet_exposure ?? 5) })}
+            ${m.local_ranges ? uiField({ id: "g-local_ranges", param: "local_ranges", trim: true, ...listField(I18N.t("Local networks"), I18N.t("Local IPs or CIDRs (replaces private network defaults)")), value: m.local_ranges.join(", "), example: "192.168.1.0/24, 10.0.0.0/8" }) : ""}
+            ${m.host_whitelist ? uiField({ id: "g-host_whitelist", param: "host_whitelist", trim: true, ...listField(I18N.t("Allowed hosts"), I18N.t("Allowed hosts (include your current host, omit ports)")), value: m.host_whitelist.join(", "), example: "localhost, nzb.example.org" }) : ""}
+            ${m.xff_trusted_hosts != null ? uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, ...listField(I18N.t("Trusted proxies"), I18N.t("Trusted proxy hosts and CIDR ranges")), value: (m.xff_trusted_hosts || []).join(", "), example: "127.0.0.1, 10.0.0.0/8" }) : ""}
+            ${m.frame_ancestors ? uiField({ id: "g-frame_ancestors", param: "frame_ancestors", ...listField(I18N.t("Allowed embedding origins"), I18N.t("Trusted HTTPS origins allowed to embed this interface")), trim: true, value: m.frame_ancestors.join(", "), example: "https://dashboard.example.org" }) : ""}
+            ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: I18N.t("Bandwidth limit"), help: I18N.t("Max Line Speed (e.g. 100M)"), value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
+            ${m.ssdp_broadcast_interval != null ? uiField({ type:"number", min:1, max:600, value:m.ssdp_broadcast_interval, id:"g-ssdp_broadcast_interval", param:"ssdp_broadcast_interval", label: I18N.t("SSDP interval (seconds)"), help: I18N.t("SSDP interval (1–600 seconds)") }) : ""}
           </div>
           ${uiCheck({ id: "g-auto_browser", param: "auto_browser", checked: !!m.auto_browser, label: I18N.t("Open the Web UI on interactive startup") })}
-          ${uiCheck({ id: "g-ipv6_hosting", param: "ipv6_hosting", checked: !!m.ipv6_hosting, label: I18N.t("Listen on IPv4 and IPv6 for localhost (restart required)") })}
+          ${uiCheck({ id: "g-ipv6_hosting", param: "ipv6_hosting", checked: !!m.ipv6_hosting, labelHtml: timed(I18N.t("Listen on IPv4 and IPv6 for localhost"), "restart") })}
           ${uiCheck({ id: "g-api_warnings", param: "api_warnings", checked: !!m.api_warnings, label: I18N.t("Warn about unauthorized API access") })}
           ${uiCheck({ id: "g-helpful_warnings", param: "helpful_warnings", checked: !!m.helpful_warnings, label: I18N.t("Check password files and folder conflicts at startup") })}
           ${uiCheck({ id: "g-check_new_rel", param: "check_new_rel", checked: !!m.check_new_rel, label: I18N.t("Check GitHub for new NZBrush releases daily") })}
@@ -265,19 +256,13 @@
           ${m.keep_awake_supported ? uiCheck({ id: "g-keep_awake", param: "keep_awake", checked: !!m.keep_awake, label: I18N.t("Prevent automatic sleep during downloads and post-processing (macOS and Windows)") }) : ""}
           ${m.verify_xff_header != null ? uiCheck({ id: "g-verify_xff_header", param: "verify_xff_header", label: I18N.t("Use client IPs forwarded by trusted proxies"), checked: !!m.verify_xff_header }) : ""}
           ${m.x_frame_options != null ? uiCheck({ id: "g-x_frame_options", param: "x_frame_options", label: I18N.t("Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI."), checked: !!m.x_frame_options }) : ""}
-          ${m.ipv6_staging != null ? uiCheck({ id: "g-ipv6_staging", param: "ipv6_staging", label: I18N.t("Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"), checked:!!m.ipv6_staging }) : ""}
-          ${uiCheck({ id: "g-tray_icon", param: "tray_icon", checked: !!m.tray_icon, label: I18N.t("Show desktop tray icon after restart (Linux requires yad)") })}
-          ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))}` })}
+          ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, label: I18N.t("Prevent configuration changes via the API or Web UI") })}
           ${cliOverridden.size > 0 ? `<div class="muted" id="g-cli-override-note">${esc(I18N.t("CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.", { fields: Array.from(cliOverridden).join(", ") }))}</div>` : ""}
           <div class="muted">${esc(I18N.t("Effective reconnect URL after network change:"))} <code class="mono" id="g-reconnect-preview">${esc(reconnectUrl)}</code></div>
           <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
         </form>
       </div>
 
-      ${m.https_ca_pem != null ? `<form id="cfg-ca-form" class="card stack">
-        ${uiField({id:"g-https_ca_pem",param:"https_ca_pem",type:"textarea",trim:true,label:I18N.t("Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)"),value:m.https_ca_pem,placeholder:"-----BEGIN CERTIFICATE-----"})}
-        <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
-      </form>` : ""}
       <div class="card stack" id="cfg-https">HTTPS · ${esc(I18N.t("Loading..."))}</div>
       <div class="grid-2">
         <div class="card stack">
@@ -294,7 +279,6 @@
           <h2>${esc(I18N.t("Web Login Account & Active Sessions"))}</h2>
           <p class="muted">${esc(I18N.t("Optional username/password login creates HttpOnly browser sessions. Leave blank to use API key authentication only."))}</p>
           <form id="cfg-weblogin-form" class="stack">
-            ${timingBadge("hot")}
             <div class="grid-2">
               ${uiField({ id: "g-webuser", label: I18N.t("Web Username"), value: m.web_username || "", placeholder: I18N.t("Optional admin username") })}
               ${uiField({ id: "g-webpass", type: "password", label: I18N.t("Web Password"), value: "", placeholder: m.has_web_login ? I18N.t("Saved — leave blank to keep") : I18N.t("Enter password") })}
@@ -343,7 +327,6 @@
           <h3>${esc(I18N.t("Automatic Scheduled Backups"))}</h3>
           <p class="muted">${esc(I18N.t("Automatically back up sanitized TOML configuration and SQLite state, rotating older backups."))}</p>
           <form id="cfg-autobackup-form" class="stack">
-            ${timingBadge("next_cycle")}
             ${uiCheck({ id: "ab-enabled", param: "auto_backup_enabled", checked: !!m.auto_backup_enabled, label: I18N.t("Enable automatic backups") })}
             <div class="grid-2">
               ${uiSelect({
@@ -371,6 +354,7 @@
               ${uiCheck({ id: "ab-inc-cfg", param: "auto_backup_include_config", checked: m.auto_backup_include_config !== false, label: I18N.t("Include Config TOML (redacted)") })}
               ${uiCheck({ id: "ab-inc-db", param: "auto_backup_include_state_db", checked: m.auto_backup_include_state_db !== false, label: I18N.t("Include State Database (SQLite)") })}
             </div>
+            ${timingNote("next_cycle")}
             <div class="row form-actions">
               <button type="button" data-aux class="secondary" id="btn-run-autobackup"${backupPermAttrs}>${esc(I18N.t("Run Auto-Backup Now"))}</button>
               <button type="submit"${backupPermAttrs}>${esc(I18N.t("Save Auto-Backup Settings"))}</button>
@@ -394,21 +378,8 @@
       </div>
     `;
 
-    const followLanguage = () => {
-      APP.setServerUiDefaults({ language: m.language });
-      window.NZB_PREFS.set({ lang: "" });
-    };
-    document.getElementById("g-follow-language")?.addEventListener("click", followLanguage);
     void loadHttps(m, getBackupWritePerm, invalidateHash);
-    bindNetworkTest(m, getBackupWritePerm);
-    if (m.https_ca_pem != null) bindMiscForm("cfg-ca-form", {okMsg:"General settings saved."});
     bindMiscForm("cfg-general-form", {
-      onSaved(key, value) {
-        // The form posts every field, including an unchanged server default.
-        if (key !== "language" || value === I18N.normalize(m.language)) return;
-        m.language = value;
-        followLanguage();
-      },
       okMsg: "General settings saved.",
       restartMsg: "General settings saved. Network changes require a daemon restart to take effect.",
     });
@@ -874,25 +845,26 @@
         <h2>${esc(I18N.t("Folders & Disk Guardrails"))}</h2>
         <p class="muted">${esc(I18N.t("Use Browse to inspect directories on the NZBrush daemon filesystem."))}</p>
         <form id="cfg-folders-form" class="stack">
+          <span class="timing-note">${esc(I18N.t("Unless noted otherwise, path changes apply at the start of the next job or processing stage."))}</span>
           ${fields
             .map(
               ([id, key, label, val, noBrowse]) => `
             <div class="row" style="align-items:flex-end;">
-              ${uiField({ id, param: key, trim: true, label: `${label} · ${settingTiming(key === "admin_dir" ? "restart" : key === "log_dir" ? "hot" : key === "dirscan_dir" ? "next_cycle" : "next_use")}`, value: val, style: "flex:1;min-width:220px;" })}
+              ${uiField({ id, param: key, trim: true, labelHtml: timed(label, key === "admin_dir" ? "restart" : key === "log_dir" ? "live" : key === "dirscan_dir" ? "next_cycle" : null), value: val, style: "flex:1;min-width:220px;" })}
               ${noBrowse ? "" : `<button type="button" class="secondary" data-browse-for="${id}">${esc(I18N.t("Browse"))}</button>`}
             </div>`
             )
             .join("")}
           <div class="grid-2">
-            ${uiField({ id: "f-minfree", param: "min_free_space_bytes", trim: true, label: I18N.t("Download folder minimum free space (e.g. 2G)"), value: m.min_free_space_bytes || 0 })}
-            ${uiField({ id: "f-complete_free", param: "complete_free", trim: true, label: I18N.t("Completed folder minimum free space (e.g. 2G)"), value: m.complete_free ?? 0 })}
+            ${uiField({ id: "f-minfree", param: "min_free_space_bytes", trim: true, label: I18N.t("Download folder minimum free space"), help: I18N.t("Download folder minimum free space (e.g. 2G)"), value: m.min_free_space_bytes || 0 })}
+            ${uiField({ id: "f-complete_free", param: "complete_free", trim: true, label: I18N.t("Completed folder minimum free space"), help: I18N.t("Completed folder minimum free space (e.g. 2G)"), value: m.complete_free ?? 0 })}
             ${uiCheck({ id: "f-fulldisk_autoresume", param: "fulldisk_autoresume", checked: !!m.fulldisk_autoresume, label: I18N.t("Resume disk-paused jobs when space is available") })}
             ${uiCheck({ id: "f-wait_for_dfolder", param: "wait_for_dfolder", checked: !!m.wait_for_dfolder, label: I18N.t("Wait for the download folder at startup instead of creating it") })}
-            ${uiField({ id: "f-wait_ext_drive", param: "wait_ext_drive", trim: true, type: "number", min: 1, max: 60, label: I18N.t("Destination drive attempts (once per second)"), value: m.wait_ext_drive ?? 5 })}
-            ${uiField({ id: "f-permissions", param: "permissions", trim: true, label: I18N.t("Unix permissions for completed downloads (blank to inherit)"), value: m.permissions || "", placeholder: "0775" })}
-            ${uiField({ id: "f-nomedia_marker", param: "nomedia_marker", trim: true, label: I18N.t("Temporary media scanner marker (blank to disable)"), value: m.nomedia_marker || "", placeholder: ".nomedia" })}
-            ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, label: `${I18N.t("Watch Scan Interval (seconds)")} · ${settingTiming("next_cycle")}`, value: m.watch_dir_scan_secs || 5 })}
-            ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, label: listLabel(I18N.t("Allowed root directories"), "hot"), value: (m.allowed_root_dirs || []).join(", ") })}
+            ${uiField({ id: "f-wait_ext_drive", param: "wait_ext_drive", trim: true, type: "number", min: 1, max: 60, label: I18N.t("Destination drive attempts"), help: I18N.t("Destination drive attempts (once per second)"), value: m.wait_ext_drive ?? 5 })}
+            ${uiField({ id: "f-permissions", param: "permissions", trim: true, label: I18N.t("Unix permissions for completed downloads"), help: I18N.t("Unix permissions for completed downloads (blank to inherit)"), value: m.permissions || "", example: "0775" })}
+            ${uiField({ id: "f-nomedia_marker", param: "nomedia_marker", trim: true, label: I18N.t("Temporary media scanner marker"), help: I18N.t("Temporary media scanner marker (blank to disable)"), value: m.nomedia_marker || "", example: ".nomedia" })}
+            ${uiField({ id: "f-watchsecs", param: "watch_dir_scan_secs", trim: true, type: "number", min: 1, labelHtml: timed(I18N.t("Watch Scan Interval (seconds)"), "next_cycle"), value: m.watch_dir_scan_secs || 5 })}
+            ${uiField({ id: "f-roots", param: "allowed_root_dirs", trim: true, ...listField(I18N.t("Allowed root directories")), value: (m.allowed_root_dirs || []).join(", ") })}
           </div>
           <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
         </form>
@@ -917,33 +889,31 @@
         <div class="grid-2">
           <div class="card stack">
             <h2>${esc(I18N.t("Queue & Download Switches"))}</h2>
-            ${timingBadge("next_use")}
-            ${uiSelect({ id: "sw-defpp", param: "default_pp", label: `${I18N.t("Default Post-Processing Level")} · ${settingTiming("job")}`, optionsHtml: APP.ppOptions({ selected: Number(m.default_pp ?? 3) }) })}
+            ${uiSelect({ id: "sw-defpp", param: "default_pp", labelHtml: timed(I18N.t("Default Post-Processing Level"), "job"), optionsHtml: APP.ppOptions({ selected: Number(m.default_pp ?? 3) }) })}
             ${checks(queueChecks)}
             <div class="grid-2">
-              ${uiField({ id: "sw-retries", param: "max_art_tries", type: "number", min: 1, label: `${I18N.t("Max Article Retries")} · ${settingTiming("next_use")}`, value: m.max_art_tries ?? 3 })}
+              ${uiField({ id: "sw-retries", param: "max_art_tries", type: "number", min: 1, label: I18N.t("Max Article Retries"), value: m.max_art_tries ?? 3 })}
               ${uiField({ id: "sw-max_url_retries", param: "max_url_retries", type: "number", min: 0, max: 255, label: I18N.t("NZB URL retries"), value: m.max_url_retries ?? 2 })}
               ${uiField({ id: "sw-propdelay", param: "propagation_delay", type: "number", min: 0, label: I18N.t("Wait after posting (minutes)"), value: m.propagation_delay ?? 0 })}
               ${uiSelect({ id: "sw-auto_sort", param: "auto_sort", label: I18N.t("Automatic sorting within each priority"), options: [["", I18N.t("Off")], ["remaining asc", I18N.t("Most progress first (every 30 s)")], ["remaining_bytes asc", I18N.t("Least remaining data first (every 30 s)")], ["avg_age desc", I18N.t("Post age, oldest first")], ["avg_age asc", I18N.t("Post age, newest first")], ["name asc", I18N.t("Name, A → Z")], ["name desc", I18N.t("Name, Z → A")], ["size asc", I18N.t("Size, smallest first")], ["size desc", I18N.t("Size, largest first")]], selected: m.auto_sort || "" })}
-              ${uiField({ id: "sw-outgoing_nntp_ip", param: "outgoing_nntp_ip", trim: true, label: I18N.t("Local IP for NNTP connections (blank for automatic)"), value: m.outgoing_nntp_ip || "" })}
-              ${uiField({ id: "sw-req_completion_rate", param: "req_completion_rate", trim: true, label: I18N.t("Pre-check threshold including PAR2 (100–200%, 0 = sample only)"), value: m.req_completion_rate ?? 0 })}
-              ${uiField({ id: "sw-rss_odd_titles", param: "rss_odd_titles", label: listLabel(I18N.t("RSS download hosts that should use NZB filenames")), value: (m.rss_odd_titles || []).join(", "), placeholder: "example.org" })}
+              ${uiField({ id: "sw-outgoing_nntp_ip", param: "outgoing_nntp_ip", trim: true, label: I18N.t("Local IP for NNTP connections"), help: I18N.t("Local IP for NNTP connections (blank for automatic)"), value: m.outgoing_nntp_ip || "" })}
+              ${uiField({ id: "sw-req_completion_rate", param: "req_completion_rate", trim: true, label: I18N.t("Pre-check threshold including PAR2"), help: I18N.t("Pre-check threshold including PAR2 (100–200%, 0 = sample only)"), value: m.req_completion_rate ?? 0 })}
+              ${uiField({ id: "sw-rss_odd_titles", param: "rss_odd_titles", ...listField(I18N.t("RSS download hosts that should use NZB filenames")), value: (m.rss_odd_titles || []).join(", "), example: "example.org" })}
               ${uiField({ id: "sw-size_limit", param: "size_limit", trim: true, label: I18N.t("Pause larger jobs at low priority (e.g. 4.7G, 0 disables)"), value: m.size_limit ?? 0 })}
             </div>
           </div>
 
           <div class="card stack">
             <h2>${esc(I18N.t("Post-Processing, Naming & Archives"))}</h2>
-            ${timingBadge("next_use")}
             ${checks(ppChecks)}
             <div class="grid-2">
               ${uiSelect({ id: "sw-publish_conflict", param: "publish_conflict", label: I18N.t("When output names conflict"), selected:m.publish_conflict || "rename", options:[["rename",I18N.t("Rename the new item")],["skip",I18N.t("Skip existing files")],["overwrite",I18N.t("Overwrite existing files permanently")],["fail",I18N.t("Fail the job")]] })}
               ${uiCheck({ id: "sw-folder_rename", param: "folder_rename", label: I18N.t("Publish new job folders by renaming a staged folder"), checked:m.folder_rename !== false })}
               ${uiField({ id: "sw-max_foldername_length", param: "max_foldername_length", trim: true, type: "number", min: 1, max: 245, label: I18N.t("Maximum folder name length (characters)"), value: m.max_foldername_length ?? 245 })}
-              ${m.postproc_priority_supported ? uiField({ id: "sw-nice", param: "nice", label: I18N.t("Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)"), type:"number", min:0, max:19, value:m.nice ?? 0 }) : ""}
-              ${m.postproc_priority_supported ? uiSelect({ id: "sw-ionice", param: "ionice", label: I18N.t("Post-processing I/O priority (0 = highest, 7 = lowest)"), options:[["",I18N.t("Inherit")], ...Array.from({length:8},(_,i)=>[String(i),String(i)]), ["idle",I18N.t("Idle")]], selected:m.ionice || "" }) : ""}
-              ${uiField({ id: "sw-par2_file_threads", param: "par2_file_threads", trim: true, type: "number", min: 0, max: 64, label: I18N.t("PAR2 file verification threads (0 = inherit)"), value: m.par2_file_threads ?? 0 })}
-              ${uiField({ id: "sw-direct_unpack_threads", param: "direct_unpack_threads", trim: true, type: "number", min: 0, max: 4, label: I18N.t("Concurrent Direct Unpack sessions (0 = inherit)"), value: m.direct_unpack_threads ?? 0 })}
+              ${m.postproc_priority_supported ? uiField({ id: "sw-nice", param: "nice", label: I18N.t("Post-processing CPU nice increment"), help: I18N.t("Post-processing CPU nice increment (0 = inherit, 19 = lowest priority)"), type:"number", min:0, max:19, value:m.nice ?? 0 }) : ""}
+              ${m.postproc_priority_supported ? uiSelect({ id: "sw-ionice", param: "ionice", label: I18N.t("Post-processing I/O priority"), help: I18N.t("Post-processing I/O priority (0 = highest, 7 = lowest)"), options:[["",I18N.t("Inherit")], ...Array.from({length:8},(_,i)=>[String(i),String(i)]), ["idle",I18N.t("Idle")]], selected:m.ionice || "" }) : ""}
+              ${uiField({ id: "sw-par2_file_threads", param: "par2_file_threads", trim: true, type: "number", min: 0, max: 64, label: I18N.t("PAR2 file verification threads"), help: I18N.t("PAR2 file verification threads (0 = inherit)"), value: m.par2_file_threads ?? 0 })}
+              ${uiField({ id: "sw-direct_unpack_threads", param: "direct_unpack_threads", trim: true, type: "number", min: 0, max: 4, label: I18N.t("Concurrent Direct Unpack sessions"), help: I18N.t("Concurrent Direct Unpack sessions (0 = inherit)"), value: m.direct_unpack_threads ?? 0 })}
               ${uiSelect({ id: "sw-prescript", param: "pre_script", label: I18N.t("Pre-Queue Script"), options: I18N.scriptOptions(scripts), selected: m.pre_script || "None" })}
               ${uiSelect({ id: "sw-endscript", param: "end_queue_script", label: I18N.t("End-of-Queue Script"), options: I18N.scriptOptions(scripts), selected: m.end_queue_script || "None" })}
             </div>
@@ -953,15 +923,14 @@
         <div class="grid-2">
           <div class="card stack">
             <h2>${esc(I18N.t("Encrypted archives, file extensions and duplicate jobs"))}</h2>
-            ${timingBadge("next_use")}
             ${uiSelect({ id: "sw-pwrar", param: "pause_on_pwrar", label: I18N.t("Encrypted Archive Policy"), options: [[0, I18N.t("0 - Ignore / try anyway")], [1, I18N.t("1 - Pause job")], [2, I18N.t("2 - Abort / fail job")]], selected: Number(m.pause_on_pwrar || 0) })}
-            ${uiField({ id: "sw-unwext", param: "unwanted_extensions", label: listLabel(I18N.t("File extensions to check")), value: (m.unwanted_extensions || []).join(", "), placeholder: "exe, scr, vbs" })}
+            ${uiField({ id: "sw-unwext", param: "unwanted_extensions", ...listField(I18N.t("File extensions to check")), value: (m.unwanted_extensions || []).join(", "), example: "exe, scr, vbs" })}
             ${uiCheck({ id: "sw-extension_allowlist", param: "extension_allowlist", checked: !!m.extension_allowlist, label: I18N.t("Allow only listed extensions (files without an extension are allowed)") })}
             <div class="muted">${esc(I18N.t("Checks NZB filenames and final outputs. Only list archive and PAR2 extensions if you keep these files. An empty allowlist blocks all extensions."))}</div>
             ${uiSelect({ id: "sw-unwmode", param: "unwanted_extensions_mode", label: I18N.t("Action for disallowed extensions"), options: [[0, I18N.t("0 - Off")], [1, I18N.t("1 - Pause")], [2, I18N.t("2 - Fail")]], selected: Number(m.unwanted_extensions_mode || 0) })}
-            ${uiField({ id: "sw-cleanup", param: "cleanup_list", label: listLabel(I18N.t("File extensions to remove after processing")), value: (m.cleanup_list || []).join(", "), placeholder: "nfo, sfv, srr" })}
-            ${uiField({ id: "sw-ext_rename_ignore", param: "ext_rename_ignore", label: listLabel(I18N.t("Keep these extensions during deobfuscation")), value: (m.ext_rename_ignore || []).join(", ") })}
-            ${uiField({ id: "sw-qcignore", param: "quick_check_ext_ignore", label: listLabel(I18N.t("File extensions to ignore during PAR2 quick checks")), value: (m.quick_check_ext_ignore || []).join(", "), placeholder: "nfo, sfv, srr" })}
+            ${uiField({ id: "sw-cleanup", param: "cleanup_list", ...listField(I18N.t("File extensions to remove after processing")), value: (m.cleanup_list || []).join(", "), example: "nfo, sfv, srr" })}
+            ${uiField({ id: "sw-ext_rename_ignore", param: "ext_rename_ignore", ...listField(I18N.t("Keep these extensions during deobfuscation")), value: (m.ext_rename_ignore || []).join(", ") })}
+            ${uiField({ id: "sw-qcignore", param: "quick_check_ext_ignore", ...listField(I18N.t("File extensions to ignore during PAR2 quick checks")), value: (m.quick_check_ext_ignore || []).join(", "), example: "nfo, sfv, srr" })}
             <div class="grid-3">
               ${uiSelect({ id: "sw-nodup", param: "no_dupes", label: I18N.t("Exact Dupes"), options: dupOptions(), selected: Number(m.no_dupes || 0) })}
               ${uiSelect({ id: "sw-noserdup", param: "no_series_dupes", label: I18N.t("Series Dupes"), options: dupOptions(), selected: Number(m.no_series_dupes || 0) })}
@@ -973,18 +942,19 @@
           <div class="card stack">
             <h2>${esc(I18N.t("Quota & History Retention"))}</h2>
             <div class="grid-2">
-              ${uiField({ id: "sw-qsize", param: "quota_size", trim: true, label: I18N.t("Quota Size (e.g. 500G or blank=disabled)"), value: m.quota_size || "" })}
-              ${uiField({ id: "sw-quota_timezone", param: "quota_timezone", label: I18N.t("Quota reset time zone (IANA)"), trim:true, value:m.quota_timezone || "UTC", placeholder:"Asia/Singapore" })}
-              ${uiField({ id: "sw-quota_day", param: "quota_day", trim: true, label: I18N.t("Quota reset day (1 = Monday, optional HH:MM)"), value: m.quota_day || "", placeholder: "1 00:00" })}
+              ${uiField({ id: "sw-qsize", param: "quota_size", trim: true, label: I18N.t("Download quota"), help: I18N.t("Quota Size (e.g. 500G or blank=disabled)"), value: m.quota_size || "" })}
+              ${uiField({ id: "sw-quota_timezone", param: "quota_timezone", label: I18N.t("Quota reset time zone (IANA)"), trim:true, value:m.quota_timezone || "UTC", example: "Asia/Singapore" })}
+              ${uiField({ id: "sw-quota_day", param: "quota_day", trim: true, label: I18N.t("Quota reset day"), help: I18N.t("Quota reset day (1 = Monday, optional HH:MM)"), value: m.quota_day || "", example: "1 00:00" })}
               ${uiSelect({ id: "sw-qperiod", param: "quota_period", label: I18N.t("Quota Period"), options: [["none", I18N.t("None (Disabled)")], ["day", I18N.t("Daily")], ["week", I18N.t("Weekly")], ["month", I18N.t("Monthly")], ["manual", I18N.t("Manual reset")]], selected: m.quota_period || "none" })}
             </div>
             ${uiCheck({ id: "sw-qresume", param: "quota_resume", checked: !!m.quota_resume, label: I18N.t("Auto-resume queue when quota period resets") })}
             ${uiCheck({ id: "sw-disable_archive", param: "disable_archive", label: I18N.t("Skip archiving by default when deleting history"), checked:m.disable_archive !== false })}
-            ${uiField({ id: "sw-hret", param: "history_retention", trim: true, labelHtml: `${esc(I18N.t("History Retention Policy"))} (<code>all</code>, <code>keep:100</code>, <code>days:30</code>, <code>archive</code>)`, value: m.history_retention || "all" })}
+            ${uiField({ id: "sw-hret", param: "history_retention", trim: true, label: I18N.t("History Retention Policy"), help: "all · keep:100 · days:30 · archive", value: m.history_retention || "all" })}
             <div class="muted" id="sw-hret-preview"></div>
           </div>
         </div>
 
+        ${timingNote("next_use")}
         <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
       </form>
       ${extensions.length ? `<h2>${esc(I18N.t("NZBGet extensions"))}</h2>${extensions.map(window.NZB_VIEWS_CONFIG_SHARED.extensionCard).join("")}` : ""}
@@ -1021,32 +991,18 @@
   }
 
   /* ==================== 11. SPECIAL ==================== */
-  function timingBadge(effect, scope = "") {
-    return `<span class="pill setting-timing">${scope ? esc(scope) + " · " : ""}${esc(settingTiming(effect))}</span>`;
-  }
-
-  function settingTiming(effect) {
-    switch (effect) {
-      case "login": return I18N.t("Next sign-in");
-      case "connection": return I18N.t("New connections");
-      case "job": return I18N.t("New jobs");
-      case "notification": return I18N.t("Next notification");
-      case "http": return I18N.t("New HTTP requests");
-      case "next_use": return I18N.t("Next task or processing stage");
-      case "next_cycle": return I18N.t("Next polling cycle");
-      case "restart_on_decrease": return I18N.t("Restart to reduce the limit");
-      case "restart": return I18N.t("Restart required");
-      case "live":
-      case "hot": return I18N.t("Immediate");
-      default: return I18N.t("Unknown");
-    }
-  }
-
   function renderSpecial(host, cfg, lockBanner) {
     const auth = APP.state.authInfo || APP.state.auth || {};
     const locked = auth.config_lock || cfg.misc?.config_lock || auth.can_write_config === false;
     const query = host.querySelector("#special-filter")?.value || "";
     const onlyChanged = !!host.querySelector("#special-changed")?.checked;
+    const pem = cfg.misc?.https_ca_pem;
+    const caLabel = I18N.t("Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)");
+    const caForm = pem == null ? "" : `
+      <form id="cfg-ca-form" class="stack" data-nondefault="${!!pem}" data-spec-row="https_ca_pem ${esc(caLabel)}">
+        ${uiField({ id: "spec-ca-pem", param: "https_ca_pem", type: "textarea", trim: true, label: caLabel, value: pem, disabled: locked, example: "-----BEGIN CERTIFICATE-----" })}
+        <div class="row"><button type="submit"${locked ? " disabled" : ""}>${esc(I18N.t("save"))}</button></div>
+      </form>`;
     const items = (APP.state.specialMeta || []).filter(it => it.key !== "sequential_postproc" || !APP.state.specialMeta.some(s => s.key === "postproc_strategy"));
     const types = new Map([
       ["integer", I18N.t("Integer")], ["optional_integer", I18N.t("Optional integer")],
@@ -1055,17 +1011,22 @@
     ]);
     const boolOptions = [[1, I18N.t("Enabled")], [0, I18N.t("Disabled")]];
     const groups = [
-      [I18N.t("Network and connections"), ["web_session_lifetime", "max_concurrent_downloads", "articles_per_request", "adaptive_pipeline", "max_pipeline_depth", "adaptive_connections", "article_retry_ms", "article_read_kib"]],
+      [I18N.t("Network and connections"), ["web_session_lifetime", "max_concurrent_downloads", "articles_per_request", "adaptive_pipeline", "max_pipeline_depth", "adaptive_connections", "article_retry_ms", "article_read_kib"], caForm],
       [I18N.t("Download scheduling"), ["max_inflight_articles", "tail_hedging", "tail_hedge_delay_ms"]],
       [I18N.t("Disk and cache"), ["storage_io_profile", "article_cache_limit_bytes", "max_open_file_handles", "hard_linking", "hard_linking_ignore_ext"]],
       [I18N.t("Verification and repair"), ["par2_streaming_verify", "par2_full_md5_verify", "par2_inplace", "par2_threads", "par2_memory_mb", "par2_time_limit_secs", "quick_check_ext_ignore"]],
-      [I18N.t("Extraction and post-processing"), ["postproc_strategy", "sequential_postproc", "pause_on_repair", "pause_on_unpack", "pause_on_script", "postproc_success_scripts", "postproc_failure_scripts", "max_concurrent_unpack", "script_timeout_secs", "script_env_prefixes", "unrar_bin", "sevenz_bin"]],
+      [I18N.t("Extraction and post-processing"), ["postproc_strategy", "sequential_postproc", "pause_on_repair", "pause_on_unpack", "max_concurrent_unpack"]],
+      [I18N.t("Script"), ["script_env_prefixes", "script_timeout_secs", "pause_on_script", "postproc_success_scripts", "postproc_failure_scripts", "unrar_bin", "sevenz_bin"]],
       [I18N.t("Performance monitoring"), ["download_timeline", "api_logging"]],
     ];
     const grouped = new Set(groups.flatMap(([, keys]) => keys));
     groups.push([I18N.t("Other settings"), items.map(it => it.key).filter(key => !grouped.has(key))]);
     const byKey = new Map(items.map(it => [it.key, it]));
-    const settingLabel = it => it.type === "session_lifetime" ? I18N.t("Login duration") : it.key;
+    const searchAlias = it => {
+      if (it.type === "session_lifetime") return I18N.t("Login duration");
+      if (it.key === "script_env_prefixes") return I18N.t("Script environment variable prefixes");
+      return "";
+    };
     const profiles = [["auto", I18N.t("Automatic")], ["ssd", "SSD"], ["hdd", "HDD"]];
     const strategies = [
       ["serial", I18N.t("Serial (1 job)")],
@@ -1106,27 +1067,27 @@
       ${lockBanner}
       <div class="card">
         <div class="row-between">
-          <h2>${esc(I18N.t("Special Advanced Settings"))} (${items.length})</h2>
+          <h2>${esc(I18N.t("Special Advanced Settings"))} (${items.length + Number(pem != null)})</h2>
           <input id="special-filter" type="search" placeholder="${esc(I18N.t("Filter special keys..."))}" style="min-width:0;" />
         </div>
         <label class="check"><input type="checkbox" id="special-changed" /><span>${esc(I18N.t("Show only non-default settings"))}</span></label>
         <p class="muted">${esc(I18N.t("Compare each setting with its default and check when changes take effect."))}</p>
         <div id="special-body">
-        ${groups.map(([title, keys]) => {
+        ${groups.map(([title, keys, extra = ""]) => {
           const settings = keys.map(key => byKey.get(key)).filter(Boolean);
-          if (!settings.length) return "";
-          return `<section data-spec-group><h3>${esc(title)}</h3>${uiTable({
+          if (!settings.length && !extra) return "";
+          return `<section data-spec-group><h3>${esc(title)}</h3>${!settings.length ? "" : uiTable({
           headers: [I18N.t("Setting"), I18N.t("Type / Timing"), I18N.t("Current Value"), I18N.t("Default"), I18N.t("Actions")],
           rows: settings.map(
             (it) => `
-            <tr data-nondefault="${!it.is_default}" data-spec-row="${esc(it.key)} ${esc(settingLabel(it))} ${esc(I18N.message(it.description))} ${esc(title)}">
-              <td data-label="${esc(I18N.t("Setting"))}" class="col-job"><div class="mono"><strong>${esc(settingLabel(it))}</strong> <span class="pill info" data-spec-badge ${it.is_default ? "hidden" : ""}>${esc(I18N.t("Non-default"))}</span></div><div class="muted">${esc(I18N.message(it.description))}</div>
+            <tr data-nondefault="${!it.is_default}" data-spec-row="${esc(it.key)} ${esc(searchAlias(it))} ${esc(I18N.message(it.description))} ${esc(title)}">
+              <td data-label="${esc(I18N.t("Setting"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> <span class="pill info" data-spec-badge ${it.is_default ? "hidden" : ""}>${esc(I18N.t("Non-default"))}</span></div><div class="muted">${esc(I18N.message(it.description))}</div>
                 <div class="muted" data-spec-effective>${esc(effective(it))}</div>
               </td>
               <td data-label="${esc(I18N.t("Type / Timing"))}">
                 <div class="spec-meta" id="spec-info-${esc(it.key)}">
                   <span class="pill">${esc(types.get(it.type) ?? it.type)}${it.range ? ` <span class="spec-range">${esc(it.range[0])}–${esc(it.range[1])}</span>` : ""}</span>
-                  <span class="pill setting-timing ${it.effect?.startsWith("restart") ? "info" : ""}">${esc(settingTiming(it.effect))}</span>
+                  ${timingNote(it.effect)}
                 </div>
               </td>
               <td data-label="${esc(I18N.t("Current Value"))}">${inputFor(it)}</td>
@@ -1139,13 +1100,22 @@
               </td>
             </tr>`
           ),
-        })}</section>`;
+        })}${extra}</section>`;
         }).join("")}
         </div>
         <p id="special-empty" class="muted" role="status" hidden>${esc(I18N.t("No matching settings."))}</p>
       </div>
     `;
 
+    const ca = host.querySelector("#cfg-ca-form");
+    if (ca && !locked) bindMiscForm("cfg-ca-form", {
+      okMsg: "Saved",
+      onSaved(_, value) {
+        if (!ca.isConnected) return;
+        ca.dataset.nondefault = String(!!value);
+        applyFilters();
+      },
+    });
     const filter = document.getElementById("special-filter");
     const changed = document.getElementById("special-changed");
     const empty = document.getElementById("special-empty");
@@ -1189,7 +1159,8 @@
         }
         const message = reset ? I18N.t("Default restored")
           : key === "web_session_lifetime" ? I18N.t("Login duration saved") : I18N.t("Saved");
-        APP.showToast(`${message} · ${settingTiming(result.data.effect)}`, "ok");
+        const effect = result.data.effect;
+        APP.showToast(hasTiming(effect) ? `${message} · ${settingTiming(effect)}` : message, "ok");
         const previous = APP.state.specialMeta;
         APP.formSaved?.(row);
         await APP.refreshActiveView(true);
@@ -1220,7 +1191,8 @@
   }
 
   function renderPreferences(host, cfg, banners) {
-    const locked = APP.state.authInfo?.config_lock || cfg.misc?.config_lock;
+    const locked = APP.state.authInfo?.config_lock || cfg.misc?.config_lock || APP.state.authInfo?.can_write_config === false;
+    const m = cfg.misc || {};
     const prefs = window.NZB_PREFS.get();
     const PAGE_SIZE_OPTIONS = [5, 10, 20, 50, 100].map((n) => [n, I18N.t("{n} items", { n })]);
     const selects = [
@@ -1267,6 +1239,19 @@
     ];
 
     host.innerHTML = `${banners}
+      <div class="card stack">
+        <h2>${esc(I18N.t("Server defaults"))}</h2>
+        <form id="cfg-ui-defaults" class="stack">
+          <div class="grid-2">
+              ${uiSelect({ id: "g-lang", param: "language", label: I18N.t("Default language"), options: APP.LANG_OPTIONS, selected: I18N.normalize(m.language) })}
+            ${uiField({ id: "g-refresh", param: "ui_refresh_secs", type: "number", min: 0, max: 3600, label: I18N.t("Refresh interval (seconds)"), help: I18N.t("Default UI Refresh (secs, 0=off)"), value: m.ui_refresh_secs ?? 2 })}
+          </div>
+          <div class="row">
+            <button type="submit"${locked ? " disabled" : ""}>${esc(I18N.t("save"))}</button>
+              ${I18N.getLang() !== I18N.normalize(m.language) ? `<button type="button" class="secondary sm" id="g-follow-language">${esc(I18N.t("useServerDefault"))}</button>` : ""}
+          </div>
+        </form>
+      </div>
       <div class="card stack" id="cfg-appearance-card">
         <h2>${esc(I18N.t("Theme"))}</h2>
         <div id="cfg-appearance-host"></div>
@@ -1287,6 +1272,20 @@
         </div>
       </div>
     `;
+    const followLanguage = () => {
+      APP.setServerUiDefaults({ language: m.language });
+      window.NZB_PREFS.set({ lang: "" });
+    };
+    document.getElementById("g-follow-language")?.addEventListener("click", followLanguage);
+    bindMiscForm("cfg-ui-defaults", {
+      onSaved(key, value) {
+        // The form posts every field, including an unchanged server default.
+        if (key !== "language" || value === I18N.normalize(m.language)) return;
+        m.language = value;
+        followLanguage();
+      },
+      okMsg: "General settings saved.",
+    });
     mountServerAppearance(cfg);
     APP.bindActionButtons(host, [
       { selector: "#pref-save-global", mode: "set_ui_prefs", params: () => ({ prefs: JSON.stringify(window.NZB_PREFS.get()) }), refresh: false, okMsg: I18N.t("Saved UI preferences to server.") },
@@ -1373,14 +1372,13 @@
       auth.config_lock
         ? `<div class="banner warn"><span><strong>${esc(I18N.t("Configuration Locked:"))}</strong> ${esc(I18N.t("Prevent configuration changes via the API or Web UI"))}</span></div>`
         : "";
-    const pendingRestart = !!cfg.misc?.pending_restart;
-    const pendingRestartFields = Array.isArray(cfg.misc?.pending_restart_fields)
-      ? cfg.misc.pending_restart_fields
-      : [];
+    const restartFields = Array.isArray(cfg.misc?.pending_restart_fields) ? cfg.misc.pending_restart_fields : [];
+    const pendingRestartFields = restartFields.filter(key => key !== "tray_icon");
+    const pendingRestart = !!cfg.misc?.pending_restart && (!restartFields.length || pendingRestartFields.length > 0);
     const restartLabels = {
       host: I18N.t("Host"), port: I18N.t("Port"), https: "HTTPS",
-      ipv6_hosting: "IPv4 / IPv6", tray_icon: I18N.t("Show desktop tray icon after restart (Linux requires yad)"),
-      url_base: I18N.t("URL Base Prefix (Restart required)"),
+      ipv6_hosting: "IPv4 / IPv6",
+      url_base: I18N.t("URL prefix"),
     };
     const restartBanner = pendingRestart
       ? `<div class="banner warn" id="cfg-pending-restart-banner" role="status"><span>${esc(I18N.t("Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.", { fields: pendingRestartFields.map(key => restartLabels[key] || I18N.t("Configuration")).join(", ") }))}</span><button type="button" class="secondary caution sm" id="btn-cfg-pending-restart"${configLocked ? " disabled" : ""}>${esc(I18N.t("Restart Daemon"))}</button></div>`
@@ -1460,7 +1458,7 @@
   }
 
   window.NZB_VIEWS_CONFIG_SHARED = {
-    listLabel,
+    listField,
     optionLabel,
     revealEditor,
     invalidateHash,
@@ -1475,7 +1473,7 @@
     delBinding,
     saveMiscPair,
     bindSave,
-    timingBadge,
+    timingNote,
     registerSection,
     registeredSections: () => Object.keys(SECTION_RENDERERS),
   };

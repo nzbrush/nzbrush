@@ -4,6 +4,33 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
   const I18N = window.NZB_I18N;
   const { esc } = APP;
 
+  function hasTiming(effect) {
+    return !!effect && !["hot", "live", "immediate"].includes(effect);
+  }
+
+  function timingNote(effect, showImmediate = false) {
+    if (!effect || (!showImmediate && !hasTiming(effect))) return "";
+    const cls = effect.startsWith("restart") ? "pill setting-timing warn" : "timing-note";
+    return `<span class="${cls}">${esc(settingTiming(effect))}</span>`;
+  }
+
+  function settingTiming(effect) {
+    switch (effect) {
+      case "login": return I18N.t("Applies at the next sign-in");
+      case "connection": return I18N.t("Applies to new connections");
+      case "job": return I18N.t("Applies to new jobs");
+      case "notification": return I18N.t("Applies to the next notification");
+      case "http": return I18N.t("Applies to new HTTP requests");
+      case "next_use": return I18N.t("Applies when the next job or processing stage starts");
+      case "next_cycle": return I18N.t("Applies at the next check");
+      case "restart_on_decrease": return I18N.t("Restart to reduce the limit");
+      case "restart": return I18N.t("Restart required");
+      case "live":
+      case "hot": return I18N.t("Immediate");
+      default: return I18N.t("Unknown");
+    }
+  }
+
   // Use the browser's constraints, but keep all feedback visible after focus moves.
   const fieldErrors = new WeakMap();
   let errorId = 0;
@@ -186,24 +213,18 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
   const SEARCH_FIELDS = {
     general: [
       ["cfg-https", "https", "HTTPS"],
-      ["g-host", "host", "Listen Host (Restart required)"],
-      ["g-port", "port", "Listen Port (Restart required)"],
-      ["g-urlbase", "url_base", "URL Base Prefix (Restart required)"],
+      ["g-host", "host", "Listen address"],
+      ["g-port", "port", "Listen port"],
+      ["g-urlbase", "url_base", "URL prefix"],
       ["g-exposure", "inet_exposure", "External Access"],
-      ["g-bwmax", "bandwidth_max", "Max Line Speed (e.g. 100M)"],
-      ["g-local_ranges", "local_ranges", "Local IPs or CIDRs (replaces private network defaults)"],
-      ["g-host_whitelist", "host_whitelist", "Allowed hosts (include your current host, omit ports)"],
-      ["g-selftest", "selftest_host", "HTTPS test host (save first, bypasses proxies)"],
-      ["g-selftest_path", "selftest_path", "Public speed test file path (at least 64 KiB)"],
-      ["g-ssdp_broadcast_interval", "ssdp_broadcast_interval", "SSDP interval (1–600 seconds)"],
-      ["g-frame_ancestors", "frame_ancestors", "Trusted HTTPS origins allowed to embed this interface"],
-      ["g-https_ca_pem", "https_ca_pem", "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)"],
-      ["g-xff", "xff_trusted_hosts", "Trusted proxy hosts and CIDR ranges"],
-      ["g-prefixes", "script_env_prefixes", "Script environment variable prefixes"],
-      ["g-lang", "language", "Default UI Language"],
-      ["g-refresh", "ui_refresh_secs", "Default UI Refresh (secs, 0=off)"],
+      ["g-bwmax", "bandwidth_max", "Bandwidth limit"],
+      ["g-local_ranges", "local_ranges", "Local networks"],
+      ["g-host_whitelist", "host_whitelist", "Allowed hosts"],
+      ["g-ssdp_broadcast_interval", "ssdp_broadcast_interval", "SSDP interval (seconds)"],
+      ["g-frame_ancestors", "frame_ancestors", "Allowed embedding origins"],
+      ["g-xff", "xff_trusted_hosts", "Trusted proxies"],
       ["g-auto_browser", "auto_browser", "Open the Web UI on interactive startup"],
-      ["g-ipv6_hosting", "ipv6_hosting", "Listen on IPv4 and IPv6 for localhost (restart required)"],
+      ["g-ipv6_hosting", "ipv6_hosting", "Listen on IPv4 and IPv6 for localhost"],
       ["g-api_warnings", "api_warnings", "Warn about unauthorized API access"],
       ["g-helpful_warnings", "helpful_warnings", "Check password files and folder conflicts at startup"],
       ["g-check_new_rel", "check_new_rel", "Check GitHub for new NZBrush releases daily"],
@@ -211,8 +232,6 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["g-keep_awake", "keep_awake", "Prevent automatic sleep during downloads and post-processing (macOS and Windows)"],
       ["g-verify_xff_header", "verify_xff_header", "Use client IPs forwarded by trusted proxies"],
       ["g-x_frame_options", "x_frame_options", "Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI."],
-      ["g-ipv6_staging", "ipv6_staging", "Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"],
-      ["g-tray_icon", "tray_icon", "Show desktop tray icon after restart (Linux requires yad)"],
       ["g-lock", "config_lock", "Prevent configuration changes via the API or Web UI"],
       ["g-webuser", "web_username", "Web Username"],
       ["g-webpass", "web_password", "Web Password"],
@@ -229,6 +248,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["bk-upload-file", "", "Upload & Restore .db"],
     ],
     preferences: [
+      ["g-lang", "language", "Default language"],
+      ["g-refresh", "ui_refresh_secs", "Refresh interval (seconds)"],
       ["pref-refresh", "refreshSecs", "Auto-Refresh Interval"],
       ["pref-qpage", "queuePageSize", "Queue jobs per page"],
       ["pref-hpage", "historyPageSize", "History entries per page"],
@@ -430,6 +451,9 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       const fields = section === "special"
         ? special.map(({ key, description }) => [null, key, description || key])
         : SEARCH_FIELDS[section];
+      if (section === "special" && APP.state.config?.misc?.https_ca_pem != null) {
+        fields.push(["spec-ca-pem", "https_ca_pem", "Additional trusted CA certificates for outbound HTTPS (PEM, no private keys)"]);
+      }
       for (const [id, key, source] of fields) {
         if (key === "nice" && APP.state.config?.misc?.postproc_priority_supported === false) continue;
         if (key === "ionice" && APP.state.config?.misc?.postproc_priority_supported === false) continue;
@@ -491,7 +515,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
         filter.value = "";
         filter.dispatchEvent(new Event("input"));
       }
-      target = document.querySelector('[data-spec-input="' + CSS.escape(key) + '"]');
+      if (!target) target = document.querySelector('[data-spec-input="' + CSS.escape(key) + '"]');
     } else if (!target && form && !byId("cfg-" + form + "-form")) {
       // Open a blank editor only when there is no existing draft to replace.
       openEditor(section);
@@ -511,7 +535,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     // Do not enable a quota just to reveal its fields.
     if (section === "nzbsearch" && target?.closest("[hidden]")) target = byId("idx-limit-en");
     if (!target) return;
-    const group = target.closest("label, tr, .row-between") || target;
+    const group = target.closest(".field, label, tr, .row-between") || target;
     const focus = target._selectTrigger || target;
     const focusGroup = focus.disabled || focus.tabIndex < 0;
     if (focusGroup) group.tabIndex = -1;
@@ -604,48 +628,6 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     box.dataset.language = I18N.renderKey();
   }
 
-  function bindNetworkTest(m, getBackupWritePerm) {
-    const testHost = m.selftest_host != null && document.getElementById("g-selftest");
-    const checkIp = document.getElementById("g-test-ip");
-    if (testHost && checkIp) {
-      const output = document.getElementById("g-test-address");
-      const speed = document.getElementById("g-speed");
-      const path = document.getElementById("g-selftest_path");
-      const enabled = document.getElementById("g-ipv6_staging");
-      let pending = null;
-      const syncCheck = () => {
-        checkIp.disabled = !!pending || !getBackupWritePerm().canWriteConfig ||
-          !m.selftest_host || testHost.value.trim().toLowerCase() !== m.selftest_host;
-        checkIp.textContent = I18N.t(pending === checkIp ? "Testing…" : "Test Connection");
-        if (speed) {
-          speed.disabled = checkIp.disabled || !enabled?.checked || path?.value.trim() !== m.selftest_path;
-          speed.textContent = I18N.t(pending === speed ? "Testing…" : "Test speed");
-        }
-      };
-      syncCheck();
-      for (const field of [testHost, path, enabled]) field?.addEventListener("input", () => { output.textContent = ""; syncCheck(); });
-      for (const button of [checkIp, speed]) button?.addEventListener("click", async () => {
-        if (button.disabled) return;
-        const bandwidth = button === speed;
-        const identity = APP.getIdentitySeq();
-        const target = m.selftest_host;
-        pending = button;
-        syncCheck();
-        output.textContent = "";
-        try {
-          const r = await APP.apiRequest("network_selftest", { bandwidth: bandwidth ? "1" : "0" }, {method:"POST"});
-          if (identity !== APP.getIdentitySeq() || target !== testHost.value.trim().toLowerCase()) return;
-          if (bandwidth && (!enabled.checked || path.value.trim() !== m.selftest_path)) return;
-          const format = p => p ? [p.ip, bandwidth && (p.bytes_per_sec == null ? "—" : I18N.formatBytes(p.bytes_per_sec) + "/s"), "HTTP " + p.http, p.elapsed_ms + " ms"].filter(Boolean).join(" · ") : "—";
-          output.textContent = r.ok ? "IPv4 " + format(r.data.ipv4) + " / IPv6 " + format(r.data.ipv6) : I18N.t("Failed");
-        } finally {
-          pending = null;
-          syncCheck();
-        }
-      });
-    }
-  }
-
   async function loadHttps(m, permission, invalidateHash) {
     const { uiField, uiSelect, uiCheck } = APP;
     const panel = document.getElementById("cfg-https");
@@ -675,14 +657,14 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ${r.data.last_error ? `<div class="banner warn">${esc(r.data.last_error)} ${r.data.retry_at ? esc(date(r.data.retry_at)) : ""}</div>` : ""}
       <form id="cfg-https-form" class="stack">
         <div class="grid-3">
-          ${uiSelect({ id: "tls-mode", label: "HTTPS · " + I18N.t("Restart required"), options: modes, selected: s.mode })}
-          ${field("domain", I18N.t("Domain name"), { placeholder: "nzb.example.com" })}
+          ${uiSelect({ id: "tls-mode", labelHtml: `HTTPS ${timingNote("restart")}`, options: modes, selected: s.mode })}
+          ${field("domain", I18N.t("Domain name"), { example: "nzb.example.com" })}
           ${field("port", "HTTPS " + I18N.t("Port"), { type: "number", min: 1, max: 65535 })}
         </div>
         <div id="tls-manual" class="grid-3">
-          ${field("cert_path", I18N.t("Certificate or full chain (PEM)"), { placeholder: "/etc/nzbrush/fullchain.pem" })}
-          ${field("chain_path", I18N.t("Intermediate certificates (optional PEM)"), { placeholder: "/etc/nzbrush/chain.pem" })}
-          ${field("key_path", I18N.t("Private key (PEM)"), { placeholder: "/etc/nzbrush/privkey.pem" })}
+          ${field("cert_path", I18N.t("Certificate or full chain (PEM)"), { example: "/etc/nzbrush/fullchain.pem" })}
+          ${field("chain_path", I18N.t("Intermediate certificates (optional PEM)"), { example: "/etc/nzbrush/chain.pem" })}
+          ${field("key_path", I18N.t("Private key (PEM)"), { example: "/etc/nzbrush/privkey.pem" })}
         </div>
         <div id="tls-auto" class="stack">
           <div class="tls-grid">
@@ -723,7 +705,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       const cf = provider === "cloudflare";
       el("credentials").innerHTML = field("zone_id", cf ? "Cloudflare Zone ID" : I18N.t("DNS zone"), {
         value: provider === s.dns_provider ? s.zone_id : "",
-        placeholder: cf ? "" : provider === "duckdns" ? "home.duckdns.org" : "example.org",
+        example: cf ? "" : provider === "duckdns" ? "home.duckdns.org" : "example.org",
       }) + keys.map((key, i) => field("key-" + i, key.endsWith("?") ? key.slice(0, -1) + " " + I18N.t("(optional)") : key,
         { type: "password", autocomplete: "new-password" })).join("");
       el("zone_id").dataset.trim = "1";
@@ -883,8 +865,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       root.innerHTML = [...(m.clients || []), {id:"",permissions:{queue:true}}].map(({id,permissions}) =>
         `<fieldset data-client="${esc(id)}" class="stack"${backupPermAttrs}>
           <legend>${esc(id || I18N.t("Create client key"))}</legend>
-          <div class="row">${Object.entries(grants).map(([k,label]) =>
-            `<label><input type="checkbox" value="${k}" ${permissions[k] ? "checked" : ""}> ${esc(label)}</label>`).join("")}</div>
+          <div class="client-grants">${Object.entries(grants).map(([value, label]) =>
+            APP.uiCheck({ value, label, checked: !!permissions[value] })).join("")}</div>
           <div class="row"><button type="button" data-save>${esc(id ? I18N.t("Save") : I18N.t("Create client key"))}</button>
           ${id ? `<button type="button" class="secondary caution" data-revoke>${esc(I18N.t("Revoke"))}</button>` : ""}</div>
         </fieldset>`).join("");
@@ -917,5 +899,5 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
 
   }
 
-  return { bindConfigValidation, bindClientKeys, bindNetworkTest, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
+  return { bindConfigValidation, timingNote, settingTiming, hasTiming, bindClientKeys, queueChecks, ppChecks, duplicateChecks, openDirBrowserModal, revealEditor, constraintMessage, handleInvalid, loadHttps, clearFieldError, markFieldError, revealError, bindSettingsSearch, resetSettingsSearch };
 };

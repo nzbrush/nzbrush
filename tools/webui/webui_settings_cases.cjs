@@ -52,6 +52,16 @@ test("settings are searchable by section, localized label, English and raw key w
   }
 });
 
+test("CA search only links to the local advanced editor and never indexes PEM contents", () => {
+  const { app, findSettings } = setup();
+  assert.equal(findSettings("https_ca_pem", []).length, 0);
+  app.state.config.misc.https_ca_pem = "SECRET_FIXTURE";
+  const [match] = findSettings("https_ca_pem", []);
+  assert.equal(match.section, "special");
+  assert.equal(match.id, "spec-ca-pem");
+  assert.equal(findSettings("SECRET_FIXTURE", []).length, 0);
+});
+
 test("keyboard selection waits for navigation, highlights a target and clears the query", () => {
   const { elements, app, bindSettingsSearch, resetSettingsSearch } = setup();
   const input = elements["settings-query"], list = elements["settings-results"];

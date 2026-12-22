@@ -832,8 +832,8 @@ test("config general view exposes CLI/env overridden listener fields as disabled
   };
   cfgViews.renderConfig();
   const htmlNormal = getEl("config-content").innerHTML;
-  assert.match(htmlNormal, /Listen Host \(Restart required\)/);
-  assert.match(htmlNormal, /Listen Port \(Restart required\)/);
+  assert.match(htmlNormal, /Listen address <span class="pill setting-timing warn">Restart required<\/span>/);
+  assert.match(htmlNormal, /Listen port <span class="pill setting-timing warn">Restart required<\/span>/);
   assert.match(htmlNormal, /id="g-host"[^>]*data-param="host"/);
   assert.match(htmlNormal, /id="g-port"[^>]*data-param="port"/);
   assert.doesNotMatch(htmlNormal, /id="g-host"[^>]*disabled/);
@@ -2298,9 +2298,9 @@ test("list fields share the localized delimiter hint in every language", () => {
     "views-config-automation.js",
   ].map(read).join("\n");
   assert.doesNotMatch(config, /\bCSV\b/);
-  for (const field of ["g-xff", "g-prefixes", "f-roots", "c-groups", "sw-unwext", "sw-cleanup", "sw-qcignore", "n-smtp-to", "px-noproxy"]) {
+  for (const field of ["g-xff", "g-host_whitelist", "f-roots", "c-groups", "sw-unwext", "sw-cleanup", "sw-qcignore", "n-smtp-to", "px-noproxy"]) {
     const line = config.split("\n").find(l => l.includes('id: "' + field + '"'));
-    assert.match(line, /label: listLabel\(/, field);
+    assert.match(line, /\.\.\.listField\(/, field);
   }
   assert.equal(config.split("Categories (comma-separated, blank for all)").length - 1, 2);
   for (const [lang, catalog] of Object.entries(catalogs)) {
@@ -2846,25 +2846,58 @@ test("paused priority uses the action label and retains its API name", () => {
   assert.equal(window.NZB_I18N.t("Paused"), "已暂停");
 });
 
-test("timed pause menu and dialog use the same action name in every language", () => {
+test("split pause keeps manual and timed requests separate in every language", async () => {
   const { window, getEl, fireDomReady } = createWebUiHarness();
   fireDomReady();
   const app = window.NZB_APP;
-  let menu, title;
-  app.openMenu = (_, items) => { menu = items.filter(Boolean); };
-  app.openModal = opts => {
-    title = opts.title;
-    return { querySelectorAll: () => [] };
+  let menu, modal;
+  const calls = [];
+  app.apiRequest = async (mode, params) => {
+    calls.push([mode, params.value]);
+    return { ok: true };
   };
-  const trigger = getEl("btn-more-actions");
+  app.refreshActiveView = async () => {};
+  app.showToast = () => {};
+  app.openMenu = (_, items) => { menu = items.filter(Boolean); };
+  app.openModal = opts => { modal = opts; };
+  await getEl("btn-global-pause").dispatch("click");
+  assert.deepEqual(calls, [["pause", undefined]]);
+  const trigger = getEl("btn-pause-duration");
   for (const [lang] of window.NZB_I18N.languages) {
     window.NZB_PREFS.get = () => ({ lang });
-    trigger.dispatch("click", { currentTarget: trigger });
-    const action = menu.find(item => item.label === window.NZB_I18N.t("Pause all downloads temporarily") + "…");
-    assert.ok(action, lang);
-    action.onSelect(trigger);
-    assert.equal(action.label, title + "…", lang);
-    if (lang === "zh") assert.equal(title, "定时暂停所有下载");
+    trigger.dispatch("click");
+    assert.equal(menu.length, 6);
+    assert.equal(menu[4].sep, true);
+    menu[5].onSelect(trigger);
+    assert.equal(menu[5].label, modal.title + "…", lang);
+    assert.doesNotMatch(modal.bodyEl.innerHTML, /type="radio"/);
+    if (lang === "zh") assert.equal(modal.title, "自定义时长");
+  }
+  assert.equal(calls.length, 1);
+  for (const item of menu.slice(0, 4)) await item.onSelect();
+  assert.deepEqual(calls.slice(1), ["5", "15", "30", "60"].map(m => ["pause", m]));
+  getEl("btn-more-actions").dispatch("click");
+  assert.equal(menu[0].label, window.NZB_I18N.t("pausePp"));
+});
+
+test("pausing hides both halves and preserves cancellation of automatic resume", () => {
+  const { window, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  app.state.authStatus = "authenticated";
+  getEl("topbar-alerts").children = [];
+  for (const key of ["disk", "quota", "pp", "eta"]) {
+    getEl("stat-" + key).closest = () => getEl("tile-" + key);
+  }
+  let menu;
+  app.openMenu = (_, items) => { menu = items.filter(Boolean); };
+  for (const paused of [false, true, false]) {
+    app.state.queue = { paused, pause_int: paused ? "0:15:00" : "0", slots: [] };
+    window.NZB_VIEWS_MAIN.renderHeaderAndAuth();
+    assert.equal(getEl("pause-split").hidden, paused);
+    assert.equal(getEl("btn-global-resume").hidden, !paused);
+    getEl("btn-more-actions").dispatch("click");
+    assert.equal(menu.some(item => item.label === window.NZB_I18N.t("cancelTimer")), paused);
   }
 });
 

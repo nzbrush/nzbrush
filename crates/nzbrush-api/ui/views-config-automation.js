@@ -4,7 +4,7 @@
   const CFG = window.NZB_VIEWS_CONFIG_SHARED;
   const { esc, uiField, uiSelect, uiCheck, uiOptions, uiTable, bindPostForm } = APP;
   const {
-    listLabel,
+    listField,
     optionLabel,
     revealEditor,
     invalidateAndRender,
@@ -12,7 +12,7 @@
     setCreatingSection,
     confirmClear,
     delBinding,
-    timingBadge,
+    timingNote,
   } = CFG;
 
   const optionId = (i, j) => `ext-option-${i}-${j}`;
@@ -132,7 +132,6 @@
           <h2>${esc(I18N.t("Categories"))} (${cats.length})</h2>
           <button type="button" class="primary sm" id="btn-cat-new">${esc(I18N.t("Add Category"))}</button>
         </div>
-        ${timingBadge("next_use")}
         <p class="muted">${esc(I18N.t("End the category path with * to extract directly into that folder without creating a job subfolder."))}
           ${esc(I18N.t("Script environment variable prefixes"))}: <code>${esc(prefixes)}</code></p>
         ${uiTable({
@@ -164,15 +163,16 @@
         <form id="cfg-cat-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "c-name", param: "name", trim: true, label: I18N.t("Category Name"), value: editCat ? editCat.name : "", required: true })}
-            ${uiField({ id: "c-dir", param: "dir", label: I18N.t("Folder / Path (append * to omit job subdir)"), value: editCat ? editCat.dir || "" : "", placeholder: I18N.t("e.g. tv or /media/tv*") })}
+            ${uiField({ id: "c-dir", param: "dir", label: I18N.t("Folder / Path"), help: I18N.t("Folder / Path (append * to omit job subdir)"), value: editCat ? editCat.dir || "" : "", placeholder: I18N.t("e.g. tv or /media/tv*") })}
             ${uiField({ id: "c-order", param: "order", type: "number", label: I18N.t("Order"), value: editCat ? editCat.order || 0 : 10 })}
             ${uiSelect({ id: "c-prio", param: "priority", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: editCat && editCat.priority != null ? editCat.priority : "inherit", prefix: ["inherit", I18N.t("Inherit global default")] }) })}
             ${uiSelect({ id: "c-pp", param: "pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: editCat && editCat.pp != null ? editCat.pp : "inherit", prefix: ["inherit", `${I18N.t("Inherit global default")} (${m.default_pp ?? 3})`] }) })}
             ${uiSelect({ id: "c-script", param: "script", label: I18N.t("Script"), options: scriptOpts, selected: editCat && editCat.script != null ? editCat.script : "inherit" })}
           </div>
-          ${uiField({ id: "c-aliases", param: "aliases", label: listLabel(I18N.t("Category aliases (* and ?)")), value: (editCat?.aliases || []).join(", "), placeholder: "TV - HD, Series*" })}
-          ${uiField({ id: "c-groups", param: "groups", label: listLabel(I18N.t("Indexer categories and newsgroups")), value: editCat ? (editCat.groups || []).join(", ") : "", placeholder: "tv, alt.binaries.tv*" })}
+          ${uiField({ id: "c-aliases", param: "aliases", ...listField(I18N.t("Category aliases (* and ?)")), value: (editCat?.aliases || []).join(", "), example: "TV - HD, Series*" })}
+          ${uiField({ id: "c-groups", param: "groups", ...listField(I18N.t("Indexer categories and newsgroups")), value: editCat ? (editCat.groups || []).join(", ") : "", example: "tv, alt.binaries.tv*" })}
           <div class="muted">${esc(I18N.t("Effective path preview:"))} <code class="mono" id="c-dir-preview">${esc(effectiveDirPreview(editCat ? editCat.dir : ""))}</code></div>
+          ${timingNote("next_use")}
           <div class="row form-actions">
             <button type="button" class="secondary" id="c-cancel-edit">${esc(editCat ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
             <button type="submit">${esc(I18N.t("Save Category"))}</button>
@@ -243,7 +243,6 @@
           <h2>${esc(I18N.t("Sorting & Renaming Rules"))} (${rules.length})</h2>
           <button type="button" class="primary sm" id="btn-sort-new">${esc(I18N.t("Add Sorting Rule"))}</button>
         </div>
-        ${timingBadge("next_use")}
         <p class="muted">${esc(I18N.t("The first enabled rule matching the category and media type is used."))}
           <code>%sn</code> (${esc(I18N.t("Show name"))}), <code>%s/%0s</code> (${esc(I18N.t("Season"))}),
           <code>%e/%0e</code> (${esc(I18N.t("Episode"))}), <code>%en</code> (${esc(I18N.t("Episode title"))}),
@@ -294,11 +293,12 @@
             <button type="button" class="secondary sm" data-preset="%title (%y)/%title (%y).%ext" data-ptype="movie">${esc(I18N.t("Preset: Movie"))}</button>
             <button type="button" class="secondary sm" data-preset="%sn/%y/%sn - %y-%0m-%0d.%ext" data-ptype="date">${esc(I18N.t("Preset: Date"))}</button>
           </div>
-          ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, anime" })}
-          ${uiField({ id: "so-label", param: "multipart_label", trim: true, label: I18N.t("Multipart label (%1 = part number)"), placeholder: "CD%1" })}
+          ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories"), help: I18N.t("Categories (comma-separated, blank for all)"), example: "tv, anime" })}
+          ${uiField({ id: "so-label", param: "multipart_label", trim: true, label: I18N.t("Multipart label"), help: I18N.t("Multipart label (%1 = part number)"), example: "CD%1" })}
           ${uiField({ id: "so-min", param: "min_size_bytes", type: "number", min: 0, label: I18N.t("Minimum size to rename (bytes)"), value: 0 })}
           <p class="muted">${esc(I18N.t("Smaller files and samples are moved without renaming."))}</p>
           ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
+          ${timingNote("next_use")}
           <div class="row form-actions">
             <button type="button" class="secondary" id="btn-sort-cancel">${esc(I18N.t("cancel"))}</button>
             <button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button>
@@ -412,7 +412,6 @@
           <h2>${esc(I18N.t("Notification Channels"))} (${channels.length})</h2>
           <button type="button" class="primary sm" id="btn-notify-new">${esc(I18N.t("Add Notification Channel"))}</button>
         </div>
-        ${timingBadge("notification")}
         <p class="muted">${esc(I18N.t("Supports Webhook, SMTP Email, Apprise, Notification Script, and OS Desktop notifications (OS permissions apply for local Desktop alerts)."))}</p>
         ${uiTable({
           headers: [I18N.t("Name"), I18N.t("Type"), I18N.t("Events"), I18N.t("Categories"), I18N.t("metricStatus"), I18N.t("Actions")],
@@ -444,10 +443,10 @@
           <div class="grid-3">
             ${uiField({ id: "n-name", param: "name", trim: true, label: I18N.t("Channel Name"), placeholder: I18N.t("e.g. local-webhook"), required: true })}
             ${uiSelect({ id: "n-kind", param: "kind", label: I18N.t("Type"), options: kindOptions })}
-            ${uiField({ id: "n-cats", param: "categories", trim: true, label: I18N.t("Categories (comma-separated, blank for all)"), placeholder: "tv, movies" })}
+            ${uiField({ id: "n-cats", param: "categories", trim: true, label: I18N.t("Categories"), help: I18N.t("Categories (comma-separated, blank for all)"), example: "tv, movies" })}
           </div>
           <div id="n-kind-fields" class="grid-2">
-            ${uiField({ id: "n-url", param: "url", type: "url", label: I18N.t("Webhook URL"), placeholder: "http://127.0.0.1:9999/hook" })}
+            ${uiField({ id: "n-url", param: "url", type: "url", label: I18N.t("Webhook URL"), example: "http://127.0.0.1:9999/hook" })}
           </div>
           <div>
             <div class="muted" style="margin-bottom:0.35rem;">${esc(I18N.t("Trigger Events (leave all unchecked for ALL events):"))}</div>
@@ -455,6 +454,7 @@
           </div>
           ${uiCheck({ id: "n-enabled", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div id="n-test-out" aria-live="polite"></div>
+          ${timingNote("notification")}
           <div class="row form-actions">
             <button type="button" data-aux class="secondary" id="btn-n-test-draft">${esc(I18N.t("Test Draft (Unsaved)"))}</button>
             <button type="button" class="secondary" id="btn-notify-cancel">${esc(I18N.t("cancel"))}</button>
@@ -486,20 +486,20 @@
       box.innerHTML =
         k === "smtp"
           ? [
-              uiField({ id: "n-smtp-host", param: "host", trim: true, label: I18N.t("SMTP Host"), placeholder: "127.0.0.1" }),
+              uiField({ id: "n-smtp-host", param: "host", trim: true, label: I18N.t("SMTP Host"), example: "127.0.0.1" }),
               uiField({ id: "n-smtp-port", param: "port", type: "number", label: I18N.t("SMTP Port"), value: 25 }),
               uiField({ id: "n-smtp-from", param: "from", trim: true, label: I18N.t("From"), value: "nzbrush@localhost" }),
-              uiField({ id: "n-smtp-to", param: "to", trim: true, label: listLabel(I18N.t("Recipients")), placeholder: "admin@example.test" }),
+              uiField({ id: "n-smtp-to", param: "to", trim: true, ...listField(I18N.t("Recipients")), example: "admin@example.test" }),
               uiField({ id: "n-smtp-user", param: "username", label: I18N.t("Username (optional)") }),
               uiField({ id: "n-smtp-pass", param: "password", type: "password", label: I18N.t("Password (optional)") }),
             ].join("")
           : k === "apprise"
-          ? uiField({ id: "n-apprise-urls", param: "urls", type: "textarea", label: I18N.t("Apprise URLs (one per line)") + " · " + I18N.t("Apprise API or direct services"), placeholder: "apprises://notify.example.org/config-id?tag=media", style: "grid-column:1/-1;" })
+          ? uiField({ id: "n-apprise-urls", param: "urls", type: "textarea", label: I18N.t("Apprise URLs (one per line)"), help: I18N.t("Apprise API or direct services"), example: "apprises://notify.example.org/config-id?tag=media", style: "grid-column:1/-1;" })
           : k === "script"
           ? uiSelect({ id: "n-script-name", param: "script_name", label: I18N.t("Script"), options: I18N.scriptOptions(APP.state.scripts) })
           : k === "desktop"
           ? `<div class="muted">${esc(I18N.t("Uses native OS desktop notification mechanism when available on the daemon host."))}</div>`
-          : uiField({ id: "n-url", param: "url", type: "url", label: I18N.t("Webhook URL"), placeholder: "http://127.0.0.1:9999/hook", style: "grid-column:1/-1;" });
+          : uiField({ id: "n-url", param: "url", type: "url", label: I18N.t("Webhook URL"), example: "http://127.0.0.1:9999/hook", style: "grid-column:1/-1;" });
     });
 
     const notifyForm = document.getElementById("cfg-notify-form");
@@ -570,7 +570,6 @@
           <h2>${esc(I18N.configLabel("scheduling"))} (${list.length})</h2>
           <button type="button" class="primary sm" id="btn-sch-new">${esc(I18N.t("Add Schedule"))}</button>
         </div>
-        ${timingBadge("next_cycle")}
         <p class="muted">${esc(I18N.t("Schedules use the server time zone ({zone}).", { zone: tz }))}</p>
         ${uiTable({
           headers: [I18N.t("Time"), I18N.t("Days of the week"), I18N.t("Action"), I18N.t("metricStatus"), I18N.t("Actions")],
@@ -609,6 +608,7 @@
           </div>
           <div class="row" id="sch-days">${dayNames.map((dn, idx) => uiCheck({ className: "sch-day", value: idx + 1, label: dn })).join("")}</div>
           ${uiCheck({ id: "sch-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
+          ${timingNote("next_cycle")}
           <div class="row form-actions">
             <button type="button" class="secondary" id="btn-sch-cancel">${esc(I18N.t("cancel"))}</button>
             <button type="submit">${esc(I18N.t("Save Schedule"))}</button>
@@ -645,7 +645,7 @@
         if (kind === "process") {
           args.innerHTML = uiSelect({ ...field, label: I18N.t("Script"), options: (APP.state.scripts || []).filter(s => !["None","Default"].includes(s)).map(s => [s,s]) });
         } else if (kind === "speed_limit") {
-          args.innerHTML = uiField({ ...field, label: I18N.t("Set Speed Limit (bytes/s)"), type: "number", min: 0, placeholder: "10485760" });
+          args.innerHTML = uiField({ ...field, label: I18N.t("Set Speed Limit (bytes/s)"), type: "number", min: 0, example: "10485760" });
         } else if (kind === "enable_server" || kind === "disable_server") {
           if (!serverNames.size) {
             args.innerHTML = `<span class="field-error">${esc(I18N.t("No servers configured."))}</span>`;
@@ -681,6 +681,14 @@
     const feeds = cfg.rss || [];
     const m = cfg.misc || {};
     const hasReadRssSchedule = (cfg.scheduling || []).some((s) => s.enabled && s.action && s.action.action === "read_rss");
+    const seconds = Math.max(1, m.rss_rate_secs ?? (m.rss_rate ?? 30) * 60);
+    const minutes = seconds % 60 === 0;
+    const interval = new Intl.NumberFormat(I18N.locale(), {
+      style: "unit", unit: minutes ? "minute" : "second", unitDisplay: "long",
+    }).format(minutes ? seconds / 60 : seconds);
+    const cadence = hasReadRssSchedule
+      ? I18N.t("Scheduled tasks control when feeds are checked.")
+      : I18N.t("Feeds are checked every {interval} by default.", { interval });
     const editFeed = editingRssName ? feeds.find((f) => f.name === editingRssName) || null : null;
     const showRssForm = getCreatingSection() === "rss" || Boolean(editFeed);
 
@@ -689,12 +697,9 @@
       <div class="card">
         <div class="row-between">
           <h2>${esc(I18N.t("RSS Feeds"))} (${feeds.length})</h2>
-          <div class="row">
-            <span class="pill">${hasReadRssSchedule ? I18N.t("Check RSS on schedule") : I18N.t("Check every {n} minutes", { n: m.rss_rate || 30 })}</span>
-            <button type="button" class="primary sm" id="btn-rss-new">${esc(I18N.t("Add RSS Feed"))}</button>
-          </div>
+          <button type="button" class="primary sm" id="btn-rss-new">${esc(I18N.t("Add RSS Feed"))}</button>
         </div>
-        ${timingBadge("next_cycle")}
+        <p class="muted">${esc(cadence)}</p>
         ${uiTable({
           headers: [I18N.t("Feed"), I18N.t("URLs"), I18N.t("Rules"), I18N.t("Options"), I18N.t("Actions")],
           emptyText: I18N.t("No RSS feeds configured."),
@@ -735,16 +740,16 @@
             ${uiField({ id: "rss-prio", param: "priority", trim: true, type: "number", label: I18N.t("Default Priority"), value: editFeed && editFeed.priority !== -100 ? editFeed.priority : "", placeholder: I18N.t("Inherit default") })}
           </div>
           <div class="grid-3">
-            ${uiField({ id: "rss-minutes", param: "poll_minutes", type: "number", min: 0, max: 65535, value: editFeed?.poll_minutes ?? 0, label: I18N.t("Poll interval (minutes, 0 = inherit, minimum 15)") })}
-            ${uiSelect({ id: "rss-category-source", param: "category_source", label: I18N.t("Category source") + " · " + I18N.t("Rule categories take precedence"), selected: editFeed?.category_source || "feed_first", options: [["feed_first","RSS → NZB"],["nzb_first","NZB → RSS"],["feed_only","RSS"],["nzb_only","NZB"]] })}
+            ${uiField({ id: "rss-minutes", param: "poll_minutes", type: "number", min: 0, max: 65535, value: editFeed?.poll_minutes ?? 0, label: I18N.t("Poll interval (minutes)"), help: I18N.t("Poll interval (minutes, 0 = inherit, minimum 15)") })}
+            ${uiSelect({ id: "rss-category-source", param: "category_source", label: I18N.t("Category source"), help: I18N.t("Rule categories take precedence"), selected: editFeed?.category_source || "feed_first", options: [["feed_first","RSS → NZB"],["nzb_first","NZB → RSS"],["feed_only","RSS"],["nzb_only","NZB"]] })}
             ${uiCheck({id: "rss-initial", param: "download_initial", checked: !!editFeed?.download_initial, label: I18N.t("Download matching items on first poll")})}
           </div>
           <div class="grid-2">
             ${uiCheck({ id: "rss-media", param: "dupe_by_media", checked: !!editFeed?.dupe_by_media, label: I18N.t("Group candidates by movie or episode") })}
             ${uiField({ id: "rss-score", param: "dupe_score", type: "number", min: -2147483648, max: 2147483647, required: true, label: I18N.t("Candidate score (higher wins)"), value: editFeed?.dupe_score ?? 0 })}
           </div>
-          ${uiSelect({ id: "rss-transform", param: "feed_script", label: I18N.t("Feed script (before filtering, including preview)"), options: I18N.scriptOptions(Array.from(new Set(["None", ...(APP.state.scripts || []), ...(editFeed?.feed_script ? [editFeed.feed_script] : [])]))), selected: editFeed?.feed_script || "None" })}
-          ${uiField({ id: "rss-uris", param: "uris", type: "textarea", label: I18N.t("Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"), value: editFeed ? (editFeed.uri || []).join("\n") : "", placeholder: "https://indexer.example/rss?t=5000&apikey=..." })}
+          ${uiSelect({ id: "rss-transform", param: "feed_script", label: I18N.t("Feed script"), help: I18N.t("Feed script (before filtering, including preview)"), options: I18N.scriptOptions(Array.from(new Set(["None", ...(APP.state.scripts || []), ...(editFeed?.feed_script ? [editFeed.feed_script] : [])]))), selected: editFeed?.feed_script || "None" })}
+          ${uiField({ id: "rss-uris", param: "uris", type: "textarea", label: I18N.t("Feed URLs"), help: I18N.t("Feed URL(s) — one URL per line (multi-URL supported; one failing URL does not block others)"), value: editFeed ? (editFeed.uri || []).join("\n") : "", example: "https://indexer.example/rss?t=5000&apikey=..." })}
           <div class="row">
             ${uiCheck({ id: "rss-en", param: "enabled", checked: !editFeed || editFeed.enabled, label: I18N.t("Enabled") })}
             ${uiCheck({ id: "rss-cert", param: "cert_verification", checked: editFeed?.cert_verification !== false, label: I18N.t("Verify feed TLS certificate (recommended)") })}
@@ -766,6 +771,7 @@
             <button type="button" class="secondary" id="btn-rf-add">${esc(I18N.t("Add Rule"))}</button>
           </div>
 
+          ${timingNote("next_cycle")}
           <div class="row form-actions">
             <button type="button" data-aux class="secondary" id="btn-rss-preview-draft">${esc(I18N.t("Preview Current Rules (No Enqueue)"))}</button>
             <button type="button" class="secondary" id="btn-rss-cancel-edit">${esc(editFeed ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>

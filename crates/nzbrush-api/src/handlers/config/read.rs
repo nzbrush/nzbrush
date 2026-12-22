@@ -189,6 +189,7 @@ fn build_misc_config_map(
         "pre_check": cfg.pre_check,
         "propagation_delay": cfg.propagation_delay_mins,
         "rss_rate": cfg.rss_rate_mins,
+        "rss_rate_secs": cfg.rss_rate_secs,
         "script_can_fail": cfg.script_can_fail,
         "replace_spaces": cfg.replace_spaces,
         "replace_dots": cfg.replace_dots,

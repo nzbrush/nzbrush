@@ -56,7 +56,7 @@
             <label class="field"><span>${esc(I18N.t("Script"))}</span><select id="add-script"></select></label>
             ${uiSelect({ id: "add-dupe-mode", label: I18N.t("Duplicate mode"), optionsHtml: uiOptions([["score", "SCORE · " + I18N.t("Default")], ["all", "ALL · " + I18N.t("Allow different releases")], ["force", "FORCE · " + I18N.t("Skip duplicate checks")]]) })}
             <label class="field"><span>${esc(I18N.t("Alternative group (optional, one NZB at a time)"))}</span><input id="add-dupe-key" type="text" maxlength="256" autocomplete="off"></label>
-            <label class="field"><span>${esc(I18N.t("Candidate score"))}</span><input id="add-dupe-score" disabled aria-describedby="add-dupe-help" type="number" min="-2147483648" max="2147483647" step="1" placeholder="0"></label>
+            <label class="field"><span>${esc(I18N.t("Candidate score"))}</span><input id="add-dupe-score" disabled aria-describedby="add-dupe-help" type="number" min="-2147483648" max="2147483647" step="1" placeholder="${esc(I18N.t("e.g. {example}", { example: "0" }))}"></label>
           </div>
           <p class="muted" id="add-dupe-help">${esc(I18N.t("Within a group, higher-scoring versions download first. If a download fails, other versions are tried automatically."))}</p>
         </details>
@@ -66,7 +66,7 @@
           <form id="add-local-form" class="stack">
             <label class="field">
               <span>${esc(I18N.t("Path on the NZBrush host"))}</span>
-              <input id="add-local-input" type="text" placeholder="/path/on/server/release.nzb" required />
+              <input id="add-local-input" type="text" placeholder="${esc(I18N.t("e.g. {example}", { example: "/path/on/server/release.nzb" }))}" required />
             </label>
             <div class="row">
               <button type="submit" id="btn-local-submit" class="secondary">${esc(I18N.t("Add server file"))}</button>
@@ -785,7 +785,7 @@
                    <p>${esc(I18N.t("Enter your Usenet server details and test the connection before saving."))}</p>
                    <div class="grid-2">
                      <label class="field"><span>${esc(I18N.t("Name"))}</span><input id="wiz-name" type="text" /></label>
-                     <label class="field"><span>${esc(I18N.t("Host (domain or IP)"))}</span><input id="wiz-host" type="text" placeholder="news.example.com" required /></label>
+                     <label class="field"><span>${esc(I18N.t("Host (domain or IP)"))}</span><input id="wiz-host" type="text" placeholder="${esc(I18N.t("e.g. {example}", { example: "news.example.com" }))}" required /></label>
                      <label class="field"><span>${esc(I18N.t("Port"))}</span><input id="wiz-port" type="number" value="563" min="1" max="65535" required /></label>
                      <label class="field"><span>${esc(I18N.t("Connections"))}</span><input id="wiz-conns" type="number" value="8" min="1" max="100" required /></label>
                      <label class="field"><span>${esc(I18N.t("Username"))}</span><input id="wiz-user" type="text" /></label>

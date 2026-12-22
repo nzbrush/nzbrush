@@ -33,7 +33,7 @@
   }
 
   async function openNntpBenchmark(triggerEl) {
-    if (!getSqliteWritePerm().canWriteConfig) return;
+    if (!getStatusWritePerm().canWriteConfig) return;
     const identity = APP.getIdentitySeq();
     const body = document.createElement("div");
     body.className = "stack";
@@ -148,7 +148,7 @@
   let lastLogsText = null;
   let sqliteMaintInFlight = false;
 
-  function getSqliteWritePerm() {
+  function getStatusWritePerm() {
     const auth = APP.state.authInfo || APP.state.auth || {};
     const configLocked = Boolean(auth.config_lock || APP.state.config?.misc?.config_lock);
     const canWriteConfig = auth.can_write_config !== false && !configLocked;
@@ -161,7 +161,7 @@
   }
 
   function syncSqliteButtons() {
-    const { canWriteConfig, reason } = getSqliteWritePerm();
+    const { canWriteConfig, reason } = getStatusWritePerm();
     const disabled = sqliteMaintInFlight || !canWriteConfig;
     const cpBtn = document.getElementById("st-sqlite-checkpoint");
     const vacBtn = document.getElementById("st-sqlite-vacuum");
@@ -579,6 +579,109 @@
     root.refreshTraffic(servers);
   }
 
+  function renderNetworkDiagnostics() {
+    const root = document.getElementById("st-network");
+    if (!root) return;
+    const m = APP.state.config?.misc;
+    if (m?.selftest_host == null || m.selftest_path == null || m.ipv6_staging == null) {
+      root.hidden = true;
+      root.innerHTML = "";
+      root.syncNetwork = null;
+      return;
+    }
+    root.hidden = false;
+    const identity = APP.getIdentitySeq();
+    if (root.syncNetwork && root.networkIdentity === identity) {
+      root.syncNetwork();
+      return;
+    }
+    root.networkIdentity = identity;
+    root.innerHTML = `
+      <h2>${esc(I18N.t("Network diagnostics"))}</h2>
+      <form id="st-network-form" class="stack">
+        <div class="grid-2">
+          ${APP.uiField({ id: "st-test-host", param: "selftest_host", trim: true, label: I18N.t("HTTPS test host"), value: m.selftest_host, example: "ip.example.org" })}
+          ${APP.uiField({ id: "st-test-path", param: "selftest_path", trim: true, label: I18N.t("Speed test file path"), help: I18N.t("Public speed test file path (at least 64 KiB)"), value: m.selftest_path, example: "/test.bin" })}
+        </div>
+        ${APP.uiCheck({ id: "st-speed-enabled", param: "ipv6_staging", label: I18N.t("Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"), checked: m.ipv6_staging })}
+        <div class="muted" data-hint></div>
+        <div class="row">
+          <button type="submit">${esc(I18N.t("save"))}</button>
+          <button type="button" class="secondary" data-check></button>
+          <button type="button" class="secondary" data-speed></button>
+        </div>
+        <output aria-live="polite"></output>
+      </form>`;
+    const form = root.querySelector("form");
+    const host = form.querySelector("#st-test-host");
+    const path = form.querySelector("#st-test-path");
+    const enabled = form.querySelector("#st-speed-enabled");
+    const save = form.querySelector("[type=submit]");
+    const check = form.querySelector("[data-check]");
+    const speed = form.querySelector("[data-speed]");
+    const output = form.querySelector("output");
+    let pending = null;
+    const current = () => form.isConnected && identity === APP.getIdentitySeq();
+    let edited = false;
+    const values = () => ({ selftest_host: host.value.trim().toLowerCase(), selftest_path: path.value.trim(), ipv6_staging: enabled.checked });
+    root.syncNetwork = () => {
+      const { canWriteConfig, reason } = getStatusWritePerm();
+      const busy = !!pending || !canWriteConfig;
+      const saved = APP.state.config.misc;
+      if (!edited && !pending) {
+        if (host.value !== saved.selftest_host) host.value = saved.selftest_host;
+        if (path.value !== saved.selftest_path) path.value = saved.selftest_path;
+        enabled.checked = saved.ipv6_staging;
+      }
+      const dirty = Object.entries(values()).some(([k,v]) => saved[k] !== v);
+      for (const field of [host, path, enabled]) field.disabled = busy;
+      save.disabled = busy || !dirty;
+      check.disabled = busy || dirty || !saved.selftest_host;
+      speed.disabled = check.disabled || !saved.ipv6_staging;
+      check.textContent = I18N.t(pending === check ? "Testing…" : "Test Connection");
+      speed.textContent = I18N.t(pending === speed ? "Testing…" : "Test speed");
+      form.querySelector("[data-hint]").textContent = reason || I18N.t("Save changes before testing. Tests bypass proxies.");
+    };
+    root.syncNetwork();
+    form.oninput = () => { edited = true; output.textContent = ""; root.syncNetwork(); };
+    form.onsubmit = async e => {
+      e.preventDefault();
+      if (save.disabled || !getStatusWritePerm().canWriteConfig) return;
+      const submitted = values();
+      const value = JSON.stringify(APP.collectFormEntries(form));
+      pending = save;
+      output.textContent = "";
+      root.syncNetwork();
+      try {
+        const r = await APP.apiRequest("set_config", { section: "misc", keyword: "batch", value }, { method: "POST" });
+        if (r.stale || !current()) return;
+        if (!r.ok) return APP.showToast(I18N.t("Could not save settings: {error}", { error: r.error }), "danger", true);
+        Object.assign(APP.state.config.misc, submitted);
+        edited = false;
+        APP.showToast(I18N.t("Saved"), "ok");
+      } finally {
+        pending = null;
+        if (current()) root.syncNetwork();
+      }
+    };
+    for (const button of [check, speed]) button.onclick = async () => {
+      if (button.disabled || !getStatusWritePerm().canWriteConfig) return;
+      const bandwidth = button === speed;
+      pending = button;
+      output.textContent = "";
+      root.syncNetwork();
+      try {
+        const r = await APP.apiRequest("network_selftest", { bandwidth: bandwidth ? "1" : "0" }, { method: "POST" });
+        if (r.stale || !current()) return;
+        const format = p => p ? [p.ip, bandwidth && (p.bytes_per_sec == null ? "—" : I18N.formatBytes(p.bytes_per_sec) + "/s"), "HTTP " + p.http, p.elapsed_ms + " ms"].filter(Boolean).join(" · ") : "—";
+        output.textContent = r.ok ? "IPv4 " + format(r.data.ipv4) + " / IPv6 " + format(r.data.ipv6) : I18N.t("Failed");
+      } finally {
+        pending = null;
+        if (current()) root.syncNetwork();
+      }
+    };
+  }
+
   function renderStatus() {
     const st = APP.state;
     const panel = document.getElementById("panel-status");
@@ -653,6 +756,7 @@
           <output class="mono"></output>
         </div>
 
+        <section class="card stack" id="st-network" hidden></section>
         <div class="grid-2">
           <div class="card stack">
             <h2>${esc(I18N.t("Daemon & Runtime Diagnostics"))}</h2>
@@ -737,7 +841,7 @@
       const maintOut = document.getElementById("st-maint-out");
       const sqliteOut = document.getElementById("st-sqlite-out");
       const runSqliteMaintenance = async (action) => {
-        if (sqliteMaintInFlight || !getSqliteWritePerm().canWriteConfig) return;
+        if (sqliteMaintInFlight || !getStatusWritePerm().canWriteConfig) return;
         const startIdentity = APP.getIdentitySeq();
         sqliteMaintInFlight = true;
         syncSqliteButtons();
@@ -861,14 +965,14 @@
         {
           selector: "#st-sqlite-checkpoint",
           onClick: () => {
-            if (!getSqliteWritePerm().canWriteConfig) return;
+            if (!getStatusWritePerm().canWriteConfig) return;
             runSqliteMaintenance("checkpoint");
           },
         },
         {
           selector: "#st-sqlite-vacuum",
           onClick: (btn) => {
-            if (!getSqliteWritePerm().canWriteConfig) return;
+            if (!getStatusWritePerm().canWriteConfig) return;
             APP.openModal({
               title: I18N.t("Reclaim space (VACUUM)"),
               bodyEl: I18N.t("Compact (VACUUM) rewrites the SQLite state database to reclaim free space. Active downloads and post-processing must be paused or idle first. Continue?"),
@@ -928,7 +1032,7 @@
 
     const testBtn = document.getElementById("st-nntp-bench");
     if (testBtn) {
-      const perm = getSqliteWritePerm();
+      const perm = getStatusWritePerm();
       testBtn.disabled = !perm.canWriteConfig;
       testBtn.title = perm.reason;
     }
@@ -993,6 +1097,7 @@
         sqliteTbody.innerHTML = sqliteHtml;
       }
     }
+    renderNetworkDiagnostics();
     syncSqliteButtons();
 
     const benchDlHtml = formatBench(s.download_benchmark);

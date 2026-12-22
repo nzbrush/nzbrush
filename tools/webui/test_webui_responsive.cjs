@@ -281,8 +281,8 @@ test("all split WebUI view scripts load cleanly in exact index.html order", () =
     "scheduling",
     "rss",
     "nzbsearch",
-    "special",
     "proxy",
+    "special",
   ]) {
     assert.ok(configSections.has(section), `missing registered config section: ${section}`);
   }
@@ -453,6 +453,24 @@ test("views-status.js renders responsive cards with translated data-labels acros
     win.NZB_VIEWS_STATUS.renderStatus();
 
     const statusShellHtml = getEl("status-content").innerHTML;
+    assert.match(statusShellHtml, /id="st-network"/);
+    assert.equal(getEl("st-network").hidden, true, "hide local diagnostics without local configuration");
+    const network = getEl("st-network");
+    network.querySelector = () => getEl("st-network-form");
+    getEl("st-network-form").querySelector = getEl;
+    app.state.config = { misc: { selftest_host: "ip.example.org", selftest_path: "/test.bin", ipv6_staging: true } };
+    win.NZB_VIEWS_STATUS.renderStatus();
+    assert.ok(network.innerHTML.includes(win.NZB_I18N.t("Network diagnostics")));
+    assert.equal(getEl("[data-speed]").disabled, false);
+    getEl("#st-test-host").value = "other.example.org";
+    getEl("st-network-form").oninput();
+    win.NZB_VIEWS_STATUS.renderStatus();
+    assert.equal(getEl("#st-test-host").value, "other.example.org");
+    assert.equal(getEl("[data-check]").disabled, true);
+    app.state.config.misc.config_lock = true;
+    win.NZB_VIEWS_STATUS.renderStatus();
+    assert.equal(getEl("[type=submit]").disabled, true);
+    app.state.config = null;
     assert.match(statusShellHtml, /<table class="kv-table"><tbody id="st-diag-tbody">/, `${lang}: diagnostics table missing kv-table`);
 
     const serverRows = getEl("st-servers-host").innerHTML;
@@ -511,6 +529,7 @@ test("views-config.js renders responsive cards with data-labels across config se
     textContent: "",
     innerHTML: "",
     dataset: {},
+    setCustomValidity() {},
     setAttribute() {},
     getAttribute() { return null; },
     removeAttribute() {},
@@ -609,7 +628,7 @@ test("views-config.js renders responsive cards with data-labels across config se
     { key: "article_timeout_secs", description: "Timeout", type: "integer", effect: "live", current: 30, default: 30, is_default: true },
   ];
   app.state.config = {
-    misc: { admin_dir: "/admin", complete_dir: "/complete", download_dir: "/dl" },
+    misc: { admin_dir: "/admin", complete_dir: "/complete", download_dir: "/dl", https_ca_pem: "MOCK-CA", selftest_host: "ip.example.org", selftest_path: "/test.bin", ipv6_staging: true, tray_icon: true, pending_restart: true, pending_restart_fields: ["tray_icon"] },
     servers: [{ name: "srv1", displayname: "Primary", host: "news.example.test", port: 563, connections: 10, priority: 0, enabled: true, ssl: true, ssl_verify: 2 }],
     categories: [{ name: "tv", dir: "tv", priority: 0, pp: 3, script: "None", groups: ["alt.tv"] }],
     sorting: [{ name: "TV Rule", sort_type: "tv", categories: ["tv"], template: "%sn/S%0sE%0e.%ext", enabled: true }],
@@ -623,17 +642,41 @@ test("views-config.js renders responsive cards with data-labels across config se
   for (const [lang] of win.NZB_I18N.languages) {
     if (lang !== "en") catalogs[lang] = JSON.parse(readUi(`locales/${lang}.json`));
     win.NZB_PREFS.get = () => ({ lang });
-    for (const section of ["general", "server", "categories", "sorting", "notify", "scheduling", "rss", "nzbsearch", "special"]) {
+    for (const section of ["general", "preferences", "switches", "server", "categories", "sorting", "notify", "scheduling", "rss", "nzbsearch", "special"]) {
       app.state.route = { tab: "config", configSection: section };
       win.NZB_VIEWS_CONFIG.renderConfig();
       const html = getEl("config-content").innerHTML;
       const translated = (key) => app.esc(win.NZB_I18N.t(key));
       const timing = {
-        general: "Immediate", categories: "Next task or processing stage",
-        notify: "Next notification", scheduling: "Next polling cycle",
-        rss: "Next polling cycle", nzbsearch: "New HTTP requests",
+        general: "Restart required", switches: "Applies when the next job or processing stage starts",
         server: "Connection settings apply to new connections. Active transfers may continue on existing connections.",
       }[section];
+      if (section === "general") {
+        const grants = getEl("client-keys").innerHTML;
+        assert.match(grants, /class="client-grants"/);
+        assert.equal(grants.match(/class="check"/g).length, 8);
+        assert.match(grants, /value="queue" checked/);
+        assert.doesNotMatch(html, /https_ca_pem|cfg-ca-form|selftest_host|selftest_path|ipv6_staging|g-test-ip|tray_icon|cfg-pending-restart-banner|id="g-(lang|refresh|prefixes)"/);
+        assert.match(html, /class="plain field-help"/);
+        const example = win.NZB_I18N.t("e.g. {example}", { example: "/nzbrush" });
+        assert.ok(html.includes('placeholder="' + app.esc(example) + '"'), lang);
+      }
+      if (section === "preferences") {
+        assert.match(html, /id="cfg-ui-defaults"/);
+        assert.match(html, /id="g-lang"/);
+        assert.match(html, /id="g-refresh"/);
+      }
+      if (section === "special" || section === "general" || section === "switches") {
+        assert.ok(!html.includes('class="pill setting-timing">' + translated("Immediate") + '</span>'));
+      }
+      if (["categories","sorting","notify","scheduling","rss","nzbsearch"].includes(section)) {
+        assert.doesNotMatch(html, /setting-timing|timing-note/);
+      }
+      if (section === "switches") assert.equal(html.split(translated(timing)).length - 1, 1);
+      if (section === "rss") {
+        const interval = new Intl.NumberFormat(win.NZB_I18N.locale(), { style: "unit", unit: "minute", unitDisplay: "long" }).format(30);
+        assert.ok(html.includes(win.NZB_I18N.t("Feeds are checked every {interval} by default.", { interval })), lang);
+      }
       if (timing) assert.ok(html.includes(translated(timing)), lang + " " + section);
       if (section === "server") {
         assert.ok(html.includes(`<h2>${app.esc(win.NZB_I18N.configLabel("server"))} (1)</h2>`), lang);
@@ -643,6 +686,8 @@ test("views-config.js renders responsive cards with data-labels across config se
         assert.equal(policy.match(/<div>/g).length, 3, lang);
       }
       if (section === "special") {
+        assert.match(html, /id="cfg-ca-form"[^>]+data-nondefault="true" data-spec-row="https_ca_pem /);
+        assert.match(html, /<textarea id="spec-ca-pem"[^>]+data-param="https_ca_pem"[^>]*>MOCK-CA<\/textarea>/);
         assert.equal(html.match(/<section data-spec-group>/g).length, 7);
         assert.ok(html.includes(translated("Performance monitoring")), lang);
         assert.ok(html.includes(translated("Effective limit") + " · 2"), lang);
@@ -651,12 +696,12 @@ test("views-config.js renders responsive cards with data-labels across config se
         assert.match(html, /id="spec-info-tail_hedge_delay_ms">\s*<span class="pill">[^<]+<span class="spec-range">500–30000<\/span>/);
         assert.match(html, /data-spec-input="tail_hedge_delay_ms" aria-describedby="spec-info-tail_hedge_delay_ms"[^>]*><\/td>/);
         assert.match(html, /data-spec-input="storage_io_profile"[^>]*><option value="auto" selected/);
-        assert.ok(html.includes(`<strong>${translated("Login duration")}</strong>`), lang);
-        assert.doesNotMatch(html, />web_session_lifetime</);
+        assert.ok(html.includes("<strong>web_session_lifetime</strong>"), lang);
+        assert.ok(html.includes(`data-spec-row="web_session_lifetime ${translated("Login duration")} `), lang);
         const lifetime = html.split('data-spec-input="web_session_lifetime"')[1].split("</select>")[0];
         assert.deepEqual([...lifetime.matchAll(/<option value="([^"]+)"/g)].map(m => m[1]), ["browser","7","15","30","forever"]);
         assert.ok(lifetime.includes('value="15" selected>' + translated("15 days")), lang);
-        assert.ok(html.includes(translated("Next sign-in")), lang);
+        assert.ok(html.includes(translated("Applies at the next sign-in")), lang);
         assert.ok(html.includes(translated("Restore default")), lang);
         assert.ok(html.includes(translated("Show only non-default settings")), lang);
         assert.match(html, /data-nondefault="true" data-spec-row="par2_inplace/);
@@ -703,13 +748,25 @@ test("views-config.js renders responsive cards with data-labels across config se
         assert.ok(html.includes('data-param="size_bytes"'));
       }
       const tables = [...html.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/g)].map((m) => m[0]);
-      assert.ok(tables.length > 0, `config/${section}: expected at least one rendered table`);
+      if (section !== "preferences" && section !== "switches") assert.ok(tables.length > 0, `config/${section}: expected at least one rendered table`);
       for (const tableHtml of tables) {
         assert.match(tableHtml, /^<table class="responsive-cards">/, `config/${section}: table must have responsive-cards`);
         assertEveryTdHasDataLabel(tableHtml, `config/${section}`);
       }
     }
   }
+
+  app.state.route.configSection = "rss";
+  app.state.config.misc.rss_rate_secs = 45;
+  win.NZB_VIEWS_CONFIG.renderConfig();
+  assert.match(getEl("config-content").innerHTML, /45/);
+  app.state.config.scheduling.push({ enabled: true, action: { action: "read_rss" } });
+  win.NZB_VIEWS_CONFIG.renderConfig();
+  assert.ok(getEl("config-content").innerHTML.includes(win.NZB_I18N.t("Scheduled tasks control when feeds are checked.")));
+  app.state.config.scheduling.pop();
+  delete app.state.config.misc.rss_rate_secs;
+  app.state.route.configSection = "special";
+  win.NZB_VIEWS_CONFIG.renderConfig();
 
   // Restore just one modified setting when an unrelated draft prevents a full render.
   {
@@ -803,8 +860,13 @@ test("views-config.js renders responsive cards with data-labels across config se
   // Also test Proxy Effective Route Inspector table
   app.state.route = { tab: "config", configSection: "proxy" };
   win.NZB_VIEWS_CONFIG.renderConfig();
-  for (const key of ["New connections", "New HTTP requests"]) {
-    assert.ok(getEl("config-content").innerHTML.includes(win.NZB_I18N.t(key)));
+  const proxyHtml = getEl("config-content").innerHTML;
+  assert.ok(proxyHtml.includes(win.NZB_I18N.t("Proxy changes apply to new connections and requests. Transfers in progress are unaffected.")));
+  assert.doesNotMatch(proxyHtml, /setting-timing|value="https:\/\/indexer\.example\.test|value="news\.example\.test/);
+  assert.equal(getEl("btn-px-live-probe").disabled, true);
+  for (const id of ["px-http", "px-https", "px-socks5", "px-noproxy", "px-url"]) {
+    const input = proxyHtml.match(new RegExp('<input id="' + id + '"[^>]*>'))[0];
+    assert.doesNotMatch(input, /placeholder=/);
   }
   await getEl("cfg-proxy-explain-form").trigger("submit");
   await new Promise((resolve) => setImmediate(resolve));
@@ -957,6 +1019,9 @@ test("views-config.js renders responsive cards with data-labels across config se
       assert.ok(html.includes('data-preset="%sn/%y/%sn - %y-%0m-%0d.%ext" data-ptype="date"'));
       assert.ok(html.includes(win.NZB_I18N.t("Smaller files and samples are moved without renaming.")));
     }
+    if (section !== "server") {
+      assert.match(getEl("config-content").innerHTML, /class="timing-note">[^<]+<\/span>\s*<div class="row form-actions">/, section);
+    }
     assertCancelRow("cfg-" + (key === "srv" ? "server" : key) + "-form", cancel);
     click("#" + cancel);
     assert.ok(!getEl("config-content").innerHTML.includes('id="' + cancel + '"'));
@@ -1008,7 +1073,6 @@ test("editor actions keep tools before cancel and submit last in DOM order", () 
 
 test("modal alternatives are distinct from final destructive confirmations", () => {
   assert.match(readUi("core.js"), /tr\("Discard changes"\), intent: "discard"/);
-  assert.match(readUi("views-main.js"), /I18N.t\("Pause Indefinitely"\), intent: "alternate"/);
   assert.match(readUi("styles.css"), /\[data-alternative="discard"\]\s*\{[^}]*var\(--danger-text\)/);
 });
 

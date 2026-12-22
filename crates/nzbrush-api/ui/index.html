@@ -127,7 +127,10 @@
         </div>
 
         <div id="global-controls" class="control-strip" hidden>
-          <button type="button" class="secondary sm" id="btn-global-pause"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg><span data-i18n="pauseDownloads">Pause</span></button>
+          <div id="pause-split">
+            <button type="button" class="secondary sm" id="btn-global-pause"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg><span data-i18n="pauseDownloads">Pause</span></button>
+            <button type="button" class="secondary sm" id="btn-pause-duration" aria-haspopup="menu" aria-expanded="false" aria-label="Pause for" data-i18n-label="Pause for"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+          </div>
           <button type="button" class="primary sm" id="btn-global-resume" hidden><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="resumeDownloads">Resume</span></button>
           <button type="button" class="secondary sm" id="btn-pp-resume" hidden data-i18n="resumePp">Resume post-processing</button>
           <button type="button" class="ghost sm" id="btn-more-actions" aria-haspopup="menu" aria-expanded="false"><span data-i18n="more">More</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
@@ -402,7 +405,7 @@
             </div>
           </section>
 
-          <!-- CONFIG (11 entries + Proxy) -->
+          <!-- CONFIG -->
           <section id="panel-config" class="panel" hidden aria-label="Configuration" data-i18n-aria-label="Configuration">
             <div id="settings-search" hidden>
               <input id="settings-query" type="search" autocomplete="off" maxlength="128" placeholder="Search settings" aria-label="Search settings" data-i18n-placeholder="Search settings" data-i18n-aria-label="Search settings" aria-controls="settings-results" />
@@ -421,8 +424,8 @@
                 <a class="config-link" href="__BASE__/config/scheduling" data-section="scheduling" data-nav-tab="config" data-nav-section="scheduling">Scheduling</a>
                 <a class="config-link" href="__BASE__/config/rss" data-section="rss" data-nav-tab="config" data-nav-section="rss">RSS</a>
                 <a class="config-link" href="__BASE__/config/nzbsearch" data-section="nzbsearch" data-nav-tab="config" data-nav-section="nzbsearch">Indexers</a>
-                <a class="config-link" href="__BASE__/config/special" data-section="special" data-nav-tab="config" data-nav-section="special">Special</a>
                 <a class="config-link" href="__BASE__/config/proxy" data-section="proxy" data-nav-tab="config" data-nav-section="proxy">Proxy</a>
+                <a class="config-link" href="__BASE__/config/special" data-section="special" data-nav-tab="config" data-nav-section="special">Special</a>
               </nav>
               <div id="config-content" class="stack"></div>
             </div>
