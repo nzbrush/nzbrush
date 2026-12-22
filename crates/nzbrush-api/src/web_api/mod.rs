@@ -18,6 +18,7 @@ use integrations::{
 };
 
 use crate::auth::{constant_time_eq, extract_session_id, ClientAccess};
+use crate::sessions;
 use crate::{ApiState, WebSession};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -77,8 +78,19 @@ pub(crate) async fn dispatch_web_api(
 ) -> Option<(StatusCode, Value)> {
     let engine = &state.engine;
     let res = match mode {
-        "sessions" => compat::sessions(state, headers, &params),
-        "revoke_session" => handle_revoke_session(state, &params),
+        "sessions" | "revoke_session" => {
+            let state = state.clone();
+            let headers = headers.clone();
+            let legacy = mode == "sessions";
+            run_blocking_api("sessions", move || {
+                if legacy {
+                    compat::sessions(&state, &headers, &params)
+                } else {
+                    handle_revoke_session(&state, &params)
+                }
+            })
+            .await
+        }
         "reset_server_stats" => {
             let engine = engine.clone();
             run_blocking_api("reset_server_stats", move || {
@@ -228,6 +240,7 @@ pub(crate) fn handle_login(
     headers: &HeaderMap,
     client: &ClientAccess,
 ) -> (StatusCode, Value, Option<String>) {
+    let epoch = state.engine.auth_epoch();
     let cfg = state.engine.config_snapshot();
     if cfg.web_username.trim().is_empty() || cfg.web_password.is_empty() {
         return (
@@ -302,7 +315,7 @@ pub(crate) fn handle_login(
 
     let sid = format!("nzbs_{}", Uuid::new_v4().simple());
     let revoke_id = format!("sid_{}", &Uuid::new_v4().simple().to_string()[..16]);
-    let csrf_token = format!("csrf_{}", Uuid::new_v4().simple());
+    let csrf_token = sessions::csrf(&sid);
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -310,23 +323,19 @@ pub(crate) fn handle_login(
         .chars()
         .take(120)
         .collect();
-    {
-        let mut sessions = state.sessions.lock();
-        sessions.retain(|_, s| now < s.expires_at);
-        sessions.insert(
-            sid.clone(),
-            WebSession {
-                id: sid.clone(),
-                revoke_id: revoke_id.clone(),
-                csrf_token: csrf_token.clone(),
-                username: cfg.web_username.clone(),
-                created_at: now,
-                last_seen: now,
-                expires_at: now.saturating_add(SESSION_TTL_SECS),
-                remote_ip: client.effective_ip.to_string(),
-                user_agent: ua,
-            },
-        );
+    let session = WebSession {
+        id: sessions::verifier(&cfg, &sid),
+        revoke_id: revoke_id.clone(),
+        username: cfg.web_username.clone(),
+        created_at: now,
+        last_seen: now,
+        expires_at: now.saturating_add(SESSION_TTL_SECS),
+        remote_ip: client.effective_ip.to_string(),
+        user_agent: ua,
+    };
+    if state.register_session(session, epoch).is_err() {
+        let (code, body) = session_error();
+        return (code, body, None);
     }
     let cookie = format_session_cookie(&cfg, headers, client, Some((&sid, SESSION_TTL_SECS)));
     (
@@ -346,10 +355,15 @@ pub(crate) fn handle_logout(
     headers: &HeaderMap,
     client: &ClientAccess,
 ) -> (StatusCode, Value, Option<String>) {
-    if let Some(sid) = extract_session_id(headers) {
-        state.sessions.lock().remove(sid);
-    }
     let cfg = state.engine.config_snapshot();
+    if let Some(sid) = extract_session_id(headers) {
+        let key = sessions::verifier(&cfg, sid);
+        let active = state.sessions.lock().contains_key(&key);
+        if active && state.revoke_sessions(Some(&key)).is_err() {
+            let (code, body) = session_error();
+            return (code, body, None);
+        }
+    }
     let clear = format_session_cookie(&cfg, headers, client, None);
     (StatusCode::OK, json!({ "status": true }), Some(clear))
 }
@@ -383,7 +397,8 @@ pub(crate) fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> R
 }
 
 fn handle_list_sessions(state: &ApiState, headers: &HeaderMap) -> (StatusCode, Value) {
-    let current_sid = extract_session_id(headers);
+    let current_sid = extract_session_id(headers)
+        .map(|sid| sessions::verifier(&state.engine.config_snapshot(), sid));
     let now = Timestamp::now().as_second();
     let mut guard = state.sessions.lock();
     guard.retain(|_, s| now < s.expires_at);
@@ -399,7 +414,7 @@ fn handle_list_sessions(state: &ApiState, headers: &HeaderMap) -> (StatusCode, V
                 "expires_at": s.expires_at,
                 "remote_ip": s.remote_ip,
                 "user_agent": s.user_agent,
-                "current": current_sid == Some(s.id.as_str()),
+                "current": current_sid.as_deref() == Some(s.id.as_str()),
             })
         })
         .collect();
@@ -419,27 +434,35 @@ fn handle_revoke_session(
         .map(|s| s.trim())
         .unwrap_or("");
     if target == "all" {
-        let count = {
-            let mut g = state.sessions.lock();
-            let n = g.len();
-            g.clear();
-            n
+        return match state.revoke_sessions(None) {
+            Ok(count) => (StatusCode::OK, json!({ "status": true, "revoked": count })),
+            Err(_) => session_error(),
         };
-        return (StatusCode::OK, json!({ "status": true, "revoked": count }));
     }
+    match revoke_by_id(state, target) {
+        Ok(removed) => (StatusCode::OK, json!({ "status": removed })),
+        Err(_) => session_error(),
+    }
+}
+
+fn session_error() -> (StatusCode, Value) {
     (
-        StatusCode::OK,
-        json!({ "status": revoke_by_id(state,target) }),
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"status":false, "error":"Could not update web sessions"}),
     )
 }
 
-fn revoke_by_id(state: &ApiState, target: &str) -> bool {
-    let mut guard = state.sessions.lock();
-    let key_to_remove = guard
+fn revoke_by_id(state: &ApiState, target: &str) -> nzbrush_core::error::Result<bool> {
+    let key = state
+        .sessions
+        .lock()
         .iter()
         .find(|(_, s)| s.revoke_id == target)
         .map(|(k, _)| k.clone());
-    key_to_remove.and_then(|k| guard.remove(&k)).is_some()
+    match key {
+        Some(k) => Ok(state.revoke_sessions(Some(&k))? > 0),
+        None => Ok(false),
+    }
 }
 
 /// Test NNTP server connectivity without modifying saved config.
@@ -1437,7 +1460,7 @@ fn handle_restore_config(
                 Ok(report) => {
                     engine.apply_logging_config();
                     if web_creds_changed {
-                        state.sessions.lock().clear();
+                        state.invalidate_web_logins();
                     }
                     let mut body = json!({
                         "status": true,

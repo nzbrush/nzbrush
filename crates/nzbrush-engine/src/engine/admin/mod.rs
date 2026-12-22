@@ -913,6 +913,18 @@ impl NzbEngine {
         Ok(removed)
     }
 
+    pub fn active_web_sessions(&self) -> Result<Vec<nzbrush_core::state::WebSession>> {
+        self.store.active_web_sessions()
+    }
+
+    pub fn create_web_session(&self, session: &nzbrush_core::state::WebSession) -> Result<()> {
+        self.store.create_web_session(session)
+    }
+
+    pub fn revoke_web_sessions(&self, verifier: Option<&str>) -> Result<()> {
+        self.store.revoke_web_sessions(verifier)
+    }
+
     /// Return the durable SQLite state store.
     pub fn state_store(&self) -> &Arc<StateStore> {
         &self.store

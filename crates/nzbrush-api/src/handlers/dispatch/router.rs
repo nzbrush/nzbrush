@@ -113,7 +113,17 @@ pub(super) async fn dispatch_api(
                 "Web login requires HTTP POST",
             );
         }
-        let (st, payload, cookie) = web_api::handle_login(&state, &params, &headers, &client);
+        let (st, payload, cookie) = tokio::task::spawn_blocking(move || {
+            web_api::handle_login(&state, &params, &headers, &client)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"status":false,"error":"Session operation failed"}),
+                None,
+            )
+        });
         emit_api_audit_log(api_logging, &mode, st, req_start);
         let resp = format_api_response(st, &output_fmt, payload);
         return web_api::attach_set_cookie(resp, cookie);
@@ -147,7 +157,16 @@ pub(super) async fn dispatch_api(
                 );
             }
         }
-        let (st, payload, cookie) = web_api::handle_logout(&state, &headers, &client);
+        let (st, payload, cookie) =
+            tokio::task::spawn_blocking(move || web_api::handle_logout(&state, &headers, &client))
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"status":false,"error":"Session operation failed"}),
+                        None,
+                    )
+                });
         emit_api_audit_log(api_logging, &mode, st, req_start);
         let resp = format_api_response(st, &output_fmt, payload);
         return web_api::attach_set_cookie(resp, cookie);

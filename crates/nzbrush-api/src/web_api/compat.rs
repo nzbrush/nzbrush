@@ -20,7 +20,9 @@ pub(super) fn sessions(
     match action.as_str() {
         "" => handle_list_sessions(state, headers),
         "delete_all" => {
-            state.sessions.lock().clear();
+            if state.revoke_sessions(None).is_err() {
+                return session_error();
+            }
             (StatusCode::OK, json!({"status":true}))
         }
         "delete" => {
@@ -29,10 +31,10 @@ pub(super) fn sessions(
                 return error("expects one parameter");
             }
             // Never pass through the native bulk revoke sentinel or an unrelated id parameter.
-            if revoke_by_id(state, id) {
-                (StatusCode::OK, json!({"status":true}))
-            } else {
-                error("item does not exist")
+            match revoke_by_id(state, id) {
+                Ok(true) => (StatusCode::OK, json!({"status":true})),
+                Ok(false) => error("item does not exist"),
+                Err(_) => session_error(),
             }
         }
         _ => error("not implemented"),

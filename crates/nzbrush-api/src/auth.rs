@@ -1,3 +1,4 @@
+use crate::sessions;
 use axum::http::{HeaderMap, StatusCode};
 use nzbrush_core::config::{Config, InetExposure};
 use std::collections::HashMap;
@@ -293,20 +294,19 @@ pub fn resolve_session_id_and_scope(
     }
     let sid = extract_session_id(headers)?;
     let now = jiff::Timestamp::now().as_second();
+    let key = sessions::verifier(cfg, sid);
     let mut guard = state.sessions.lock();
-    if let Some(sess) = guard.get(sid) {
+    if let Some(sess) = guard.get(&key) {
         if now >= sess.expires_at {
-            guard.remove(sid);
+            guard.remove(&key);
             return None;
         }
     }
-    let sess = guard.get_mut(sid)?;
+    let sess = guard.get_mut(&key)?;
     sess.last_seen = now;
-    Some((
-        sid.to_string(),
-        sess.username.clone(),
-        sess.csrf_token.clone(),
-    ))
+    let username = sess.username.clone();
+    drop(guard);
+    Some((sid.to_string(), username, sessions::csrf(sid)))
 }
 
 /// Resolve an active web session from `Cookie: nzbrush_session=...`, returning `(username, csrf_token)`.
@@ -324,10 +324,11 @@ pub fn is_session_active(state: &crate::ApiState, cfg: &Config, session_id: &str
         return false;
     }
     let now = jiff::Timestamp::now().as_second();
+    let key = sessions::verifier(cfg, session_id);
     let mut guard = state.sessions.lock();
-    if let Some(sess) = guard.get(session_id) {
+    if let Some(sess) = guard.get(&key) {
         if now >= sess.expires_at {
-            guard.remove(session_id);
+            guard.remove(&key);
             return false;
         }
         return true;

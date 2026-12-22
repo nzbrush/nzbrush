@@ -46,12 +46,13 @@ async fn metrics_endpoint_enforces_strict_auth_and_exposure() {
     let engine = NzbEngine::new(cfg).unwrap();
     let state = ApiState::new(engine);
     let now = jiff::Timestamp::now().as_second();
+    let verifier =
+        crate::sessions::verifier(&state.engine.config_snapshot(), "valid-session-token");
     state.sessions.lock().insert(
-        "valid-session-token".into(),
+        verifier.clone(),
         WebSession {
-            id: "valid-session-token".into(),
+            id: verifier,
             revoke_id: "rev-1".into(),
-            csrf_token: "csrf-1".into(),
             username: "admin".into(),
             created_at: now,
             last_seen: now,

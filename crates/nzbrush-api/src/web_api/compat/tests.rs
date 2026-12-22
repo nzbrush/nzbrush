@@ -79,12 +79,12 @@ async fn legacy_session_delete_uses_only_public_revocation_ids() {
         cfg.web_password = "test-password".into();
     });
     for sid in ["one", "two"] {
+        let verifier = crate::sessions::verifier(&api.engine.config_snapshot(), sid);
         api.state.sessions.lock().insert(
-            sid.into(),
+            verifier.clone(),
             WebSession {
-                id: sid.into(),
+                id: verifier,
                 revoke_id: format!("public-{sid}"),
-                csrf_token: "csrf".into(),
                 username: "admin".into(),
                 created_at: 0,
                 last_seen: 0,

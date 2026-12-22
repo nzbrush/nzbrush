@@ -7,6 +7,7 @@ pub mod metrics;
 mod rpc;
 pub mod search_cache;
 pub mod search_tokens;
+mod sessions;
 pub mod sse;
 pub mod ui;
 pub(crate) mod web_api;
@@ -38,24 +39,13 @@ use tokio::sync::Semaphore;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 
-/// Active authenticated Web UI session created when optional username/password login is configured.
-#[derive(Debug, Clone)]
-pub struct WebSession {
-    pub id: String,
-    pub revoke_id: String,
-    pub csrf_token: String,
-    pub username: String,
-    pub created_at: i64,
-    pub last_seen: i64,
-    pub expires_at: i64,
-    pub remote_ip: String,
-    pub user_agent: String,
-}
+pub use nzbrush_core::state::WebSession;
 
 /// Shared auxiliary runtime stores grouped behind one `Arc` to keep [`ApiState`] compact.
 pub struct ApiAuxState {
     pub(crate) startup_extensions: serde_json::Value,
     started_at: Instant,
+    session_writes: Mutex<()>,
     pub(crate) https: https::Runtime,
     pub indexer_caps_cache: Mutex<crate::search_cache::IndexerCapsCache>,
     /// Per-client-IP login failure tracking `(consecutive_failures, last_failure_unix_ts)`.
@@ -94,7 +84,9 @@ impl ApiState {
     /// Use the host's monotonic start time, including startup before binding the API.
     pub fn with_start_time(engine: Arc<NzbEngine>, started_at: Instant) -> Self {
         let https = https::Runtime::new(engine.listener_https().clone());
-        let startup_extensions = rpc::diagnostics::extensions(&engine.config_snapshot());
+        let cfg = engine.config_snapshot();
+        let startup_extensions = rpc::diagnostics::extensions(&cfg);
+        let sessions = sessions::load(&engine, &cfg);
         Self {
             engine,
             sabconnect_compat: false,
@@ -108,11 +100,12 @@ impl ApiState {
             upload_permit_wait_timeout: UPLOAD_PERMIT_WAIT_TIMEOUT,
             upload_min_rate_window: UPLOAD_MIN_RATE_WINDOW,
             upload_min_rate_bytes: UPLOAD_MIN_RATE_BYTES,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(sessions)),
             search_tokens: Arc::new(Mutex::new(crate::search_tokens::SearchTokenStore::new())),
             search_cache: Arc::new(Mutex::new(crate::search_cache::SearchResultCache::new())),
             aux: Arc::new(ApiAuxState {
                 startup_extensions,
+                session_writes: Mutex::new(()),
                 started_at,
                 https,
                 indexer_caps_cache: Mutex::new(crate::search_cache::IndexerCapsCache::new()),

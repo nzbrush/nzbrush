@@ -172,7 +172,7 @@ pub(super) fn handle_set_config(
             return match result {
                 Ok(changed) => {
                     if changed {
-                        state.sessions.lock().clear();
+                        state.invalidate_web_logins();
                     }
                     misc_ok("has_web_login", false)
                 }
@@ -184,7 +184,7 @@ pub(super) fn handle_set_config(
             let changed = engine.config_snapshot().web_username != u;
             engine.update_config(|c| c.web_username = u.clone());
             if changed {
-                state.sessions.lock().clear();
+                state.invalidate_web_logins();
             }
             return misc_ok("web_username", u);
         }
@@ -194,7 +194,7 @@ pub(super) fn handle_set_config(
                 let changed = engine.config_snapshot().web_password != pw;
                 engine.update_config(|c| c.web_password = pw);
                 if changed {
-                    state.sessions.lock().clear();
+                    state.invalidate_web_logins();
                 }
             }
             let snap = engine.config_snapshot();
