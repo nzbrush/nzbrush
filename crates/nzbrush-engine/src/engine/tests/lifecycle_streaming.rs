@@ -595,7 +595,10 @@ async fn idle_background_loops_wake_immediately_on_job_add() {
     // Let loops settle into their 1s idle wait
     tokio::task::yield_now().await;
 
-    let t0 = Instant::now();
+    // Register on the same channel as the idle workers before enqueueing.
+    let notified = engine.wait_queue_notify();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     let nzo_id = engine
         .add_nzb(
             "wake.nzb",
@@ -607,9 +610,17 @@ async fn idle_background_loops_wake_immediately_on_job_add() {
         )
         .await;
 
-    // With 1s idle fallback, immediate event-driven wakeup must process this job in well under 500ms
+    // The wake must already be ready. A timer or a subsequent task cannot
+    // satisfy this check, even if durable writes took a long time on the runner.
+    tokio::select! {
+        biased;
+        _ = &mut notified => {}
+        _ = std::future::ready(()) => panic!("enqueue did not notify idle workers"),
+    }
+
+    // Processing the job includes unrelated disk and scheduler latency.
     let mut done = false;
-    let wait = nzbrush_test_support::Poll::within(std::time::Duration::from_millis(500));
+    let wait = nzbrush_test_support::Poll::within(Duration::from_secs(5));
     while !wait.expired() {
         if engine.store.get_history_item(&nzo_id).unwrap().is_some() {
             done = true;
@@ -617,14 +628,9 @@ async fn idle_background_loops_wake_immediately_on_job_add() {
         }
         wait.retry().await;
     }
-    let elapsed = t0.elapsed();
     engine.request_shutdown();
     loops.abort_all();
     assert!(done, "background loop must process newly added job");
-    assert!(
-        elapsed < Duration::from_millis(400),
-        "event-driven wakeup must not wait for 1s idle timer; elapsed={elapsed:?}"
-    );
 }
 
 #[tokio::test]
