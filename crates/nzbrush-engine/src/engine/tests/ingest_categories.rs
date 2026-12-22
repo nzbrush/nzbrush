@@ -130,8 +130,11 @@ async fn enqueue_add_url_async_returns_immediately_on_silent_server_with_fetchin
     let elapsed = t0.elapsed();
 
     assert!(
-        elapsed < Duration::from_millis(100),
-        "enqueue_add_url_async must return immediately; elapsed={elapsed:?}"
+        // This includes durable credential and SQLite writes. Bound a hang, not
+        // filesystem latency. The silent server and Fetching assertions below
+        // verify that enqueue returns before the HTTP request finishes.
+        elapsed < Duration::from_secs(2),
+        "enqueue_add_url_async blocked on a silent endpoint; elapsed={elapsed:?}"
     );
 
     let job = engine
