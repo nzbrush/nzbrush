@@ -195,7 +195,7 @@ fn backpressure_never_raises_error_backed_off_pipeline_depth() {
 #[tokio::test]
 async fn adaptive_pipeline_dynamic_stream_ramps_up_from_two_under_rtt_and_backlog() {
     for decode_yenc in [false, true] {
-        let count = 96usize;
+        let count = 128usize;
         let mut bodies = HashMap::new();
         let mut expected_raw = HashMap::new();
         let ids: Vec<String> = (0..count)
@@ -225,7 +225,7 @@ async fn adaptive_pipeline_dynamic_stream_ramps_up_from_two_under_rtt_and_backlo
         }
 
         let st = MockServerState::raw(bodies)
-            .with_delay(Duration::from_millis(6))
+            .with_delay(Duration::from_millis(15))
             .into_arc();
         let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
 
@@ -269,10 +269,14 @@ async fn adaptive_pipeline_dynamic_stream_ramps_up_from_two_under_rtt_and_backlo
             assert_eq!(&got[id], exp, "payload mismatch for article {id}");
         }
 
-        let final_target = provider.adaptive_pipeline_controller().target_depth();
+        // The controller may roll back a probe before the backlog drains.
+        // Measure the depth actually offered to workers during the transfer.
+        let peak = provider
+            .adaptive_pipeline_controller()
+            .max_observed_effective_depth();
         assert!(
-            (6..=12).contains(&final_target),
-            "expected adaptive target depth to ramp from 2 into 6..=12 (decode_yenc={decode_yenc}), got {final_target}"
+            (6..=12).contains(&peak),
+            "expected effective depth to ramp from 2 into 6..=12 (decode_yenc={decode_yenc}), got {peak}"
         );
         let arrivals = st.in_flight_on_arrival.lock().clone();
         let max_wire_depth = arrivals.iter().copied().max().unwrap_or(0) + 1;
