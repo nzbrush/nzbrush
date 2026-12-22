@@ -381,18 +381,18 @@
     },
     formatEta(value, sampledMs = Date.now()) {
       // Server estimates use H:MM:SS. Browser samples are already in seconds.
-      const cycle = etaCycle();
-      const fallback = () => typeof value === "string" ? value : this.formatDuration(value);
-      if (!cycle) return fallback();
+      // Both render the same way, so one row never mixes "27s" and "0:00:27".
       let seconds = value;
       if (typeof value === "string") {
         const match = /^(\d+):([0-5]\d):([0-5]\d)$/.exec(value);
         if (!match) return value;
         seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
       }
+      const cycle = etaCycle();
+      if (!cycle) return this.formatDuration(seconds);
       const start = new Date(sampledMs);
       const finish = new Date(sampledMs + seconds * 1000);
-      if (!Number.isFinite(finish.getTime())) return fallback();
+      if (!Number.isFinite(finish.getTime())) return this.formatDuration(seconds);
       const includeYear = finish.getFullYear() !== start.getFullYear();
       const includeDate = includeYear || finish.getMonth() !== start.getMonth() || finish.getDate() !== start.getDate();
       const locale = this.locale();

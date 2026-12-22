@@ -2631,7 +2631,10 @@ test("ETA preferences use the local clock and keep cross-day estimates unambiguo
     prefs.set({ lang, etaFormat: "duration" });
     assert.equal(label.textContent, i18n.t("downloadEta"));
     assert.equal(i18n.formatEta(120, start), "2m 00s");
-    assert.equal(i18n.formatEta("0:02:00", start), "0:02:00");
+    // Server and browser estimates share one format.
+    assert.equal(i18n.formatEta("0:02:00", start), "2m 00s");
+    assert.equal(i18n.formatEta("1:00:27", start), "1h 00m 27s");
+    assert.equal(i18n.formatEta("?", start), "?");
     for (const [etaFormat, hourCycle] of [["clock12", "h12"], ["clock24", "h23"]]) {
       prefs.set({ etaFormat });
       assert.equal(label.textContent, i18n.t("Estimated finish"));
