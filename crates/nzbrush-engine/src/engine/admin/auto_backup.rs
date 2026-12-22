@@ -1602,6 +1602,37 @@ impl NzbEngine {
         self.inspect_backup_for_preview(staged_path, &cfg, display_name, size_bytes, None)
     }
 
+    /// Read-only preview of restoring uploaded `.db`/`.sqlite`/`.sqlite3` snapshot bytes, such
+    /// as an embedding host passes in place of a multipart upload. The bytes are staged in a
+    /// private temporary file inside `admin_dir`, removed when the preview ends.
+    pub fn preview_uploaded_backup_db(
+        &self,
+        original_filename: &str,
+        bytes: &[u8],
+    ) -> Result<AutoBackupRestorePreview> {
+        if bytes.is_empty() {
+            return Err(NzbError::Database("Uploaded backup file is empty".into()));
+        }
+        if bytes.len() > MAX_UPLOADED_BACKUP_RESTORE_BYTES {
+            return Err(NzbError::Storage(format!(
+                "Uploaded backup exceeds maximum restore size ({MAX_UPLOADED_BACKUP_RESTORE_BYTES} bytes)"
+            )));
+        }
+        let display_name = sanitize_uploaded_backup_name(original_filename)?;
+        let cfg = self.config_snapshot();
+        let temp_file =
+            UploadedBackupTempFile::create_with_bytes(&cfg.admin_dir, bytes).map_err(|err| {
+                tracing::error!(
+                    component = "auto_backup",
+                    filename = %display_name,
+                    error = %err,
+                    "Failed to stage uploaded SQLite backup snapshot for preview"
+                );
+                sanitize_restore_error(err)
+            })?;
+        self.preview_uploaded_backup_file(original_filename, temp_file.path())
+    }
+
     /// Maximum accepted byte length for an uploaded SQLite state snapshot restore.
     pub const MAX_UPLOADED_BACKUP_RESTORE_BYTES: usize = MAX_UPLOADED_BACKUP_RESTORE_BYTES;
 

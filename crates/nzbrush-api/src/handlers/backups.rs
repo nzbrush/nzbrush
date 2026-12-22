@@ -366,6 +366,57 @@ pub(super) async fn preview_uploaded_backup_file(
     }
 }
 
+/// Read-only preview of restoring uploaded `.db`/`.sqlite`/`.sqlite3` snapshot bytes, as an
+/// in-process host passes them.
+pub(super) async fn preview_uploaded_backup(
+    engine: Arc<NzbEngine>,
+    cfg: &Config,
+    client: &ClientAccess,
+    uploaded: Option<(String, Vec<u8>)>,
+) -> (StatusCode, Value) {
+    if let Err(resp) = check_backup_write_access(cfg, client) {
+        return resp;
+    }
+    let Some((filename, bytes)) = uploaded else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "status": false,
+                "code": "missing_backup_file",
+                "error": "No SQLite backup file was uploaded"
+            }),
+        );
+    };
+
+    match tokio::task::spawn_blocking(move || engine.preview_uploaded_backup_db(&filename, &bytes))
+        .await
+    {
+        Ok(Ok(preview)) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "preview": preview,
+            }),
+        ),
+        Ok(Err(err)) => map_auto_backup_error(err, true),
+        Err(err) => {
+            tracing::error!(
+                component = "api",
+                error = %err,
+                "Uploaded backup restore preview task failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "code": "backup_io_error",
+                    "error": "Uploaded backup restore preview failed"
+                }),
+            )
+        }
+    }
+}
+
 /// Restore the live SQLite state database from a retained automatic `.db` snapshot.
 pub(super) async fn restore_auto_backup(
     engine: Arc<NzbEngine>,

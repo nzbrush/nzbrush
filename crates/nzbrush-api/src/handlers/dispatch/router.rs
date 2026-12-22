@@ -958,6 +958,8 @@ async fn route_api_mode_inner(
         "preview_backup_restore" => {
             if staged_backup.is_some() {
                 backups::preview_uploaded_backup_file(engine, &cfg, &client, staged_backup).await
+            } else if uploaded.is_some() {
+                backups::preview_uploaded_backup(engine, &cfg, &client, uploaded).await
             } else if let Some(filename) = params
                 .get("value")
                 .map(|s| s.trim())

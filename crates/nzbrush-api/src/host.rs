@@ -13,7 +13,9 @@ use axum::http::{HeaderMap, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-/// An NZB passed with an in-process `addfile` call, in place of a multipart file field.
+/// A file passed with an in-process call (an NZB for `addfile`, a state backup for
+/// `preview_backup_restore` or `restore_uploaded_backup`, a TOML file for `restore_config`,
+/// a `sabnzbd.ini` for `migrate_*`), in place of a multipart file field.
 #[derive(Debug, Clone)]
 pub struct HostUpload {
     pub filename: String,
@@ -63,7 +65,10 @@ pub async fn call_api(
         .as_ref()
         .is_some_and(|u| u.bytes.len() > MAX_UPLOAD_FILE_BYTES)
     {
-        return HostResponse::error(StatusCode::PAYLOAD_TOO_LARGE, "NZB file is too large");
+        return HostResponse::error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The uploaded file is too large",
+        );
     }
 
     let cfg = state.engine.config_snapshot();
@@ -144,6 +149,100 @@ mod tests {
         let unknown = call_api(&state, params(&[("mode", "no_such_mode")]), None).await;
         assert_eq!(unknown.status, 400);
         assert_eq!(unknown.body["status"], false);
+    }
+
+    fn admin_entries(state: &ApiState) -> Vec<String> {
+        let dir = state.engine.config_snapshot().admin_dir;
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A host passes backup and configuration files as bytes: the state backup previews and
+    /// the configuration restores from them, and no staged copy is left behind.
+    #[tokio::test]
+    async fn host_uploads_preview_backups_and_restore_config() {
+        let (_tmp, state) = host_state(false);
+        let before = admin_entries(&state);
+
+        let backup = call_api(
+            &state,
+            params(&[("mode", "backup"), ("value", "host-state.db")]),
+            None,
+        )
+        .await;
+        assert_eq!(backup.status, 200, "{:?}", backup.body);
+        let backup_path = backup.body["path"].as_str().unwrap().to_string();
+        let db_bytes = std::fs::read(&backup_path).unwrap();
+        std::fs::remove_file(&backup_path).unwrap();
+
+        let upload = HostUpload {
+            filename: "host-state.db".into(),
+            bytes: db_bytes,
+        };
+        let preview = call_api(
+            &state,
+            params(&[("mode", "preview_backup_restore")]),
+            Some(upload),
+        )
+        .await;
+        assert_eq!(preview.status, 200, "{:?}", preview.body);
+        assert_eq!(preview.body["status"], true);
+        assert_eq!(preview.body["preview"]["filename"], "host-state.db");
+
+        let garbage = HostUpload {
+            filename: "broken.db".into(),
+            bytes: b"not a database".to_vec(),
+        };
+        let refused = call_api(
+            &state,
+            params(&[("mode", "preview_backup_restore")]),
+            Some(garbage),
+        )
+        .await;
+        assert_ne!(refused.status, 200, "{:?}", refused.body);
+        assert_eq!(refused.body["status"], false);
+
+        let saved = call_api(
+            &state,
+            params(&[("mode", "backup_config"), ("value", "host-config.toml")]),
+            None,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{:?}", saved.body);
+        let config_path = saved.body["path"].as_str().unwrap().to_string();
+        let config_bytes = std::fs::read(&config_path).unwrap();
+        std::fs::remove_file(&config_path).unwrap();
+
+        let upload = HostUpload {
+            filename: "host-config.toml".into(),
+            bytes: config_bytes,
+        };
+        let restored = call_api(&state, params(&[("mode", "restore_config")]), Some(upload)).await;
+        assert_eq!(restored.status, 200, "{:?}", restored.body);
+        assert_eq!(restored.body["status"], true);
+        assert_eq!(restored.body["path"], "host-config.toml");
+        assert_eq!(restored.body["preserved_credentials"], true);
+        assert_eq!(state.engine.config_snapshot().api_key, "host-test-key");
+
+        let empty = HostUpload {
+            filename: "empty.toml".into(),
+            bytes: Vec::new(),
+        };
+        let refused = call_api(&state, params(&[("mode", "restore_config")]), Some(empty)).await;
+        assert_eq!(refused.status, 400, "{:?}", refused.body);
+
+        let leftovers: Vec<String> = admin_entries(&state)
+            .into_iter()
+            .filter(|name| !before.contains(name) && name.starts_with(".nzbrush-upload"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staged uploads left behind: {leftovers:?}"
+        );
     }
 
     /// `config_lock` still refuses configuration writes; web login is HTTP-only.

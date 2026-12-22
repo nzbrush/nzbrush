@@ -192,8 +192,9 @@ pub(crate) async fn dispatch_web_api(
         }
         "restore_config" => {
             let state = state.clone();
+            let uploaded = uploaded.cloned();
             run_blocking_api("restore_config", move || {
-                handle_restore_config(&state, &params)
+                handle_restore_config(&state, &params, uploaded.as_ref())
             })
             .await
         }
@@ -1498,23 +1499,41 @@ fn validate_backup_destination(
 /// Restore TOML configuration file strictly from `admin_dir`, optionally preserving instance
 /// admin keys (`api_key`, `nzb_key`, `web_username`, `web_password`). Never accepts `SECRET_MASK`
 /// or `sec:` placeholders as real credentials and never auto-reuses local indexer/RSS/server keys.
+///
+/// An uploaded TOML file (as an in-process host passes it) is read from a private temporary
+/// file inside `admin_dir` in place of `value`, and the reply names the uploaded file.
 fn handle_restore_config(
     state: &ApiState,
     params: &HashMap<String, String>,
+    uploaded: Option<&(String, Vec<u8>)>,
 ) -> (StatusCode, Value) {
     let engine = &state.engine;
     let cfg = engine.config_snapshot();
-    let src = match resolve_backup_or_restore_path(
-        engine,
-        &cfg,
-        params,
-        "nzbrush_config_backup.toml",
-        false,
-        true,
-        "Config restore path rejected",
-    ) {
-        Ok(p) => p,
-        Err(resp) => return resp,
+    let staged = match uploaded {
+        Some((name, bytes)) => match stage_uploaded_config(&cfg.admin_dir, bytes) {
+            Ok(file) => Some((name.clone(), file)),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    let src = match &staged {
+        Some((_, file)) => file.path().to_path_buf(),
+        None => match resolve_backup_or_restore_path(
+            engine,
+            &cfg,
+            params,
+            "nzbrush_config_backup.toml",
+            false,
+            true,
+            "Config restore path rejected",
+        ) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        },
+    };
+    let shown_path = match &staged {
+        Some((name, _)) => name.clone(),
+        None => src.to_string_lossy().into_owned(),
     };
     let preserve_keys = parse_bool_opt(params.get("preserve_keys")).unwrap_or(true);
     match Config::load_toml(&src) {
@@ -1537,7 +1556,7 @@ fn handle_restore_config(
                     let mut body = json!({
                         "status": true,
                         "scope": "config_toml",
-                        "path": src.to_string_lossy(),
+                        "path": shown_path,
                         "preserved_credentials": preserve_keys,
                         "preserved_admin_dir": report.preserved_admin_dir,
                         "missing_credentials": report.missing_credentials,
@@ -1563,6 +1582,45 @@ fn handle_restore_config(
             json!({ "status": false, "error": e.to_string() }),
         ),
     }
+}
+
+/// Largest uploaded configuration file `restore_config` reads.
+const MAX_UPLOADED_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Write uploaded TOML bytes to a private temporary file inside `admin_dir`, removed on drop.
+fn stage_uploaded_config(
+    admin_dir: &Path,
+    bytes: &[u8],
+) -> std::result::Result<tempfile::NamedTempFile, (StatusCode, Value)> {
+    use std::io::Write;
+
+    if bytes.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "The uploaded configuration file is empty" }),
+        ));
+    }
+    if bytes.len() > MAX_UPLOADED_CONFIG_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({ "status": false, "error": "The uploaded configuration file is too large" }),
+        ));
+    }
+    let staged = std::fs::create_dir_all(admin_dir).and_then(|()| {
+        let mut file = tempfile::Builder::new()
+            .prefix(".nzbrush-upload-config-")
+            .suffix(".toml")
+            .tempfile_in(admin_dir)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(file)
+    });
+    staged.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "status": false, "error": format!("Could not stage the uploaded configuration: {e}") }),
+        )
+    })
 }
 
 fn handle_get_ui_prefs(engine: &NzbEngine) -> (StatusCode, Value) {
