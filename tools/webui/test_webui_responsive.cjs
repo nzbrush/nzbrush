@@ -596,6 +596,7 @@ test("views-config.js renders responsive cards with data-labels across config se
     { timestamp: 1700000000, channel: "hook-1", event: "complete", success: true, title: "Done" },
   ];
   app.state.specialMeta = [
+    { key: "web_session_lifetime", type: "session_lifetime", effect: "login", description: "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.", current: "15", default: "30", is_default: false },
     { key: "storage_io_profile", type: "profile", description: "Storage type", current: "auto", default: "auto", effective: "SSD", is_default: true },
     { key: "tail_hedge_delay_ms", type: "integer", description: "Wait before duplicate requests (ms)", current: 2000, default: 2000, range: [500,30000], is_default: true },
     { key: "max_concurrent_unpack", type: "integer", description: "Concurrent extractions per storage path (0 = automatic)", current: 0, default: 0, effective: 2, range: [0,4], is_default: true },
@@ -647,6 +648,10 @@ test("views-config.js renders responsive cards with data-labels across config se
         assert.ok(html.includes(translated("Fixed depth") + " · 2"), lang);
         assert.match(html, /min="500" max="30000"/);
         assert.match(html, /data-spec-input="storage_io_profile"[^>]*><option value="auto" selected/);
+        const lifetime = html.split('data-spec-input="web_session_lifetime"')[1].split("</select>")[0];
+        assert.deepEqual([...lifetime.matchAll(/<option value="([^"]+)"/g)].map(m => m[1]), ["browser","7","15","30","forever"]);
+        assert.ok(lifetime.includes('value="15" selected>' + translated("15 days")), lang);
+        assert.ok(html.includes(translated("Next sign-in")), lang);
         assert.ok(html.includes(translated("Restore default")), lang);
         assert.ok(html.includes(translated("Show only non-default settings")), lang);
         assert.match(html, /data-nondefault="true" data-spec-row="par2_inplace/);

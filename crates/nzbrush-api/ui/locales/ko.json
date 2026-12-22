@@ -1,4 +1,11 @@
 {
+  "Next sign-in": "다음 로그인부터",
+  "Do not save": "저장 안 함",
+  "7 days": "7일",
+  "15 days": "15일",
+  "30 days": "30일",
+  "Never expires": "무기한",
+  "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.": "웹 로그인 유지 기간입니다. 일수를 지정하면 유효 기간이 절반 미만으로 남았을 때 접속 시 자동으로 갱신됩니다.",
   "Provider traffic": "공급자별 트래픽",
   "Seconds": "초별",
   "Minutes": "분별",

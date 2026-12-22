@@ -1,4 +1,11 @@
 {
+  "Next sign-in": "เมื่อเข้าสู่ระบบครั้งถัดไป",
+  "Do not save": "ไม่บันทึก",
+  "7 days": "7 วัน",
+  "15 days": "15 วัน",
+  "30 days": "30 วัน",
+  "Never expires": "ไม่มีวันหมดอายุ",
+  "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.": "ระยะเวลาเข้าสู่ระบบเว็บ หากกำหนดจำนวนวัน ระบบจะต่ออายุอัตโนมัติเมื่อเข้าใช้งานขณะที่เหลือเวลาน้อยกว่าครึ่งหนึ่ง",
   "Provider traffic": "ปริมาณข้อมูลแยกตามผู้ให้บริการ",
   "Seconds": "วินาที",
   "Minutes": "นาที",

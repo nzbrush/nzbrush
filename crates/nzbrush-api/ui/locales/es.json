@@ -1,4 +1,11 @@
 {
+  "Next sign-in": "En el próximo inicio de sesión",
+  "Do not save": "No guardar",
+  "7 days": "7 días",
+  "15 days": "15 días",
+  "30 days": "30 días",
+  "Never expires": "Sin caducidad",
+  "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.": "Duración de la sesión web. Si eliges un plazo, la sesión se renueva al acceder cuando queda menos de la mitad del tiempo.",
   "Provider traffic": "Tráfico por proveedor",
   "Seconds": "Segundos",
   "Minutes": "Minutos",

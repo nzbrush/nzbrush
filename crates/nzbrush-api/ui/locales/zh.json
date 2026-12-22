@@ -1,4 +1,11 @@
 {
+  "Next sign-in": "下次登录生效",
+  "Do not save": "不保存",
+  "7 days": "7 天",
+  "15 days": "15 天",
+  "30 days": "30 天",
+  "Never expires": "永久有效",
+  "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.": "网页登录有效期。选择固定天数后，剩余时间不足一半时访问网页会自动续期。",
   "Provider traffic": "服务商流量",
   "Seconds": "按秒",
   "Minutes": "按分钟",

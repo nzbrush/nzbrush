@@ -1,4 +1,11 @@
 {
+  "Next sign-in": "Bij de volgende aanmelding",
+  "Do not save": "Niet opslaan",
+  "7 days": "7 dagen",
+  "15 days": "15 dagen",
+  "30 days": "30 dagen",
+  "Never expires": "Onbeperkt",
+  "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.": "Duur van de websessie. Bij een vaste looptijd wordt de sessie bij gebruik verlengd zodra er minder dan de helft van de tijd over is.",
   "Provider traffic": "Dataverkeer per provider",
   "Seconds": "Seconden",
   "Minutes": "Minuten",

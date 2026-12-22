@@ -1,4 +1,11 @@
 {
+  "Next sign-in": "下次登入生效",
+  "Do not save": "不儲存",
+  "7 days": "7 天",
+  "15 days": "15 天",
+  "30 days": "30 天",
+  "Never expires": "永久有效",
+  "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.": "網頁登入有效期。選擇固定天數後，剩餘時間不足一半時瀏覽網頁會自動續期。",
   "Provider traffic": "服務商流量",
   "Seconds": "每秒",
   "Minutes": "每分鐘",

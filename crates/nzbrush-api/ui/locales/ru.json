@@ -1,4 +1,11 @@
 {
+  "Next sign-in": "При следующем входе",
+  "Do not save": "Не сохранять",
+  "7 days": "7 дней",
+  "15 days": "15 дней",
+  "30 days": "30 дней",
+  "Never expires": "Бессрочно",
+  "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.": "Срок действия веб-сеанса. Если указан срок в днях, сеанс автоматически продлевается при посещении страницы, когда остаётся меньше половины срока.",
   "Provider traffic": "Трафик по провайдерам",
   "Seconds": "Секунды",
   "Minutes": "Минуты",

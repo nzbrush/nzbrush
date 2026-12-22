@@ -1027,6 +1027,7 @@
 
   function settingTiming(effect) {
     switch (effect) {
+      case "login": return I18N.t("Next sign-in");
       case "connection": return I18N.t("New connections");
       case "job": return I18N.t("New jobs");
       case "notification": return I18N.t("Next notification");
@@ -1054,7 +1055,7 @@
     ]);
     const boolOptions = [[1, I18N.t("Enabled")], [0, I18N.t("Disabled")]];
     const groups = [
-      [I18N.t("Network and connections"), ["max_concurrent_downloads", "articles_per_request", "adaptive_pipeline", "max_pipeline_depth", "adaptive_connections", "article_retry_ms", "article_read_kib"]],
+      [I18N.t("Network and connections"), ["web_session_lifetime", "max_concurrent_downloads", "articles_per_request", "adaptive_pipeline", "max_pipeline_depth", "adaptive_connections", "article_retry_ms", "article_read_kib"]],
       [I18N.t("Download scheduling"), ["max_inflight_articles", "tail_hedging", "tail_hedge_delay_ms"]],
       [I18N.t("Disk and cache"), ["storage_io_profile", "article_cache_limit_bytes", "max_open_file_handles", "hard_linking", "hard_linking_ignore_ext"]],
       [I18N.t("Verification and repair"), ["par2_streaming_verify", "par2_full_md5_verify", "par2_inplace", "par2_threads", "par2_memory_mb", "par2_time_limit_secs", "quick_check_ext_ignore"]],
@@ -1070,6 +1071,12 @@
       ["balanced", I18N.t("Balanced (1 + fast lane)")],
       ["parallel", I18N.t("Parallel (2 + fast lane)")],
     ];
+    const lifetimes = [
+      ["browser", I18N.t("Do not save")],
+      ["7", I18N.t("7 days")], ["15", I18N.t("15 days")], ["30", I18N.t("30 days")],
+      ["forever", I18N.t("Never expires")],
+    ];
+    types.set("session_lifetime", I18N.t("Web Login Session"));
     types.set("strategy", I18N.t("Post-processing concurrency"));
     types.set("profile", I18N.t("Storage type"));
     const effective = it => {
@@ -1081,12 +1088,14 @@
     function inputFor(it) {
       const attrs = `aria-label="${esc(I18N.message(it.description))}" data-spec-input="${esc(it.key)}" ${locked ? "disabled" : ""}`;
       if (it.type === "boolean") return `<select ${attrs}>${uiOptions(boolOptions, Number(it.current))}</select>`;
+      if (it.type === "session_lifetime") return `<select ${attrs}>${uiOptions(lifetimes, it.current)}</select>`;
       if (it.type === "strategy") return `<select ${attrs}>${uiOptions(strategies, it.current)}</select>`;
       if (it.type === "profile") return `<select ${attrs}>${uiOptions(profiles, it.current)}</select>`;
       const bounds = it.range ? `type="number" required min="${it.range[0]}" max="${it.range[1]}"` : 'type="text"';
       return `<input ${bounds} ${attrs} value="${esc(it.current ?? "")}" />`;
     }
     const defaultLabel = (value, it) => {
+      if (it.type === "session_lifetime") return optionLabel(lifetimes, value);
       if (it.type === "strategy") return optionLabel(strategies, value);
       if (it.type === "profile" || (value === 0 && it.effective != null)) return I18N.t("Automatic");
       if (value == null || value === "") return I18N.t("Not set");

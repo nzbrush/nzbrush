@@ -1,4 +1,11 @@
 {
+  "Next sign-in": "次回ログイン時",
+  "Do not save": "保存しない",
+  "7 days": "7 日間",
+  "15 days": "15 日間",
+  "30 days": "30 日間",
+  "Never expires": "無期限",
+  "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.": "Web ログインの有効期間。日数を指定すると、残りが半分を切った後のアクセス時に自動更新されます。",
   "Provider traffic": "プロバイダー別通信量",
   "Seconds": "秒単位",
   "Minutes": "分単位",
