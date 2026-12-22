@@ -9,7 +9,8 @@ use crate::format::format_api_response;
 use crate::handlers::backups;
 use crate::handlers::config::{
     handle_del_category, handle_del_config, handle_del_server, handle_get_config,
-    handle_set_category, handle_set_config, handle_set_server, list_scripts,
+    handle_set_category, handle_set_config, handle_set_server, handle_settings_schema,
+    list_scripts,
 };
 use crate::handlers::formatting::{
     parse_log_level_param, parse_pause_duration_secs, API_VERSION, MAX_PAUSE_SECS,
@@ -697,6 +698,13 @@ async fn route_api_mode_inner(
             .await
         }
         "get_config" => handle_get_config(&engine, &cfg, &params, client.is_local),
+        "settings_schema" => {
+            let local = client.is_local;
+            run_blocking_api("settings_schema", move || {
+                handle_settings_schema(&engine, &cfg, local)
+            })
+            .await
+        }
         "config" if is_config_pause(&mode, action_name) => {
             let value = params.get("value").map(String::as_str).unwrap_or("").trim();
             match value.parse::<u64>() {

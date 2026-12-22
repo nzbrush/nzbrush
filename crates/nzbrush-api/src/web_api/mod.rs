@@ -1126,6 +1126,28 @@ pub(crate) fn special_range(key: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// One Special setting as the native settings schema shows it.
+pub(crate) struct SpecialField {
+    pub value_type: &'static str,
+    pub description: &'static str,
+    pub current: Value,
+    pub default: Value,
+}
+
+pub(crate) fn special_keys() -> impl Iterator<Item = &'static str> {
+    SPECIAL_SETTINGS.iter().map(|spec| spec.key)
+}
+
+pub(crate) fn special_field(key: &str, cfg: &Config, defaults: &Config) -> Option<SpecialField> {
+    let spec = SPECIAL_SETTINGS.iter().find(|spec| spec.key == key)?;
+    Some(SpecialField {
+        value_type: spec.value_type,
+        description: spec.description,
+        current: (spec.project)(cfg),
+        default: (spec.project)(defaults),
+    })
+}
+
 /// Real Special configuration metadata derived from `Config` defaults and live snapshot.
 fn handle_special_meta(cfg: &Config, engine: &NzbEngine) -> (StatusCode, Value) {
     let def = Config::with_base_dir(&cfg.admin_dir);

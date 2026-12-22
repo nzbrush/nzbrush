@@ -1,11 +1,15 @@
 pub(super) mod clients;
 mod entities;
 mod read;
+mod schema;
 
 pub(super) use entities::{
     handle_del_category, handle_del_server, handle_set_category, handle_set_server,
 };
 pub(super) use read::handle_get_config;
+pub(super) use schema::handle_settings_schema;
+#[cfg(test)]
+pub(crate) use schema::{declared_keys, EXCLUDED as SCHEMA_EXCLUDED};
 
 use super::{
     format_bandwidth_max, parse_byte_size_with_units, parse_log_level_param, parse_speed_limit_spec,

@@ -1897,3 +1897,128 @@ async fn hard_linking_preview_controls_round_trip_and_reset() {
         assert_eq!(reset["status"], true);
     }
 }
+
+fn schema_fields(schema: &Value) -> Vec<Value> {
+    schema["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["groups"].as_array().unwrap().clone())
+        .flat_map(|g| g["fields"].as_array().unwrap().clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn settings_schema_covers_every_setting_and_saves_what_it_shows() {
+    use crate::handlers::config::{declared_keys, SCHEMA_EXCLUDED};
+    use std::collections::HashSet;
+    // Saving log_dir reapplies the global logging setup.
+    let _logging = lock_global_logging_test().await;
+    let api = TestApiHarness::new(false).await;
+    let schema = api.get_json("mode=settings_schema").await;
+    assert_eq!(schema["status"], true);
+    let fields = schema_fields(&schema);
+    let shown: Vec<&str> = fields.iter().map(|f| f["key"].as_str().unwrap()).collect();
+    let unique: HashSet<&str> = shown.iter().copied().collect();
+    assert_eq!(unique.len(), shown.len(), "a key appears twice: {shown:?}");
+
+    let excluded: HashSet<&str> = SCHEMA_EXCLUDED.iter().map(|(key, _)| *key).collect();
+    let declared: HashSet<&str> = declared_keys().into_iter().collect();
+    let special: HashSet<&str> = crate::web_api::special_keys().collect();
+    let misc = api.get_json("mode=get_config&section=misc").await;
+    let known: HashSet<String> = misc["config"]["misc"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .chain(special.iter().map(|k| k.to_string()))
+        .collect();
+    for key in &known {
+        let key = key.as_str();
+        assert!(
+            declared.contains(key) || special.contains(key) || excluded.contains(key),
+            "{key} is neither in the settings schema nor excluded from it"
+        );
+    }
+    for key in &excluded {
+        assert!(
+            known.contains(*key),
+            "{key} is excluded but no longer exists"
+        );
+        assert!(!unique.contains(key), "{key} is both shown and excluded");
+    }
+    for key in special.difference(&excluded) {
+        assert!(unique.contains(key), "Special setting {key} is not shown");
+    }
+
+    for f in &fields {
+        let kind = f["kind"].as_str().unwrap();
+        assert!(!f["label"].as_str().unwrap().is_empty(), "{f}");
+        assert!(f["effect"].is_string(), "{f}");
+        if kind == "bool" {
+            assert!(f["value"].is_boolean(), "{f}");
+        } else {
+            assert!(f["value"].is_string(), "{f}");
+        }
+        if matches!(kind, "choice" | "script") {
+            let value = &f["value"];
+            assert!(
+                f["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| &o["value"] == value),
+                "the current value is not an option: {f}"
+            );
+        }
+    }
+
+    // Saving every value exactly as shown must succeed and change nothing.
+    let before = api.engine.config_snapshot();
+    let pairs: Vec<Value> = fields
+        .iter()
+        .map(|f| {
+            let value = match &f["value"] {
+                Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                other => other.as_str().unwrap().to_string(),
+            };
+            json!([f["key"], value])
+        })
+        .collect();
+    for chunk in pairs.chunks(100) {
+        let batch = serde_json::to_string(chunk).unwrap();
+        let reply = api
+            .post_form_json(
+                "mode=set_config&section=misc&keyword=batch",
+                &[("value", batch.as_str())],
+            )
+            .await;
+        assert_eq!(reply["status"], true, "{reply}");
+    }
+    let after = api.get_json("mode=settings_schema").await;
+    assert_eq!(schema_fields(&after), fields);
+    assert_eq!(
+        serde_json::to_value(api.engine.config_snapshot()).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn settings_schema_hides_local_only_settings_from_remote_callers() {
+    use crate::handlers::config::handle_settings_schema;
+    let api = TestApiHarness::new(false).await;
+    let cfg = api.engine.config_snapshot();
+    let keys = |local| {
+        let (_, body) = handle_settings_schema(&api.engine, &cfg, local);
+        schema_fields(&body)
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let local = keys(true);
+    let remote = keys(false);
+    for key in ["backup_dir", "https_ca_pem"] {
+        assert!(local.iter().any(|k| k == key), "{key}");
+        assert!(!remote.iter().any(|k| k == key), "{key}");
+    }
+}

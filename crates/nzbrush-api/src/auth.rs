@@ -451,6 +451,7 @@ pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) ->
         | "get_logs"
         | "get_ui_prefs"
         | "special_meta"
+        | "settings_schema"
         | "proxy_explain"
         | "preview_sorting"
         | "eval_sort"
