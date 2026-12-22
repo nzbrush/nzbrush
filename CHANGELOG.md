@@ -23,8 +23,12 @@ First public release.
 - Watch folders, RSS with rules, Newznab search, schedules, notifications and
   NZBGet extension scripts.
 - Built-in HTTPS with manual certificates or Let's Encrypt.
-- A setup wizard that imports `sabnzbd.ini` or `nzbget.conf`, and
-  `nzbrush migrate` for a SABnzbd queue and history.
+- A setup wizard that imports `sabnzbd.ini` or `nzbget.conf`, shows the
+  download folders and their free space, offers the release check and daily
+  backups, and gives the address for Sonarr, Radarr or Prowlarr.
+  `nzbrush migrate` moves a SABnzbd queue and history.
+- Prometheus metrics at `/metrics`, including build version and commit and
+  completed and failed job counts.
 - Static Linux binaries for x86-64 and ARM64, and a multi-arch container image.
 
 ### Security
