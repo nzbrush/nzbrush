@@ -954,3 +954,70 @@ fn unknown_states_never_turn_into_work() {
     assert!(job.paused && job.status == JobStatus::Paused);
     assert!(job.fail_message.contains("Unknown persisted"));
 }
+
+#[test]
+fn sessions_are_local_even_when_restoring_foreign_snapshots() {
+    let dir = tempdir().unwrap();
+    let live = StateStore::open(dir.path().join("live.db")).unwrap();
+    let now = Timestamp::now().as_second();
+    let mut s = WebSession {
+        id: "marker-live-verifier".into(),
+        revoke_id: "sid_test".into(),
+        username: "admin".into(),
+        created_at: now,
+        last_seen: now,
+        expires_at: now + 600,
+        remote_ip: "127.0.0.1".into(),
+        user_agent: "unique-session-user-agent".into(),
+    };
+    live.create_web_session(&s).unwrap();
+    let path = dir.path().join("backup.db");
+    live.backup_to(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='sessions'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    drop(db);
+    let clean = |bytes: &[u8]| {
+        for marker in [
+            "marker-live-verifier",
+            "marker-foreign-verifier",
+            "unique-session-user-agent",
+        ] {
+            assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        }
+    };
+    clean(&std::fs::read(&path).unwrap());
+    assert!(
+        !live
+            .inspect_restore_from(&path)
+            .unwrap()
+            .schema_migration_needed
+    );
+    s.id = "marker-foreign-verifier".into();
+    StateStore::open(&path)
+        .unwrap()
+        .create_web_session(&s)
+        .unwrap();
+    clean(
+        &live
+            .read_scrubbed_backup_bytes(&path, &[], 64 * 1024 * 1024)
+            .unwrap(),
+    );
+    live.restore_from(&path).unwrap();
+    let sessions = live.active_web_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, "marker-live-verifier");
+    live.revoke_web_sessions(None).unwrap();
+    live.restore_from(&path).unwrap();
+    assert!(live.active_web_sessions().unwrap().is_empty());
+    s.expires_at = now - 1;
+    live.create_web_session(&s).unwrap();
+    assert!(live.active_web_sessions().unwrap().is_empty());
+}

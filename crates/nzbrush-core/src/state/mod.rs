@@ -20,6 +20,7 @@ pub use jobs::{QueueFileDetail, QueueMoveReport, QueueMoveTarget};
 pub use perf::{DownloadInterval, DownloadTailTelemetry, JobPerfTelemetry, StageTimings};
 pub use records::{IndexerApiQuotaReservation, IndexerApiQuotaStatus};
 pub use segments::FileSegmentSummary;
+pub use sessions::WebSession;
 
 use sql::{collect_par2_flag_updates, db_err, ensure_columns, table_has_column};
 pub use sql::{
@@ -909,6 +910,17 @@ impl StateStore {
                 DELETE FROM retry_sources WHERE nzo_id = OLD.nzo_id;
             END;
 
+            CREATE TABLE IF NOT EXISTS sessions (
+                verifier TEXT PRIMARY KEY NOT NULL,
+                revoke_id TEXT NOT NULL UNIQUE,
+                username TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                remote_ip TEXT NOT NULL,
+                user_agent TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS indexer_api_calls (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 indexer_id TEXT NOT NULL,
@@ -1117,3 +1129,87 @@ pub struct QueueRepairReport {
 mod tests;
 #[cfg(test)]
 use tests::test_helpers;
+
+mod sessions {
+    use crate::state::sql::query_rows;
+    use crate::state::*;
+
+    /// Instance-local login metadata. The verifier cannot be used as a cookie.
+    #[derive(Clone)]
+    pub struct WebSession {
+        pub id: String,
+        pub revoke_id: String,
+        pub username: String,
+        pub created_at: i64,
+        pub last_seen: i64,
+        pub expires_at: i64,
+        pub remote_ip: String,
+        pub user_agent: String,
+    }
+
+    pub(in crate::state) fn active(conn: &Connection, now: i64) -> Result<Vec<WebSession>> {
+        query_rows(
+            conn,
+            "SELECT verifier,revoke_id,username,created_at,last_seen,expires_at,remote_ip,user_agent
+            FROM sessions WHERE expires_at > ?1",
+            [now],
+            |r| {
+                Ok(WebSession {
+                    id: r.get(0)?,
+                    revoke_id: r.get(1)?,
+                    username: r.get(2)?,
+                    created_at: r.get(3)?,
+                    last_seen: r.get(4)?,
+                    expires_at: r.get(5)?,
+                    remote_ip: r.get(6)?,
+                    user_agent: r.get(7)?,
+                })
+            },
+        )
+    }
+
+    pub(in crate::state) fn insert(conn: &Connection, s: &WebSession) -> Result<()> {
+        conn.execute(
+            "INSERT INTO sessions(verifier,revoke_id,username,created_at,last_seen,expires_at,remote_ip,user_agent)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                s.id, s.revoke_id, s.username, s.created_at, s.last_seen, s.expires_at,
+                s.remote_ip, s.user_agent
+            ],
+        ).map_err(db_err)?;
+        Ok(())
+    }
+
+    impl StateStore {
+        pub fn active_web_sessions(&self) -> Result<Vec<WebSession>> {
+            let now = Timestamp::now().as_second();
+            let conn = self.conn.lock();
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])
+                .map_err(db_err)?;
+            active(&conn, now)
+        }
+
+        pub fn create_web_session(&self, session: &WebSession) -> Result<()> {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM sessions WHERE expires_at <= ?1",
+                [session.created_at],
+            )
+            .map_err(db_err)?;
+            insert(&tx, session)?;
+            tx.commit().map_err(db_err)
+        }
+
+        pub fn revoke_web_sessions(&self, verifier: Option<&str>) -> Result<()> {
+            self.conn
+                .lock()
+                .execute(
+                    "DELETE FROM sessions WHERE ?1 IS NULL OR verifier=?1",
+                    [verifier],
+                )
+                .map_err(db_err)?;
+            Ok(())
+        }
+    }
+}

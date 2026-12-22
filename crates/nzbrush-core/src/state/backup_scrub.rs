@@ -222,6 +222,9 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
 
     let tx = dst.transaction().map_err(db_err)?;
 
+    // Session verifiers and device metadata must never travel with a snapshot.
+    tx.execute_batch("DROP TABLE IF EXISTS sessions")
+        .map_err(db_err)?;
     if table_exists(&tx, "pending_fetches")? {
         scrub_fetch_table(&tx, "pending_fetches", extra_secrets)?;
     }
@@ -633,7 +636,9 @@ pub(super) fn read_scrubbed_backup_bytes(
         None
     };
 
-    if scrub_version.is_some_and(|v| v >= CURRENT_BACKUP_SCRUB_VERSION) {
+    if scrub_version.is_some_and(|v| v >= CURRENT_BACKUP_SCRUB_VERSION)
+        && !table_exists(&src, "sessions")?
+    {
         drop(src);
         return read_regular_file_bounded(backup_path, max_bytes);
     }
@@ -666,7 +671,7 @@ fn capture_sqlite_schema_fingerprint(conn: &Connection) -> Result<Vec<(String, S
     let mut stmt = conn
         .prepare(
             "SELECT type, name, sql FROM sqlite_master
-             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND tbl_name != 'sessions'
              ORDER BY type, name",
         )
         .map_err(db_err)?;
@@ -754,6 +759,7 @@ impl Drop for StagingDbGuard {
 }
 
 pub(super) struct PreservedLiveState {
+    sessions: Vec<super::WebSession>,
     indexer_api_calls: Vec<(i64, String, i64, String)>,
     auto_backup_last_run: Option<i64>,
 }
@@ -905,6 +911,11 @@ where
         )
         .map_err(db_err)?;
 
+    // Even a raw uploaded state DB must not import another instance's logins
+    // or table definition. The normal migration creates a clean local table.
+    staging
+        .execute_batch("DROP TABLE IF EXISTS sessions")
+        .map_err(db_err)?;
     let schema_before = capture_sqlite_schema_fingerprint(&staging)?;
     migrate_staged(&staging)?;
     let schema_after = capture_sqlite_schema_fingerprint(&staging)?;
@@ -1061,6 +1072,7 @@ pub(super) fn capture_live_state_for_restore(conn: &Connection) -> Result<Preser
         .optional()
         .map_err(db_err)?;
     Ok(PreservedLiveState {
+        sessions: super::sessions::active(conn, jiff::Timestamp::now().as_second())?,
         indexer_api_calls,
         auto_backup_last_run,
     })
@@ -1074,6 +1086,9 @@ pub(super) fn reapply_live_state_after_restore(
 ) -> Result<()> {
     let tx = conn.transaction().map_err(db_err)?;
 
+    for session in preserved.sessions {
+        super::sessions::insert(&tx, &session)?;
+    }
     if !preserved.indexer_api_calls.is_empty() {
         let mut restored_counts: HashMap<(String, i64, String), usize> = HashMap::new();
         let restored_empty = {
