@@ -339,6 +339,8 @@ fn ensure_backup_dir(dir: &Path, _managed: bool) -> Result<()> {
             if let Some(parent) = dir.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // Only Unix sets a mode on the builder.
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
