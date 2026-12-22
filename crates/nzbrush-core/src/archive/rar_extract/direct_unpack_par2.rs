@@ -409,7 +409,8 @@ impl DirectUnpackMemberPar2Observer {
         let Some(prefix_md5) = self.prefix_16k_md5 else {
             return;
         };
-        let Some(guard) = VerifiedDiskFileGuard::from_metadata_and_prefix(&meta, prefix_md5) else {
+        let Some(guard) = VerifiedDiskFileGuard::for_stream(&self.actual_path, &meta, prefix_md5)
+        else {
             return;
         };
 

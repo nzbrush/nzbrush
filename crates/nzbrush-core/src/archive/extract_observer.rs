@@ -313,7 +313,7 @@ impl ThreadExtractObserver {
             };
             let guard_opt = act
                 .prefix_16k_md5
-                .and_then(|md5| VerifiedDiskFileGuard::from_metadata_and_prefix(&meta, md5));
+                .and_then(|md5| VerifiedDiskFileGuard::for_stream(&act.actual_path, &meta, md5));
             if auto_par2_dir.is_none()
                 && fallback_par2_dir.is_none()
                 && (act.matchers.is_empty() || guard_opt.is_none())

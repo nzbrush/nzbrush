@@ -463,7 +463,7 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
             let bumped =
                 f.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
 
-            let _ = f.set_modified(bumped);
+            f.set_modified(bumped).unwrap();
         }
         assert_eq!(
             std::fs::metadata(&target_path).unwrap().len(),
@@ -501,7 +501,18 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
         replacement[(5 * slice_size) as usize + 128] ^= 0x80;
         let replacement_tmp = stage.join("replacement.tmp");
         std::fs::write(&replacement_tmp, &replacement).unwrap();
+        let original_time = std::fs::metadata(&target_path).unwrap().modified().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement_tmp)
+            .unwrap()
+            .set_modified(original_time)
+            .unwrap();
         std::fs::rename(&replacement_tmp, &target_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target_path).unwrap().modified().unwrap(),
+            original_time
+        );
         assert_guard_invalidated_and_damaged(&cache, &stage, &target_path, true, 5);
     }
 }

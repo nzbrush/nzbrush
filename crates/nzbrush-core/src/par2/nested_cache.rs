@@ -3,8 +3,8 @@ use super::packets::{
     load_par2_metadata_fast, parse_par2_metadata_bytes, Par2Set, Par2SliceChecksum,
 };
 use super::streaming::{
-    extract_file_mtime, is_all_zero_md5, read_file_prefix_16k_md5, read_open_file_prefix_16k_md5,
-    safe_par2_target_path, zero_16k_md5, Par2FileSpec, StreamingPar2Verifier, ZERO_PAD,
+    extract_file_mtime, is_all_zero_md5, read_open_file_prefix_16k_md5, safe_par2_target_path,
+    zero_16k_md5, Par2FileSpec, StreamingPar2Verifier, ZERO_PAD,
 };
 use super::verify::Par2VerifyReport;
 use crate::checksum::crc32_pad_zeros;
@@ -42,6 +42,8 @@ pub struct VerifiedDiskFileGuard {
     pub dev: u64,
     #[cfg(unix)]
     pub ino: u64,
+    #[cfg(windows)]
+    windows_id: Option<(u32, u64)>,
     pub prefix_16k_md5: [u8; 16],
 }
 
@@ -83,15 +85,76 @@ impl VerifiedDiskFileGuard {
             dev,
             #[cfg(unix)]
             ino,
+            #[cfg(windows)]
+            windows_id: None,
             prefix_16k_md5,
         })
+    }
+
+    // Windows metadata alone lacks a stable file index. Only trust a guard
+    // captured with a handle, including when a staging file is renamed.
+    pub(crate) fn for_stream(
+        _path: &Path,
+        meta: &std::fs::Metadata,
+        prefix: [u8; 16],
+    ) -> Option<Self> {
+        let guard = Self::from_metadata_and_prefix(meta, prefix)?;
+        #[cfg(windows)]
+        {
+            let file = File::open(_path).ok()?;
+            let current = file.metadata().ok()?;
+            if current.len() != meta.len() || current.modified().ok()? != meta.modified().ok()? {
+                return None;
+            }
+            return guard.with_identity(&file);
+        }
+        #[cfg(not(windows))]
+        Some(guard)
+    }
+
+    #[cfg(windows)]
+    fn with_identity(mut self, file: &File) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file owns the live handle and info is writable for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        self.windows_id = Some((
+            info.dwVolumeSerialNumber,
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ));
+        Some(self)
+    }
+
+    fn same_file(&self, next: &Self) -> bool {
+        #[cfg(windows)]
+        if self.windows_id.is_none() || self.windows_id != next.windows_id {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.dev != next.dev || self.ino != next.ino {
+            return false;
+        }
+        self.file_len == next.file_len
     }
 
     /// Open `path`, inspect metadata on the open file descriptor, and hash its first
     /// `min(16384, file_len)` bytes from disk.
     pub fn capture_from_disk(path: &Path) -> Option<Self> {
-        let (meta, prefix_16k_md5) = read_file_prefix_16k_md5(path).ok()?;
-        Self::from_metadata_and_prefix(&meta, prefix_16k_md5)
+        let mut file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let prefix = read_open_file_prefix_16k_md5(&mut file, meta.len()).ok()?;
+        let guard = Self::from_metadata_and_prefix(&meta, prefix)?;
+        #[cfg(windows)]
+        let guard = guard.with_identity(&file)?;
+        Some(guard)
     }
 
     /// Validate that `path` still refers to the exact unmodified regular file on disk, checking
@@ -104,6 +167,13 @@ impl VerifiedDiskFileGuard {
         let Ok(meta) = file.metadata() else {
             return false;
         };
+        #[cfg(windows)]
+        if !self
+            .with_identity(&file)
+            .is_some_and(|next| self.same_file(&next))
+        {
+            return false;
+        }
         if !self.matches_len_and_inode(&meta) {
             return false;
         }
@@ -1015,16 +1085,14 @@ impl NestedPar2Cache {
         if !meta.is_file() || meta.len() != pending.total_bytes {
             return;
         }
-        if let Some(pg) = prev_guard {
-            if !pg.matches_len_and_inode(&meta) {
-                return;
-            }
-        }
         let Some(guard) =
-            VerifiedDiskFileGuard::from_metadata_and_prefix(&meta, pending.prefix_16k_md5)
+            VerifiedDiskFileGuard::for_stream(&norm_dst, &meta, pending.prefix_16k_md5)
         else {
             return;
         };
+        if prev_guard.is_some_and(|pg| !pg.same_file(&guard)) {
+            return;
+        }
         if is_staging_slot_path(&norm_dst) {
             self.invalidate_norm_path(&norm_dst);
             self.guards_by_path.insert(norm_dst.clone(), guard);
@@ -1232,16 +1300,16 @@ impl NestedPar2Cache {
         self.invalidate_norm_path(&norm_src);
         self.invalidate_norm_path(&norm_dst);
 
-        let next_guard = prev_guard
-            .and_then(|pg| {
-                let meta = std::fs::metadata(&norm_dst).ok()?;
-                pg.matches_len_and_inode(&meta)
-                    .then(|| {
-                        VerifiedDiskFileGuard::from_metadata_and_prefix(&meta, pg.prefix_16k_md5)
-                    })
-                    .flatten()
-            })
-            .or_else(|| VerifiedDiskFileGuard::capture_from_disk(&norm_dst));
+        let next_guard = if let Some(pg) = prev_guard {
+            std::fs::metadata(&norm_dst)
+                .ok()
+                .and_then(|meta| {
+                    VerifiedDiskFileGuard::for_stream(&norm_dst, &meta, pg.prefix_16k_md5)
+                })
+                .filter(|next| pg.same_file(next))
+        } else {
+            VerifiedDiskFileGuard::capture_from_disk(&norm_dst)
+        };
 
         let Some(guard) = next_guard else {
             return;
@@ -1356,7 +1424,7 @@ mod tests {
         for (p, data) in paths.iter().zip(payloads.iter()) {
             let md5_16k: [u8; 16] = Md5::digest(data).into();
             let meta = std::fs::metadata(p).unwrap();
-            let guard = VerifiedDiskFileGuard::from_metadata_and_prefix(&meta, md5_16k).unwrap();
+            let guard = VerifiedDiskFileGuard::for_stream(p, &meta, md5_16k).unwrap();
             let mut matchers =
                 cache.match_stream_targets(p, data, md5_16k, Some(data.len() as u64));
             assert_eq!(matchers.len(), 1);
