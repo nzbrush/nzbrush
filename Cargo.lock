@@ -2019,6 +2019,7 @@ dependencies = [
  "nzbrush-core",
  "nzbrush-engine",
  "nzbrush-test-support",
+ "rusqlite",
  "socket2",
  "tempfile",
  "tokio",

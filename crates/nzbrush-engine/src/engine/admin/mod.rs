@@ -1255,6 +1255,27 @@ impl NzbEngine {
         crate::postproc::retire_work_dir_after_publish(work, Some(&complete));
     }
 
+    pub fn startup_repair_pending(&self) -> bool {
+        self.startup_repair_pending.load(Ordering::Acquire)
+    }
+
+    /// On a failed repair keep the management API available, but do not start
+    /// workers against a partially recovered queue. Retries may race a UI restore.
+    pub fn repair_before_workers(&self) {
+        let _guard = self.restore_gate.write();
+        let failed = self.queue_repair().is_err();
+        let previous = self.startup_repair_pending.swap(failed, Ordering::AcqRel);
+        if failed {
+            const MSG: &str = "Queue recovery failed. Background workers are stopped until automatic retry succeeds.";
+            tracing::error!("{MSG}");
+            if !previous {
+                let _ = self.record_warning("ERROR", MSG);
+            }
+        } else if previous {
+            tracing::info!("Queue recovery succeeded; starting background workers");
+        }
+    }
+
     pub fn queue_repair(&self) -> Result<QueueRepairReport> {
         self.sweep_rpc_retired()?;
         let cfg = self.config_snapshot();

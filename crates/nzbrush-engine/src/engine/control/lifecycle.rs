@@ -397,6 +397,7 @@ impl NzbEngine {
             processed_since_idle: AtomicUsize::new(0),
             restart_requested: AtomicBool::new(false),
             restart_notify: Arc::new(tokio::sync::Notify::new()),
+            startup_repair_pending: AtomicBool::new(false),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             rpc_fetch_changed: tokio::sync::Notify::new(),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),

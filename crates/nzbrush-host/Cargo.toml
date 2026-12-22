@@ -16,5 +16,6 @@ if-addrs = "0.15"
 uuid.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 nzbrush-test-support.workspace = true
 tempfile.workspace = true

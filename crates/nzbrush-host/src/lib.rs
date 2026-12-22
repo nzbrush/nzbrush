@@ -202,7 +202,7 @@ pub async fn serve(
             log_level = log_level_label,
             "NZBrush engine started"
         );
-        engine.queue_repair()?;
+        engine.repair_before_workers();
 
         let api = ApiState::with_start_time(engine.clone(), started_at);
         let (http_addr, server_handle, listener_guard) = if opts.http {
@@ -232,29 +232,40 @@ pub async fn serve(
             tracing::warn!("{w}");
         }
 
-        // Spawn all 5 background daemon loops:
-        // 1. Download worker
-        // 2. Concurrent Post-Processing worker
-        // 3. Watch-folder scanner
-        // 4. Periodic RSS poller (yields to enabled ReadRss schedules)
-        // 5. Periodic Schedule ticker
-        let started_loops = std::time::Instant::now();
-        let bg_loops = engine.spawn_background_loops();
-
-        // Discovery is tied to this particular listener. Dropping the future
-        // withdraws its announcement before shutdown or a listener restart.
-        let should_restart = tokio::select! {
-            _ = discovery::run(&engine, http_addr) => unreachable!(),
-            _ = tray::run(tray, http_addr, &engine) => unreachable!(),
-            _ = &mut stop => {
-                tracing::info!("Shutting down NZBrush gracefully...");
-                false
+        // Keep a single management listener alive during recovery. Never start
+        // queue workers while durable state is only partially repaired.
+        let mut retry = Duration::from_secs(1);
+        let mut started_loops = std::time::Instant::now();
+        let mut bg_loops = None;
+        let should_restart = {
+            let discovery = discovery::run(&engine, http_addr);
+            let tray = tray::run(tray, http_addr, &engine);
+            tokio::pin!(discovery, tray);
+            loop {
+                if !engine.startup_repair_pending() && !engine.is_shutdown_requested() {
+                    started_loops = std::time::Instant::now();
+                    bg_loops = Some(engine.spawn_background_loops());
+                }
+                tokio::select! {
+                    _ = &mut discovery => unreachable!(),
+                    _ = &mut tray => unreachable!(),
+                    _ = &mut stop => {
+                        tracing::info!("Shutting down NZBrush gracefully...");
+                        break false;
+                    }
+                    _ = engine.wait_for_shutdown() => break engine.restart_requested() || bg_loops.as_ref().is_some_and(|bg| bg.has_failed()),
+                    _ = tokio::time::sleep(retry), if bg_loops.is_none() => {
+                        let repair = engine.clone();
+                        tokio::task::spawn_blocking(move || repair.repair_before_workers()).await?;
+                        retry = (retry * 2).min(Duration::from_secs(60));
+                    }
+                }
             }
-            _ = engine.wait_for_shutdown() => engine.restart_requested() || bg_loops.has_failed(),
         };
+        let recovering = bg_loops.as_ref().is_some_and(|bg| bg.has_failed());
         if should_restart {
             tracing::info!("Restarting NZBrush with the saved configuration");
-            if !bg_loops.has_failed() && engine.persist_config().is_err() {
+            if !recovering && engine.persist_config().is_err() {
                 tracing::error!("Failed to persist configuration before restart");
             }
             on_lifecycle(Lifecycle::Restarting);
@@ -269,8 +280,9 @@ pub async fn serve(
         engine.wait_for_active_flush(Duration::from_secs(5)).await;
         engine.notify_shutdown().await;
 
-        let recovering = bg_loops.has_failed();
-        bg_loops.stop_and_join().await;
+        if let Some(bg_loops) = bg_loops {
+            bg_loops.stop_and_join().await;
+        }
         if let Some(mut server_handle) = server_handle {
             if tokio::time::timeout(Duration::from_secs(5), &mut server_handle)
                 .await
@@ -379,6 +391,77 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(stopped && !cfg.download_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn startup_repair_retries_with_the_same_management_listener() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ServeOptions {
+            config_path: tmp.path().join("settings.toml"),
+            data_dir: tmp.path().join("data"),
+            host: Some("127.0.0.1".into()),
+            port: Some(0),
+            http: true,
+        };
+        let cfg = Config::with_base_dir(&opts.data_dir);
+        cfg.save_toml(&opts.config_path).unwrap();
+        let engine = NzbEngine::new(cfg).unwrap();
+        engine.add_nzb_bytes("test.nzb", br#"<nzb><file poster="test" date="1700000000" subject="test.bin"><groups><group>alt.test</group></groups><segments><segment bytes="128" number="1">sample@example.com</segment></segments></file></nzb>"#, Default::default()).await.unwrap();
+        let db = rusqlite::Connection::open(engine.state_db_path()).unwrap();
+        drop(engine);
+        db.execute_batch(
+            "UPDATE jobs SET status='Downloading',paused=1;
+            CREATE TRIGGER block_recovery BEFORE UPDATE OF status ON jobs
+            WHEN OLD.status='Downloading' BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let run = serve(
+            &opts,
+            async {
+                let _ = stopped.await;
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        );
+        let drive = async move {
+            let Lifecycle::Started(first) = next_step(&mut rx).await else {
+                panic!("listener unavailable")
+            };
+            let addr = first.http_addr.unwrap();
+            assert!(first.engine.startup_repair_pending());
+            async fn health(addr: SocketAddr) -> String {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                stream
+                    .write_all(
+                        b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                response
+            }
+            assert!(health(addr).await.contains("503 Service Unavailable"));
+            db.execute_batch("DROP TRIGGER block_recovery").unwrap();
+            let deadline = nzbrush_test_support::Poll::within(Duration::from_secs(8));
+            while first.engine.startup_repair_pending() {
+                assert!(!deadline.expired(), "queue recovery never retried");
+                deadline.retry().await;
+            }
+            assert!(health(addr).await.contains("200 OK"));
+            assert_eq!(
+                db.query_row("SELECT status FROM jobs", [], |row| row.get::<_, String>(0))
+                    .unwrap(),
+                "Paused"
+            );
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(run, drive);
+        result.unwrap();
     }
 
     /// A restart requested through the API brings up a new engine and HTTP server; the

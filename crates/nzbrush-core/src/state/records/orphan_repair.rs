@@ -394,7 +394,19 @@ impl StateStore {
         }
 
         // Check orphan dirs containing a saved `__nzbrush_job.nzb` for recovery
-        let orphans = self.find_orphan_dirs(download_dir)?;
+        let orphans = match self.find_orphan_dirs(download_dir) {
+            Ok(dirs) => dirs,
+            Err(NzbError::Io(err)) => {
+                // Preserve the repair results, especially the list of published jobs
+                // the engine still needs to finalize in history.
+                const MSG: &str = "Could not scan orphaned downloads. Check the download directory permissions and mount, then run queue repair.";
+                tracing::warn!(kind = ?err.kind(), "{MSG}");
+                let _ = self.record_warning("WARNING", MSG);
+                report.orphan_scan_failed = true;
+                return Ok(report);
+            }
+            Err(err) => return Err(err),
+        };
         for orphan in orphans {
             if self.is_work_dir_owned(&orphan, None)? {
                 continue;

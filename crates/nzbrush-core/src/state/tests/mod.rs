@@ -569,3 +569,14 @@ fn orphan_scan_skips_only_matching_published_scratch_after_recovery() {
     );
     assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
 }
+
+#[test]
+fn orphan_listing_io_error_preserves_queue_repair_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("db")).unwrap();
+    let unavailable = dir.path().join("invalid_mount");
+    std::fs::write(&unavailable, b"").unwrap();
+    assert!(store.find_orphan_dirs(&unavailable).is_err());
+    assert!(store.queue_repair(&unavailable).unwrap().orphan_scan_failed);
+    assert!(!store.queue_repair(dir.path()).unwrap().orphan_scan_failed);
+}

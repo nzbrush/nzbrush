@@ -699,6 +699,7 @@ pub struct NzbEngine {
     download_quota: Arc<quota::Ledger>,
     restart_requested: AtomicBool,
     restart_notify: Arc<tokio::sync::Notify>,
+    startup_repair_pending: AtomicBool,
     shutdown_requested: Arc<AtomicBool>,
     rpc_fetch_changed: tokio::sync::Notify,
     shutdown_notify: Arc<tokio::sync::Notify>,

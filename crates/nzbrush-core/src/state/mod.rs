@@ -1094,6 +1094,9 @@ pub struct ResolvedOrphanMetadata {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueueRepairReport {
+    /// Queue recovery succeeded, but the download directory could not be listed.
+    #[serde(default)]
+    pub orphan_scan_failed: bool,
     pub reset_jobs: usize,
     pub finalized_published_jobs: usize,
     pub finalized_published_ids: Vec<String>,
