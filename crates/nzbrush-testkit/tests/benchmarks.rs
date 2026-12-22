@@ -153,29 +153,28 @@ async fn performance_and_resource_bounds_suite() {
     )
     .await;
 
-    let r_rtt_serial = run_bench_scenario(
-        "512KiB_RTT3ms_P1_C1",
-        payload_512k,
-        65_536,
-        1,
-        1,
-        true,
-        3,
-        false,
-    )
-    .await;
-
-    let r_rtt_pipe = run_bench_scenario(
-        "512KiB_RTT3ms_P4_C4",
-        payload_512k,
-        65_536,
-        4,
-        4,
-        true,
-        3,
-        false,
-    )
-    .await;
+    // Make the injected delay dominate local filesystem noise and alternate
+    // run order so that a single slow process scheduling interval cannot decide CI.
+    let mut serial = Vec::new();
+    let mut piped = Vec::new();
+    for order in [[1, 4], [4, 1], [1, 4]] {
+        for depth in order {
+            let (name, results) = if depth == 1 {
+                ("512KiB_RTT30ms_P1_C1", &mut serial)
+            } else {
+                ("512KiB_RTT30ms_P4_C4", &mut piped)
+            };
+            results.push(
+                run_bench_scenario(name, payload_512k, 65_536, depth, depth, true, 30, false).await,
+            );
+        }
+    }
+    let median = |mut runs: Vec<BenchResult>| {
+        runs.sort_by(|a, b| a.elapsed_ms.total_cmp(&b.elapsed_ms));
+        runs.swap_remove(1)
+    };
+    let r_rtt_serial = median(serial);
+    let r_rtt_pipe = median(piped);
 
     let r_par2 = run_bench_scenario(
         "512KiB_PAR2_DamagedRepair_InPlace",
