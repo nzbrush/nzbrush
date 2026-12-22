@@ -2622,3 +2622,162 @@ async fn settings_schema_lists_edit_every_saved_field() {
         }
     }
 }
+
+/// Sends a list tool's or action's form, and returns the reply.
+async fn send_list_form(api: &TestApiHarness, mode: &str, form: &[(String, String)]) -> Value {
+    let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let resp = api.post_form_resp(&format!("mode={mode}"), &form).await;
+    resp.json().await.unwrap()
+}
+
+fn schema_list<'a>(schema: &'a Value, id: &str) -> &'a Value {
+    schema["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == id)
+        .unwrap_or_else(|| panic!("no list {id}"))
+}
+
+#[tokio::test]
+async fn settings_schema_list_extras_reach_working_requests() {
+    let api = TestApiHarness::new(false).await;
+    for name in ["first", "second"] {
+        save_list_item(
+            &api,
+            "set_sorting",
+            &[
+                ("name", name),
+                ("sort_type", "tv"),
+                ("template", "%sn/%sn S%0sE%0e.%ext"),
+                ("enabled", "1"),
+            ],
+        )
+        .await;
+    }
+    save_list_item(
+        &api,
+        "set_rss",
+        &[
+            ("name", "feed"),
+            ("uris", "https://feed.example.invalid/rss"),
+        ],
+    )
+    .await;
+    let schema = api.get_json("mode=settings_schema").await;
+
+    // Sorting: reordering sends every key, and the tool previews with its values.
+    let sorting = schema_list(&schema, "sorting");
+    let keys: Vec<&str> = sorting["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["first", "second"]);
+    let reply = send_list_form(
+        &api,
+        sorting["reorder"].as_str().unwrap(),
+        &[("order".into(), "second,first".into())],
+    )
+    .await;
+    assert_eq!(reply["status"], true, "{reply}");
+    let after = api.get_json("mode=settings_schema").await;
+    let order: Vec<&str> = schema_list(&after, "sorting")["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["second", "first"]);
+
+    let tool_form = |tool: &Value| -> Vec<(String, String)> {
+        tool["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let key = f["key"].as_str().unwrap();
+                let value = list_text(&tool["values"][key]);
+                (f["param"].as_str().unwrap_or(key).to_string(), value)
+            })
+            .collect()
+    };
+    let preview = &sorting["tools"][0];
+    for f in preview["fields"].as_array().unwrap() {
+        let key = f["key"].as_str().unwrap();
+        assert!(preview["values"].get(key).is_some(), "no value for {key}");
+    }
+    let reply = send_list_form(&api, preview["mode"].as_str().unwrap(), &tool_form(preview)).await;
+    assert_eq!(reply["status"], true, "{reply}");
+    assert_eq!(reply["matched_rule"], "second", "{reply}");
+    assert_eq!(
+        reply["preview_path"], "Example Show/Example Show S02E05.mkv",
+        "{reply}"
+    );
+
+    // Proxy: the routes tool works on its starting values, and needs no network.
+    let proxy = schema_list(&schema, "proxy");
+    let explain = proxy["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "proxy_explain")
+        .unwrap();
+    let reply = send_list_form(&api, explain["mode"].as_str().unwrap(), &tool_form(explain)).await;
+    assert_eq!(reply["status"], true, "{reply}");
+    assert_eq!(
+        reply["proxy"]["routes"]["nntp"]["mode"], "direct",
+        "{reply}"
+    );
+    assert!(proxy["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["mode"] == "proxy_test" && t["fields"][0]["required"] == true));
+
+    // RSS: the row actions name the feed with the list's key parameter.
+    let rss = schema_list(&schema, "rss");
+    assert_eq!(rss["draft_preview"], "rss_preview");
+    let actions = rss["actions"].as_array().unwrap();
+    let modes: Vec<&str> = actions
+        .iter()
+        .map(|a| a["mode"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            "rss_preview",
+            "rss_read",
+            "rss_force_download",
+            "rss_clear_downloaded"
+        ]
+    );
+    let clear = actions.iter().find(|a| a["id"] == "clear").unwrap();
+    assert!(clear["confirm"].as_str().is_some_and(|c| !c.is_empty()));
+    let key = rss["key"].as_str().unwrap().to_string();
+    let reply = send_list_form(
+        &api,
+        clear["mode"].as_str().unwrap(),
+        &[(key, "feed".into())],
+    )
+    .await;
+    assert_eq!(reply["status"], true, "{reply}");
+    assert_eq!(reply["cleared"], 0, "{reply}");
+
+    // Notifications: the records request answers with a list.
+    let notifications = schema_list(&schema, "notifications");
+    let reply = api
+        .get_json(&format!(
+            "mode={}",
+            notifications["records"].as_str().unwrap()
+        ))
+        .await;
+    assert!(reply["records"].is_array(), "{reply}");
+
+    // Lists without extras say nothing about them.
+    let servers = schema_list(&schema, "servers");
+    for key in ["reorder", "actions", "draft_preview", "tools", "records"] {
+        assert!(servers.get(key).is_none(), "servers has {key}");
+    }
+}

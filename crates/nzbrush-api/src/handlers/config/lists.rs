@@ -18,6 +18,19 @@
 //! A new item starts from `new`. Secrets come back blank: left blank they keep
 //! the saved value, and their `clear` parameter removes it. URLs come back with
 //! their passwords masked, and the engine puts the saved ones back.
+//!
+//! Some lists offer more than editing:
+//!
+//! - `reorder`: the items are in order, and sending `order`, every key
+//!   comma-separated, to this request puts them in a new one;
+//! - `actions`: requests a row offers for its item, sent with the `key`
+//!   parameter. One with `confirm` asks first, in those words;
+//! - `draft_preview`: the editor can send its unsaved values here, as it would
+//!   to `save`, to see what they would do;
+//! - `tools`: forms under the list for trying the saved items out. A tool sends
+//!   its fields to `mode` the way an editor sends an item's, starting from
+//!   `values`;
+//! - `records`: a request for what the list's items did lately.
 
 use super::schema::{
     choice, describe, field, number, shown_value, text_value, toggle, Field, Kind, PP_LEVELS,
@@ -63,6 +76,47 @@ struct List {
     items: Vec<Item>,
     /// The values a new item starts with; none for a list of one.
     blank: Option<Item>,
+    extras: Extras,
+}
+
+/// A request a list row offers for its item.
+struct Action {
+    id: &'static str,
+    title: &'static str,
+    mode: &'static str,
+    /// Asked before sending, in these words.
+    confirm: Option<&'static str>,
+}
+
+const fn action(id: &'static str, title: &'static str, mode: &'static str) -> Action {
+    Action {
+        id,
+        title,
+        mode,
+        confirm: None,
+    }
+}
+
+/// A form under a list for trying its saved items out.
+struct Tool {
+    id: &'static str,
+    title: &'static str,
+    note: &'static str,
+    mode: &'static str,
+    /// The button that sends it.
+    button: &'static str,
+    fields: Vec<Field>,
+    values: Map<String, Value>,
+}
+
+/// What a list offers besides editing; see the module notes.
+#[derive(Default)]
+struct Extras {
+    reorder: Option<&'static str>,
+    actions: Vec<Action>,
+    draft_preview: Option<&'static str>,
+    tools: Vec<Tool>,
+    records: Option<&'static str>,
 }
 
 struct Item {
@@ -253,6 +307,7 @@ fn servers(cfg: &Config) -> List {
         toggle: Some("enabled"),
         single: false,
         effect: "immediate",
+        extras: Extras::default(),
         note: "",
         fields,
         items,
@@ -403,6 +458,7 @@ fn categories(cfg: &Config, scripts: &[String]) -> List {
         toggle: None,
         single: false,
         effect: "next_use",
+        extras: Extras::default(),
         note: "",
         fields,
         items,
@@ -441,6 +497,7 @@ fn indexers(cfg: &Config) -> List {
         toggle: Some("enabled"),
         single: false,
         effect: "http",
+        extras: Extras::default(),
         note: "",
         fields,
         items,
@@ -501,11 +558,54 @@ fn proxy(cfg: &Config) -> List {
         toggle: None,
         single: true,
         effect: "next_use",
+        extras: Extras {
+            tools: proxy_tools(),
+            ..Extras::default()
+        },
         note: "Leave a proxy blank to connect directly.",
         fields,
         items: vec![item],
         blank: None,
     }
+}
+
+/// The route each kind of connection takes, and a live HTTP request through it.
+fn proxy_tools() -> Vec<Tool> {
+    let target = || {
+        field("target_url", Kind::Text, "Web address")
+            .help("An indexer, RSS feed or NZB link.")
+            .example("https://indexer.example.com/api")
+    };
+    let values = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect()
+    };
+    vec![
+        Tool {
+            id: "proxy_explain",
+            title: "Connection Routes",
+            note: "Shows whether news servers, NZB links, RSS feeds and indexers connect directly or through a proxy. Nothing is sent.",
+            mode: "proxy_explain",
+            button: "Show Routes",
+            fields: vec![
+                target(),
+                field("nntp_host", Kind::Text, "News server").example("news.example.com"),
+                number("nntp_port", "Port", 1, Some(65535)),
+            ],
+            values: values(&[("target_url", ""), ("nntp_host", ""), ("nntp_port", "563")]),
+        },
+        Tool {
+            id: "proxy_test",
+            title: "Test a Web Address",
+            note: "Requests the address through the route NZB links take.",
+            mode: "proxy_test",
+            button: "Test",
+            fields: vec![target().required()],
+            values: values(&[("target_url", "")]),
+        },
+    ]
 }
 
 fn named_proxies(cfg: &Config) -> List {
@@ -538,6 +638,7 @@ fn named_proxies(cfg: &Config) -> List {
         toggle: None,
         single: false,
         effect: "next_use",
+        extras: Extras::default(),
         note: "A server can use one of these instead of the global proxy.",
         fields,
         items,
@@ -650,6 +751,10 @@ fn notifications(cfg: &Config, scripts: &[String]) -> List {
         toggle: Some("enabled"),
         single: false,
         effect: "immediate",
+        extras: Extras {
+            records: Some("notification_records"),
+            ..Extras::default()
+        },
         note: "",
         fields,
         items,
@@ -845,6 +950,7 @@ fn schedules(cfg: &Config, scripts: &[String]) -> List {
         toggle: Some("enabled"),
         single: false,
         effect: "immediate",
+        extras: Extras::default(),
         note: "Times are in this computer's time zone.",
         fields,
         items,
@@ -1012,6 +1118,11 @@ fn sorting(cfg: &Config) -> List {
         toggle: Some("enabled"),
         single: false,
         effect: "next_use",
+        extras: Extras {
+            reorder: Some("reorder_sorting"),
+            tools: vec![sorting_preview(cfg)],
+            ..Extras::default()
+        },
         note: "The first enabled rule that matches a job sorts it.",
         fields,
         items,
@@ -1024,6 +1135,35 @@ fn sorting(cfg: &Config) -> List {
             min_size_bytes: 0,
             multipart_label: String::new(),
         })),
+    }
+}
+
+/// Where the saved rules would put a release.
+fn sorting_preview(cfg: &Config) -> Tool {
+    Tool {
+        id: "preview_sorting",
+        title: "Try the Rules",
+        note: "Shows where the enabled rules, in order, would put a release.",
+        mode: "preview_sorting",
+        button: "Preview",
+        fields: vec![
+            field("sample", Kind::Text, "Release name")
+                .example("Example.Show.S02E05.Pilot.1080p")
+                .required(),
+            field("category", Kind::Choice, "Category")
+                .options(named(("*", "Default"), category_names(cfg))),
+            field("ext", Kind::Text, "File extension").example("mkv"),
+            number("size_bytes", "File size (bytes)", 0, None),
+        ],
+        values: [
+            ("sample", "Example.Show.S02E05.Pilot.1080p"),
+            ("category", "*"),
+            ("ext", "mkv"),
+            ("size_bytes", "1500000000"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), json!(v)))
+        .collect(),
     }
 }
 
@@ -1148,6 +1288,21 @@ fn rss(cfg: &Config, scripts: &[String]) -> List {
         toggle: Some("enabled"),
         single: false,
         effect: "next_use",
+        extras: Extras {
+            actions: vec![
+                action("preview", "Preview…", "rss_preview"),
+                action("read", "Read Now", "rss_read"),
+                action("force", "Add Matching Items Now", "rss_force_download"),
+                Action {
+                    confirm: Some(
+                        "The feed forgets which items it already added, so the next read can add them again.",
+                    ),
+                    ..action("clear", "Forget Added Items…", "rss_clear_downloaded")
+                },
+            ],
+            draft_preview: Some("rss_preview"),
+            ..Extras::default()
+        },
         note: "",
         fields,
         items,
@@ -1318,6 +1473,50 @@ fn render_list(list: List, scripts: &[String]) -> Value {
     }
     if !list.note.is_empty() {
         out["note"] = json!(list.note);
+    }
+    let extras = list.extras;
+    if let Some(mode) = extras.reorder {
+        out["reorder"] = json!(mode);
+    }
+    if !extras.actions.is_empty() {
+        out["actions"] = extras
+            .actions
+            .iter()
+            .map(|a| {
+                let mut action = json!({ "id": a.id, "title": a.title, "mode": a.mode });
+                if let Some(confirm) = a.confirm {
+                    action["confirm"] = json!(confirm);
+                }
+                action
+            })
+            .collect();
+    }
+    if let Some(mode) = extras.draft_preview {
+        out["draft_preview"] = json!(mode);
+    }
+    if !extras.tools.is_empty() {
+        out["tools"] = extras
+            .tools
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "title": t.title,
+                    "note": t.note,
+                    "mode": t.mode,
+                    "button": t.button,
+                    "fields": t
+                        .fields
+                        .into_iter()
+                        .map(|f| describe(f, "immediate", scripts))
+                        .collect::<Vec<_>>(),
+                    "values": t.values,
+                })
+            })
+            .collect();
+    }
+    if let Some(mode) = extras.records {
+        out["records"] = json!(mode);
     }
     out
 }
