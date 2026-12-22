@@ -397,12 +397,14 @@ impl NzbEngine {
 
         let progress_persist_path = read_path.clone();
         let initial_had_enqueued = partial.had_enqueued;
+        let mut notices = Vec::new();
         match self
             .add_nzb_bytes_for_watch(
                 &filename,
                 raw,
                 opts,
                 &partial.completed_indices,
+                &mut notices,
                 |completed_indices, batch_had_enqueued| {
                     let record = self.watch_scanner.record_partial_container_progress(
                         &progress_persist_path,
@@ -714,6 +716,21 @@ impl NzbEngine {
                     "Failed ingesting watch folder file"
                 );
                 report.failed_files.push((original_path, e.to_string()));
+            }
+        }
+        if !notices.is_empty() {
+            let cfg = self.config_snapshot();
+            for n in notices {
+                self.notifier
+                    .dispatch(
+                        &cfg,
+                        n.event,
+                        &n.title,
+                        &n.message,
+                        n.category.as_deref(),
+                        n.nzo_id.as_deref(),
+                    )
+                    .await;
             }
         }
     }

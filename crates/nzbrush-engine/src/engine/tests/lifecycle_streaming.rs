@@ -1638,3 +1638,45 @@ async fn watch_cancel_after_enqueue_does_not_replay_a_claim() {
         "claim left behind after successful enqueue"
     );
 }
+
+#[tokio::test]
+async fn cancelling_a_stalled_watch_webhook_cannot_replay_enqueued_nzb() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = dir.path().join("watch");
+    std::fs::create_dir_all(&watch).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = Config::with_base_dir(dir.path().join("data"));
+    cfg.watch_dir = Some(watch.clone());
+    cfg.notifications = vec![NotificationChannel {
+        name: "slow".into(),
+        enabled: true,
+        kind: NotificationChannelKind::Webhook {
+            url: format!("http://{}/notify", listener.local_addr().unwrap()),
+            headers: HashMap::new(),
+        },
+        events: vec![NotifyEvent::NzbAdded],
+        categories: vec![],
+    }];
+    std::fs::write(
+        watch.join("single.nzb"),
+        make_watch_nzb("SlowWatch", "slow-one"),
+    )
+    .unwrap();
+    let engine = NzbEngine::new(cfg).unwrap();
+    let worker = engine.clone();
+    let scan = tokio::spawn(async move { worker.scan_watch_dir(false).await });
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(engine.store.list_active_jobs().unwrap().len(), 1);
+    scan.abort();
+    let _ = scan.await;
+    assert_eq!(std::fs::read_dir(&watch).unwrap().count(), 0);
+    assert!(engine
+        .scan_watch_dir(false)
+        .await
+        .unwrap()
+        .enqueued_jobs
+        .is_empty());
+}

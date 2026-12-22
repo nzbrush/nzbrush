@@ -777,6 +777,7 @@ impl NzbEngine {
                                     single_opts,
                                     Some(&current_placeholder),
                                     None,
+                                    None,
                                 )
                                 .await
                             {
@@ -797,6 +798,7 @@ impl NzbEngine {
                                 &entry.name,
                                 &entry.bytes,
                                 single_opts,
+                                None,
                                 None,
                                 None,
                             )

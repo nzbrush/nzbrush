@@ -144,6 +144,7 @@ impl NzbEngine {
         raw: Vec<u8>,
         opts: AddJobOptions,
         skip_entry_indices: &HashSet<usize>,
+        notices: &mut Vec<Notice>,
         mut on_entry_progress: F,
     ) -> Result<WatchContainerIngestOutcome>
     where
@@ -178,7 +179,14 @@ impl NzbEngine {
                 single_opts.original_filename = Some(entry.name.clone());
             }
             match self
-                .ingest_single_nzb(&entry.name, &entry.bytes, single_opts)
+                .ingest_single_nzb_inner(
+                    &entry.name,
+                    &entry.bytes,
+                    single_opts,
+                    None,
+                    None,
+                    Some(notices),
+                )
                 .await
             {
                 Ok(out) => {
@@ -325,7 +333,7 @@ impl NzbEngine {
         raw: &[u8],
         opts: AddJobOptions,
     ) -> Result<AddJobOutcome> {
-        self.ingest_single_nzb_inner(entry_name, raw, opts, None, None)
+        self.ingest_single_nzb_inner(entry_name, raw, opts, None, None, None)
             .await
     }
 
@@ -406,7 +414,7 @@ impl NzbEngine {
             source_origin: id.to_owned(),
             ..Default::default()
         };
-        self.ingest_single_nzb_inner(&filename, xml.as_bytes(), opts, None, Some(id))
+        self.ingest_single_nzb_inner(&filename, xml.as_bytes(), opts, None, Some(id), None)
             .await
             .map(Some)
     }
@@ -418,6 +426,7 @@ impl NzbEngine {
         opts: AddJobOptions,
         placeholder: Option<&JobRecord>,
         rerun_from: Option<&str>,
+        watch_notices: Option<&mut Vec<Notice>>,
     ) -> Result<AddJobOutcome> {
         let cfg = self.config_snapshot();
         let ph_nzo_id = placeholder.map(|p| p.nzo_id.as_str()).unwrap_or("");
@@ -1245,7 +1254,7 @@ impl NzbEngine {
             }
         }
 
-        if let Some(fail_reason) = fail_immediately {
+        let (event, title, message) = if let Some(fail_reason) = fail_immediately {
             tracing::warn!(
                 component = "ingest",
                 nzo_id = %nzo_id,
@@ -1255,25 +1264,37 @@ impl NzbEngine {
                 "Job finalized immediately as Failed during ingest"
             );
             self.record_history_entry(&job, 0, 0)?;
-            self.notifier
-                .dispatch(
-                    &cfg,
-                    NotifyEvent::Failed,
-                    &format!("Job Failed: {job_name}"),
-                    &fail_reason,
-                    Some(&category),
-                    Some(&nzo_id),
-                )
-                .await;
+            (
+                NotifyEvent::Failed,
+                format!("Job Failed: {job_name}"),
+                fail_reason,
+            )
         } else {
             self.queue_was_active.store(true, Ordering::SeqCst);
             self.notify_queue();
+            (
+                NotifyEvent::NzbAdded,
+                format!("Added: {job_name}"),
+                format!("Category: {category}"),
+            )
+        };
+        if let Some(notices) = watch_notices {
+            // A slow notification must never strand an already accepted watch claim.
+            notices.push(Notice {
+                event,
+                title,
+                message,
+                category: Some(category),
+                nzo_id: Some(nzo_id.clone()),
+                timestamp: Timestamp::now().as_second(),
+            });
+        } else {
             self.notifier
                 .dispatch(
                     &cfg,
-                    NotifyEvent::NzbAdded,
-                    &format!("Added: {job_name}"),
-                    &format!("Category: {category}"),
+                    event,
+                    &title,
+                    &message,
                     Some(&category),
                     Some(&nzo_id),
                 )
