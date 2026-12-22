@@ -1581,7 +1581,7 @@ async fn supervisor_signals_recovery_on_panic_or_early_exit_but_not_abort() {
         if mode == "shutdown" {
             engine.request_shutdown();
         }
-        loops.supervise(&engine, "test", async move {
+        engine.supervise(&mut loops, "test", async move {
             match mode {
                 "panic" => panic!("synthetic failure"),
                 "abort" => std::future::pending().await,

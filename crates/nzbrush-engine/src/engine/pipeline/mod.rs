@@ -899,8 +899,8 @@ impl NzbEngine {
             failed: Arc::new(AtomicBool::new(false)),
         };
         for slot in 0..Config::MAX_DOWNLOAD_JOBS {
-            loops.supervise(
-                self,
+            self.supervise(
+                &mut loops,
                 "download",
                 self.clone()
                     .run_queue_worker_loop(QueueWorkerKind::Download(slot)),
@@ -911,11 +911,11 @@ impl NzbEngine {
             (QueueWorkerKind::ParallelPostProc, "parallel_postproc"),
             (QueueWorkerKind::FastPostProc, "fast_postproc"),
         ] {
-            loops.supervise(self, name, self.clone().run_queue_worker_loop(kind));
+            self.supervise(&mut loops, name, self.clone().run_queue_worker_loop(kind));
         }
 
         let disk_eng = self.clone();
-        loops.supervise(self, "disk", async move {
+        self.supervise(&mut loops, "disk", async move {
             while !disk_eng.sleep_until_shutdown(Duration::from_secs(30)).await {
                 if disk_eng.config.lock().fulldisk_autoresume {
                     let engine = disk_eng.clone();
@@ -930,11 +930,11 @@ impl NzbEngine {
             }
         });
 
-        loops.supervise(self, "updates", self.clone().run_update_checks());
+        self.supervise(&mut loops, "updates", self.clone().run_update_checks());
 
         // 3. Watch-folder loop
         let w_eng = self.clone();
-        loops.supervise(self, "watch", async move {
+        self.supervise(&mut loops, "watch", async move {
             loop {
                 if w_eng.is_shutdown_requested() {
                     break;
@@ -969,7 +969,7 @@ impl NzbEngine {
         // When an enabled schedule has `ScheduleAction::ReadRss`, scheduled execution owns
         // automatic RSS reads and regular periodic polling is paused (manual `rss_now` still works).
         let rss_eng = self.clone();
-        loops.supervise(self, "rss", async move {
+        self.supervise(&mut loops, "rss", async move {
             let mut last = std::collections::HashMap::new();
             while !rss_eng.is_shutdown_requested() {
                 let (wait, batch) = {
@@ -1023,7 +1023,7 @@ impl NzbEngine {
 
         // 5. Periodic Schedule ticker loop (event-driven sleep when idle, minute-boundary ticker when configured)
         let sch_eng = self.clone();
-        loops.supervise(self, "scheduler", async move {
+        self.supervise(&mut loops, "scheduler", async move {
             let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
             let mut last_retention_key = None;
             let mut last_expiry_check_key: Option<(i16, i16, i8, i8)> = None;
@@ -1156,7 +1156,7 @@ impl NzbEngine {
         // Keep progress-dependent ordering fresh even without schedules or new jobs.
         // Wait again after each pass so a slow disk cannot queue catch-up writes.
         let sorter = self.clone();
-        loops.supervise(self, "sorter", async move {
+        self.supervise(&mut loops, "sorter", async move {
             while !sorter.sleep_until_shutdown(Duration::from_secs(30)).await {
                 if !matches!(
                     sorter.config.lock().auto_sort.as_str(),

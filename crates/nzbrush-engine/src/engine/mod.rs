@@ -435,31 +435,6 @@ impl BackgroundLoops {
         self.failed.load(Ordering::Acquire)
     }
 
-    fn supervise(
-        &mut self,
-        engine: &Arc<NzbEngine>,
-        worker: &'static str,
-        task: impl std::future::Future<Output = ()> + Send + 'static,
-    ) {
-        use futures::FutureExt;
-        let engine = engine.clone();
-        let failed = self.failed.clone();
-        self.handles.push(tokio::spawn(async move {
-            let result = std::panic::AssertUnwindSafe(task).catch_unwind().await;
-            if engine.is_shutdown_requested() || failed.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            // Panic payloads may contain credentials or paths.
-            tracing::error!(
-                component = "supervisor",
-                worker,
-                panicked = result.is_err(),
-                "Background loop stopped unexpectedly; requesting engine recovery"
-            );
-            engine.request_shutdown();
-        }));
-    }
-
     /// Wait for cancellation to release the old engine's worker guards before
     /// queue repair can reclaim their jobs on a fresh engine.
     pub async fn stop_and_join(mut self) {
@@ -760,6 +735,31 @@ pub struct NzbEngine {
 }
 
 impl NzbEngine {
+    fn supervise(
+        self: &Arc<Self>,
+        loops: &mut BackgroundLoops,
+        worker: &'static str,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        use futures::FutureExt;
+        let engine = self.clone();
+        let failed = loops.failed.clone();
+        loops.handles.push(tokio::spawn(async move {
+            let result = std::panic::AssertUnwindSafe(task).catch_unwind().await;
+            if engine.is_shutdown_requested() || failed.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            // Panic payloads may contain credentials or paths.
+            tracing::error!(
+                component = "supervisor",
+                worker,
+                panicked = result.is_err(),
+                "Background loop stopped unexpectedly; requesting engine recovery"
+            );
+            engine.request_shutdown();
+        }));
+    }
+
     /// Return the bound configuration file path if explicitly set.
     pub fn config_path(&self) -> Option<PathBuf> {
         self.config_path.clone()
