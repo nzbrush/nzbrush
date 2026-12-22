@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    tags-ignore: ['v*']
+  workflow_call:
   pull_request:
   workflow_dispatch:
 
@@ -9,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -17,7 +19,7 @@ env:
 
 jobs:
   rust:
-    name: Rust fmt, clippy, and unit tests
+    name: Rust fmt, clippy, unit and integration tests
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -41,8 +43,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Run workspace unit tests
-        run: cargo test --locked --workspace --lib
+      - name: Run workspace unit and integration tests
+        run: cargo test --locked --workspace --tests
 
   linux-musl:
     name: Linux musl check (${{ matrix.target }})

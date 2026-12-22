@@ -13,7 +13,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   linux-musl-binaries:
+    needs: verify
     name: Build static musl (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -94,7 +98,7 @@ jobs:
       - name: Generate combined SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          sha256sum *.tar.gz > SHA256SUMS.txt
+          sha256sum -- *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -106,6 +110,7 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
 
   ghcr-build:
+    needs: verify
     name: Build GHCR image (${{ matrix.platform }})
     strategy:
       fail-fast: false
@@ -202,7 +207,12 @@ jobs:
               FIRST_TAG="$tag"
             fi
           done <<< "$TAGS"
+          DIGEST_ARGS=()
+          for digest in *; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+            DIGEST_ARGS+=("${IMAGE_NAME}@sha256:$digest")
+          done
           docker buildx imagetools create \
             "${TAG_ARGS[@]}" \
-            $(printf "${IMAGE_NAME}@sha256:%s " *)
+            "${DIGEST_ARGS[@]}"
           docker buildx imagetools inspect "$FIRST_TAG"
