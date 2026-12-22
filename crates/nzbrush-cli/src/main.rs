@@ -55,7 +55,7 @@ enum Commands {
         #[arg(short, long)]
         port: Option<u16>,
     },
-    /// Initialize a new default configuration file (setup wizard)
+    /// Write a new configuration file with default settings and random keys
     Init {
         #[arg(short, long, default_value = "./nzbrush.toml")]
         output: PathBuf,
@@ -127,10 +127,12 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Init { output } => {
-            let cfg = Config::with_base_dir(&data_dir);
+            let mut cfg = Config::with_base_dir(&data_dir);
+            cfg.replace_public_default_keys();
             cfg.ensure_dirs()?;
             cfg.save_toml(&output)?;
             println!("Initialized NZBrush configuration at {}", output.display());
+            println!("Admin API key for the Web UI: {}", cfg.api_key);
             Ok(())
         }
         Commands::Migrate {
@@ -159,6 +161,12 @@ async fn main() -> Result<()> {
             )?;
             if nzbrush_core::migrate::is_nzbget_conf(&raw) {
                 nzbrush_engine::rss::validate_imported_feeds(&mut cfg, &mut report);
+            }
+            if cfg.replace_public_default_keys() {
+                eprintln!(
+                    "Generated new random keys; the Admin API key is saved as api_key in {}",
+                    output.display()
+                );
             }
             cfg.ensure_dirs()?;
             cfg.save_toml(&output)?;

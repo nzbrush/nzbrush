@@ -166,3 +166,19 @@ fn apprise_gateway_id_is_never_exported() {
         assert!(!backup.notifications.last().unwrap().enabled);
     }
 }
+
+#[test]
+fn public_default_keys_are_replaced_with_distinct_random_keys() {
+    let mut cfg = Config::default();
+    assert!(cfg.uses_public_default_key());
+    assert!(cfg.replace_public_default_keys());
+    assert!(!cfg.uses_public_default_key());
+    assert_eq!(cfg.api_key.len(), 32);
+    assert_ne!(cfg.api_key, cfg.nzb_key);
+    let chosen = cfg.api_key.clone();
+    assert!(!cfg.replace_public_default_keys());
+    assert_eq!(cfg.api_key, chosen, "a key someone chose must be kept");
+
+    cfg.nzb_key = PUBLIC_DEFAULT_NZB_KEY.into();
+    assert!(cfg.uses_public_default_key());
+}

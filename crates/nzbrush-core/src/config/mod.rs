@@ -993,6 +993,10 @@ pub const LOG_FILE_NAME: &str = "nzbrush.log";
 pub const DEFAULT_RSS_RATE_MINS: u64 = 30;
 /// Minimum recommended RSS refresh interval in minutes for new feeds.
 pub const MIN_RECOMMENDED_RSS_RATE_MINS: u64 = 15;
+/// Admin API key in [`Config::default`]. Every build ships it, so it is public.
+pub const PUBLIC_DEFAULT_API_KEY: &str = "nzbrush-api-key";
+/// Add-only NZB key in [`Config::default`]. Every build ships it, so it is public.
+pub const PUBLIC_DEFAULT_NZB_KEY: &str = "nzbrush-nzb-key";
 
 impl Default for Config {
     fn default() -> Self {
@@ -1010,8 +1014,8 @@ impl Default for Config {
             port: 8080,
             url_base: String::new(),
             scoped_api_keys: Default::default(),
-            api_key: "nzbrush-api-key".to_string(),
-            nzb_key: "nzbrush-nzb-key".to_string(),
+            api_key: PUBLIC_DEFAULT_API_KEY.to_string(),
+            nzb_key: PUBLIC_DEFAULT_NZB_KEY.to_string(),
             web_username: String::new(),
             web_password: String::new(),
             web_session_lifetime: WebSessionLifetime::default(),
@@ -1365,6 +1369,27 @@ impl Config {
         } else {
             self.quota_size_bytes
         }
+    }
+
+    /// Replace each public default key with a new random one. Returns whether a key
+    /// changed. Call it for a configuration that nothing uses yet.
+    pub fn replace_public_default_keys(&mut self) -> bool {
+        let mut changed = false;
+        for (key, public) in [
+            (&mut self.api_key, PUBLIC_DEFAULT_API_KEY),
+            (&mut self.nzb_key, PUBLIC_DEFAULT_NZB_KEY),
+        ] {
+            if key == public {
+                *key = uuid::Uuid::new_v4().simple().to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Whether the admin or NZB key is still a public default anyone can guess.
+    pub fn uses_public_default_key(&self) -> bool {
+        self.api_key == PUBLIC_DEFAULT_API_KEY || self.nzb_key == PUBLIC_DEFAULT_NZB_KEY
     }
 
     pub fn with_base_dir(base: impl AsRef<Path>) -> Self {

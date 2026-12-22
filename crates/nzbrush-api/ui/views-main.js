@@ -327,6 +327,7 @@
           noCreds
             ? `<p class="muted">${esc(I18N.t("Credentials must be configured locally on the host before this Web UI can be unlocked. Once configured, reload or retry below."))}</p>`
             : `<p class="muted">${esc(I18N.t("authHint"))}</p>
+        <p class="muted">${esc(I18N.t("New installs print the Admin API key when NZBrush first starts (for a container: docker logs) and save it as api_key in nzbrush.toml."))}</p>
         <ul class="muted" style="margin:0.4rem 0 1rem;padding-inline-start:1.25rem;">
           <li><strong>${esc(I18N.t("Admin API Key"))}</strong>${esc(I18N.t(": Full access to Queue, History, Search, Status, and Configuration (respecting Config Lock & exposure rules)."))}</li>
           <li><strong>${esc(I18N.t("Add-Only NZB Key"))}</strong>${esc(I18N.t(": Can submit NZB files/URLs only; Queue, History, and Config return HTTP 403."))}</li>

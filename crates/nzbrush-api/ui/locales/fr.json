@@ -50,6 +50,7 @@
   "Connection Error": "Erreur de connexion",
   "Restricted Key Scope": "Portée de clé restreinte",
   "Enter an Admin API key (full queue, history, config), an Add-Only NZB key (can only submit NZBs), or sign in with web username/password if configured.": "Saisissez une clé API administrateur (accès complet à la file d'attente, à l'historique et à la configuration), une clé NZB ajout seul (soumission de NZB uniquement), ou connectez-vous avec un identifiant et un mot de passe web s'ils sont configurés.",
+  "New installs print the Admin API key when NZBrush first starts (for a container: docker logs) and save it as api_key in nzbrush.toml.": "Une nouvelle installation affiche la clé API administrateur au premier démarrage de NZBrush (pour un conteneur : docker logs) et l’enregistre comme api_key dans nzbrush.toml.",
   "Sign In with Key": "Se connecter avec une clé",
   "Switch Identity": "Changer d'identité",
   "Sign Out": "Se déconnecter",

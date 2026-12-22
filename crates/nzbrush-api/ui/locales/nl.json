@@ -50,6 +50,7 @@
   "Connection Error": "Verbindingsfout",
   "Restricted Key Scope": "Beperkte sleutelmachtiging",
   "Enter an Admin API key (full queue, history, config), an Add-Only NZB key (can only submit NZBs), or sign in with web username/password if configured.": "Voer een beheerders-API-sleutel in (volledige toegang tot wachtrij, geschiedenis en configuratie), een alleen-toevoegen NZB-sleutel (alleen NZB's indienen), of meld je aan met een webgebruikersnaam en wachtwoord indien geconfigureerd.",
+  "New installs print the Admin API key when NZBrush first starts (for a container: docker logs) and save it as api_key in nzbrush.toml.": "Nieuwe installaties tonen de beheerders-API-sleutel bij de eerste start van NZBrush (bij een container: docker logs) en slaan hem op als api_key in nzbrush.toml.",
   "Sign In with Key": "Aanmelden met sleutel",
   "Switch Identity": "Identiteit wisselen",
   "Sign Out": "Afmelden",

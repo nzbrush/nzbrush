@@ -165,9 +165,10 @@ pub async fn serve(
     let mut recovery_delay = Duration::from_secs(1);
     // Held across restarts: another process must never repair or rewrite this queue.
     let mut instance_lock: Option<InstanceLock> = None;
+    let mut first_run = true;
     tokio::pin!(stop);
     loop {
-        let cfg = load_or_default_config(Some(&opts.config_path), &opts.data_dir)?;
+        let (cfg, created) = load_or_create_config(&opts.config_path, &opts.data_dir)?;
         let effective_host = opts.host.as_deref().unwrap_or(&cfg.host);
         let effective_port = opts.port.unwrap_or(cfg.port);
         let logging_rt = nzbrush_core::logging::init_global_logging(
@@ -206,6 +207,12 @@ pub async fn serve(
             opts.port,
         )?;
         engine.attach_logging_runtime(logging_rt.clone());
+        if std::mem::take(&mut first_run)
+            && !created
+            && engine.config_snapshot().uses_public_default_key()
+        {
+            let _ = engine.record_warning("WARNING", PUBLIC_DEFAULT_KEY_WARNING);
+        }
         tracing::info!(
             component = "host",
             config = %opts.config_path.display(),
@@ -222,6 +229,9 @@ pub async fn serve(
             engine.record_bound_listener(addr);
             let guard = RuntimeListenerGuard::publish(&opts.data_dir, addr);
             tracing::info!("NZBrush listening on http://{}", addr);
+            if created {
+                print_new_config_notice(&opts.config_path, &engine.config_snapshot().api_key);
+            }
             (Some(addr), Some(handle), guard)
         } else {
             (None, None, None)
@@ -329,6 +339,38 @@ pub async fn serve(
     }
 }
 
+/// Shown at each process start while a public default key still works.
+const PUBLIC_DEFAULT_KEY_WARNING: &str = "The Admin API key or the NZB key is still the public \
+     default, so anyone who can reach NZBrush can use it. Rotate both under Config → General.";
+
+/// Load `config_path`, or on first start create it under `data_dir` with new random
+/// keys. Returns whether the file was created.
+fn load_or_create_config(config_path: &Path, data_dir: &Path) -> Result<(Config, bool)> {
+    if config_path.exists() {
+        return Ok((Config::load_toml(config_path)?, false));
+    }
+    let mut cfg = Config::with_base_dir(data_dir);
+    cfg.replace_public_default_keys();
+    cfg.save_toml(config_path).map_err(|e| {
+        anyhow::anyhow!(
+            "Could not save the new configuration at {}: {e}",
+            config_path.display()
+        )
+    })?;
+    Ok((cfg, true))
+}
+
+/// Tell the person who started NZBrush how to sign in. Printed to the console only,
+/// never to the log file.
+fn print_new_config_notice(config_path: &Path, api_key: &str) {
+    println!(
+        "\nNZBrush created a new configuration at {}\n\
+         Sign in to the Web UI with this Admin API key: {api_key}\n\
+         It is saved as api_key in that file. Rotate it under Config → General.\n",
+        config_path.display()
+    );
+}
+
 /// Load `config_path` when it exists, otherwise default settings under `data_dir`.
 pub fn load_or_default_config(config_path: Option<&Path>, data_dir: &Path) -> Result<Config> {
     if let Some(p) = config_path {
@@ -403,6 +445,66 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(stopped && !cfg.download_dir.exists());
+    }
+
+    async fn start_and_stop(opts: &ServeOptions) -> Arc<NzbEngine> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let run = serve(
+            opts,
+            async {
+                let _ = stopped.await;
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        );
+        let drive = async move {
+            let Lifecycle::Started(running) = next_step(&mut rx).await else {
+                panic!("expected Started")
+            };
+            stop.send(()).unwrap();
+            running.engine
+        };
+        let (res, engine) = tokio::join!(run, drive);
+        res.unwrap();
+        engine
+    }
+
+    #[tokio::test]
+    async fn first_start_saves_random_keys_and_old_public_keys_raise_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ServeOptions {
+            config_path: tmp.path().join("settings.toml"),
+            data_dir: tmp.path().join("data"),
+            host: Some("127.0.0.1".into()),
+            port: Some(0),
+            http: true,
+        };
+        let engine = start_and_stop(&opts).await;
+        let saved = Config::load_toml(&opts.config_path).unwrap();
+        assert!(!saved.uses_public_default_key());
+        assert_eq!(engine.config_snapshot().api_key, saved.api_key);
+        let public_warning = |engine: &NzbEngine| {
+            engine
+                .list_warnings()
+                .unwrap()
+                .iter()
+                .any(|w| w.text == PUBLIC_DEFAULT_KEY_WARNING)
+        };
+        assert!(!public_warning(&engine));
+        drop(engine);
+
+        // A configuration from an earlier build keeps its keys, but says so.
+        let mut old = saved.clone();
+        old.api_key = nzbrush_core::config::PUBLIC_DEFAULT_API_KEY.into();
+        old.save_toml(&opts.config_path).unwrap();
+        let engine = start_and_stop(&opts).await;
+        assert_eq!(
+            Config::load_toml(&opts.config_path).unwrap().api_key,
+            nzbrush_core::config::PUBLIC_DEFAULT_API_KEY
+        );
+        assert!(public_warning(&engine));
     }
 
     #[tokio::test]

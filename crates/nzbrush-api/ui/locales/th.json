@@ -50,6 +50,7 @@
   "Connection Error": "ข้อผิดพลาดการเชื่อมต่อ",
   "Restricted Key Scope": "ขอบเขตสิทธิ์ของคีย์ถูกจำกัด",
   "Enter an Admin API key (full queue, history, config), an Add-Only NZB key (can only submit NZBs), or sign in with web username/password if configured.": "กรอกคีย์ API ผู้ดูแลระบบ (จัดการคิว ประวัติ และการตั้งค่าได้ทั้งหมด) คีย์ NZB แบบเพิ่มเท่านั้น (ส่งไฟล์ NZB ได้อย่างเดียว) หรือเข้าสู่ระบบด้วยชื่อผู้ใช้และรหัสผ่านเว็บหากตั้งค่าไว้",
+  "New installs print the Admin API key when NZBrush first starts (for a container: docker logs) and save it as api_key in nzbrush.toml.": "การติดตั้งใหม่จะแสดงคีย์ API ผู้ดูแลระบบเมื่อเริ่ม NZBrush ครั้งแรก (สำหรับคอนเทนเนอร์: docker logs) และบันทึกเป็น api_key ใน nzbrush.toml",
   "Sign In with Key": "เข้าสู่ระบบด้วยคีย์",
   "Switch Identity": "สลับบัญชีผู้ใช้",
   "Sign Out": "ออกจากระบบ",

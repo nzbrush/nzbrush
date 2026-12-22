@@ -50,6 +50,7 @@
   "Connection Error": "연결 오류",
   "Restricted Key Scope": "제한된 키 범위",
   "Enter an Admin API key (full queue, history, config), an Add-Only NZB key (can only submit NZBs), or sign in with web username/password if configured.": "관리 API 키(전체 대기열, 이력, 설정), 추가만 가능 NZB 키(새로운 NZB 제출 가능) 또는 설정된 웹 사용자/비밀번호로 로그인하세요.",
+  "New installs print the Admin API key when NZBrush first starts (for a container: docker logs) and save it as api_key in nzbrush.toml.": "새로 설치하면 NZBrush를 처음 시작할 때 관리자 API 키가 표시되고(컨테이너는 docker logs), nzbrush.toml의 api_key에 저장됩니다.",
   "Sign In with Key": "키로 로그인",
   "Switch Identity": "아이디 변경",
   "Sign Out": "로그아웃",

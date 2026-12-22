@@ -50,6 +50,7 @@
   "Connection Error": "网络连接失败",
   "Restricted Key Scope": "凭证权限受限",
   "Enter an Admin API key (full queue, history, config), an Add-Only NZB key (can only submit NZBs), or sign in with web username/password if configured.": "输入管理员 API 密钥可管理队列、历史记录和配置。使用 NZB 密钥只能添加任务。若已配置网页登录，也可输入用户名和密码。",
+  "New installs print the Admin API key when NZBrush first starts (for a container: docker logs) and save it as api_key in nzbrush.toml.": "新安装的 NZBrush 会在首次启动时显示管理员 API 密钥（容器请看 docker logs），并以 api_key 保存在 nzbrush.toml 中。",
   "Sign In with Key": "使用密钥登录",
   "Switch Identity": "切换身份",
   "Sign Out": "退出登录",
