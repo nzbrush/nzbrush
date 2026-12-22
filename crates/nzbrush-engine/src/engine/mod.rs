@@ -696,6 +696,8 @@ pub struct NzbEngine {
     queue_was_active: AtomicBool,
     completed_since_idle: AtomicUsize,
     processed_since_idle: AtomicUsize,
+    /// Jobs written to History since process start: completed, failed.
+    jobs_finished: [AtomicU64; 2],
     download_quota: Arc<quota::Ledger>,
     restart_requested: AtomicBool,
     restart_notify: Arc<tokio::sync::Notify>,
@@ -1388,6 +1390,7 @@ impl NzbEngine {
         self.store.update_job_progress(job)?;
         let rec = self.history_record_for(job, download_time, postproc_time);
         self.store.upsert_history_trace_only(&rec, trace)?;
+        self.count_finished_job(JobStatus::Failed);
         self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
 
         self.notifier
@@ -1466,7 +1469,26 @@ impl NzbEngine {
         let mut rec = self.history_record_for(job, download_time, postproc_time);
         rec.perf_telemetry = perf_telemetry;
         rec.stage_timings = stage_timings;
-        self.store.upsert_history(&rec)
+        self.store.upsert_history(&rec)?;
+        self.count_finished_job(job.status);
+        Ok(())
+    }
+
+    fn count_finished_job(&self, status: JobStatus) {
+        let slot = match status {
+            JobStatus::Completed => 0,
+            JobStatus::Failed => 1,
+            _ => return,
+        };
+        self.jobs_finished[slot].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Jobs that reached History as completed and as failed since the process started.
+    pub fn finished_job_counts(&self) -> (u64, u64) {
+        (
+            self.jobs_finished[0].load(Ordering::Relaxed),
+            self.jobs_finished[1].load(Ordering::Relaxed),
+        )
     }
 
     /// Jobs owned by post-processing, projected as active History rows. A job that has

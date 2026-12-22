@@ -213,6 +213,33 @@ pub fn render_prometheus_metrics(engine: &NzbEngine) -> String {
 
     let _ = writeln!(
         out,
+        "# HELP nzbrush_build_info Version and commit of the running build; always 1."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_build_info gauge");
+    let _ = writeln!(
+        out,
+        "nzbrush_build_info{{version=\"{}\",commit=\"{}\"}} 1",
+        escape_prometheus_label_value(env!("CARGO_PKG_VERSION")),
+        escape_prometheus_label_value(crate::BUILD_COMMIT.unwrap_or("unknown")),
+    );
+
+    let (jobs_completed, jobs_failed) = engine.finished_job_counts();
+    let _ = writeln!(
+        out,
+        "# HELP nzbrush_jobs_finished_total Jobs moved to History since process start, by result."
+    );
+    let _ = writeln!(out, "# TYPE nzbrush_jobs_finished_total counter");
+    let _ = writeln!(
+        out,
+        "nzbrush_jobs_finished_total{{result=\"completed\"}} {jobs_completed}"
+    );
+    let _ = writeln!(
+        out,
+        "nzbrush_jobs_finished_total{{result=\"failed\"}} {jobs_failed}"
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP nzbrush_download_bytes_per_second Current aggregate NNTP download throughput in bytes per second."
     );
     let _ = writeln!(out, "# TYPE nzbrush_download_bytes_per_second gauge");

@@ -63,6 +63,7 @@ async fn startup_shutdown_and_queue_done_after_failed_job_notifications() {
         hist.fail_message,
         "Download failed - No enabled/available NNTP servers"
     );
+    assert_eq!(engine.finished_job_counts(), (0, 1));
     assert!(!hist.fail_message.contains("/tmp/"));
     assert!(!hist.fail_message.contains("/private/"));
 
@@ -317,6 +318,7 @@ async fn multifile_job_streams_concurrently_across_connections_in_one_stream() {
         .await;
 
     let hist = engine.assert_history_completed(&nzo_id);
+    assert_eq!(engine.finished_job_counts(), (1, 0));
     let out_dir = PathBuf::from(&hist.path);
     for (fname, expected) in &payloads {
         assert_eq!(std::fs::read(out_dir.join(fname)).unwrap(), *expected);

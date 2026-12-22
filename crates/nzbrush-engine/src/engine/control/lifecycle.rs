@@ -395,6 +395,7 @@ impl NzbEngine {
             queue_was_active: AtomicBool::new(false),
             completed_since_idle: AtomicUsize::new(0),
             processed_since_idle: AtomicUsize::new(0),
+            jobs_finished: [AtomicU64::new(0), AtomicU64::new(0)],
             restart_requested: AtomicBool::new(false),
             restart_notify: Arc::new(tokio::sync::Notify::new()),
             startup_repair_pending: AtomicBool::new(false),

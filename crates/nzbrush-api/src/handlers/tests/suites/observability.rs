@@ -164,7 +164,17 @@ async fn metrics_endpoint_enforces_strict_auth_and_exposure() {
         Some("text/plain; version=0.0.4; charset=utf-8")
     );
     let body = r_ok.text().await.unwrap();
+    let build_info = format!(
+        "nzbrush_build_info{{version=\"{}\",commit=\"{}\"}} 1",
+        env!("CARGO_PKG_VERSION"),
+        crate::BUILD_COMMIT.unwrap_or("unknown")
+    );
     for expected in [
+        "# TYPE nzbrush_build_info gauge",
+        build_info.as_str(),
+        "# TYPE nzbrush_jobs_finished_total counter",
+        "nzbrush_jobs_finished_total{result=\"completed\"} 0",
+        "nzbrush_jobs_finished_total{result=\"failed\"} 0",
         "# TYPE nzbrush_download_bytes_per_second gauge",
         "# TYPE nzbrush_download_bytes_total counter",
         "# TYPE nzbrush_disk_write_bytes_total counter",
