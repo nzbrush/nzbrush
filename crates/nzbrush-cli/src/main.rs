@@ -127,6 +127,13 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Init { output } => {
+            // Overwriting would replace the keys every connected app uses.
+            if output.exists() {
+                anyhow::bail!(
+                    "{} already exists. Remove it first, or choose another --output.",
+                    output.display()
+                );
+            }
             let mut cfg = Config::with_base_dir(&data_dir);
             cfg.replace_public_default_keys();
             cfg.ensure_dirs()?;
