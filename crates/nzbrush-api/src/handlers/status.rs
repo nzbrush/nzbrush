@@ -150,7 +150,7 @@ fn handle_status_sync(engine: &NzbEngine, full: bool, uptime_secs: u64) -> (Stat
 
     obj.extend(json_map! {
         "uptime": process_uptime(uptime_secs),
-        "commit_id": option_env!("NZBRUSH_GIT_COMMIT"),
+        "commit_id": crate::BUILD_COMMIT,
         "color_scheme": cfg.ui_color_scheme,
         "ui_theme": cfg.ui_theme,
         "confighelpuri": "",

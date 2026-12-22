@@ -137,6 +137,9 @@ impl FromRef<ApiState> for Arc<NzbEngine> {
     }
 }
 
+/// Git commit this binary was built from, when the build knew it.
+pub const BUILD_COMMIT: Option<&str> = option_env!("NZBRUSH_GIT_COMMIT");
+
 /// Maximum single uploaded file size accepted by the API (256 MiB).
 pub const MAX_UPLOAD_FILE_BYTES: usize = 256 * 1024 * 1024;
 
