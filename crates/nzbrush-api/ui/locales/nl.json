@@ -959,6 +959,8 @@
   "Benchmarking (8 MiB)...": "Benchmark uitvoeren (8 MiB)...",
   "Write {write} MiB/s · Read {read} MiB/s": "Schrijven {write} MiB/s · Lezen {read} MiB/s",
   "Disconnected idle NNTP sockets.": "Inactieve NNTP-sockets verbroken.",
+  "Queue recovery failed. Background tasks are paused. NZBrush will retry automatically.": "Herstel van de wachtrij is mislukt. Achtergrondtaken zijn gepauzeerd. NZBrush probeert het automatisch opnieuw.",
+  "Queue repaired, but the download directory could not be scanned. Check its permissions and mount.": "De wachtrij is hersteld, maar de downloadmap kon niet worden gescand. Controleer de rechten en het aankoppelpunt.",
   "Queue repair completed": "Wachtrijreparatie voltooid",
   "Queue repair failed": "Wachtrijreparatie mislukt",
   "Restart NZBrush Daemon": "NZBrush-daemon herstarten",

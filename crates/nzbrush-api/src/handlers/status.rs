@@ -204,6 +204,7 @@ fn handle_status_sync(engine: &NzbEngine, full: bool, uptime_secs: u64) -> (Stat
         "last_pause_reason": diag.last_pause_reason,
         "speed": format_speed(diag.current_bytes_per_sec),
         "expiry_warnings": diag.expiry_warnings,
+        "startup_repair_pending": engine.startup_repair_pending(),
         "pending_restart": !pending_restart_fields.is_empty(),
         "pending_restart_fields": pending_restart_fields,
         "cli_overridden_fields": cli_overridden_fields,

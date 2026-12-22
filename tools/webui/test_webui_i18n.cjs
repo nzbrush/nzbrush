@@ -2812,3 +2812,18 @@ test("queue explains when progress sorting can override manual moves", () => {
     assert.equal(hint.textContent, "");
   }
 });
+
+test("queue recovery warning follows live state and clears on sign-out", () => {
+  const { window, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  getEl("topbar-alerts").children = [];
+  for (const key of ["disk", "quota", "pp", "eta"]) {
+    getEl("stat-" + key).closest = () => getEl("tile-" + key);
+  }
+  for (const [auth, pending, hidden] of [["authenticated", true, false], ["authenticated", false, true], ["anonymous", true, true]]) {
+    app.state.authStatus = auth;
+    app.state.queue = { startup_repair_pending: pending, slots: [] };
+    window.NZB_VIEWS_MAIN.renderHeaderAndAuth();
+    assert.equal(getEl("queue-recovery-banner").hidden, hidden);
+  }
+});

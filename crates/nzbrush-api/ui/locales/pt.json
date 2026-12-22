@@ -959,6 +959,8 @@
   "Benchmarking (8 MiB)...": "Executando teste de velocidade (8 MiB)...",
   "Write {write} MiB/s · Read {read} MiB/s": "Gravação {write} MiB/s · Leitura {read} MiB/s",
   "Disconnected idle NNTP sockets.": "Sockets NNTP ociosos desconectados.",
+  "Queue recovery failed. Background tasks are paused. NZBrush will retry automatically.": "Falha ao recuperar a fila. As tarefas em segundo plano estão pausadas. O NZBrush tentará novamente automaticamente.",
+  "Queue repaired, but the download directory could not be scanned. Check its permissions and mount.": "A fila foi reparada, mas não foi possível verificar a pasta de downloads. Confira as permissões e a montagem.",
   "Queue repair completed": "Reparo da fila concluído",
   "Queue repair failed": "Falha no reparo da fila",
   "Restart NZBrush Daemon": "Reiniciar serviço NZBrush",

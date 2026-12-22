@@ -959,6 +959,8 @@
   "Benchmarking (8 MiB)...": "效能測試 (8 MiB)...",
   "Write {write} MiB/s · Read {read} MiB/s": "寫入 {write} MiB/s · 讀取 {read} MiB/s",
   "Disconnected idle NNTP sockets.": "斷開空閒 NNTP 套接字。",
+  "Queue recovery failed. Background tasks are paused. NZBrush will retry automatically.": "佇列還原失敗，背景工作已暫停。NZBrush 將自動重試。",
+  "Queue repaired, but the download directory could not be scanned. Check its permissions and mount.": "佇列已修復，但無法掃描下載目錄。請檢查目錄權限和掛載狀態。",
   "Queue repair completed": "佇列修復完成",
   "Queue repair failed": "佇列修復失敗",
   "Restart NZBrush Daemon": "重啟 NZBrush 服務",

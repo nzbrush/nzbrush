@@ -83,6 +83,9 @@
     const info = st.authInfo || {};
     const authed = st.authStatus === "authenticated";
 
+    const recovery = document.getElementById("queue-recovery-banner");
+    if (recovery) recovery.hidden = !(authed && (q?.startup_repair_pending ?? st.status?.startup_repair_pending));
+
     const qBadge = document.getElementById("nav-queue-count");
     if (qBadge) {
       const n = authed && q ? Number(q.noofslots_total ?? q.noofslots ?? 0) : 0;

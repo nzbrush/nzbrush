@@ -959,6 +959,8 @@
   "Benchmarking (8 MiB)...": "벤치마킹 (8 MiB)...",
   "Write {write} MiB/s · Read {read} MiB/s": "{write} MiB/s를 작성 · {read} MiB/s를 읽기",
   "Disconnected idle NNTP sockets.": "비활성 상태인 NNTP 소켓 연결 해제.",
+  "Queue recovery failed. Background tasks are paused. NZBrush will retry automatically.": "대기열 복구에 실패하여 백그라운드 작업을 일시 중지했습니다. NZBrush가 자동으로 다시 시도합니다.",
+  "Queue repaired, but the download directory could not be scanned. Check its permissions and mount.": "대기열을 복구했지만 다운로드 디렉터리를 검사하지 못했습니다. 권한과 마운트 상태를 확인하세요.",
   "Queue repair completed": "대기열 수리 완료",
   "Queue repair failed": "대기열 수리 실패",
   "Restart NZBrush Daemon": "NZBrush 서비스 다시 시작",

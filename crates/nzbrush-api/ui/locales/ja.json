@@ -959,6 +959,8 @@
   "Benchmarking (8 MiB)...": "ベンチマーク測定 (8 MiB)...",
   "Write {write} MiB/s · Read {read} MiB/s": "書き込み {write} MiB/s · 読み込み {read} MiB/s",
   "Disconnected idle NNTP sockets.": "無効なNNTPソケットが切断されました。",
+  "Queue recovery failed. Background tasks are paused. NZBrush will retry automatically.": "キューを復元できませんでした。バックグラウンド処理を一時停止し、NZBrush が自動で再試行します。",
+  "Queue repaired, but the download directory could not be scanned. Check its permissions and mount.": "キューは修復されましたが、ダウンロード先をスキャンできませんでした。アクセス権とマウント状態を確認してください。",
   "Queue repair completed": "キュー修復が完了",
   "Queue repair failed": "キュー修復に失敗",
   "Restart NZBrush Daemon": "NZBrushデーモンを再起動",

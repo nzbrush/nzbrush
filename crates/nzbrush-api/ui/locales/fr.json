@@ -959,6 +959,8 @@
   "Benchmarking (8 MiB)...": "Test de vitesse (8 MiB)...",
   "Write {write} MiB/s · Read {read} MiB/s": "Écriture {write} MiB/s · Lecture {read} MiB/s",
   "Disconnected idle NNTP sockets.": "Sockets NNTP inactifs déconnectés.",
+  "Queue recovery failed. Background tasks are paused. NZBrush will retry automatically.": "Échec de la restauration de la file. Les tâches en arrière-plan sont suspendues. NZBrush réessaiera automatiquement.",
+  "Queue repaired, but the download directory could not be scanned. Check its permissions and mount.": "File réparée, mais impossible de parcourir le dossier de téléchargement. Vérifiez les droits d’accès et le montage.",
   "Queue repair completed": "Réparation de la file d'attente terminée",
   "Queue repair failed": "Échec de la réparation de la file d'attente",
   "Restart NZBrush Daemon": "Redémarrer le démon NZBrush",

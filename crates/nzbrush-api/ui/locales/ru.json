@@ -959,6 +959,8 @@
   "Benchmarking (8 MiB)...": "Тест производительности (8 МиB)...",
   "Write {write} MiB/s · Read {read} MiB/s": "Запись {write} Мб/с · Чтение {read} Мб/с",
   "Disconnected idle NNTP sockets.": "Отсоединение пассивных сокетов NNTP.",
+  "Queue recovery failed. Background tasks are paused. NZBrush will retry automatically.": "Не удалось восстановить очередь. Фоновые задачи приостановлены. NZBrush автоматически повторит попытку.",
+  "Queue repaired, but the download directory could not be scanned. Check its permissions and mount.": "Очередь восстановлена, но каталог загрузок недоступен для сканирования. Проверьте права доступа и монтирование.",
   "Queue repair completed": "Восстановление очереди завершено",
   "Queue repair failed": "Восстановление очереди не удалось",
   "Restart NZBrush Daemon": "Перезапустить демон NZBrush",

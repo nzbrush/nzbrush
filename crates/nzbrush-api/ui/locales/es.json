@@ -959,6 +959,8 @@
   "Benchmarking (8 MiB)...": "Midiendo el rendimiento (8 MiB)…",
   "Write {write} MiB/s · Read {read} MiB/s": "Escribir {write} MiB/s · Leer {read} MiB/s",
   "Disconnected idle NNTP sockets.": "Sockets NNTP inactivos desconectados.",
+  "Queue recovery failed. Background tasks are paused. NZBrush will retry automatically.": "No se pudo recuperar la cola. Las tareas en segundo plano están en pausa. NZBrush volverá a intentarlo automáticamente.",
+  "Queue repaired, but the download directory could not be scanned. Check its permissions and mount.": "Se reparó la cola, pero no se pudo explorar el directorio de descargas. Comprueba los permisos y el montaje.",
   "Queue repair completed": "Reparación de la cola completada",
   "Queue repair failed": "Falló la reparación de la cola",
   "Restart NZBrush Daemon": "Reiniciar el demonio de NZBrush",

@@ -807,7 +807,9 @@
           selector: "#st-repair",
           onClick: async () => {
             const r = await APP.apiRequest("queue_repair", {}, { method: "POST" });
-            maintOut.innerHTML = r.ok
+            maintOut.innerHTML = r.ok && r.data.report?.orphan_scan_failed
+              ? `<div class="banner warn" role="status"><span>${esc(I18N.t("Queue repaired, but the download directory could not be scanned. Check its permissions and mount."))}</span></div>`
+              : r.ok
               ? `<div class="banner ok"><span>${esc(I18N.t("Queue repair completed"))}: ${esc(JSON.stringify(r.data.report))}</span></div>`
               : `<div class="banner danger"><span>${esc(I18N.t("Queue repair failed"))}: ${esc(r.error)}</span></div>`;
             await APP.refreshActiveView(true);

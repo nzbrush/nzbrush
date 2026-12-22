@@ -959,6 +959,8 @@
   "Benchmarking (8 MiB)...": "กำลังทดสอบความเร็ว (8 MiB)...",
   "Write {write} MiB/s · Read {read} MiB/s": "เขียน {write} MiB/s · อ่าน {read} MiB/s",
   "Disconnected idle NNTP sockets.": "ตัดการเชื่อมต่อซ็อกเก็ต NNTP ที่ว่างอยู่แล้ว",
+  "Queue recovery failed. Background tasks are paused. NZBrush will retry automatically.": "กู้คืนคิวไม่สำเร็จ งานเบื้องหลังหยุดชั่วคราว NZBrush จะลองอีกครั้งโดยอัตโนมัติ",
+  "Queue repaired, but the download directory could not be scanned. Check its permissions and mount.": "ซ่อมแซมคิวแล้ว แต่สแกนไดเรกทอรีดาวน์โหลดไม่ได้ โปรดตรวจสอบสิทธิ์และการเมานต์",
   "Queue repair completed": "ซ่อมแซมคิวเสร็จสิ้นแล้ว",
   "Queue repair failed": "ซ่อมแซมคิวไม่สำเร็จ",
   "Restart NZBrush Daemon": "รีสตาร์ตเซอร์วิส NZBrush",

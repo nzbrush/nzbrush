@@ -684,6 +684,7 @@ fn handle_queue_sync(
         "page_bytes_left": page_bytes_left,
         "mb": wire_mb(total_bytes),
         "mbleft": wire_mb(left_bytes),
+        "startup_repair_pending": engine.startup_repair_pending(),
         "noofslots": total_slots,
         "noofslots_total": total_unfiltered,
         "start": effective_start,
