@@ -586,7 +586,7 @@ pub struct NzbEngine {
     pub faults: Arc<FaultInjector>,
     pub notifier: Arc<Notifier>,
     http_scheduler: Arc<OriginHttpScheduler>,
-    watch_scanner: WatchScanner,
+    watch_scanner: Arc<WatchScanner>,
 
     /// Real async semaphore enforcing `max_open_file_handles`.
     open_handles_sem: Arc<Semaphore>,
@@ -699,7 +699,7 @@ pub struct NzbEngine {
     retry_gate: Mutex<HashSet<String>>,
     /// Serializes watch-folder scans across periodic ticks and manual `watched_now` calls
     /// so concurrent scanners never race on claim/clear_candidate/partial-container progress.
-    watch_scan_lock: tokio::sync::Mutex<()>,
+    watch_scan_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes automatic backup runs (scheduled ticks and manual `run_auto_backup_now`)
     /// and tracks scheduled failure backoff so backups and retention rotations never overlap
     /// or hammer disk on persistent failures.

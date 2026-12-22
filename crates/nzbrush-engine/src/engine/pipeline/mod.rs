@@ -947,7 +947,12 @@ impl NzbEngine {
                     (c.watch_dir.is_some(), c.watch_dir_scan_secs.max(1))
                 };
                 if has_watch {
-                    let _ = w_eng.scan_watch_dir(true).await;
+                    if w_eng.scan_watch_dir(true).await.is_err() {
+                        tracing::warn!(
+                            component = "watch",
+                            "Watch scan failed; retrying on next tick"
+                        );
+                    }
                     if w_eng.sleep_until_shutdown(Duration::from_secs(secs)).await {
                         break;
                     }

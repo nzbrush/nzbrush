@@ -321,7 +321,7 @@ impl NzbEngine {
             faults: Arc::new(FaultInjector::new()),
 
             http_scheduler,
-            watch_scanner: WatchScanner::new(),
+            watch_scanner: Arc::new(WatchScanner::new()),
             open_handles_sem,
             open_handles_capacity: AtomicUsize::new(initial_open_handles),
             startup_host,
@@ -386,7 +386,7 @@ impl NzbEngine {
             complete_dir_bench: Mutex::new(None),
             indexer_passwords: Mutex::new(HashMap::new()),
             retry_gate: Mutex::new(HashSet::new()),
-            watch_scan_lock: tokio::sync::Mutex::new(()),
+            watch_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
             auto_backup_lock: Mutex::new(admin::AutoBackupRunState::default()),
             restore_gate: RwLock::new(()),
             propagation_post_date_cache: Mutex::new(HashMap::new()),

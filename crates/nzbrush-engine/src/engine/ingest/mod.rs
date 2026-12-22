@@ -138,23 +138,27 @@ impl NzbEngine {
     /// Watch-folder variant of [`Self::add_nzb_bytes`] that tracks per-entry outcomes so partial
     /// transient failures or mid-container crashes inside multi-NZB containers retain progress and
     /// skip already-handled entries on retry instead of deleting the container or duplicating sibling jobs.
-    async fn add_nzb_bytes_for_watch<F>(
+    async fn add_nzb_bytes_for_watch<F, Fut>(
         &self,
         filename: &str,
-        raw: &[u8],
+        raw: Vec<u8>,
         opts: AddJobOptions,
         skip_entry_indices: &HashSet<usize>,
         mut on_entry_progress: F,
     ) -> Result<WatchContainerIngestOutcome>
     where
-        F: FnMut(&HashSet<usize>, bool),
+        F: FnMut(&HashSet<usize>, bool) -> Fut,
+        Fut: std::future::Future<Output = ()>,
     {
-        let entries = Self::extract_and_log_container_entries(
-            filename,
-            raw.len(),
-            &opts.source_kind,
-            || extract_nzbs_from_container(filename, raw),
-        )?;
+        let name = filename.to_owned();
+        let kind = opts.source_kind.clone();
+        let entries = tokio::task::spawn_blocking(move || {
+            Self::extract_and_log_container_entries(&name, raw.len(), &kind, || {
+                extract_nzbs_from_container_owned(&name, raw)
+            })
+        })
+        .await
+        .map_err(|_| NzbError::Storage("Watch extraction worker stopped".into()))??;
 
         let is_multi_entry = entries.len() > 1;
         let mut outcome = WatchContainerIngestOutcome {
@@ -187,7 +191,8 @@ impl NzbEngine {
                         on_entry_progress(
                             &outcome.completed_entry_indices,
                             !outcome.enqueued_ids.is_empty(),
-                        );
+                        )
+                        .await;
                     }
                 }
                 Err(e) => {
@@ -206,7 +211,8 @@ impl NzbEngine {
                             on_entry_progress(
                                 &outcome.completed_entry_indices,
                                 !outcome.enqueued_ids.is_empty(),
-                            );
+                            )
+                            .await;
                         }
                     } else {
                         outcome.transient_errors.push((entry.name, e));

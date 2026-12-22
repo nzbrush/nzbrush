@@ -6,7 +6,7 @@ use crate::indexer::{
 };
 use crate::origin_rate_limit::OriginKey;
 use crate::rss::{fetch_rss_feed_detailed_scheduled_tracked, ParsedRssEntry};
-use crate::watch::{WatchActiveClaimGuard, WatchClaimedRetry};
+use crate::watch::{WatchActiveClaimGuard, WatchClaimedRetry, WatchPersistence};
 use nzbrush_core::config::DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS;
 use nzbrush_core::state::IndexerApiQuotaReservation;
 use std::time::SystemTime;
@@ -125,7 +125,10 @@ impl NzbEngine {
         &self,
         require_two_pass_stability: bool,
     ) -> Result<WatchScanReport> {
-        let _watch_scan_guard = self.watch_scan_lock.lock().await;
+        let persistence = WatchPersistence::new(
+            self.store.clone(),
+            self.watch_scan_lock.clone().lock_owned().await,
+        );
         let mut report = WatchScanReport::default();
         if self.is_scan_paused() {
             return Ok(report);
@@ -140,20 +143,19 @@ impl NzbEngine {
         let Some(watch_dir) = directory else {
             return Ok(report);
         };
-        if watch_dir.is_dir() {
-            self.watch_scanner
-                .ensure_hydrated(&watch_dir, || self.store.list_watch_file_states());
-        }
-        let (candidates, skipped) =
-            self.watch_scanner
-                .discover_stable(&watch_dir, require_two_pass_stability, stable)?;
+        let (candidates, skipped) = persistence
+            .discover(
+                self.watch_scanner.clone(),
+                watch_dir,
+                require_two_pass_stability,
+                stable,
+            )
+            .await?;
         for pruned in self.watch_scanner.take_pruned_paths() {
-            let _ = self
-                .store
-                .delete_watch_file_state(&pruned.to_string_lossy());
+            persistence.remove(&pruned).await;
         }
         for relocated in self.watch_scanner.take_relocated_records() {
-            let _ = self.store.upsert_watch_file_state(&relocated);
+            persistence.save(relocated).await;
         }
         report.skipped_in_progress = skipped;
         let claimed_retries: Vec<(WatchClaimedRetry, WatchActiveClaimGuard<'_>)> = self
@@ -181,12 +183,11 @@ impl NzbEngine {
             if !retry.claim_path.exists() {
                 self.watch_scanner
                     .clear_partial_container_progress(&retry.claim_path);
-                let _ = self
-                    .store
-                    .delete_watch_file_state(&retry.claim_path.to_string_lossy());
+                persistence.remove(&retry.claim_path).await;
                 continue;
             }
             self.process_watch_target(
+                &persistence,
                 WatchIngestTarget::Claimed {
                     claim_path: retry.claim_path,
                     original_path: retry.original_path,
@@ -215,9 +216,7 @@ impl NzbEngine {
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     self.watch_scanner.clear_candidate(&cand.path);
-                    let _ = self
-                        .store
-                        .delete_watch_file_state(&cand.path.to_string_lossy());
+                    persistence.remove(&cand.path).await;
                     continue;
                 }
                 Err(e) => {
@@ -237,14 +236,20 @@ impl NzbEngine {
                     }
                 }
             };
-            self.process_watch_target(target, &mut report).await;
+            self.process_watch_target(&persistence, target, &mut report)
+                .await;
             drop(active_guard);
         }
 
         Ok(report)
     }
 
-    async fn process_watch_target(&self, target: WatchIngestTarget, report: &mut WatchScanReport) {
+    async fn process_watch_target(
+        &self,
+        persistence: &WatchPersistence,
+        target: WatchIngestTarget,
+        report: &mut WatchScanReport,
+    ) {
         let (read_path, original_path, filename, subdir_category, pre_read_meta, claimed_info) =
             match target {
                 WatchIngestTarget::Claimed {
@@ -288,9 +293,7 @@ impl NzbEngine {
             .watch_scanner
             .get_partial_container_progress(progress_key, pre_read_meta);
         for pruned in self.watch_scanner.take_pruned_paths() {
-            let _ = self
-                .store
-                .delete_watch_file_state(&pruned.to_string_lossy());
+            persistence.remove(&pruned).await;
         }
         if let Some((claim_path, false)) = &claimed_info {
             if !partial.completed_indices.is_empty() || partial.had_enqueued {
@@ -300,17 +303,15 @@ impl NzbEngine {
                     partial.completed_indices.clone(),
                     partial.had_enqueued,
                 ) {
-                    let _ = self.store.upsert_watch_file_state(&rec);
+                    persistence.save(rec).await;
                 }
                 self.watch_scanner
                     .clear_partial_container_progress(&original_path);
-                let _ = self
-                    .store
-                    .delete_watch_file_state(&original_path.to_string_lossy());
+                persistence.remove(&original_path).await;
             }
         }
 
-        let raw = match std::fs::read(&read_path) {
+        let raw = match tokio::fs::read(&read_path).await {
             Ok(b) => b,
             Err(e) => {
                 match &claimed_info {
@@ -318,22 +319,16 @@ impl NzbEngine {
                         if e.kind() == std::io::ErrorKind::NotFound {
                             self.watch_scanner
                                 .clear_partial_container_progress(claim_path);
-                            let _ = self
-                                .store
-                                .delete_watch_file_state(&claim_path.to_string_lossy());
+                            persistence.remove(claim_path).await;
                             if !*is_retry_claim {
                                 self.watch_scanner.clear_candidate(&original_path);
-                                let _ = self
-                                    .store
-                                    .delete_watch_file_state(&original_path.to_string_lossy());
+                                persistence.remove(&original_path).await;
                             }
                             return;
                         }
                         if !*is_retry_claim {
                             self.watch_scanner.clear_candidate(&original_path);
-                            let _ = self
-                                .store
-                                .delete_watch_file_state(&original_path.to_string_lossy());
+                            persistence.remove(&original_path).await;
                         }
                         if crate::watch::WatchScanner::restore_claim_if_unoccupied(
                             claim_path,
@@ -341,16 +336,14 @@ impl NzbEngine {
                         ) {
                             self.watch_scanner
                                 .clear_partial_container_progress(claim_path);
-                            let _ = self
-                                .store
-                                .delete_watch_file_state(&claim_path.to_string_lossy());
+                            persistence.remove(claim_path).await;
                             if let Some(rec) = self.watch_scanner.record_partial_container_progress(
                                 &original_path,
                                 pre_read_meta,
                                 partial.completed_indices,
                                 partial.had_enqueued,
                             ) {
-                                let _ = self.store.upsert_watch_file_state(&rec);
+                                persistence.save(rec).await;
                             }
                         } else {
                             if !*is_retry_claim {
@@ -362,7 +355,7 @@ impl NzbEngine {
                                         partial.had_enqueued,
                                     )
                                 {
-                                    let _ = self.store.upsert_watch_file_state(&rec);
+                                    persistence.save(rec).await;
                                 }
                             }
                             self.watch_scanner.record_claimed_retry(WatchClaimedRetry {
@@ -376,9 +369,7 @@ impl NzbEngine {
                     None => {
                         if e.kind() == std::io::ErrorKind::NotFound {
                             self.watch_scanner.clear_candidate(&original_path);
-                            let _ = self
-                                .store
-                                .delete_watch_file_state(&original_path.to_string_lossy());
+                            persistence.remove(&original_path).await;
                         } else {
                             self.watch_scanner
                                 .clear_candidate_keep_partial(&original_path);
@@ -409,17 +400,20 @@ impl NzbEngine {
         match self
             .add_nzb_bytes_for_watch(
                 &filename,
-                &raw,
+                raw,
                 opts,
                 &partial.completed_indices,
                 |completed_indices, batch_had_enqueued| {
-                    if let Some(rec) = self.watch_scanner.record_partial_container_progress(
+                    let record = self.watch_scanner.record_partial_container_progress(
                         &progress_persist_path,
                         pre_read_meta,
                         completed_indices.clone(),
                         initial_had_enqueued || batch_had_enqueued,
-                    ) {
-                        let _ = self.store.upsert_watch_file_state(&rec);
+                    );
+                    async move {
+                        if let Some(rec) = record {
+                            persistence.save(rec).await;
+                        }
                     }
                 },
             )
@@ -456,14 +450,10 @@ impl NzbEngine {
                     Some((claim_path, is_retry_claim)) => {
                         self.watch_scanner
                             .clear_partial_container_progress(&claim_path);
-                        let _ = self
-                            .store
-                            .delete_watch_file_state(&claim_path.to_string_lossy());
+                        persistence.remove(&claim_path).await;
                         if !is_retry_claim {
                             self.watch_scanner.clear_candidate(&original_path);
-                            let _ = self
-                                .store
-                                .delete_watch_file_state(&original_path.to_string_lossy());
+                            persistence.remove(&original_path).await;
                         }
                         if crate::watch::WatchScanner::restore_claim_if_unoccupied(
                             &claim_path,
@@ -475,7 +465,7 @@ impl NzbEngine {
                                 out.completed_entry_indices,
                                 had_enqueued,
                             ) {
-                                let _ = self.store.upsert_watch_file_state(&rec);
+                                persistence.save(rec).await;
                             }
                         } else {
                             if let Some(rec) = self.watch_scanner.record_partial_container_progress(
@@ -484,7 +474,7 @@ impl NzbEngine {
                                 out.completed_entry_indices,
                                 had_enqueued,
                             ) {
-                                let _ = self.store.upsert_watch_file_state(&rec);
+                                persistence.save(rec).await;
                             }
                             self.watch_scanner.record_claimed_retry(WatchClaimedRetry {
                                 claim_path,
@@ -496,16 +486,14 @@ impl NzbEngine {
                     }
                     None => {
                         self.watch_scanner.clear_candidate(&original_path);
-                        let _ = self
-                            .store
-                            .delete_watch_file_state(&original_path.to_string_lossy());
+                        persistence.remove(&original_path).await;
                         if let Some(rec) = self.watch_scanner.record_partial_container_progress(
                             &original_path,
                             pre_read_meta,
                             out.completed_entry_indices,
                             had_enqueued,
                         ) {
-                            let _ = self.store.upsert_watch_file_state(&rec);
+                            persistence.save(rec).await;
                         }
                     }
                 }
@@ -520,14 +508,10 @@ impl NzbEngine {
                     Some((claim_path, is_retry_claim)) => {
                         self.watch_scanner
                             .clear_partial_container_progress(&claim_path);
-                        let _ = self
-                            .store
-                            .delete_watch_file_state(&claim_path.to_string_lossy());
+                        persistence.remove(&claim_path).await;
                         if !is_retry_claim {
                             self.watch_scanner.clear_candidate(&original_path);
-                            let _ = self
-                                .store
-                                .delete_watch_file_state(&original_path.to_string_lossy());
+                            persistence.remove(&original_path).await;
                         }
                         match std::fs::remove_file(&claim_path) {
                             Ok(()) => true,
@@ -537,7 +521,7 @@ impl NzbEngine {
                                         .watch_scanner
                                         .record_ingested(&claim_path, pre_read_meta)
                                     {
-                                        let _ = self.store.upsert_watch_file_state(&rec);
+                                        persistence.save(rec).await;
                                     }
                                 }
                                 tracing::warn!(
@@ -558,9 +542,7 @@ impl NzbEngine {
                             match std::fs::remove_file(&original_path) {
                                 Ok(()) => {
                                     self.watch_scanner.clear_candidate(&original_path);
-                                    let _ = self
-                                        .store
-                                        .delete_watch_file_state(&original_path.to_string_lossy());
+                                    persistence.remove(&original_path).await;
                                     true
                                 }
                                 Err(rm_err) => {
@@ -568,7 +550,7 @@ impl NzbEngine {
                                         .watch_scanner
                                         .record_ingested(&original_path, pre_read_meta)
                                     {
-                                        let _ = self.store.upsert_watch_file_state(&rec);
+                                        persistence.save(rec).await;
                                     }
                                     tracing::warn!(
                                         component = "watch",
@@ -581,9 +563,7 @@ impl NzbEngine {
                             }
                         } else {
                             self.watch_scanner.clear_candidate(&original_path);
-                            let _ = self
-                                .store
-                                .delete_watch_file_state(&original_path.to_string_lossy());
+                            persistence.remove(&original_path).await;
                             tracing::info!(
                                 component = "watch",
                                 file = %safe_cand_filename,
@@ -617,29 +597,25 @@ impl NzbEngine {
                     Some((claim_path, is_retry_claim)) => {
                         self.watch_scanner
                             .clear_partial_container_progress(&claim_path);
-                        let _ = self
-                            .store
-                            .delete_watch_file_state(&claim_path.to_string_lossy());
+                        persistence.remove(&claim_path).await;
                         if crate::watch::WatchScanner::restore_claim_if_unoccupied(
                             &claim_path,
                             &original_path,
                         ) {
                             if let Some(rec) = self.watch_scanner.record_rejected(&original_path) {
-                                let _ = self.store.upsert_watch_file_state(&rec);
+                                persistence.save(rec).await;
                             }
                         } else {
                             let _ = std::fs::remove_file(&claim_path);
                             if !is_retry_claim {
                                 self.watch_scanner.clear_candidate(&original_path);
-                                let _ = self
-                                    .store
-                                    .delete_watch_file_state(&original_path.to_string_lossy());
+                                persistence.remove(&original_path).await;
                             }
                         }
                     }
                     None => {
                         if let Some(rec) = self.watch_scanner.record_rejected(&original_path) {
-                            let _ = self.store.upsert_watch_file_state(&rec);
+                            persistence.save(rec).await;
                         }
                     }
                 }
@@ -658,9 +634,7 @@ impl NzbEngine {
                     Some((claim_path, is_retry_claim)) => {
                         self.watch_scanner
                             .clear_partial_container_progress(&claim_path);
-                        let _ = self
-                            .store
-                            .delete_watch_file_state(&claim_path.to_string_lossy());
+                        persistence.remove(&claim_path).await;
                         if permanent {
                             if crate::watch::WatchScanner::restore_claim_if_unoccupied(
                                 &claim_path,
@@ -669,23 +643,19 @@ impl NzbEngine {
                                 if let Some(rec) =
                                     self.watch_scanner.record_rejected(&original_path)
                                 {
-                                    let _ = self.store.upsert_watch_file_state(&rec);
+                                    persistence.save(rec).await;
                                 }
                             } else {
                                 let _ = std::fs::remove_file(&claim_path);
                                 if !is_retry_claim {
                                     self.watch_scanner.clear_candidate(&original_path);
-                                    let _ = self
-                                        .store
-                                        .delete_watch_file_state(&original_path.to_string_lossy());
+                                    persistence.remove(&original_path).await;
                                 }
                             }
                         } else {
                             if !is_retry_claim {
                                 self.watch_scanner.clear_candidate(&original_path);
-                                let _ = self
-                                    .store
-                                    .delete_watch_file_state(&original_path.to_string_lossy());
+                                persistence.remove(&original_path).await;
                             }
                             if crate::watch::WatchScanner::restore_claim_if_unoccupied(
                                 &claim_path,
@@ -699,7 +669,7 @@ impl NzbEngine {
                                         partial.had_enqueued,
                                     )
                                 {
-                                    let _ = self.store.upsert_watch_file_state(&rec);
+                                    persistence.save(rec).await;
                                 }
                             } else {
                                 if let Some(rec) =
@@ -710,7 +680,7 @@ impl NzbEngine {
                                         partial.had_enqueued,
                                     )
                                 {
-                                    let _ = self.store.upsert_watch_file_state(&rec);
+                                    persistence.save(rec).await;
                                 }
                                 self.watch_scanner.record_claimed_retry(WatchClaimedRetry {
                                     claim_path,
@@ -724,7 +694,7 @@ impl NzbEngine {
                     None => {
                         if permanent {
                             if let Some(rec) = self.watch_scanner.record_rejected(&original_path) {
-                                let _ = self.store.upsert_watch_file_state(&rec);
+                                persistence.save(rec).await;
                             }
                         } else {
                             self.watch_scanner

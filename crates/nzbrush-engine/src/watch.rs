@@ -1,11 +1,77 @@
 use crate::http_client::has_nzb_or_container_ext;
-use nzbrush_core::error::Result;
+use nzbrush_core::error::{NzbError, Result};
+use nzbrush_core::state::StateStore;
 use nzbrush_core::state::WatchFileStateRecord;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// Blocking writes cannot be cancelled. Keep the scan serialized even if the
+// initiating HTTP request disappears while SQLite is waiting for a writer.
+pub(crate) struct WatchPersistence {
+    store: Arc<StateStore>,
+    guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+}
+impl WatchPersistence {
+    pub(crate) fn new(store: Arc<StateStore>, guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self {
+            store,
+            guard: Arc::new(guard),
+        }
+    }
+
+    pub(crate) async fn discover(
+        &self,
+        scanner: Arc<WatchScanner>,
+        watch_dir: PathBuf,
+        require_two_pass_stability: bool,
+        stable: std::time::Duration,
+    ) -> Result<(Vec<WatchCandidate>, Vec<PathBuf>)> {
+        let store = self.store.clone();
+        let guard = self.guard.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if watch_dir.is_dir() {
+                scanner.ensure_hydrated(&watch_dir, || store.list_watch_file_states());
+            }
+            scanner.discover_stable(&watch_dir, require_two_pass_stability, stable)
+        })
+        .await
+        .map_err(|_| NzbError::Storage("Watch discovery worker stopped".into()))?
+    }
+
+    async fn write(&self, op: impl FnOnce(&StateStore) -> Result<()> + Send + 'static) {
+        let store = self.store.clone();
+        let guard = self.guard.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                op(&store)
+            })
+            .await,
+            Ok(Ok(()))
+        ) {
+            tracing::error!(
+                component = "watch",
+                "Could not persist watch progress; a restart may replay entries"
+            );
+        }
+    }
+
+    pub(crate) async fn save(&self, record: WatchFileStateRecord) {
+        self.write(move |store| store.upsert_watch_file_state(&record))
+            .await;
+    }
+
+    pub(crate) async fn remove(&self, path: &Path) {
+        let key = path.to_string_lossy().into_owned();
+        self.write(move |store| store.delete_watch_file_state(&key))
+            .await;
+    }
+}
 
 /// Candidate file discovered in watch directory.
 #[derive(Debug, Clone)]
