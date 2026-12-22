@@ -1018,6 +1018,10 @@ impl AdaptivePipelineController {
     /// so pipelined socket depth never underestimates [`Self::per_conn_bps_ewma`], and contiguous
     /// window boundaries never inflate [`Self::bytes_per_sec_ewma`].
     pub fn record_command_sample(&self, sample: CommandMetricsSample) {
+        self.record_command_sample_at(sample, Instant::now());
+    }
+
+    pub(super) fn record_command_sample_at(&self, sample: CommandMetricsSample, now: Instant) {
         let articles = sample.batch_len.max(1);
         let sojourn_us = (sample.sojourn.as_micros().min(u64::MAX as u128) as u64).max(1);
         let service_us = sample
@@ -1047,7 +1051,6 @@ impl AdaptivePipelineController {
         self.consecutive_healthy_batches
             .fetch_add(1, Ordering::Relaxed);
 
-        let now = Instant::now();
         let est_transfer_start = sample
             .service_time
             .and_then(|svc| now.checked_sub(svc))

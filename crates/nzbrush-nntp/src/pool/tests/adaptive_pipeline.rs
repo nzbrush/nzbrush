@@ -1319,27 +1319,30 @@ fn high_bdp_fast_start_ramps_faster_than_low_rtt_within_bounds() {
 
 #[test]
 fn adaptive_pipeline_diminishing_returns_plateau_holds_depth() {
-    fn record_window(
-        ctrl: &AdaptivePipelineController,
-        articles: usize,
-        sleep_ms: u64,
-        wire_bytes: u64,
-        sojourn_ms: u64,
-    ) {
+    // Advance the sample clock by service time, independently of runner scheduling.
+    let mut now = Instant::now();
+    let mut record_window = |ctrl: &AdaptivePipelineController,
+                             articles: usize,
+                             sleep_ms: u64,
+                             wire_bytes: u64,
+                             sojourn_ms: u64| {
         for _ in 0..articles {
-            nzbrush_test_support::blocking_latency(Duration::from_millis(sleep_ms));
+            now += Duration::from_millis(sleep_ms);
 
-            ctrl.record_command_sample(crate::pool::CommandMetricsSample {
-                batch_len: 1,
-                wire_bytes,
-                sojourn: Duration::from_millis(sojourn_ms),
-                service_time: Some(Duration::from_millis(sleep_ms)),
-                first_byte_rtt: Some(Duration::from_millis(30)),
-                active_workers: 1,
-                queue_has_backlog: true,
-            });
+            ctrl.record_command_sample_at(
+                crate::pool::CommandMetricsSample {
+                    batch_len: 1,
+                    wire_bytes,
+                    sojourn: Duration::from_millis(sojourn_ms),
+                    service_time: Some(Duration::from_millis(sleep_ms)),
+                    first_byte_rtt: Some(Duration::from_millis(30)),
+                    active_workers: 1,
+                    queue_has_backlog: true,
+                },
+                now,
+            );
         }
-    }
+    };
 
     // After a failed +2 ramp, return to the depth that supplied the healthy
     // baseline. Every sixth window still probes +1, but a failed probe never sticks.
