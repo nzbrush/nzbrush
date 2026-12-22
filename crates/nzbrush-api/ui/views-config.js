@@ -78,7 +78,7 @@
 
   async function saveMiscPair(keyword, value) {
     const res = await APP.apiRequest("set_config", { section: "misc", keyword, value }, { method: "POST" });
-    if (!res.ok) APP.showToast(I18N.t("Failed to save {key}: {error}", { key: res.data?.keyword || keyword, error: res.error }), "danger", true);
+    if (!res.ok) APP.showToast(I18N.t("Could not save settings: {error}", { error: res.error }), "danger", true);
     return res;
   }
 
@@ -237,8 +237,8 @@
             ${uiField({ id: "g-host", param: hostOverridden ? undefined : "host", disabled: hostOverridden, trim: true, label: hostOverridden ? I18N.t("Listen Host (CLI/env override)") : I18N.t("Listen Host (Restart required)"), value: m.host || "127.0.0.1" })}
             ${uiField({ id: "g-port", param: portOverridden ? undefined : "port", disabled: portOverridden, trim: true, type: "number", min: 1, max: 65535, label: portOverridden ? I18N.t("Listen Port (CLI/env override)") : I18N.t("Listen Port (Restart required)"), value: m.port || 8080 })}
             ${uiField({ id: "g-urlbase", param: "url_base", trim: true, label: I18N.t("URL Base Prefix (Restart required)"), value: m.url_base || "", placeholder: "/nzbrush" })}
-            ${uiSelect({ id: "g-exposure", param: "inet_exposure", label: `${I18N.t("External Access (inet_exposure)")} · ${settingTiming("hot")}`, options: exposureOptions(), selected: Number(m.inet_exposure ?? 5) })}
-            ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: `${I18N.t("Max Line Speed (bandwidth_max, e.g. 100M)")} · ${settingTiming("hot")}`, value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
+            ${uiSelect({ id: "g-exposure", param: "inet_exposure", label: `${I18N.t("External Access")} · ${settingTiming("hot")}`, options: exposureOptions(), selected: Number(m.inet_exposure ?? 5) })}
+            ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: `${I18N.t("Max Line Speed (e.g. 100M)")} · ${settingTiming("hot")}`, value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
             ${m.local_ranges ? uiField({ id: "g-local_ranges", param: "local_ranges", trim: true, label: listLabel(I18N.t("Local IPs or CIDRs (replaces private network defaults)"), "hot"), value: m.local_ranges.join(", ") }) : ""}
             ${m.host_whitelist ? uiField({ id: "g-host_whitelist", param: "host_whitelist", trim: true, label: listLabel(I18N.t("Allowed hosts (include your current host, omit ports)"), "hot"), value: m.host_whitelist.join(", ") }) : ""}
             ${m.selftest_host != null ? `<div class="stack">
@@ -267,7 +267,7 @@
           ${m.x_frame_options != null ? uiCheck({ id: "g-x_frame_options", param: "x_frame_options", label: I18N.t("Restrict embedding to this site and trusted origins. Turning this off allows any site to frame the UI."), checked: !!m.x_frame_options }) : ""}
           ${m.ipv6_staging != null ? uiCheck({ id: "g-ipv6_staging", param: "ipv6_staging", label: I18N.t("Allow direct speed tests (up to 16 MiB each for IPv4 and IPv6)"), checked:!!m.ipv6_staging }) : ""}
           ${uiCheck({ id: "g-tray_icon", param: "tray_icon", checked: !!m.tray_icon, label: I18N.t("Show desktop tray icon after restart (Linux requires yad)") })}
-          ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}
+          ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))}` })}
           ${cliOverridden.size > 0 ? `<div class="muted" id="g-cli-override-note">${esc(I18N.t("CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.", { fields: Array.from(cliOverridden).join(", ") }))}</div>` : ""}
           <div class="muted">${esc(I18N.t("Effective reconnect URL after network change:"))} <code class="mono" id="g-reconnect-preview">${esc(reconnectUrl)}</code></div>
           <div class="row"><button type="submit">${esc(I18N.t("save"))}</button></div>
@@ -410,7 +410,7 @@
         followLanguage();
       },
       okMsg: "General settings saved.",
-      restartMsg: "General settings saved. Network changes (host/port/url_base) require a daemon restart to take effect.",
+      restartMsg: "General settings saved. Network changes require a daemon restart to take effect.",
     });
 
     bindClientKeys(m, backupPermAttrs, confirmChange, invalidateHash);
@@ -580,7 +580,7 @@
         const isStateDb = f.kind === "state_db" || String(f.filename || "").endsWith(".db");
         const kindLabel = isStateDb ? I18N.t("State DB") : I18N.t("Config TOML");
         const restoreBtn = isStateDb
-          ? ` <button type="button" class="warn sm" data-ab-restore="${esc(f.filename)}"${canWriteConfig ? "" : " disabled"}${reason ? ` title="${esc(reason)}"` : ""}>${esc(I18N.t("Restore"))}</button>`
+          ? ` <button type="button" class="warn sm" data-ab-restore="${esc(f.filename)}"${canWriteConfig ? "" : " disabled"}${reason ? ` title="${esc(reason)}"` : ""}>${esc(I18N.t("Restore State DB Backup"))}</button>`
           : "";
         return `<tr><td class="col-job mono" data-label="${esc(I18N.t("Filename"))}">${esc(f.filename)}</td><td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(kindLabel)}</span></td><td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.size_bytes || 0))}</td><td data-label="${esc(I18N.t("Modified"))}">${esc(I18N.formatTimestamp(f.modified_at))}</td><td class="col-actions" data-label="${esc(I18N.t("Actions"))}"><button type="button" class="secondary sm" data-ab-download="${esc(f.filename)}">${esc(I18N.t("Download"))}</button>${restoreBtn}</td></tr>`;
       });
@@ -795,7 +795,7 @@
       const previewHost = bodyEl.querySelector("[data-restore-preview]");
       const confirmBtnId = "btn-confirm-restore-uploaded-db";
       APP.openModal({
-        title: I18N.t("Restore State DB Backup"),
+        title: I18N.t("Upload & Restore .db"),
         bodyEl,
         triggerEl: uploadRestoreBtn,
         actions: [
@@ -858,14 +858,14 @@
   function renderFolders(host, cfg, lockBanner) {
     const m = cfg.misc || {};
     const fields = [
-      ["f-download", "download_dir", I18N.t("Temporary Download Folder (download_dir)"), m.download_dir || ""],
-      ["f-complete", "complete_dir", I18N.t("Completed Download Folder (complete_dir)"), m.complete_dir || ""],
+      ["f-download", "download_dir", I18N.t("Temporary Download Folder"), m.download_dir || ""],
+      ["f-complete", "complete_dir", I18N.t("Completed Download Folder"), m.complete_dir || ""],
       ...(m.backup_dir == null ? [] : [["f-snapshots", "backup_dir", I18N.t("Private backup folder (absolute path, Unix mode 0700)"), m.backup_dir]]),
       ["f-log", "log_dir", I18N.t("Log folder (blank for default)"), m.log_dir || ""],
-      ["f-admin", "admin_dir", I18N.t("Admin / State Folder (admin_dir)"), m.admin_dir || ""],
-      ["f-watch", "dirscan_dir", I18N.t("Watched Folder (watch_dir)"), m.dirscan_dir || ""],
-      ["f-script", "script_dir", I18N.t("Scripts Folder (script_dir)"), m.script_dir || ""],
-      ["f-backup", "nzb_backup_dir", I18N.t("NZB Backup Folder (nzb_backup_dir)"), m.nzb_backup_dir || ""],
+      ["f-admin", "admin_dir", I18N.t("Admin / State Folder"), m.admin_dir || ""],
+      ["f-watch", "dirscan_dir", I18N.t("Watched Folder"), m.dirscan_dir || ""],
+      ["f-script", "script_dir", I18N.t("Scripts Folder"), m.script_dir || ""],
+      ["f-backup", "nzb_backup_dir", I18N.t("NZB Backup Folder"), m.nzb_backup_dir || ""],
       ["f-pwfile", "password_file", I18N.t("Password Dictionary File (optional)"), m.password_file || "", true],
     ];
     host.innerHTML = `
@@ -954,7 +954,7 @@
           <div class="card stack">
             <h2>${esc(I18N.t("Encrypted archives, file extensions and duplicate jobs"))}</h2>
             ${timingBadge("next_use")}
-            ${uiSelect({ id: "sw-pwrar", param: "pause_on_pwrar", label: I18N.t("Encrypted Archive Policy (pause_on_pwrar)"), options: [[0, I18N.t("0 - Ignore / try anyway")], [1, I18N.t("1 - Pause job")], [2, I18N.t("2 - Abort / fail job")]], selected: Number(m.pause_on_pwrar || 0) })}
+            ${uiSelect({ id: "sw-pwrar", param: "pause_on_pwrar", label: I18N.t("Encrypted Archive Policy"), options: [[0, I18N.t("0 - Ignore / try anyway")], [1, I18N.t("1 - Pause job")], [2, I18N.t("2 - Abort / fail job")]], selected: Number(m.pause_on_pwrar || 0) })}
             ${uiField({ id: "sw-unwext", param: "unwanted_extensions", label: listLabel(I18N.t("File extensions to check")), value: (m.unwanted_extensions || []).join(", "), placeholder: "exe, scr, vbs" })}
             ${uiCheck({ id: "sw-extension_allowlist", param: "extension_allowlist", checked: !!m.extension_allowlist, label: I18N.t("Allow only listed extensions (files without an extension are allowed)") })}
             <div class="muted">${esc(I18N.t("Checks NZB filenames and final outputs. Only list archive and PAR2 extensions if you keep these files. An empty allowlist blocks all extensions."))}</div>
@@ -1065,6 +1065,7 @@
     const grouped = new Set(groups.flatMap(([, keys]) => keys));
     groups.push([I18N.t("Other settings"), items.map(it => it.key).filter(key => !grouped.has(key))]);
     const byKey = new Map(items.map(it => [it.key, it]));
+    const settingLabel = it => it.type === "session_lifetime" ? I18N.t("Login duration") : it.key;
     const profiles = [["auto", I18N.t("Automatic")], ["ssd", "SSD"], ["hdd", "HDD"]];
     const strategies = [
       ["serial", I18N.t("Serial (1 job)")],
@@ -1086,7 +1087,7 @@
       return (it.type === "profile" ? I18N.t("Storage type") : I18N.t("Effective limit")) + " · " + it.effective;
     };
     function inputFor(it) {
-      const attrs = `aria-label="${esc(I18N.message(it.description))}" data-spec-input="${esc(it.key)}" ${locked ? "disabled" : ""}`;
+      const attrs = `aria-label="${esc(I18N.message(it.description))}" data-spec-input="${esc(it.key)}" aria-describedby="spec-info-${esc(it.key)}" ${locked ? "disabled" : ""}`;
       if (it.type === "boolean") return `<select ${attrs}>${uiOptions(boolOptions, Number(it.current))}</select>`;
       if (it.type === "session_lifetime") return `<select ${attrs}>${uiOptions(lifetimes, it.current)}</select>`;
       if (it.type === "strategy") return `<select ${attrs}>${uiOptions(strategies, it.current)}</select>`;
@@ -1118,14 +1119,17 @@
           headers: [I18N.t("Setting"), I18N.t("Type / Timing"), I18N.t("Current Value"), I18N.t("Default"), I18N.t("Actions")],
           rows: settings.map(
             (it) => `
-            <tr data-nondefault="${!it.is_default}" data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))} ${esc(title)}">
-              <td data-label="${esc(I18N.t("Setting"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> <span class="pill info" data-spec-badge ${it.is_default ? "hidden" : ""}>${esc(I18N.t("Non-default"))}</span></div><div class="muted">${esc(I18N.message(it.description))}</div></td>
-              <td data-label="${esc(I18N.t("Type / Timing"))}"><span class="pill">${esc(types.get(it.type) ?? it.type)}</span> <span class="pill setting-timing ${it.effect?.startsWith("restart") ? "info" : ""}">${esc(settingTiming(it.effect))}</span></td>
-              <td data-label="${esc(I18N.t("Current Value"))}">
-                ${inputFor(it)}
-                ${it.range ? `<div class="muted">${it.range[0]}–${it.range[1]}</div>` : ""}
+            <tr data-nondefault="${!it.is_default}" data-spec-row="${esc(it.key)} ${esc(settingLabel(it))} ${esc(I18N.message(it.description))} ${esc(title)}">
+              <td data-label="${esc(I18N.t("Setting"))}" class="col-job"><div class="mono"><strong>${esc(settingLabel(it))}</strong> <span class="pill info" data-spec-badge ${it.is_default ? "hidden" : ""}>${esc(I18N.t("Non-default"))}</span></div><div class="muted">${esc(I18N.message(it.description))}</div>
                 <div class="muted" data-spec-effective>${esc(effective(it))}</div>
               </td>
+              <td data-label="${esc(I18N.t("Type / Timing"))}">
+                <div class="spec-meta" id="spec-info-${esc(it.key)}">
+                  <span class="pill">${esc(types.get(it.type) ?? it.type)}${it.range ? ` <span class="spec-range">${esc(it.range[0])}–${esc(it.range[1])}</span>` : ""}</span>
+                  <span class="pill setting-timing ${it.effect?.startsWith("restart") ? "info" : ""}">${esc(settingTiming(it.effect))}</span>
+                </div>
+              </td>
+              <td data-label="${esc(I18N.t("Current Value"))}">${inputFor(it)}</td>
               <td data-label="${esc(I18N.t("Default"))}" class="mono">${esc(defaultLabel(it.default, it))}</td>
               <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
@@ -1183,7 +1187,8 @@
           else revealError(markFieldError(input, result.error || I18N.t("Error")));
           return;
         }
-        const message = reset ? I18N.t("Restored default for {key}", { key }) : `${key} · ${I18N.t("Saved")}`;
+        const message = reset ? I18N.t("Default restored")
+          : key === "web_session_lifetime" ? I18N.t("Login duration saved") : I18N.t("Saved");
         APP.showToast(`${message} · ${settingTiming(result.data.effect)}`, "ok");
         const previous = APP.state.specialMeta;
         APP.formSaved?.(row);
@@ -1197,7 +1202,7 @@
         input.value = current.type === "boolean" ? String(Number(current.current)) : current.current ?? "";
         // Storage and pipeline defaults also determine the limits shown on sibling rows.
         for (const item of APP.state.specialMeta) {
-          const hint = host.querySelector(`[data-spec-input="${item.key}"]`)?.closest?.("td")?.querySelector("[data-spec-effective]");
+          const hint = host.querySelector(`[data-spec-input="${item.key}"]`)?.closest?.("[data-spec-row]")?.querySelector("[data-spec-effective]");
           if (hint) hint.textContent = effective(item);
         }
         row.dataset.nondefault = String(!current.is_default);
@@ -1268,7 +1273,7 @@
       </div>
       <div class="card stack">
         <h2>${esc(I18N.t("Interface Preferences"))}</h2>
-        <p class="muted">${esc(I18N.t("Changes apply immediately in this browser. You can also save or load shared preferences on the server."))} <code>admin_dir/ui_prefs.json</code></p>
+        <p class="muted">${esc(I18N.t("Changes apply immediately in this browser. You can also save or load shared preferences on the server."))}</p>
         <div class="grid-3">
           ${selects.map((f) => uiSelect({ id: f.id, label: f.label, options: f.options, selected: f.num ? Number(prefs[f.key]) : prefs[f.key] })).join("")}
         </div>
@@ -1284,7 +1289,7 @@
     `;
     mountServerAppearance(cfg);
     APP.bindActionButtons(host, [
-      { selector: "#pref-save-global", mode: "set_ui_prefs", params: () => ({ prefs: JSON.stringify(window.NZB_PREFS.get()) }), refresh: false, okMsg: I18N.t("Saved UI preferences to server (admin_dir/ui_prefs.json).") },
+      { selector: "#pref-save-global", mode: "set_ui_prefs", params: () => ({ prefs: JSON.stringify(window.NZB_PREFS.get()) }), refresh: false, okMsg: I18N.t("Saved UI preferences to server.") },
       {
         selector: "#pref-load-global",
         onClick: async () => {
@@ -1366,14 +1371,19 @@
     const canWriteConfig = auth.can_write_config !== false && !configLocked;
     const lockBanner =
       auth.config_lock
-        ? `<div class="banner warn"><span><strong>${esc(I18N.t("Configuration Locked:"))}</strong> <code>config_lock</code> ${esc(I18N.t("is enabled. Write operations will return HTTP 403 until unlocked in config."))}</span></div>`
+        ? `<div class="banner warn"><span><strong>${esc(I18N.t("Configuration Locked:"))}</strong> ${esc(I18N.t("Prevent configuration changes via the API or Web UI"))}</span></div>`
         : "";
     const pendingRestart = !!cfg.misc?.pending_restart;
     const pendingRestartFields = Array.isArray(cfg.misc?.pending_restart_fields)
       ? cfg.misc.pending_restart_fields
       : [];
+    const restartLabels = {
+      host: I18N.t("Host"), port: I18N.t("Port"), https: "HTTPS",
+      ipv6_hosting: "IPv4 / IPv6", tray_icon: I18N.t("Show desktop tray icon after restart (Linux requires yad)"),
+      url_base: I18N.t("URL Base Prefix (Restart required)"),
+    };
     const restartBanner = pendingRestart
-      ? `<div class="banner warn" id="cfg-pending-restart-banner" role="status"><span>${esc(I18N.t("Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.", { fields: pendingRestartFields.join(", ") }))}</span><button type="button" class="secondary caution sm" id="btn-cfg-pending-restart"${configLocked ? " disabled" : ""}>${esc(I18N.t("Restart Daemon"))}</button></div>`
+      ? `<div class="banner warn" id="cfg-pending-restart-banner" role="status"><span>${esc(I18N.t("Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.", { fields: pendingRestartFields.map(key => restartLabels[key] || I18N.t("Configuration")).join(", ") }))}</span><button type="button" class="secondary caution sm" id="btn-cfg-pending-restart"${configLocked ? " disabled" : ""}>${esc(I18N.t("Restart Daemon"))}</button></div>`
       : "";
     const topBanners = lockBanner + restartBanner;
 
@@ -1433,7 +1443,7 @@
           if (next.origin !== window.location.origin) nextAddress = next.href;
         }
         APP.openModal({
-          title: I18N.t("Restart NZBrush Daemon"),
+          title: I18N.t("Restart Daemon"),
           bodyEl: nextAddress ? I18N.t("Effective reconnect URL after network change:") + " " + nextAddress : I18N.t("Restart NZBrush now? Downloads will pause and progress will be saved. This page will reconnect automatically."),
           triggerEl: restartBtn,
           actions: [

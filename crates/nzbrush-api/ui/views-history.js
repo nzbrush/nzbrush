@@ -45,12 +45,11 @@
       return;
     }
     forgetHistoryItem(id);
-    const targetName = item ? item.name : id;
-    const targetId = (res.data && res.data.nzo_id) || id;
+    const targetName = item?.name || I18N.t("Job");
     APP.showToast(
       postprocOnly
-        ? I18N.t("Re-running post-processing for “{name}” (ID: {id})", { name: targetName, id: targetId })
-        : I18N.t("Retrying “{name}” (ID: {id})", { name: targetName, id: targetId }),
+        ? I18N.t("Re-running post-processing for “{name}”", { name: targetName })
+        : I18N.t("Retrying “{name}”", { name: targetName }),
       "ok"
     );
     if (APP.getIdentitySeq() !== reqIdentitySeq) return;
@@ -61,10 +60,18 @@
     return item.has_timeline ? `<button type="button" class="secondary sm" data-h-act="timeline" data-id="${esc(item.nzo_id)}">${esc(I18N.t("Download timeline"))}</button>` : "";
   }
 
+  function sessionSpeed(tail) {
+    return tail?.session_ms > 0 && tail.session_bytes != null
+      ? tail.session_bytes * 1000 / tail.session_ms : null;
+  }
+
   function historyTimings(item, isActive) {
     const duration = value => value == null ? "—" : I18N.formatDuration(value);
     const t = item.stage_timings || {};
     const download = t.download_secs || item.download_time;
+    const measured = sessionSpeed(item.perf_telemetry?.tail);
+    const average = measured ?? (item.status === "Completed" && download > 0 && item.bytes > 0
+      ? item.bytes / download : null);
     const stages = [
       [I18N.t("Download"), download],
       [I18N.t("Verify"), t.verify_secs],
@@ -74,6 +81,7 @@
       [I18N.t("Script"), t.script_secs],
     ].filter(([, secs]) => Number.isFinite(secs) && secs > 0);
     const fields = [
+      [I18N.t("Average speed"), average == null ? "—" : I18N.formatSpeed(average)],
       [I18N.t("Post-processing"), duration(item.postproc_time)],
       [item.time_added_estimated ? I18N.t("Added (estimated):") : I18N.t("Added at"), item.time_added ? I18N.formatTimestamp(item.time_added) : "—"],
       [I18N.t("Completed:"), !isActive && item.completed ? I18N.formatTimestamp(item.completed) : "—"],
@@ -120,9 +128,7 @@
       metric(I18N.t("Size"), (_, __, item) => item.bytes, n => I18N.formatBytes(n));
       metric(I18N.t("Download"), (_, __, item) => item.download_time, n => I18N.formatDuration(n));
     }
-    metric(I18N.t("Average speed (last session)"), (_, t) =>
-      t.session_ms > 0 && t.session_bytes != null ? t.session_bytes * 1000 / t.session_ms : null,
-      n => I18N.formatSpeed(n));
+    metric(I18N.t("Average speed (last session)"), (_, t) => sessionSpeed(t), n => I18N.formatSpeed(n));
     metric(I18N.t("perfWall"), p => p.last_article_received_ms != null ? p.time_to_complete_wall_ms : null);
     metric(I18N.t("postProcessing"), p => p.postproc_total_ms);
     metric(I18N.t("perfPercent"), (_, t) => t.last_1pct_ms);
@@ -157,7 +163,7 @@
     metric(I18N.t("Script"), p => p.script_ms);
     if (!rows.length) return "";
     const head = compare ? `<div><dt>${esc(I18N.t("Completed"))}</dt>${items.map(item =>
-      `<dd><strong>${esc(item.name)}</strong><br>${esc(I18N.formatTimestamp(item.completed))}</dd>`).join("")}</div>` : "";
+      `<dd><strong>${esc(I18N.jobText(item.name))}</strong><br>${esc(I18N.formatTimestamp(item.completed))}</dd>`).join("")}</div>` : "";
     return `<details class="history-perf${compare ? " paired" : ""}" data-history-section="perf:${esc(items[0].nzo_id)}">
       <summary>${esc(I18N.t(compare ? "perfCompare" : "perfTitle"))}</summary>
       <p class="muted">${esc(I18N.t("perfNote"))} ${esc(I18N.t("P95 means 95% of measured times were at or below this value. Data from hedged requests includes copies that finished first."))}</p>
@@ -297,7 +303,7 @@
               let detailRow = "";
               if (expanded) {
                 const stages = (item.stage_log || [])
-                  .map(sl => `<li><strong>${esc(sl.name)}</strong><div>${(sl.actions || []).map(action => `<div>${esc(action)}</div>`).join("")}</div></li>`)
+                  .map(sl => `<li><strong>${esc(sl.name)}</strong><div>${(sl.actions || []).map(action => `<div>${esc(I18N.jobText(action))}</div>`).join("")}</div></li>`)
                   .join("");
                 const slCache = st.scriptLogCache.get(item.nzo_id);
                 let scriptHtml = `<div class="muted">${esc(I18N.t("Loading script log..."))}</div>`;
@@ -316,11 +322,15 @@
                         <div class="history-tools">
                           <button type="button" class="secondary sm" data-copy-scriptlog="${esc(item.nzo_id)}">${esc(I18N.t("Copy Log"))}</button>
                         </div>
-                        <pre class="log-box" data-scriptlog-pre="${esc(item.nzo_id)}">${esc(entriesText)}</pre>
+                        <pre class="log-box" data-scriptlog-pre="${esc(item.nzo_id)}">${esc(I18N.jobText(entriesText))}</pre>
                       </details>
                     `;
                   }
                 }
+                const diagnose = isFailed && !isActive
+                  ? `<button type="button" class="secondary sm" data-h-act="inspect" data-id="${esc(item.nzo_id)}">${esc(inspectLabel(item))}</button>`
+                  : "";
+                const timeline = timelineButton(item);
                 detailRow = `
                   <tr class="detail-row">
                     <td colspan="7">
@@ -328,18 +338,16 @@
                         ${isFailed && !item.fail_message ? `<div class="banner danger"><span><strong>${esc(I18N.t("Failure Reason:"))}</strong> ${esc(I18N.t("Unknown failure"))}</span></div>` : ""}
                         <div class="history-output">
                           <div><strong>${esc(I18N.t("Output Storage:"))}</strong>
-                            <code class="mono" dir="auto">${esc(item.storage || item.path || "—")}</code>
+                            <code class="mono" dir="auto">${esc(I18N.jobText(item.storage || item.path || "—", "…"))}</code>
                           </div>
-                          <div class="history-tools">
-                            ${!isActive ? `<button type="button" class="secondary sm" data-h-act="inspect" data-id="${esc(item.nzo_id)}">${esc(isFailed ? I18N.t("Diagnose failure") : I18N.t("Files at publication"))}</button>` : ""}
-                            ${timelineButton(item)}
-                          </div>
+                          ${diagnose ? `<div class="history-tools">${diagnose}</div>` : ""}
                         </div>
                         ${historyTimings(item, isActive)}
+                        ${timeline ? `<div class="history-tools">${timeline}</div>` : ""}
                         <div class="history-reports">
                           ${item.perf_telemetry ? historyPerformance([item]) : ""}
                           ${stages ? `<details data-history-section="stages:${esc(item.nzo_id)}">
-                            <summary>${esc(I18N.t("Stage Log:").replace(/\s*[:：]$/, ""))} (${item.stage_log.length})</summary>
+                            <summary>${esc(I18N.t("Stage Log:").replace(/\s*[:：]$/, ""))}</summary>
                             <ol class="history-stage-log">${stages}</ol>
                           </details>` : `<div class="muted">${esc(I18N.t("Stage Log:"))} ${esc(I18N.t("None recorded"))}</div>`}
                           ${scriptHtml}
@@ -350,7 +358,7 @@
                 `;
               }
 
-              const name = esc(item.name);
+              const name = esc(I18N.jobText(item.name));
               const menuKey = `h:${item.nzo_id}`;
               const retryBtn = isFailed && item.retry
                 ? `<button type="button" class="secondary sm" data-h-act="retry" data-id="${esc(item.nzo_id)}">${esc(I18N.t("retry"))}</button>`
@@ -370,14 +378,14 @@
                     <button type="button" class="plain job-toggle" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}" title="${esc(expanded ? I18N.t("hideDetails") : I18N.t("showDetails"))}">
                       <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron"/></svg><span class="job-title">${name}</span>
                     </button>
-                    ${isFailed && item.fail_message ? `<div class="field-error">${esc(item.fail_message)}</div>` : ""}
+                    ${isFailed && item.fail_message ? `<div class="field-error">${esc(I18N.jobText(item.fail_message))}</div>` : ""}
                     ${isActive && item.postproc_progress ? `<div class="pp-readout" data-pp-id="${esc(item.nzo_id)}"></div>` : ""}
                     ${inlinePwHtml}
                   </td>
                   <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ` <span class="pill">${esc(I18N.t("Archived"))}</span>` : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}${isActive && item.action_line ? `<div class="muted">${esc(item.action_line)}</div>` : ""}</td>
+                  <td class="col-size" data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(item.bytes))}</td>
                   <td data-label="${esc(I18N.t("Category"))}"${item.category && item.category !== "*" ? "" : ` class="cell-empty"`}>${item.category && item.category !== "*" ? esc(item.category) : `<span class="muted">—</span>`}</td>
-                  <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(item.bytes))}</td>
-                  <td data-label="${esc(I18N.t("Completed"))}" class="col-hide-sm">${isActive ? `<span class="muted">—</span>` : esc(I18N.formatTimestamp(item.completed))}</td>
+                  <td data-label="${esc(I18N.t("Completion time"))}" class="col-hide-sm">${isActive ? `<span class="muted">—</span>` : esc(I18N.formatTimestamp(item.completed))}</td>
                   <td data-label="" class="col-actions">
                     <div class="row-actions">
                       ${retryBtn}
@@ -439,14 +447,14 @@
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
-      <p>${esc(I18N.t("Retry failed job"))} <strong>${esc(item.name)}</strong> ${esc(I18N.t("with an archive password and/or replacement NZB file."))}</p>
+      <p>${esc(I18N.t("Retry failed job"))} <strong>${esc(I18N.jobText(item.name))}</strong> ${esc(I18N.t("with an archive password and/or replacement NZB file."))}</p>
       ${canRepostproc ? uiCheck({ id: "retry-postproc-only", labelHtml: `<strong>${esc(I18N.t("Keep downloaded files and re-run post-processing only"))}</strong>` }) : ""}
       ${uiField({ id: "retry-pw-input", type: "password", autocomplete: "new-password", label: I18N.t("Archive Password (optional — leave blank to keep existing)"), placeholder: item.password ? I18N.t("Existing password set (leave blank to keep)") : I18N.t("Archive password") })}
       ${uiField({ id: "retry-nzb-file", type: "file", accept: ".nzb,.gz,.bz2,.zip,.rar", label: I18N.t("Replacement NZB File (optional)") })}
       <div id="retry-err" class="field-error" role="alert"></div>
     `;
     APP.openModal({
-      title: I18N.t("Retry Job with Password / NZB"),
+      title: I18N.t("retryWithOptions"),
       bodyEl: wrap,
       triggerEl,
       actions: [
@@ -482,8 +490,8 @@
             forgetHistoryItem(item.nzo_id);
             APP.showToast(
               postprocOnly
-                ? I18N.t("Re-running post-processing for “{name}” (ID: {id})", { name: item.name, id: (res.data && res.data.nzo_id) || item.nzo_id })
-                : I18N.t("Retrying “{name}” (ID: {id})", { name: item.name, id: (res.data && res.data.nzo_id) || item.nzo_id }),
+                ? I18N.t("Re-running post-processing for “{name}”", { name: item.name })
+                : I18N.t("Retrying “{name}”", { name: item.name }),
               "ok"
             );
             await APP.refreshActiveView(true);
@@ -528,7 +536,7 @@
     const subset = eligible.length !== ids.length;
     let archiving = false;
     openDeleteConfirmModal({
-      title: I18N.t("Confirm History Cleanup"),
+      title: I18N.t("Confirm Delete"),
       headerHtml: `<p><strong>${esc(I18N.t("Scope:"))}</strong> ${esc(scopeLabel)}</p>`,
       names: targetNames,
       listMaxHeight: 120,
@@ -536,7 +544,7 @@
       pathHeadingHtml: I18N.t("Affected storage path(s) if deleting files"),
       optionsHtml:
         (offerArchive ? uiCheck({id:"h-del-soft", checked:true, label:I18N.t("Archive entries and keep files") + (subset ? " (" + eligible.length + "/" + ids.length + ")" : "")}) : "") +
-        uiCheck({ id: "h-del-files-chk", labelHtml: `<strong>${esc(I18N.t("Also permanently delete output files on disk"))}</strong> (<code>del_files=1</code>). ${esc(I18N.t("Leave unchecked to keep completed files."))}` }) +
+        uiCheck({ id: "h-del-files-chk", labelHtml: `<strong>${esc(I18N.t("Also permanently delete output files on disk"))}</strong> ${esc(I18N.t("Leave unchecked to keep completed files."))}` }) +
         (showArchiveOption && !archivedView
           ? uiCheck({ id: "h-del-archive-chk", labelHtml: `<strong>${esc(I18N.t("Include archived entries"))}</strong> (${esc(I18N.t("Leave unchecked to skip archived entries."))})` })
           : `<div class="muted">${esc(I18N.t(archivedView ? "Selected archived records will be permanently deleted." : "Archived entries are not affected unless explicitly targeted."))}</div>`),
@@ -704,7 +712,7 @@
           setTimeout(() => URL.revokeObjectURL(link.href), 30000);
         }
       } else {
-        APP.showToast(I18N.t("Added “{name}” to the queue (ID: {id})", { name: item.name, id: res.data.nzo_id }), "ok");
+        APP.showToast(I18N.t("Added “{name}” to the queue", { name: item.name }), "ok");
         await APP.refreshActiveView(true);
       }
     } finally {
@@ -770,7 +778,7 @@
     const body = document.createElement("div");
     body.className = "history-perf download-trace";
     const label = I18N.t("Download timeline");
-    body.innerHTML = `<strong>${esc(item.name)}</strong>
+    body.innerHTML = `<strong>${esc(I18N.jobText(item.name))}</strong>
       <p>${esc(hint)}</p>
       <div class="trace-axis"><span>${esc(I18N.t("Speed"))}</span><span>${esc(I18N.formatSpeed(peak))}</span></div>
       <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">${bars}<line y1="0" y2="100"/></svg>
@@ -810,6 +818,10 @@
     APP.openModal({ title: label, bodyEl: body, triggerEl: trigger, actions: [{ label: I18N.t("close") }] });
   }
 
+  function inspectLabel(item) {
+    return String(item.status).toLowerCase() === "failed" ? I18N.t("Diagnose failure") : I18N.t("Downloaded files");
+  }
+
   async function inspectHistory(item, trigger) {
     const seq = APP.getIdentitySeq();
     const id = item.nzo_id;
@@ -829,7 +841,7 @@
         restart: I18N.t("Download again"),
       }[d.plan];
       const password = d.kind === "password" && plan;
-      body.innerHTML = `<p>${esc(item.fail_message || "")}</p>
+      body.innerHTML = `<p>${esc(I18N.jobText(item.fail_message || ""))}</p>
         <strong>${esc(recoveryAdvice(d.kind))}</strong>
         ${d.total ? `<p>${esc(I18N.t("Verified articles"))} · ${d.verified} / ${d.total}</p>` : ""}
         ${password ? uiField({ id: "recovery-password", type: "password", autocomplete: "new-password", label: I18N.t("Archive password") }) : ""}
@@ -852,7 +864,7 @@
             return true;
           }
           forgetHistoryItem(id);
-          APP.showToast(I18N.t("Retrying “{name}” (ID: {id})", { name: item.name, id: res.data.nzo_id || id }), "ok");
+          APP.showToast(I18N.t("Retrying “{name}”", { name: item.name }), "ok");
           await APP.refreshActiveView(true);
         },
       });
@@ -861,7 +873,7 @@
       const row = document.createElement("div");
       row.className = "output-path";
       const text = document.createElement("code");
-      text.textContent = path;
+      text.textContent = I18N.jobText(path, "…");
       const copy = document.createElement("button");
       copy.className = "secondary sm";
       copy.type = "button";
@@ -871,8 +883,15 @@
           await navigator.clipboard.writeText(path);
           copy.textContent = "✓";
         } catch {
-          window.getSelection()?.selectAllChildren(text);
-          document.execCommand("copy");
+          // The visible path can abbreviate a generated working directory.
+          const display = text.textContent;
+          try {
+            text.textContent = path;
+            window.getSelection()?.selectAllChildren(text);
+            document.execCommand("copy");
+          } finally {
+            text.textContent = display;
+          }
         }
       };
       row.append(text, copy);
@@ -886,8 +905,8 @@
       const list = document.createElement("div");
       body.append(list);
       function show(data, start) {
-        list.textContent = I18N.t("Files at publication");
-        if (!data.files.length) list.textContent += " · " + I18N.t("None recorded");
+        list.textContent = d ? I18N.t("Downloaded files") : "";
+        if (!data.files.length) list.textContent += (d ? " · " : "") + I18N.t("None recorded");
         for (const path of data.files) addPath(list, path);
         function page(label, offset) {
           const button = document.createElement("button");
@@ -909,7 +928,10 @@
       }
       show(r.data, 0);
     }
-    APP.openModal({ title: item.name, bodyEl: body, triggerEl: trigger, actions });
+    const name = document.createElement("strong");
+    name.textContent = I18N.jobText(item.name);
+    body.prepend(name);
+    APP.openModal({ title: inspectLabel(item), bodyEl: body, triggerEl: trigger, actions });
   }
 
 
@@ -935,8 +957,6 @@
           } },
         ],
       });
-    } else if (act === "nntp-bench") {
-      if (item?.has_saved_nzb && item.status === "Completed") return window.NZB_VIEWS_STATUS.openNntpBenchmark(trigger, item);
     } else if (act === "rerun" || act === "export-nzb") {
       if (!item?.has_saved_nzb) return;
       const identity = APP.getIdentitySeq();
@@ -976,7 +996,7 @@
         APP.showToast(r.error, "danger", true);
       } else {
         forgetHistoryItem(id);
-        APP.showToast(I18N.t("Retrying “{name}” (ID: {id})", { name: item ? item.name : id, id: (r.data && r.data.nzo_id) || id }), "ok");
+        APP.showToast(I18N.t("Retrying “{name}”", { name: item?.name || I18N.t("Job") }), "ok");
       }
       if (APP.getIdentitySeq() !== reqIdentitySeq) return;
       await APP.refreshActiveView(true);
@@ -990,9 +1010,8 @@
       } else {
         forgetHistoryItem(id);
         APP.showToast(
-          I18N.t("Re-running post-processing for “{name}” (ID: {id})", {
-            name: item ? item.name : id,
-            id: (r.data && r.data.nzo_id) || id,
+          I18N.t("Re-running post-processing for “{name}”", {
+            name: item?.name || I18N.t("Job"),
           }),
           "ok"
         );
@@ -1016,7 +1035,7 @@
       confirmHistoryDelete({
         scopeLabel: I18N.t("Single history entry"),
         valueParam: id,
-        targetNames: [item ? item.name : id],
+        targetNames: [item?.name || I18N.t("Job")],
         targetPaths: [item ? item.storage || item.path : ""],
         showArchiveOption: false,
         triggerEl: trigger,
@@ -1039,11 +1058,9 @@
         onSelect: run("inline-pw"),
       },
       needsPw && { sep: true },
-      !isActive && { label: isFailed ? I18N.t("Diagnose failure") : I18N.t("Files at publication"), onSelect: run("inspect") },
+      !isActive && { label: inspectLabel(item), onSelect: run("inspect") },
       { label: expanded ? I18N.t("hideDetails") : I18N.t("showDetails"), onSelect: run("toggle") },
       !isActive && item.can_mark_bad && { label: I18N.t("Reject version"), onSelect: run("mark-bad") },
-      item.has_saved_nzb && item.status === "Completed" && window.NZB_VIEWS_STATUS?.canBenchmark?.() &&
-        { label: I18N.t("NNTP speed test"), onSelect: run("nntp-bench") },
       !isActive && { label: I18N.t("Download again"), disabled: !item.has_saved_nzb, onSelect: run("rerun") },
       !isActive && { label: I18N.t("Export NZB"), disabled: !item.has_saved_nzb, hint: item.has_saved_nzb ? "" : I18N.t("NZB unavailable"), onSelect: run("export-nzb") },
       isFailed && item.can_repostprocess && { label: I18N.t("Run post-processing again"), onSelect: run("repostprocess") },
@@ -1132,7 +1149,7 @@
       confirmHistoryDelete({
         scopeLabel: I18N.t("{n} entries selected", { n: ids.length }),
         valueParam: ids.join(","),
-        targetNames: ids.map((id) => { const s = slots.find((x) => x.nzo_id === id); return s ? s.name : id; }),
+        targetNames: ids.map((id) => { const s = slots.find((x) => x.nzo_id === id); return s?.name || I18N.t("Job"); }),
         targetPaths: ids.map((id) => { const s = slots.find((x) => x.nzo_id === id); return s ? s.storage || s.path : ""; }),
         showArchiveOption: false,
         triggerEl: ev.currentTarget,

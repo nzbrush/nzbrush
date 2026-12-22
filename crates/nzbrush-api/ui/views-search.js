@@ -101,7 +101,7 @@
   let searchMinSize = 0;
   let searchBatchAdding = false;
   const selectedSearchTokens = new Set();
-  const queuedSearchTokens = new Map();
+  const queuedSearchTokens = new Set();
 
   function hasActiveStructuredId(st) {
     if (st.searchType === "tvsearch") {
@@ -288,10 +288,7 @@
       })
       .join(",");
     const selectionKey = Array.from(selectedSearchTokens).sort().join("|");
-    const queuedKey = Array.from(queuedSearchTokens.entries())
-      .map(([k, v]) => `${k}=${v}`)
-      .sort()
-      .join("|");
+    const queuedKey = Array.from(queuedSearchTokens).sort().join("|");
 
     if (
       lastSearchRender &&
@@ -534,8 +531,7 @@
       ? visibleItems
           .map((it) => {
             const tok = it.download_token;
-            const queuedId = queuedSearchTokens.get(tok);
-            const isQueued = queuedId !== undefined;
+            const isQueued = queuedSearchTokens.has(tok);
             const isSelected = !isQueued && selectedSearchTokens.has(tok);
             const normTitle = normalizeReleaseTitle(it.title);
             const dupBadge =
@@ -554,7 +550,7 @@
               ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" />${titleBody}</div>`
               : titleBody;
             const actionBtn = isQueued
-              ? `<button type="button" class="sm ok" disabled>${esc(`${I18N.stageLabel("Queued")}${queuedId ? ` (${queuedId.slice(-6)})` : ""}`)}</button>`
+              ? `<button type="button" class="sm ok" disabled>${esc(I18N.stageLabel("Queued"))}</button>`
               : `<button type="button" class="sm ok" data-search-add="${esc(tok)}" data-search-title="${esc(it.title)}" data-search-cat="${esc(it.category || "")}" ${searchBatchAdding ? "disabled" : ""}>${esc(I18N.t("Add to Queue"))}</button>`;
             return `
           <tr>
@@ -685,8 +681,7 @@
           break;
         }
         if (res.ok) {
-          const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
-          queuedSearchTokens.set(it.download_token, id);
+          queuedSearchTokens.add(it.download_token);
           selectedSearchTokens.delete(it.download_token);
           added++;
         } else {
@@ -951,11 +946,10 @@
         APP.showToast(I18N.t("Could not add “{title}”: {error}", { title, error: res.error }), "danger", true);
         btn.disabled = false;
       } else {
-        const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
-        queuedSearchTokens.set(tok, id);
+        queuedSearchTokens.add(tok);
         selectedSearchTokens.delete(tok);
         renderSearch();
-        APP.showToast(I18N.t("Added “{name}” to the queue (ID: {id})", { name: title, id }), "ok");
+        APP.showToast(I18N.t("Added “{name}” to the queue", { name: title }), "ok");
       }
     });
   }

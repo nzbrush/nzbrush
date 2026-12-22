@@ -32,7 +32,7 @@
       <div class="muted">${esc(counts)}</div>${providers}`;
   }
 
-  async function openNntpBenchmark(triggerEl, selected) {
+  async function openNntpBenchmark(triggerEl) {
     if (!getSqliteWritePerm().canWriteConfig) return;
     const identity = APP.getIdentitySeq();
     const body = document.createElement("div");
@@ -59,21 +59,21 @@
     submit.disabled = true;
     const [status, history] = await Promise.all([
       APP.apiRequest("fullstatus"),
-      selected ? null : APP.apiRequest("history", { status: "Completed", limit: 100 }),
+      APP.apiRequest("history", { status: "Completed", limit: 100 }),
     ]);
     if (!alive()) return;
-    if (!status.ok || history && !history.ok) {
+    if (!status.ok || !history.ok) {
       body.textContent = status.error || history?.error || I18N.t("Sync failed");
       return;
     }
     const servers = APP.byServerPriority(status.data.status.servers || [], s => s.serverpriority, s => s.serveractive).filter(s => s.serveractive);
-    const jobs = (selected ? [selected] : history.data.history?.slots || []).filter(item => item.has_saved_nzb && item.status === "Completed");
+    const jobs = (history.data.history?.slots || []).filter(item => item.has_saved_nzb && item.status === "Completed");
     if (!jobs.length || !servers.length) {
       body.textContent = I18N.t(!servers.length ? "No servers configured." : "Choose a completed job with a saved NZB.");
       return;
     }
     body.innerHTML = `<p class="muted">${esc(I18N.t("Downloads real articles using your server settings. Counts towards quotas. No files are saved. Stops after 90 seconds or when a job starts."))}</p>
-      ${APP.uiSelect({ id: "nntp-source", label: I18N.t("Job"), options: jobs.map(j => [j.nzo_id, j.name]) })}
+      ${APP.uiSelect({ id: "nntp-source", label: I18N.t("Job"), options: jobs.map(j => [j.nzo_id, I18N.jobText(j.name)]) })}
       ${APP.uiSelect({ id: "nntp-server", label: I18N.t("Server"), options: [["", I18N.t("All enabled servers")], ...servers.map(s => [s.servername, s.displayname || s.servername])] })}
       <div class="grid-2">
         ${APP.uiSelect({ id: "nntp-sample", label: I18N.t("Sample size"), options: [[100, "100 MiB"], [1024, "1 GiB"], [10240, "10 GiB"]] })}
@@ -200,7 +200,7 @@
         ? I18N.t("{hits}/{total} samples in {secs} s", { hits: r.matching_samples, total: r.samples, secs: Math.ceil(r.observation_ms / 1000) })
         : "";
       const cells = [
-        '<span class="job-title">' + esc(r.filename || names.get(r.nzo_id) || r.nzo_id) + '</span>',
+        '<span class="job-title">' + esc(I18N.jobText(r.filename || names.get(r.nzo_id) || I18N.t("Job"))) + '</span>',
         esc(signal) + (evidence ? '<div class="muted">' + esc(evidence) + '</div>' : ""),
         esc(r.inflight + " / " + r.request_limit) + '<div class="muted">' + esc(I18N.t("Articles left: {n}", { n: r.remaining })) + '</div>',
         esc(I18N.formatBytes(r.decode_bytes) + " / " + I18N.formatBytes(r.decode_limit)),
@@ -819,7 +819,7 @@
           selector: "#st-restart",
           onClick: (btn) =>
             APP.openModal({
-              title: I18N.t("Restart NZBrush Daemon"),
+              title: I18N.t("Restart Daemon"),
               bodyEl: I18N.t("Restart NZBrush now? Downloads will pause and progress will be saved. This page will reconnect automatically."),
               triggerEl: btn,
               actions: [
@@ -836,7 +836,7 @@
           selector: "#st-shutdown",
           onClick: (btn) =>
             APP.openModal({
-              title: I18N.t("Shutdown NZBrush Daemon"),
+              title: I18N.t("Shutdown Daemon"),
               bodyEl: I18N.t("Gracefully stop the NZBrush daemon? You will need to start it again from the host."),
               triggerEl: btn,
               actions: [
@@ -870,7 +870,7 @@
           onClick: (btn) => {
             if (!getSqliteWritePerm().canWriteConfig) return;
             APP.openModal({
-              title: I18N.t("Compact SQLite State Database"),
+              title: I18N.t("Reclaim space (VACUUM)"),
               bodyEl: I18N.t("Compact (VACUUM) rewrites the SQLite state database to reclaim free space. Active downloads and post-processing must be paused or idle first. Continue?"),
               triggerEl: btn,
               actions: [
@@ -961,9 +961,9 @@
       .map(code => '<div class="field-error">' + esc(healthLabels[code]) + '</div>').join("");
     const diagHtml = `
       ${findings ? '<tr><th>' + esc(I18N.t("System checks")) + '</th><td>' + findings + '</td></tr>' : ""}
-      <tr><th>${esc(I18N.t("Version / PID"))}</th><td class="mono">v${esc(s.version)}${commit} · PID ${esc(s.pid)} · ${esc(I18N.t("Uptime"))} ${esc(s.uptime)}</td></tr>
+      <tr><th>${esc(I18N.t("Version"))}</th><td class="mono">v${esc(s.version)}${commit} · ${esc(I18N.t("Uptime"))} ${esc(s.uptime)}</td></tr>
       <tr><th>${esc(I18N.t("Timezone"))}</th><td class="mono">${esc(s.timezone || "Local")}</td></tr>
-      <tr><th>${esc(I18N.t("Active Config File"))}</th><td class="mono">${esc(s.configfn)} ${s.configfn_explicit ? `<span class="pill">${esc(I18N.t("CLI / explicit"))}</span>` : `<span class="pill">${esc(I18N.t("default admin_dir"))}</span>`}</td></tr>
+      <tr><th>${esc(I18N.t("Active Config File"))}</th><td class="mono">${esc(s.configfn)} ${s.configfn_explicit ? `<span class="pill">${esc(I18N.t("CLI / explicit"))}</span>` : `<span class="pill">${esc(I18N.t("Default"))}</span>`}</td></tr>
       <tr><th>${esc(I18N.t("Temp Folder Free"))}</th><td>${esc(s.diskspace1_norm || s.diskspace1 + " GB")} / ${esc(s.diskspacetotal1)} GB <div class="muted mono">${esc(s.downloaddir)}</div></td></tr>
       <tr><th>${esc(I18N.t("Complete Folder Free"))}</th><td>${esc(s.diskspace2_norm || s.diskspace2 + " GB")} / ${esc(s.diskspacetotal2)} GB <div class="muted mono">${esc(s.completedir)}</div></td></tr>
       <tr><th>${esc(I18N.t("Article Cache"))}</th><td>${esc(s.cache_size)} (${esc(I18N.t("About {n} articles", { n: s.cache_art }))})</td></tr>
@@ -1082,7 +1082,7 @@
       levelSel.value = String(Number(logs.loglevel));
     }
     const logsText = (logs.entries || []).length
-      ? logs.entries.map((e) => `${I18N.formatTimestamp(e.time)} [${e.level_name}] (${e.component}) ${e.message}`).join("\n")
+      ? logs.entries.map((e) => `${I18N.formatTimestamp(e.time)} [${e.level_name}] (${e.component}) ${I18N.jobText(e.message)}`).join("\n")
       : I18N.t("No log entries at this level. Select Debug for more detail.");
     const logsPre = document.getElementById("st-logs-pre");
     if (logsPre && logsText !== lastLogsText) {
@@ -1096,7 +1096,6 @@
   }
 
   window.NZB_VIEWS_STATUS = {
-    renderStatus, openNntpBenchmark,
-    canBenchmark: () => getSqliteWritePerm().canWriteConfig,
+    renderStatus,
   };
 })();

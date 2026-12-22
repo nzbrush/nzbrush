@@ -97,7 +97,6 @@
     configLocked: "config locked",
     pauseDownloads: "Pause",
     resumeDownloads: "Resume",
-    pauseFor: "Pause for",
     cancelTimer: "Cancel automatic resume",
     pausePp: "Pause post-processing",
     resumePp: "Resume post-processing",
@@ -141,7 +140,7 @@
     fileSkip: "Skip",
     queueMerge: "Merge jobs",
     queueSplit: "Split out selected files",
-    reshapeConfirm: "Replace the selection with new paused jobs? Job IDs will change. Only unstarted, paused jobs with matching settings and independent media or documents are supported.",
+    reshapeConfirm: "Replace the selection with new paused jobs? Only unstarted, paused jobs with matching settings and independent media or documents are supported.",
     reshapeConflict: "Check your selection. Pause jobs before they start, match settings and select independent media or documents only. Passwords, archives and PAR2 are not supported.",
     fileSkipSelected: "Skip selected",
     fileSkipHint: "Remove this file from the job: it will not be downloaded, and any part already fetched is discarded.",
@@ -283,6 +282,10 @@
     normalize,
     load,
     isLoaded,
+    // Only filter display text. Keep identifiers intact in requests and DOM bindings.
+    jobText(value, replacement) {
+      return String(value ?? "").replace(/(?:nzo_id=)?NZBrush_nzo_[a-f0-9]{32}(?:_\d+)?/gi, () => replacement ?? this.t("Job"));
+    },
     getLang() {
       return normalize(window.NZB_PREFS?.get().lang || document.documentElement.lang);
     },

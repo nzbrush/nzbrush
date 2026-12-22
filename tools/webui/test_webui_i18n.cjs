@@ -1377,6 +1377,7 @@ test("postproc-only retry menu action and modal checkbox disable NZB upload and 
   assert.ok(optsMenuItem);
   optsMenuItem.onSelect(triggerRePP);
   assert.ok(openedModalOpts);
+  assert.equal(optsMenuItem.label, openedModalOpts.title + "…");
   assert.match(openedModalOpts.bodyEl.innerHTML, /id="retry-postproc-only"/);
 
   const ppCheck = getEl("retry-postproc-only");
@@ -2047,10 +2048,17 @@ test("history shows exact or estimated enqueue times and only compares multiple 
     return getEl("history-body").innerHTML;
   };
   const single = render();
+  assert.ok(single.includes('data-label="完成"'));
+  assert.ok(single.includes("<dt>平均速度</dt><dd>—</dd>"));
   assert.match(single, /<dt>添加于<\/dt>/);
   assert.match(single, /<dt>完成于<\/dt>/);
   assert.doesNotMatch(single, /history-stages|估算/);
   assert.equal(single.match(/39s/g).length, 1);
+  item.bytes = 39 * 1024 * 1024;
+  assert.ok(render().includes(window.NZB_I18N.formatSpeed(1024 * 1024)));
+  item.perf_telemetry = { tail: { session_bytes: 1024 * 1024, session_ms: 500 } };
+  const measured = render().split('class="history-reports"')[0];
+  assert.ok(measured.includes(window.NZB_I18N.formatSpeed(2 * 1024 * 1024)));
   item.time_added_estimated = true;
   item.stage_timings.verify_secs = 3;
   const multiple = render();
@@ -2072,9 +2080,10 @@ test("history keeps actions visible outside independent reports and escapes deta
   window.NZB_VIEWS_MAIN.renderHistory();
   const html = getEl("history-body").innerHTML;
   const beforeReports = html.split("<details")[0];
-  assert.match(beforeReports, /data-h-act="inspect"/);
-  assert.match(beforeReports, /data-h-act="timeline"/);
+  assert.doesNotMatch(beforeReports, /data-h-act="inspect"/);
+  assert.match(beforeReports, /history-overview[\s\S]*data-h-act="timeline"[\s\S]*history-reports/);
   assert.equal(html.match(/data-h-act="timeline"/g).length, 1);
+  assert.ok(html.includes("<summary>Stage Log</summary>"));
   assert.match(html, /<rect width="50%"/);
   assert.doesNotMatch(html, /<rect width="0%"/);
   for (const key of ["perf", "stages", "script"]) assert.ok(html.includes(`data-history-section="${key}:a"`));
@@ -2099,6 +2108,7 @@ test("failed history with only a trace has an independent timeline button and ca
   st.selectedHistoryIds.add("b");
   st.expandedHistoryIds.add("b");
   render();
+  assert.match(body.innerHTML, /data-h-act="inspect" data-id="b"/);
   assert.match(body.innerHTML, /data-h-act="timeline" data-id="b"/);
   assert.doesNotMatch(body.innerHTML, /history-perf|<dd>0 ms/);
   assert.equal(report.hidden, true);
@@ -2825,5 +2835,52 @@ test("queue recovery warning follows live state and clears on sign-out", () => {
     app.state.queue = { startup_repair_pending: pending, slots: [] };
     window.NZB_VIEWS_MAIN.renderHeaderAndAuth();
     assert.equal(getEl("queue-recovery-banner").hidden, hidden);
+  }
+});
+
+test("paused priority uses the action label and retains its API name", () => {
+  const { window } = createWebUiHarness();
+  window.NZB_PREFS.get = () => ({ lang: "zh" });
+  const options = window.NZB_APP.priorityOptions({ selected: "Paused", matchLabel: true });
+  assert.ok(options.includes('<option value="-2" selected>暂停 (-2)</option>'));
+  assert.equal(window.NZB_I18N.t("Paused"), "已暂停");
+});
+
+test("timed pause menu and dialog use the same action name in every language", () => {
+  const { window, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  let menu, title;
+  app.openMenu = (_, items) => { menu = items.filter(Boolean); };
+  app.openModal = opts => {
+    title = opts.title;
+    return { querySelectorAll: () => [] };
+  };
+  const trigger = getEl("btn-more-actions");
+  for (const [lang] of window.NZB_I18N.languages) {
+    window.NZB_PREFS.get = () => ({ lang });
+    trigger.dispatch("click", { currentTarget: trigger });
+    const action = menu.find(item => item.label === window.NZB_I18N.t("Pause all downloads temporarily") + "…");
+    assert.ok(action, lang);
+    action.onSelect(trigger);
+    assert.equal(action.label, title + "…", lang);
+    if (lang === "zh") assert.equal(title, "定时暂停所有下载");
+  }
+});
+
+test("job feedback omits internal identifiers while retaining release names in every language", () => {
+  const { window } = createWebUiHarness();
+  const t = window.NZB_I18N;
+  const id = "NZBrush_nzo_" + "abcdef01".repeat(4);
+  for (const [lang] of t.languages) {
+    window.NZB_PREFS.get = () => ({ lang });
+    assert.equal(t.jobText("nzo_id=" + id + "_12"), t.t("Job"));
+    assert.equal(t.jobText("/tmp/" + id + "/part.rar", "…"), "/tmp/…/part.rar");
+    assert.equal(t.jobText("Movie.2026.tt0944947"), "Movie.2026.tt0944947");
+    for (const key of ["Added “{name}” to the queue", "Retrying “{name}”", "Re-running post-processing for “{name}”"]) {
+      const msg = t.t(key, { name: "Movie.2026" });
+      assert.match(msg, /Movie\.2026/);
+      assert.doesNotMatch(msg, /\{id\}|\bID\b|NZBrush_nzo_/);
+    }
   }
 });

@@ -119,7 +119,7 @@
     }
     clear();
     APP.showToast(
-      I18N.t("Password saved; resuming “{name}”", { name: slot ? slot.filename : id }),
+      I18N.t("Password saved; resuming “{name}”", { name: slot?.filename || I18N.t("Job") }),
       "ok"
     );
     if (APP.getIdentitySeq() !== reqIdentitySeq) return;
@@ -182,7 +182,7 @@
       live.innerHTML = rows.map(({ filename, progress }) => `
         <div class="pp-live-item">
           <div class="pp-job"><span class="pill info">${esc(I18N.stageLabel(progress.stage))}</span>
-            <strong dir="auto">${esc(filename)}</strong>
+            <strong dir="auto">${esc(I18N.jobText(filename))}</strong>
           </div>
           <div class="pp-readout">${SHARED.postprocReadout(progress)}</div>
         </div>`).join("");
@@ -321,7 +321,7 @@
               // A PAR2 volume fetch belongs to post-processing: it can be aborted, not paused,
               // moved or deleted from the queue.
               const isFetching = s.status === "Fetching";
-              const name = esc(s.filename);
+              const name = esc(I18N.jobText(s.filename));
               const menuKey = `q:${s.nzo_id}`;
               const menuBtn = `<button type="button" class="ghost icon-btn sm" data-q-act="menu" data-id="${esc(s.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="${esc(I18N.t("More actions"))} ${name}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>`;
               const actionsHtml = isFetching
@@ -349,9 +349,9 @@
                     <input type="checkbox" class="q-select" data-nzo-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} />
                   </td>
                   <td data-label="${esc(I18N.t("Job"))}">
-                    <div class="job-title" title="${esc(s.nzo_id)}">${name}</div>
+                    <div class="job-title" title="${name}">${name}</div>
                     ${meta ? `<div class="job-meta">${meta}</div>` : ""}
-                    ${s.fail_message ? `<div class="field-error">${esc(s.fail_message)}</div>` : ""}
+                    ${s.fail_message ? `<div class="field-error">${esc(I18N.jobText(s.fail_message))}</div>` : ""}
                     ${inlinePwHtml}
                   </td>
                   <td data-label="${esc(I18N.t("Stage"))}"><span class="pill ${pillClass}">${esc(stage)}</span>${prioHtml}</td>
@@ -470,7 +470,7 @@
     drawer.setAttribute("aria-busy", String(!!pendingFileEdit || !st.openFilesData));
     syncSplitAction();
     const titleEl = document.getElementById("files-job-id");
-    if (titleEl) titleEl.textContent = st.queue?.slots?.find(item => item.nzo_id === st.openFilesJobId)?.filename || st.openFilesJobId;
+    if (titleEl) titleEl.textContent = I18N.jobText(st.queue?.slots?.find(item => item.nzo_id === st.openFilesJobId)?.filename || I18N.t("Job"));
     const skipSel = document.getElementById("btn-files-delete-sel");
     if (skipSel) skipSel.title = I18N.t("fileSkipHint");
     const tbody = document.getElementById("files-body");
@@ -544,7 +544,6 @@
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
-      <div class="muted mono">${esc(I18N.t("Job ID"))}: ${esc(slot.nzo_id)}</div>
       ${uiField({ id: "edit-job-name", label: I18N.t("Job Name"), value: slot.filename })}
       ${uiField({ id: "edit-job-pw", label: I18N.t("Archive Password"), value: slot.password || "", placeholder: I18N.t("Leave empty for none") })}
       <div class="grid-2">
@@ -604,10 +603,10 @@
       headerHtml: `<p>${esc(I18N.t("Remove {n} jobs from the active queue?", { n: idList.length }))}</p>`,
       names,
       paths,
-      pathHeadingHtml: `${esc(I18N.t("Working folders deleted if selected"))} (<code>del_files=1</code>)`,
+      pathHeadingHtml: `${esc(I18N.t("Working folders deleted if selected"))}`,
       optionsHtml:
-        uiCheck({ type: "radio", name: "q-del-mode", value: "0", checked: true, labelHtml: `<strong>${esc(I18N.t("Remove from queue only"))}</strong> ${esc(I18N.t("— keep downloaded working files on disk ("))}<code>del_files=0</code>)` }) +
-        uiCheck({ type: "radio", name: "q-del-mode", value: "1", labelHtml: `<strong>${esc(I18N.t("Remove from queue AND delete working files on disk"))}</strong> (<code>del_files=1</code>)` }),
+        uiCheck({ type: "radio", name: "q-del-mode", value: "0", checked: true, labelHtml: `<strong>${esc(I18N.t("Remove from queue only"))}</strong> ${esc(I18N.t("— keep downloaded working files on disk"))}` }) +
+        uiCheck({ type: "radio", name: "q-del-mode", value: "1", labelHtml: `<strong>${esc(I18N.t("Remove from queue AND delete working files on disk"))}</strong>` }),
       feedbackId: "q-del-feedback",
       cancelId: "modal-cancel-delete",
       confirmId: "modal-confirm-delete",
@@ -667,7 +666,7 @@
     } else if (act === "cancel-pp") {
       await postAndRefresh("cancel_pp", { value: id }, I18N.t("abortPostProcSent"));
     } else if (act === "delete") {
-      confirmQueueDelete([id], [slot ? `${slot.filename} (${id})` : id], trigger, [slot ? slot.work_dir || "" : ""]);
+      confirmQueueDelete([id], [slot?.filename || I18N.t("Job")], trigger, [slot ? slot.work_dir || "" : ""]);
     }
   }
 
@@ -866,7 +865,7 @@
       const slots = (APP.state.queue && APP.state.queue.slots) || [];
       const names = ids.map((id) => {
         const s = slots.find((x) => x.nzo_id === id);
-        return s ? `${s.filename} (${id})` : id;
+        return s?.filename || I18N.t("Job");
       });
       const paths = ids.map((id) => {
         const s = slots.find((x) => x.nzo_id === id);
@@ -962,7 +961,7 @@
         ev.dataTransfer.effectAllowed = "move";
         if (typeof ev.dataTransfer.setData === "function") {
           try {
-            ev.dataTransfer.setData("text/plain", id);
+            ev.dataTransfer.setData("application/x-nzbrush-queue", "move");
           } catch {}
         }
         const tr = typeof handle.closest === "function" ? handle.closest("tr[data-nzo-id]") : null;

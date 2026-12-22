@@ -56,8 +56,9 @@
             <label class="field"><span>${esc(I18N.t("Script"))}</span><select id="add-script"></select></label>
             ${uiSelect({ id: "add-dupe-mode", label: I18N.t("Duplicate mode"), optionsHtml: uiOptions([["score", "SCORE · " + I18N.t("Default")], ["all", "ALL · " + I18N.t("Allow different releases")], ["force", "FORCE · " + I18N.t("Skip duplicate checks")]]) })}
             <label class="field"><span>${esc(I18N.t("Alternative group (optional, one NZB at a time)"))}</span><input id="add-dupe-key" type="text" maxlength="256" autocomplete="off"></label>
-            <label class="field"><span>${esc(I18N.t("Score (higher first)"))}</span><input id="add-dupe-score" type="number" min="-2147483648" max="2147483647" step="1" placeholder="0"></label>
+            <label class="field"><span>${esc(I18N.t("Candidate score"))}</span><input id="add-dupe-score" disabled aria-describedby="add-dupe-help" type="number" min="-2147483648" max="2147483647" step="1" placeholder="0"></label>
           </div>
+          <p class="muted" id="add-dupe-help">${esc(I18N.t("Within a group, higher-scoring versions download first. If a download fails, other versions are tried automatically."))}</p>
         </details>
 
         <details class="disclosure">
@@ -104,12 +105,28 @@
     if (files?.length) updatePickedFiles(files);
 
     const optionsSummary = document.getElementById("add-options-summary");
+    const dupeMode = document.getElementById("add-dupe-mode");
+    const dupeKey = document.getElementById("add-dupe-key");
+    const dupeScore = document.getElementById("add-dupe-score");
+    function candidateParams() {
+      const params = {};
+      if (dupeMode.value !== "score") params.dupemode = dupeMode.value;
+      const key = dupeKey.value.trim();
+      if (key) {
+        params.dupekey = key;
+        if (dupeMode.value === "score") params.dupescore = dupeScore.value || "0";
+      }
+      return params;
+    }
     function updateOptionsSummary() {
       const pick = (id) => document.getElementById(id);
       const selText = (el) => el.options[el.selectedIndex] ? el.options[el.selectedIndex].textContent : "";
       const parts = [];
-      if (pick("add-dupe-mode")?.value && pick("add-dupe-mode").value !== "score") parts.push(selText(pick("add-dupe-mode")));
-      if (pick("add-dupe-key")?.value?.trim()) parts.push(pick("add-dupe-key").value.trim() + " · " + (pick("add-dupe-score")?.value || "0"));
+      const { dupemode, dupekey, dupescore } = candidateParams();
+      dupeScore.disabled = dupescore == null;
+      document.getElementById("add-dupe-help").hidden = !!dupemode;
+      if (dupemode) parts.push(selText(dupeMode));
+      if (dupekey) parts.push(dupescore == null ? dupekey : dupekey + " · " + dupescore);
       if (pick("add-name").value.trim()) parts.push(I18N.t("Job name"));
       if (pick("add-pw").value) parts.push(I18N.t("Password"));
       if (pick("add-cat").value) parts.push(selText(pick("add-cat")));
@@ -165,13 +182,7 @@
       const pp = document.getElementById("add-pp").value;
       const script = document.getElementById("add-script").value;
       if (name) p.nzbname = name;
-      const mode = document.getElementById("add-dupe-mode")?.value;
-      if (mode && mode !== "score") p.dupemode = mode;
-      const key = document.getElementById("add-dupe-key")?.value?.trim();
-      if (key) {
-        p.dupekey = key;
-        p.dupescore = document.getElementById("add-dupe-score")?.value || "0";
-      }
+      Object.assign(p, candidateParams());
       if (pw) p.password = pw;
       if (cat) p.cat = cat;
       if (prio && prio !== "-100") p.priority = prio;
@@ -232,7 +243,7 @@
         if (!current() || res.stale || res.httpStatus === 401) return;
         const ids = (res.data && res.data.nzo_ids) || [];
         if (res.ok && ids.length) {
-          cards.push(`<div class="banner ok"><span><strong>${esc(f.name)}</strong>: ${esc(I18N.stageLabel("Queued"))} (${esc(ids.join(", "))})</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" data-jump-queue="${esc(ids[0])}">${esc(I18N.t("View in Queue"))}</button>` : ""}</div>`);
+          cards.push(`<div class="banner ok"><span><strong>${esc(f.name)}</strong>: ${esc(I18N.stageLabel("Queued"))}</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" data-jump-queue>${esc(I18N.t("View in Queue"))}</button>` : ""}</div>`);
         } else {
           failedFiles.push(f);
           cards.push(`<div class="banner danger" role="alert"><span><strong>${esc(f.name)}</strong>: ${esc(I18N.t("Rejected"))} — ${esc(res.error || I18N.t("Invalid NZB"))}</span></div>`);
@@ -262,7 +273,7 @@
       }
       const ids = (res.data && res.data.nzo_ids) || [];
       const firstId = ids[0] || "";
-      out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("URL accepted by daemon ("))}<code>${esc(firstId)}</code>${esc(I18N.t(") — Fetching NZB..."))}</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" id="url-jump-q">${esc(I18N.t("View in Queue"))}</button>` : ""}</div>`;
+      out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Fetching NZB…"))}</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" id="url-jump-q">${esc(I18N.t("View in Queue"))}</button>` : ""}</div>`;
       const jmp = document.getElementById("url-jump-q");
       if (jmp) jmp.addEventListener("click", () => APP.navigate("queue"));
 
@@ -276,7 +287,7 @@
           if (qCheck.ok && qCheck.data && qCheck.data.queue && qCheck.data.queue.slots.length) {
             const slot = qCheck.data.queue.slots[0];
             if (slot.status !== "Grabbing") {
-              out.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("Enqueued as"))} <strong>${esc(slot.filename)}</strong> (${esc(I18N.stageLabel(slot.status))}, ID <code>${esc(firstId)}</code>)</span><button type="button" class="sm secondary" id="url-jump-q2">${esc(I18N.t("View in Queue"))}</button></div>`;
+              out.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("Enqueued as"))} <strong>${esc(I18N.jobText(slot.filename))}</strong> (${esc(I18N.stageLabel(slot.status))})</span><button type="button" class="sm secondary" id="url-jump-q2">${esc(I18N.t("View in Queue"))}</button></div>`;
               document.getElementById("url-jump-q2").addEventListener("click", () => APP.navigate("queue"));
               urlInput.value = "";
               break;
@@ -289,7 +300,7 @@
               (hCheck.data.history.slots || []).find((h) => h.nzo_id === firstId);
             if (histMatch) {
               const cls = histMatch.status === "Failed" ? "danger" : "ok";
-              out.innerHTML = `<div class="banner ${cls}" role="${cls === "danger" ? "alert" : "status"}"><span>${esc(I18N.t("URL fetch"))} ${esc(I18N.stageLabel(histMatch.status))}: ${esc(histMatch.fail_message || histMatch.name)}</span></div>`;
+              out.innerHTML = `<div class="banner ${cls}" role="${cls === "danger" ? "alert" : "status"}"><span>${esc(I18N.t("URL fetch"))} ${esc(I18N.stageLabel(histMatch.status))}: ${esc(I18N.jobText(histMatch.fail_message || histMatch.name))}</span></div>`;
               break;
             }
           }
@@ -309,8 +320,7 @@
       if (!res.ok) {
         out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(I18N.t("Failed"))}: ${esc(res.error)}</span></div>`;
       } else {
-        const ids = (res.data && res.data.nzo_ids) || [];
-        out.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("Daemon file enqueued"))} (${esc(ids.join(", "))})</span></div>`;
+        out.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("File added to the queue"))}</span></div>`;
         input.value = "";
         if (APP.state.authStatus === "authenticated") await APP.refreshActiveView(true);
       }

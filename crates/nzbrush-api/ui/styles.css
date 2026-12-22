@@ -1497,7 +1497,25 @@ button.job-toggle {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-#special-body .pill { white-space: normal; overflow-wrap: anywhere; }
+#special-body .spec-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: .3rem;
+}
+#special-body .pill {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#special-body .spec-range {
+  font-variant-numeric: tabular-nums;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
 @container nz-table (width >= 60rem) {
   #special-body table { table-layout: fixed; }
   #special-body table th:first-child { width: 30%; }
@@ -1898,6 +1916,20 @@ details.disclosure > summary .muted {
 
 /* ----------------------------------------------------- details & logs -- */
 
+/* Keep sizes intact and let the job title take spare horizontal space. */
+@container nz-table (width > 48rem) {
+  #history-body > tr[data-h-id] > td.col-size { white-space: nowrap; }
+  #history-body > tr[data-h-id] > td.col-hide-sm {
+    width: 1%;
+    min-width: 11ch;
+    overflow-wrap: normal;
+    word-break: normal;
+  }
+}
+@container nz-table (width >= 64rem) {
+  #history-body > tr[data-h-id] > td.col-hide-sm { white-space: nowrap; }
+}
+
 /* Opening history details can introduce a vertical scrollbar. */
 html:has(#panel-history:not([hidden])) {
   scrollbar-gutter: stable;
@@ -2000,6 +2032,8 @@ pre.log-box {
 }
 
 .modal-header h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
   margin: 0;
 }
 
@@ -2053,7 +2087,7 @@ pre.log-box {
 
 .toast {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 0.6rem;
   min-width: 0;
@@ -2067,6 +2101,38 @@ pre.log-box {
   box-shadow: var(--shadow);
 }
 
+/* A separator sits in the column gap. At the start of a wrapped line it
+   falls outside the message box, so neither line gets a dangling dot. */
+.toast-message {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 1.35em;
+  min-width: 0;
+  overflow: clip;
+}
+.toast-message > span {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+.toast-message > span + span::before {
+  content: "·";
+  position: absolute;
+  inset-inline-end: 100%;
+  width: 1.35em;
+  text-align: center;
+}
+.toast-message > span,
+.modal-header h2,
+.banner > span,
+label.field > span:first-child,
+.pill.setting-timing {
+  text-wrap: balance;
+}
+.toast > button,
+.modal-header > button {
+  flex: none;
+}
 .toast.ok {
   border-inline-start-color: var(--ok);
 }
@@ -3862,6 +3928,19 @@ tr.q-drop-invalid td {
 .download-trace input[type=range] { width: 100%; margin: .25rem 0; accent-color: var(--accent); }
 .history-perf summary { cursor: pointer; font-weight: 600; }
 .history-perf dl { margin: 0; }
+.history-perf:not(.paired) dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(21rem, 100%), 1fr));
+  column-gap: 1.5rem;
+}
+.history-perf:not(.paired) dl > div {
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) fit-content(45%);
+  gap: .75rem;
+  padding-block: .65rem;
+}
+.history-perf:not(.paired) dt { color: var(--muted); }
+.history-perf:not(.paired) dd { font-weight: 600; }
 .history-perf .perf-bar {
   display: block;
   width: 100%;

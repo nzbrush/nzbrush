@@ -588,11 +588,19 @@
   function showToast(msg, kind = "info", sticky = false) {
     const host = document.getElementById("toast-container");
     if (!host) return;
+    msg = window.NZB_I18N.jobText(msg);
     const div = document.createElement("div");
     div.className = `toast ${kind}`;
     div.setAttribute("role", kind === "danger" ? "alert" : "status");
     const txt = document.createElement("div");
-    txt.textContent = String(msg || "");
+    txt.className = "toast-message";
+    // Keep measurements together. Let each clause wrap only when it cannot fit on its own.
+    const parts = msg.replace(/(\d) (?=(?:[KMGT]i?B|B)(?:\/s)?\b)/g, "$1\u00a0").split(" · ");
+    for (const part of parts) {
+      const clause = document.createElement("span");
+      clause.textContent = part;
+      txt.appendChild(clause);
+    }
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "secondary sm";
@@ -826,6 +834,7 @@
       data = { status: false, error: text.slice(0, 300) || `HTTP ${resp.status}` };
     }
 
+    if (typeof data?.error === "string") data.error = window.NZB_I18N.jobText(data.error);
     const businessFailed = data && Object.prototype.hasOwnProperty.call(data, "status") && data.status === false;
     const ok = resp.ok && !businessFailed;
     if (ok && mode === "reset_server_stats") {
@@ -844,7 +853,7 @@
       error: ok
         ? ""
         : (data && data.error) ||
-          (businessFailed ? tr("Operation failed (server returned status=false)") : `HTTP ${resp.status}`),
+          (businessFailed ? tr("Operation failed") : `HTTP ${resp.status}`),
     };
   }
 
@@ -1135,7 +1144,7 @@
     const list = [];
     if (prefix) list.push(prefix);
     for (const [v, name] of PRIORITY_LEVELS) {
-      const label = window.NZB_I18N.priority(name);
+      const label = name === "Paused" ? tr("Pause") : window.NZB_I18N.priority(name);
       list.push([v, withCode ? `${label} (${v})` : label, name]);
     }
     const hasSel = selected !== undefined && selected !== null;
@@ -1517,10 +1526,10 @@
       ${headerHtml}
       ${
         previewNames.length
-          ? `<ul class="mono" style="margin:0;padding-inline-start:1.25rem;max-height:${listMaxHeight}px;overflow:auto;">${previewNames.map((n) => `<li>${esc(n)}</li>`).join("")}${names.length > previewNames.length ? `<li>...and ${names.length - previewNames.length} more</li>` : ""}</ul>`
+          ? `<ul class="mono" style="margin:0;padding-inline-start:1.25rem;max-height:${listMaxHeight}px;overflow:auto;">${previewNames.map((n) => `<li>${esc(window.NZB_I18N.jobText(n))}</li>`).join("")}${names.length > previewNames.length ? `<li>...and ${names.length - previewNames.length} more</li>` : ""}</ul>`
           : ""
       }
-      ${pathPreview.length ? `<div class="muted"><strong>${pathHeadingHtml}:</strong><br><span class="mono">${pathPreview.map(esc).join("<br>")}</span></div>` : ""}
+      ${pathPreview.length ? `<div class="muted"><strong>${pathHeadingHtml}:</strong><br><span class="mono">${pathPreview.map(path => esc(window.NZB_I18N.jobText(path, "…"))).join("<br>")}</span></div>` : ""}
       <div class="detail-box stack">${optionsHtml}</div>
       <div id="${feedbackId}" class="field-error" role="alert"></div>
     `;
@@ -1543,7 +1552,7 @@
               const results = (res.data && res.data.results) || [];
               const partial = results
                 .filter((r) => r.record_removed && r.files_requested && !r.files_deleted)
-                .map((r) => `${r.name || r.nzo_id}: ${partialRecordLabel} (${r.file_error || "error"})`);
+                .map((r) => `${r.name || tr("Job")}: ${partialRecordLabel} (${r.file_error || "error"})`);
               const errMsg = partial.length ? partial.join(" | ") : res.error || defaultErrMsg;
               if (fb) fb.textContent = errMsg;
               showToast(errMsg, "danger", true);
@@ -1930,7 +1939,7 @@
     header.className = "modal-header";
     const h2 = document.createElement("h2");
     h2.id = titleId;
-    h2.textContent = title;
+    h2.textContent = window.NZB_I18N.jobText(title);
     const xBtn = document.createElement("button");
     xBtn.type = "button";
     xBtn.className = "secondary sm";

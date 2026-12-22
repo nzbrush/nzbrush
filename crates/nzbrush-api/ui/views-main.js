@@ -281,7 +281,7 @@
     const q = APP.state.queue || {};
     const timed = q.pause_int && q.pause_int !== "0";
     APP.openMenu(trigger, [
-      { label: `${I18N.t("pauseFor")}…`, onSelect: (t) => openTimedPauseModal(t) },
+      { label: `${I18N.t("Pause all downloads temporarily")}…`, onSelect: (t) => openTimedPauseModal(t) },
       timed && {
         label: I18N.t("cancelTimer"),
         onSelect: () => postAndRefresh("queue", { name: "cancel_timed_pause" }, I18N.t("Automatic resume cancelled. The queue is still paused.")),
@@ -415,7 +415,7 @@
       ${uiField({ id: "custom-pause-mins", type: "number", min: 1, max: 10080, label: I18N.t("Custom Duration (minutes)"), value: 10 })}
     `;
     const dlg = APP.openModal({
-      title: I18N.t("Timed Global Download Pause"),
+      title: I18N.t("Pause all downloads temporarily"),
       bodyEl: wrap,
       triggerEl,
       actions: [

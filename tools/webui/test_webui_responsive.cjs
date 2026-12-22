@@ -477,7 +477,8 @@ test("views-status.js renders responsive cards with translated data-labels acros
     assertEveryTdHasDataLabel(pressure, lang + ": download diagnostics");
     assert.ok(pressure.includes(win.NZB_I18N.t("Request window full")));
     assert.ok(pressure.includes("34/60"));
-    assert.ok(pressure.includes("&lt;test&gt;"));
+    assert.ok(pressure.includes(win.NZB_I18N.t("Job")));
+    assert.doesNotMatch(pressure, /&lt;test&gt;/);
     assert.ok(pressure.includes("Movie &lt;2&gt;"));
     assert.doesNotMatch(pressure, /off-page-job/);
     assert.doesNotMatch(pressure, /undefined|NaN|<test>/);
@@ -647,7 +648,11 @@ test("views-config.js renders responsive cards with data-labels across config se
         assert.ok(html.includes(translated("Effective limit") + " · 2"), lang);
         assert.ok(html.includes(translated("Fixed depth") + " · 2"), lang);
         assert.match(html, /min="500" max="30000"/);
+        assert.match(html, /id="spec-info-tail_hedge_delay_ms">\s*<span class="pill">[^<]+<span class="spec-range">500–30000<\/span>/);
+        assert.match(html, /data-spec-input="tail_hedge_delay_ms" aria-describedby="spec-info-tail_hedge_delay_ms"[^>]*><\/td>/);
         assert.match(html, /data-spec-input="storage_io_profile"[^>]*><option value="auto" selected/);
+        assert.ok(html.includes(`<strong>${translated("Login duration")}</strong>`), lang);
+        assert.doesNotMatch(html, />web_session_lifetime</);
         const lifetime = html.split('data-spec-input="web_session_lifetime"')[1].split("</select>")[0];
         assert.deepEqual([...lifetime.matchAll(/<option value="([^"]+)"/g)].map(m => m[1]), ["browser","7","15","30","forever"]);
         assert.ok(lifetime.includes('value="15" selected>' + translated("15 days")), lang);
@@ -722,6 +727,11 @@ test("views-config.js renders responsive cards with data-labels across config se
     const sibling = { dataset: { nondefault: "false", specRow: "other" }, value: "draft" };
     const host = getEl("config-content");
     const originalQuery = host.querySelectorAll;
+    const originalSingle = host.querySelector;
+    const hint = { textContent: "" };
+    host.querySelector = selector => selector === '[data-spec-input="max_concurrent_unpack"]'
+      ? { closest: sel => sel === "[data-spec-row]" ? { querySelector: s => s === "[data-spec-effective]" ? hint : null } : null }
+      : originalSingle.call(host, selector);
     host.querySelectorAll = () => [row, sibling];
     const changed = getEl("special-changed");
     changed.checked = true;
@@ -737,7 +747,10 @@ test("views-config.js renders responsive cards with data-labels across config se
       return { ok, data: { effect: "next_use" } };
     };
     app.refreshActiveView = async () => {
-      app.state.specialMeta = [{ key: "par2_inplace", type: "boolean", current: true, is_default: true }];
+      app.state.specialMeta = [
+        { key: "par2_inplace", type: "boolean", current: true, is_default: true },
+        { key: "max_concurrent_unpack", type: "integer", current: 0, effective: 3 },
+      ];
     };
     const btn = { dataset: { specReset: "par2_inplace" }, closest: () => row };
     await reset(btn);
@@ -748,6 +761,8 @@ test("views-config.js renders responsive cards with data-labels across config se
     assert.equal(controls["[data-spec-reset]"].disabled, true);
     assert.equal(row.hidden, true);
     assert.equal(sibling.value, "draft");
+    assert.match(hint.textContent, / · 3$/);
+    host.querySelector = originalSingle;
     host.querySelectorAll = originalQuery;
     Object.assign(app, original);
   }
