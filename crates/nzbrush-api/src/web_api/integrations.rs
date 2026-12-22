@@ -1237,7 +1237,10 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
             .get("priority")
             .and_then(rule_int)
             .and_then(|n| Priority::from_i32(n as i32)),
-        enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+        enabled: v
+            .get("enabled")
+            .and_then(|x| x.as_bool().or_else(|| parse_bool_opt(x.as_str())))
+            .unwrap_or(true),
     })
 }
 

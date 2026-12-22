@@ -1872,4 +1872,30 @@ async fn rss_scores_survive_partial_edits_and_reject_invalid_rules() {
     assert_eq!(feed["filters"][0]["dupe_score"], 0);
 }
 
+#[tokio::test]
+async fn rss_rules_read_values_sent_as_text() {
+    let api = TestApiHarness::new(false).await;
+    let result = api
+        .post_form_json(
+            "mode=set_rss",
+            &[
+                ("name", "text"),
+                ("uri", "http://127.0.0.1:18735/feed"),
+                (
+                    "filters_json",
+                    r#"[{"action":"accept","pattern":"1080p","pp":"2","priority":"1","dupe_score":"","dupe_mode":"","enabled":"0"},
+                        {"action":"reject","pattern":"cam","enabled":"1"}]"#,
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(result["status"], true, "{result}");
+    let rules = &result["feed"]["filters"];
+    assert_eq!(rules[0]["enabled"], false, "{rules}");
+    assert!(!rules[0]["pp"].is_null(), "{rules}");
+    assert!(!rules[0]["priority"].is_null(), "{rules}");
+    assert!(rules[0]["dupe_score"].is_null(), "{rules}");
+    assert_eq!(rules[1]["enabled"], true, "{rules}");
+}
+
 mod sessions;
