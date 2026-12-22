@@ -108,6 +108,17 @@ impl StateStore {
                     missing_or_failed_count: r.get::<_, i64>(4)?.max(0) as usize,
                     has_verified_prefix_8b: r.get::<_, i64>(5)? != 0,
                 };
+                if summary.total_count
+                    != summary.verified_count
+                        + summary.pending_count
+                        + summary.missing_or_failed_count
+                {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        "Unknown persisted segment state".into(),
+                    ));
+                }
                 Ok((file_index, summary))
             })
             .map_err(db_err)?;

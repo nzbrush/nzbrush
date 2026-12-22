@@ -919,3 +919,38 @@ fn schema_version_guards_open_preview_and_restore_before_migration() {
     }
     assert_eq!(original, std::fs::read(future).unwrap());
 }
+
+#[test]
+fn unknown_states_never_turn_into_work() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("jobs.db");
+    let store = StateStore::open(&path).unwrap();
+    let doc = nzb_doc(
+        "hash",
+        vec![nzb_file("vol.rar", "seg", 2, 100, 1_700_000_000)],
+    );
+    store
+        .insert_job(&JobRecord::test_new("bad", dir.path().join("bad")), &doc)
+        .unwrap();
+    store
+        .conn
+        .lock()
+        .execute_batch("UPDATE job_segments SET state='future';")
+        .unwrap();
+    assert!(store.get_file_segments("bad", 0).is_err());
+    assert!(store.get_job_file_segment_summaries("bad").is_err());
+    let live = StateStore::open(dir.path().join("live.db")).unwrap();
+    assert!(live.inspect_restore_from(&path).is_err());
+    store
+        .conn
+        .lock()
+        .execute_batch("UPDATE job_segments SET state='pending'; UPDATE jobs SET status='Future';")
+        .unwrap();
+    assert!(store.get_job("bad").is_err());
+    assert!(live.restore_from(&path).is_err());
+    drop(store);
+    let reopened = StateStore::open(&path).unwrap();
+    let job = reopened.get_job("bad").unwrap().unwrap();
+    assert!(job.paused && job.status == JobStatus::Paused);
+    assert!(job.fail_message.contains("Unknown persisted"));
+}

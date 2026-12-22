@@ -89,7 +89,7 @@ impl JobStatus {
             "Completed" => Self::Completed,
             "Failed" => Self::Failed,
             "Deleted" => Self::Deleted,
-            _ => Self::Queued,
+            _ => Self::Paused,
         }
     }
 
@@ -129,7 +129,8 @@ impl SegmentState {
             "verified" => Self::Verified,
             "missing" => Self::Missing,
             "failed" => Self::Failed,
-            _ => Self::Pending,
+            "pending" => Self::Pending,
+            _ => Self::Failed,
         }
     }
 }
@@ -519,6 +520,18 @@ impl StateStore {
         .map_err(|e| NzbError::Database(e.to_string()))?;
 
         Self::init_schema_on_conn(&conn, secret_store.as_deref())?;
+        // Legacy databases have no version fence. Keep unrelated jobs runnable
+        // while preventing a status from another version from becoming queued.
+        let statuses: Vec<String> =
+            sql::query_rows(&conn, "SELECT DISTINCT status FROM jobs", [], |r| r.get(0))?;
+        for status in statuses {
+            if JobStatus::parse(&status).as_str() != status {
+                let isolated = conn.execute(
+                    "UPDATE jobs SET status='Paused', paused=1, fail_message='Unknown persisted job status; check database compatibility before resuming' WHERE status=?1", [status]
+                ).map_err(db_err)?;
+                tracing::error!(isolated, "Paused jobs with unknown persisted status");
+            }
+        }
         Self::reconcile_par2_recovery_flags_on_conn(&conn, None)?;
         let read_pool = if in_memory {
             None

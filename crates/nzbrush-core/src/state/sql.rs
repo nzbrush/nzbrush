@@ -157,6 +157,34 @@ where
     Ok(out)
 }
 
+// Keep the public parsers infallible, but never silently accept their
+// fallback values while decoding durable rows.
+impl rusqlite::types::FromSql for JobStatus {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        let raw = value.as_str()?;
+        let parsed = Self::parse(raw);
+        if parsed.as_str() != raw {
+            return Err(rusqlite::types::FromSqlError::Other(
+                "Unknown persisted job status".into(),
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
+impl rusqlite::types::FromSql for SegmentState {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        let raw = value.as_str()?;
+        let parsed = Self::parse(raw);
+        if parsed.as_str() != raw {
+            return Err(rusqlite::types::FromSqlError::Other(
+                "Unknown persisted segment state".into(),
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
 pub(super) fn row_to_job(r: &Row<'_>) -> rusqlite::Result<JobRecord> {
     let source_s: String = r.get(2)?;
     let source: JobSource = serde_json::from_str(&source_s).unwrap_or(JobSource {
@@ -169,7 +197,6 @@ pub(super) fn row_to_job(r: &Row<'_>) -> rusqlite::Result<JobRecord> {
     let stage_s: String = r.get(29)?;
     let stage_log: Vec<StageLogEntry> = serde_json::from_str(&stage_s).unwrap_or_default();
     let final_dir_s: Option<String> = r.get(18)?;
-    let status_s: String = r.get(8)?;
 
     Ok(JobRecord {
         nzo_id: r.get(0)?,
@@ -180,7 +207,7 @@ pub(super) fn row_to_job(r: &Row<'_>) -> rusqlite::Result<JobRecord> {
         pp_level: PostProcessLevel::from_i32(r.get(5)?).unwrap_or(PostProcessLevel::Delete),
         script: r.get(6)?,
         password: r.get(7)?,
-        status: JobStatus::parse(&status_s),
+        status: r.get(8)?,
         paused: r.get::<_, i32>(9)? != 0,
         fail_message: r.get(10)?,
         recovered_incomplete: r.get::<_, i32>(11)? != 0,
@@ -249,7 +276,6 @@ pub(super) fn row_to_job_file(r: &Row<'_>) -> rusqlite::Result<JobFileRecord> {
 }
 
 pub(super) fn row_to_segment(r: &Row<'_>) -> rusqlite::Result<JobSegmentRecord> {
-    let st: String = r.get(5)?;
     let off: Option<i64> = r.get(6)?;
     let dlen: Option<i64> = r.get(7)?;
     let crc: Option<i64> = r.get(8)?;
@@ -259,7 +285,7 @@ pub(super) fn row_to_segment(r: &Row<'_>) -> rusqlite::Result<JobSegmentRecord> 
         seg_number: r.get::<_, i64>(2)? as u32,
         message_id: r.get(3)?,
         declared_bytes: r.get::<_, i64>(4)? as u64,
-        state: SegmentState::parse(&st),
+        state: r.get(5)?,
         offset: off.map(|v| v as u64),
         decoded_len: dlen.map(|v| v as u64),
         crc32: crc.map(|v| v as u32),

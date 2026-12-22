@@ -911,6 +911,15 @@ where
     let schema_migration_needed = schema_before != schema_after;
     verify_sqlite_quick_check(&staging, "Staged backup")?;
     verify_job_payloads_decodable(&staging)?;
+    super::sql::query_rows(&staging, "SELECT DISTINCT status FROM jobs", [], |r| {
+        r.get::<_, super::JobStatus>(0)
+    })?;
+    super::sql::query_rows(
+        &staging,
+        "SELECT DISTINCT state FROM job_segments",
+        [],
+        |r| r.get::<_, super::SegmentState>(0),
+    )?;
 
     Ok(StagedRestore {
         conn: staging,

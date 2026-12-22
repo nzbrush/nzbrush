@@ -38,11 +38,11 @@ fn load_active_order_rows_in_tx(
         [],
         |r| {
             let prio_i32: i32 = r.get(1)?;
-            let status_s: String = r.get(2)?;
+
             Ok(QueueOrderRow {
                 nzo_id: r.get(0)?,
                 priority: Priority::from_i32(prio_i32).unwrap_or(Priority::Normal),
-                status: JobStatus::parse(&status_s),
+                status: r.get(2)?,
             })
         },
     )?;

@@ -94,14 +94,13 @@ impl StateStore {
              ORDER BY file_index ASC, seg_number ASC",
             params![nzo_id],
             |r| {
-                let st: String = r.get(4)?;
                 Ok((
                     r.get::<_, i64>(0)? as usize,
                     ExistingSegmentInfo {
                         seg_number: r.get::<_, i64>(1)? as u32,
                         message_id: r.get(2)?,
                         declared_bytes: r.get::<_, i64>(3)? as u64,
-                        state: SegmentState::parse(&st),
+                        state: r.get(4)?,
                     },
                 ))
             },
