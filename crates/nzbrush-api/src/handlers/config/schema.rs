@@ -1011,6 +1011,7 @@ pub(in super::super) fn handle_settings_schema(
             "status": true,
             "sections": sections,
             "lists": super::lists::render(cfg, &scripts),
+            "job_options": super::lists::job_options(cfg, &scripts),
             "pending_restart": config["pending_restart"],
             "pending_restart_fields": config["pending_restart_fields"],
         }),

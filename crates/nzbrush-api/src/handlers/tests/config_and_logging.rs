@@ -2383,6 +2383,96 @@ async fn settings_schema_lists_show_every_item_and_save_it_unchanged() {
 }
 
 #[tokio::test]
+async fn settings_schema_job_options_apply_to_a_queued_job() {
+    let api = TestApiHarness::with_custom_state(|state| {
+        state.engine.update_config(|cfg| {
+            cfg.categories.push(nzbrush_core::config::CategoryConfig {
+                name: "movies".into(),
+                ..Default::default()
+            });
+        });
+    })
+    .await;
+    api.engine.pause_global(None).await;
+    let job = api
+        .upload_nzb("mode=addfile", "name", "options.nzb", sample_nzb())
+        .await;
+    let id = job["nzo_ids"][0].as_str().unwrap().to_string();
+    let schema = api.get_json("mode=settings_schema").await;
+    let values = |key: &str| -> Vec<(String, String)> {
+        schema["job_options"][key]
+            .as_array()
+            .unwrap_or_else(|| panic!("job_options has no {key}"))
+            .iter()
+            .map(|o| {
+                (
+                    o["value"].as_str().unwrap().to_string(),
+                    o["label"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    async fn slot_of(api: &TestApiHarness, id: &str) -> Value {
+        let queue = api.get_json("mode=queue").await;
+        queue["queue"]["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["nzo_id"] == id)
+            .unwrap()
+            .clone()
+    }
+    let categories = values("categories");
+    assert_eq!(
+        categories
+            .iter()
+            .map(|(v, _)| v.as_str())
+            .collect::<Vec<_>>(),
+        ["*", "movies"]
+    );
+    for (cat, _) in &categories {
+        let r = api
+            .get_json(&format!(
+                "mode=queue&name=change_cat&value={id}&value2={cat}"
+            ))
+            .await;
+        assert_eq!(r["status"], true, "category {cat}: {r}");
+        assert_eq!(slot_of(&api, &id).await["cat"], cat.as_str());
+    }
+    let priorities = values("priorities");
+    assert_eq!(priorities.len(), 5);
+    for (value, label) in &priorities {
+        let r = api
+            .get_json(&format!(
+                "mode=queue&name=priority&value={id}&value2={value}"
+            ))
+            .await;
+        assert_eq!(r["status"], true, "priority {value}: {r}");
+        assert_eq!(slot_of(&api, &id).await["priority"], label.as_str());
+    }
+    for (value, _) in values("pp") {
+        let r = api
+            .get_json(&format!(
+                "mode=queue&name=change_opts&value={id}&value2={value}"
+            ))
+            .await;
+        assert_eq!(r["status"], true, "pp {value}: {r}");
+        assert_eq!(slot_of(&api, &id).await["pp"].to_string(), value);
+    }
+    let scripts = values("scripts");
+    assert_eq!(scripts[0].0, "None");
+    for (value, _) in scripts {
+        let r = api
+            .get_json(&format!(
+                "mode=queue&name=change_script&value={id}&value2={value}"
+            ))
+            .await;
+        assert_eq!(r["status"], true, "script {value}: {r}");
+        assert_eq!(slot_of(&api, &id).await["script"], value.as_str());
+    }
+}
+
+#[tokio::test]
 async fn settings_schema_lists_add_an_item_from_its_new_values() {
     let api = TestApiHarness::new(false).await;
     let schema = api.get_json("mode=settings_schema").await;

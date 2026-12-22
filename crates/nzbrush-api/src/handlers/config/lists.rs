@@ -1214,6 +1214,23 @@ fn all(cfg: &Config, scripts: &[String]) -> Vec<List> {
     ]
 }
 
+/// The choices a client offers when it edits a queued job: its category,
+/// priority, post-processing and script.
+pub(super) fn job_options(cfg: &Config, scripts: &[String]) -> Value {
+    let pairs = |options: Vec<(String, String)>| -> Value {
+        options
+            .into_iter()
+            .map(|(value, label)| json!({ "value": value, "label": label }))
+            .collect()
+    };
+    json!({
+        "categories": pairs(named(("*", "Default"), category_names(cfg))),
+        "priorities": pairs(priority_options(None)),
+        "pp": pairs(pp_options(None)),
+        "scripts": pairs(named(("None", "None"), script_names(scripts))),
+    })
+}
+
 /// The list editors, with their items, for the settings schema reply.
 pub(super) fn render(cfg: &Config, scripts: &[String]) -> Vec<Value> {
     all(cfg, scripts)
