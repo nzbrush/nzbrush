@@ -468,7 +468,19 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
         }
       }
     }
-    return results.sort((a, b) => a.rank - b.rank);
+    const sorted = results.sort((a, b) => a.rank - b.rank);
+    const strategy = special.find(it => it.key === "postproc_strategy");
+    if (!strategy) return sorted;
+    // Keep the legacy name searchable but always reveal the visible control.
+    let found = false;
+    return sorted.filter(item => {
+      if (item.section !== "special" || !["sequential_postproc", "postproc_strategy"].includes(item.key)) return true;
+      if (found) return false;
+      found = true;
+      item.key = strategy.key;
+      item.label = I18N.settingLabel(strategy.description || strategy.key, lang);
+      return true;
+    });
   }
 
   // Only opening a form should move the viewport, never a stats refresh.
@@ -584,8 +596,8 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       }
       const matches = findSettings(q, APP.state.specialMeta || []);
       list.hidden = false;
-      list.innerHTML = matches.length ? matches.map(({ title, label, key }, i) =>
-        `<button type="button" class="secondary" data-result="${i}"><span>${esc(title)} · ${esc(label)}</span><code>${esc(key)}</code></button>`
+      list.innerHTML = matches.length ? matches.map(({ section, title, label, key }, i) =>
+        `<button type="button" class="secondary" data-result="${i}"><span>${esc(title)} · ${esc(label)}</span>${section === "special" ? `<code>${esc(key)}</code>` : ""}</button>`
       ).join("") : `<span role="status" class="muted">${esc(I18N.t("No matching settings"))}</span>`;
       list.onclick = ev => {
         const button = ev.target.closest("[data-result]");

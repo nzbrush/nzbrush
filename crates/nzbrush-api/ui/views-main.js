@@ -159,7 +159,7 @@
       const downloading = activity === "Downloading" && !q.paused && !q.quota_paused;
       const qStatus = I18N.stageLabel(activity);
       if (stateEl) {
-        stateEl.textContent = q.pause_int && q.pause_int !== "0" ? `${qStatus} · ${q.pause_int}` : qStatus;
+        stateEl.textContent = q.pause_int && q.pause_int !== "0" ? `${qStatus} · ${I18N.t("Resumes in {time}", { time: q.pause_int })}` : qStatus;
       }
       const bps = downloading ? (q.rate ? q.rate.bps ?? 0 : Number(q.bytespersec || 0)) : 0;
       const etaBps = q.rate ? q.rate.etaBps : bps;
@@ -287,9 +287,7 @@
         label: I18N.t("cancelTimer"),
         onSelect: () => postAndRefresh("queue", { name: "cancel_timed_pause" }, I18N.t("Automatic resume cancelled. The queue is still paused.")),
       },
-      q.pp_paused
-        ? { label: I18N.t("resumePp"), onSelect: () => postAndRefresh("resume_pp") }
-        : { label: I18N.t("pausePp"), onSelect: () => postAndRefresh("pause_pp") },
+      !q.pp_paused && { label: I18N.t("pausePp"), onSelect: () => postAndRefresh("pause_pp") },
       { sep: true },
       { label: I18N.t("scanWatch"), onSelect: () => postAndRefresh("watched_now", {}, I18N.t("Watch folder scan completed.")) },
       { label: I18N.t("pollRss"), onSelect: () => postAndRefresh("rss_now", {}, I18N.t("RSS poll completed.")) },
@@ -426,7 +424,7 @@
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
-      ${uiField({ id: "custom-pause-mins", type: "number", min: 1, max: 10080, label: I18N.t("Custom Duration (minutes)"), value: 10 })}
+      ${uiField({ id: "custom-pause-mins", type: "number", min: 1, max: 10080, label: I18N.t("Duration in minutes"), value: 10 })}
       <span class="muted">${esc(I18N.t("Post-processing is unaffected."))}</span>
     `;
     const minutes = wrap.querySelector("#custom-pause-mins");

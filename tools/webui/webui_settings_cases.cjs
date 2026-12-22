@@ -52,6 +52,15 @@ test("settings are searchable by section, localized label, English and raw key w
   }
 });
 
+test("legacy sequential mode resolves to the visible strategy only once", () => {
+  const { findSettings } = setup();
+  const legacy = { key: "sequential_postproc" };
+  const strategy = { key: "postproc_strategy" };
+  assert.equal(findSettings(legacy.key, [legacy])[0].key, legacy.key);
+  assert.equal(findSettings(legacy.key, [legacy, strategy])[0].key, strategy.key);
+  assert.equal(findSettings("postproc", [legacy, strategy]).filter(x => x.section === "special").length, 1);
+});
+
 test("CA search only links to the local advanced editor and never indexes PEM contents", () => {
   const { app, findSettings } = setup();
   assert.equal(findSettings("https_ca_pem", []).length, 0);
@@ -80,6 +89,7 @@ test("keyboard selection waits for navigation, highlights a target and clears th
   input.value = "socks5_url";
   input.oninput();
   assert.match(list.innerHTML, /SOCKS5 Proxy URL/);
+  assert.doesNotMatch(list.innerHTML, /socks5_url/);
   const button = { dataset: { result: 0 }, closest: () => button, click: () => list.onclick({ target: button }) };
   list.querySelectorAll = () => [button];
   elements["settings-search"].onkeydown({ key: "Enter", target: input, preventDefault() {}, stopPropagation() {} });

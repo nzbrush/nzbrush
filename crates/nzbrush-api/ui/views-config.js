@@ -1129,7 +1129,11 @@
         if (!tr.hidden) any = true;
       });
       host.querySelectorAll("[data-spec-group]").forEach(group => {
-        if (group.dataset.specGroup != null) group.hidden = !group.querySelector("[data-spec-row]:not([hidden])");
+        if (group.dataset.specGroup == null) return;
+        const visible = "[data-spec-row]:not([hidden])";
+        const table = group.querySelector(".table-wrap");
+        if (table) table.hidden = !table.querySelector(visible);
+        group.hidden = !group.querySelector(visible);
       });
       empty.hidden = any;
     }

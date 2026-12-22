@@ -162,7 +162,7 @@
     });
     metric(I18N.t("Script"), p => p.script_ms);
     if (!rows.length) return "";
-    const head = compare ? `<div><dt>${esc(I18N.t("Completed"))}</dt>${items.map(item =>
+    const head = compare ? `<div><dt>${esc(I18N.t("Job"))}</dt>${items.map(item =>
       `<dd><strong>${esc(I18N.jobText(item.name))}</strong><br>${esc(I18N.formatTimestamp(item.completed))}</dd>`).join("")}</div>` : "";
     return `<details class="history-perf${compare ? " paired" : ""}" data-history-section="perf:${esc(items[0].nzo_id)}">
       <summary>${esc(I18N.t(compare ? "perfCompare" : "perfTitle"))}</summary>

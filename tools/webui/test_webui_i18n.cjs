@@ -2892,12 +2892,15 @@ test("pausing hides both halves and preserves cancellation of automatic resume",
   let menu;
   app.openMenu = (_, items) => { menu = items.filter(Boolean); };
   for (const paused of [false, true, false]) {
-    app.state.queue = { paused, pause_int: paused ? "0:15:00" : "0", slots: [] };
+    app.state.queue = { paused, pp_paused: paused, pause_int: paused ? "0:15:00" : "0", slots: [] };
     window.NZB_VIEWS_MAIN.renderHeaderAndAuth();
     assert.equal(getEl("pause-split").hidden, paused);
+    assert.equal(getEl("stat-state").textContent.includes("Resumes in 0:15:00"), paused);
     assert.equal(getEl("btn-global-resume").hidden, !paused);
     getEl("btn-more-actions").dispatch("click");
     assert.equal(menu.some(item => item.label === window.NZB_I18N.t("cancelTimer")), paused);
+    assert.equal(getEl("btn-pp-resume").hidden, !paused);
+    assert.equal(menu.some(item => item.label === window.NZB_I18N.t("resumePp")), false);
   }
 });
 

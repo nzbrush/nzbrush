@@ -913,6 +913,11 @@
         return;
       }
       const rt = r.data.proxy.routes;
+      const reasons = new Map([
+        ["Direct NNTP TCP/TLS (SOCKS5 unset and nntp_over_http_connect disabled)", I18N.t("Direct connection without SOCKS5 or HTTP tunneling")],
+        ["nntp_over_http_connect enabled via http:// proxy", I18N.t("HTTP tunnel through the configured proxy")],
+        ["nntp_over_http_connect enabled but no HTTP/HTTPS proxy URL configured", I18N.t("HTTP tunneling enabled without a proxy URL")],
+      ]);
       out.innerHTML = uiTable({
         headers: [I18N.t("Subsystem"), I18N.t("Effective Mode"), I18N.t("Proxy"), I18N.t("Reason")],
         rows: [
@@ -922,7 +927,7 @@
           [I18N.t("Indexers"), rt.indexers],
         ].map(
           ([label, info]) =>
-            `<tr><td data-label="${esc(I18N.t("Subsystem"))}" class="col-job"><strong>${esc(label)}</strong></td><td data-label="${esc(I18N.t("Effective Mode"))}"><span class="pill ${info.mode === "error" ? "danger" : info.mode === "direct" ? "" : "info"}">${esc(modes.get(info.mode) || info.mode)}</span></td><td data-label="${esc(I18N.t("Proxy"))}" class="mono">${esc(info.proxy_url || "—")}</td><td data-label="${esc(I18N.t("Reason"))}">${esc(I18N.message(info.reason))}</td></tr>`
+            `<tr><td data-label="${esc(I18N.t("Subsystem"))}" class="col-job"><strong>${esc(label)}</strong></td><td data-label="${esc(I18N.t("Effective Mode"))}"><span class="pill ${info.mode === "error" ? "danger" : info.mode === "direct" ? "" : "info"}">${esc(modes.get(info.mode) || info.mode)}</span></td><td data-label="${esc(I18N.t("Proxy"))}" class="mono">${esc(info.proxy_url || "—")}</td><td data-label="${esc(I18N.t("Reason"))}">${esc(reasons.get(info.reason) || I18N.message(info.reason))}</td></tr>`
         ),
       });
     }
