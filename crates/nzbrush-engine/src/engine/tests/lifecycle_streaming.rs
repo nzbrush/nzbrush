@@ -1599,3 +1599,42 @@ async fn supervisor_signals_recovery_on_panic_or_early_exit_but_not_abort() {
         assert_eq!(engine.is_shutdown_requested(), mode != "abort");
     }
 }
+
+#[tokio::test]
+async fn watch_cancel_after_enqueue_does_not_replay_a_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = dir.path().join("watch");
+    std::fs::create_dir_all(&watch).unwrap();
+    let mut cfg = Config::with_base_dir(dir.path().join("data"));
+    cfg.watch_dir = Some(watch.clone());
+    std::fs::write(
+        watch.join("single.nzb"),
+        make_watch_nzb("WatchCancel", "cancel-one"),
+    )
+    .unwrap();
+    let engine = NzbEngine::new(cfg).unwrap();
+    // Drop the HTTP handler at the first suspension after the job becomes visible.
+    {
+        let mut scan = Box::pin(engine.scan_watch_dir(false));
+        std::future::poll_fn(|cx| {
+            let polled = std::future::Future::poll(scan.as_mut(), cx);
+            if let std::task::Poll::Ready(result) = polled {
+                result.unwrap();
+                return std::task::Poll::Ready(());
+            }
+            if engine.store.list_active_jobs().unwrap().is_empty() {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+    }
+    let _guard = engine.watch_scan_lock.lock().await;
+    assert_eq!(engine.store.list_active_jobs().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_dir(&watch).unwrap().count(),
+        0,
+        "claim left behind after successful enqueue"
+    );
+}

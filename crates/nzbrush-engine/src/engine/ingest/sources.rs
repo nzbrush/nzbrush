@@ -336,7 +336,6 @@ impl NzbEngine {
                         ) {
                             self.watch_scanner
                                 .clear_partial_container_progress(claim_path);
-                            persistence.remove(claim_path).await;
                             if let Some(rec) = self.watch_scanner.record_partial_container_progress(
                                 &original_path,
                                 pre_read_meta,
@@ -345,6 +344,7 @@ impl NzbEngine {
                             ) {
                                 persistence.save(rec).await;
                             }
+                            persistence.remove(claim_path).await;
                         } else {
                             if !*is_retry_claim {
                                 if let Some(rec) =
@@ -448,12 +448,8 @@ impl NzbEngine {
 
                 match claimed_info {
                     Some((claim_path, is_retry_claim)) => {
-                        self.watch_scanner
-                            .clear_partial_container_progress(&claim_path);
-                        persistence.remove(&claim_path).await;
                         if !is_retry_claim {
                             self.watch_scanner.clear_candidate(&original_path);
-                            persistence.remove(&original_path).await;
                         }
                         if crate::watch::WatchScanner::restore_claim_if_unoccupied(
                             &claim_path,
@@ -467,6 +463,9 @@ impl NzbEngine {
                             ) {
                                 persistence.save(rec).await;
                             }
+                            self.watch_scanner
+                                .clear_partial_container_progress(&claim_path);
+                            persistence.remove(&claim_path).await;
                         } else {
                             if let Some(rec) = self.watch_scanner.record_partial_container_progress(
                                 &claim_path,
@@ -486,7 +485,6 @@ impl NzbEngine {
                     }
                     None => {
                         self.watch_scanner.clear_candidate(&original_path);
-                        persistence.remove(&original_path).await;
                         if let Some(rec) = self.watch_scanner.record_partial_container_progress(
                             &original_path,
                             pre_read_meta,
@@ -508,21 +506,23 @@ impl NzbEngine {
                     Some((claim_path, is_retry_claim)) => {
                         self.watch_scanner
                             .clear_partial_container_progress(&claim_path);
-                        persistence.remove(&claim_path).await;
-                        if !is_retry_claim {
-                            self.watch_scanner.clear_candidate(&original_path);
-                            persistence.remove(&original_path).await;
-                        }
-                        match std::fs::remove_file(&claim_path) {
-                            Ok(()) => true,
+                        // Never yield between enqueue and consuming the claim. A cancelled
+                        // HTTP scan would leave an unmarked file for the next scan to replay.
+                        let removed = match std::fs::remove_file(&claim_path) {
+                            Ok(()) => {
+                                persistence.remove(&claim_path).await;
+                                true
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                persistence.remove(&claim_path).await;
+                                false
+                            }
                             Err(rm_err) => {
-                                if rm_err.kind() != std::io::ErrorKind::NotFound {
-                                    if let Some(rec) = self
-                                        .watch_scanner
-                                        .record_ingested(&claim_path, pre_read_meta)
-                                    {
-                                        persistence.save(rec).await;
-                                    }
+                                if let Some(rec) = self
+                                    .watch_scanner
+                                    .record_ingested(&claim_path, pre_read_meta)
+                                {
+                                    persistence.save(rec).await;
                                 }
                                 tracing::warn!(
                                     component = "watch",
@@ -533,7 +533,12 @@ impl NzbEngine {
                                 );
                                 false
                             }
+                        };
+                        if !is_retry_claim {
+                            self.watch_scanner.clear_candidate(&original_path);
+                            persistence.remove(&original_path).await;
                         }
+                        removed
                     }
                     None => {
                         let unchanged = pre_read_meta.is_some()
