@@ -51,6 +51,7 @@ async fn metrics_endpoint_enforces_strict_auth_and_exposure() {
     state.sessions.lock().insert(
         verifier.clone(),
         WebSession {
+            lifetime_days: Some(7),
             id: verifier,
             revoke_id: "rev-1".into(),
             username: "admin".into(),

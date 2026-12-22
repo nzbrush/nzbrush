@@ -756,6 +756,13 @@ fn apply_misc_setting(
         "adaptive_connections" => misc_bool!(adaptive_connections),
         "tail_hedging" => misc_bool!(tail_hedging),
         "download_timeline" => misc_bool!(download_timeline),
+        "web_session_lifetime" => {
+            let Ok(lifetime) = serde_json::from_value(json!(value.trim())) else {
+                return bad_request("Expected browser, 7, 15, 30 or forever");
+            };
+            c.web_session_lifetime = lifetime;
+            return misc_ok(keyword, lifetime);
+        }
         "storage_io_profile" => {
             let Some(profile) = nzbrush_core::config::StorageIoProfile::parse_str(value) else {
                 return bad_request("Expected auto, hdd or ssd");

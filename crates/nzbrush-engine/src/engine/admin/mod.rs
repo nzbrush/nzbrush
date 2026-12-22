@@ -921,6 +921,10 @@ impl NzbEngine {
         self.store.create_web_session(session)
     }
 
+    pub fn renew_web_session(&self, verifier: &str, now: i64, expires_at: i64) -> Result<bool> {
+        self.store.renew_web_session(verifier, now, expires_at)
+    }
+
     pub fn revoke_web_sessions(&self, verifier: Option<&str>) -> Result<()> {
         self.store.revoke_web_sessions(verifier)
     }

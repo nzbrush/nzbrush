@@ -711,6 +711,22 @@ pub use retention::*;
 mod clients;
 pub use clients::{ClientPermissions, ClientRole};
 
+/// Web login lifetime is fixed at sign-in. Session-only cookies never go to SQLite.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WebSessionLifetime {
+    #[serde(rename = "browser")]
+    Browser,
+    #[serde(rename = "7")]
+    Week,
+    #[serde(rename = "15")]
+    FifteenDays,
+    #[default]
+    #[serde(rename = "30")]
+    ThirtyDays,
+    #[serde(rename = "forever")]
+    Forever,
+}
+
 /// Main NZBrush configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -740,6 +756,7 @@ pub struct Config {
     pub web_username: String,
     /// Optional web login password (masked in API reads; empty disables web login).
     pub web_password: String,
+    pub web_session_lifetime: WebSessionLifetime,
     /// Global toggle enabling built-in indexer search.
     pub search_enabled: bool,
     /// Preferred UI language code (e.g. "en", "zh").
@@ -997,6 +1014,7 @@ impl Default for Config {
             nzb_key: "nzbrush-nzb-key".to_string(),
             web_username: String::new(),
             web_password: String::new(),
+            web_session_lifetime: WebSessionLifetime::default(),
             search_enabled: true,
             language: "en".to_string(),
             ui_color_scheme: "auto".to_string(),

@@ -961,6 +961,7 @@ fn sessions_are_local_even_when_restoring_foreign_snapshots() {
     let live = StateStore::open(dir.path().join("live.db")).unwrap();
     let now = Timestamp::now().as_second();
     let mut s = WebSession {
+        lifetime_days: Some(7),
         id: "marker-live-verifier".into(),
         revoke_id: "sid_test".into(),
         username: "admin".into(),

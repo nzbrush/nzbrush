@@ -83,6 +83,7 @@ async fn legacy_session_delete_uses_only_public_revocation_ids() {
         api.state.sessions.lock().insert(
             verifier.clone(),
             WebSession {
+                lifetime_days: Some(7),
                 id: verifier,
                 revoke_id: format!("public-{sid}"),
                 username: "admin".into(),

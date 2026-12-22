@@ -912,6 +912,7 @@ impl StateStore {
 
             CREATE TABLE IF NOT EXISTS sessions (
                 verifier TEXT PRIMARY KEY NOT NULL,
+                lifetime_days INTEGER NOT NULL DEFAULT 7,
                 revoke_id TEXT NOT NULL UNIQUE,
                 username TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
@@ -936,6 +937,12 @@ impl StateStore {
         conn.execute_batch(segments::CREATE_TABLE).map_err(db_err)?;
 
         // Idempotent schema upgrades for pre-existing databases.
+        // Pre-existing sessions were issued with a seven-day cookie.
+        ensure_columns(
+            conn,
+            "sessions",
+            &[("lifetime_days", "INTEGER NOT NULL DEFAULT 7")],
+        )?;
         ensure_columns(
             conn,
             "clean_restart_files",
@@ -1138,6 +1145,8 @@ mod sessions {
     #[derive(Clone)]
     pub struct WebSession {
         pub id: String,
+        /// None is memory-only, zero is permanent, positive values slide at half life.
+        pub lifetime_days: Option<i64>,
         pub revoke_id: String,
         pub username: String,
         pub created_at: i64,
@@ -1150,8 +1159,8 @@ mod sessions {
     pub(in crate::state) fn active(conn: &Connection, now: i64) -> Result<Vec<WebSession>> {
         query_rows(
             conn,
-            "SELECT verifier,revoke_id,username,created_at,last_seen,expires_at,remote_ip,user_agent
-            FROM sessions WHERE expires_at > ?1",
+            "SELECT verifier,revoke_id,username,created_at,last_seen,expires_at,remote_ip,user_agent,lifetime_days
+            FROM sessions WHERE expires_at > ?1 AND lifetime_days IN (0,7,15,30)",
             [now],
             |r| {
                 Ok(WebSession {
@@ -1163,6 +1172,7 @@ mod sessions {
                     expires_at: r.get(5)?,
                     remote_ip: r.get(6)?,
                     user_agent: r.get(7)?,
+                    lifetime_days: Some(r.get(8)?),
                 })
             },
         )
@@ -1170,11 +1180,11 @@ mod sessions {
 
     pub(in crate::state) fn insert(conn: &Connection, s: &WebSession) -> Result<()> {
         conn.execute(
-            "INSERT INTO sessions(verifier,revoke_id,username,created_at,last_seen,expires_at,remote_ip,user_agent)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO sessions(verifier,revoke_id,username,created_at,last_seen,expires_at,remote_ip,user_agent,lifetime_days)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 s.id, s.revoke_id, s.username, s.created_at, s.last_seen, s.expires_at,
-                s.remote_ip, s.user_agent
+                s.remote_ip, s.user_agent, s.lifetime_days
             ],
         ).map_err(db_err)?;
         Ok(())
@@ -1199,6 +1209,19 @@ mod sessions {
             .map_err(db_err)?;
             insert(&tx, session)?;
             tx.commit().map_err(db_err)
+        }
+
+        /// Update only an existing, unexpired session. Never recreate a revoked login.
+        pub fn renew_web_session(&self, verifier: &str, now: i64, expires_at: i64) -> Result<bool> {
+            self.conn
+                .lock()
+                .execute(
+                    "UPDATE sessions SET last_seen = ?2, expires_at = ?3
+                 WHERE verifier = ?1 AND expires_at > ?2 AND expires_at < ?3 AND lifetime_days > 0",
+                    params![verifier, now, expires_at],
+                )
+                .map(|n| n == 1)
+                .map_err(db_err)
         }
 
         pub fn revoke_web_sessions(&self, verifier: Option<&str>) -> Result<()> {

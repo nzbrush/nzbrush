@@ -156,6 +156,7 @@ fn build_misc_config_map(
         "complete_free": cfg.complete_free,
         "download_free": cfg.min_free_space_bytes,
         "allow_incomplete_nzb": cfg.allow_incomplete_nzb,
+        "web_session_lifetime":cfg.web_session_lifetime,
         "storage_io_profile":cfg.storage_io_profile,
         "adaptive_pipeline":cfg.adaptive_pipeline,
         "max_pipeline_depth":cfg.max_pipeline_depth,

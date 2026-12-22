@@ -369,6 +369,11 @@ pub(super) async fn dispatch_api(
         return response;
     }
 
+    let renewal = if auth_via == "session" {
+        web_api::refresh_cookie(&state, &cfg, &headers, &client, mode == "auth").await
+    } else {
+        None
+    };
     let caller = ApiCaller {
         scope,
         auth_via,
@@ -394,7 +399,7 @@ pub(super) async fn dispatch_api(
             axum::http::HeaderValue::from_static("User-Agent"),
         );
     }
-    response
+    web_api::attach_set_cookie(response, renewal)
 }
 
 /// An authenticated caller, as resolved by [`dispatch_api`] or the in-process host path.

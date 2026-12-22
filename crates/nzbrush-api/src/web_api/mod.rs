@@ -34,7 +34,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 const LOGIN_MAX_FAILURES: u32 = 5;
 const LOGIN_WINDOW_SECS: i64 = 300;
 const LOGIN_LOCKOUT_SECS: i64 = 300;
@@ -323,13 +322,22 @@ pub(crate) fn handle_login(
         .chars()
         .take(120)
         .collect();
+    use nzbrush_core::config::WebSessionLifetime;
+    let lifetime_days = match cfg.web_session_lifetime {
+        WebSessionLifetime::Browser => None,
+        WebSessionLifetime::Week => Some(7),
+        WebSessionLifetime::FifteenDays => Some(15),
+        WebSessionLifetime::ThirtyDays => Some(30),
+        WebSessionLifetime::Forever => Some(0),
+    };
     let session = WebSession {
+        lifetime_days,
         id: sessions::verifier(&cfg, &sid),
         revoke_id: revoke_id.clone(),
         username: cfg.web_username.clone(),
         created_at: now,
         last_seen: now,
-        expires_at: now.saturating_add(SESSION_TTL_SECS),
+        expires_at: sessions::expiry(now, lifetime_days),
         remote_ip: client.effective_ip.to_string(),
         user_agent: ua,
     };
@@ -337,7 +345,7 @@ pub(crate) fn handle_login(
         let (code, body) = session_error();
         return (code, body, None);
     }
-    let cookie = format_session_cookie(&cfg, headers, client, Some((&sid, SESSION_TTL_SECS)));
+    let cookie = format_session_cookie(&cfg, headers, client, Some((&sid, lifetime_days)));
     (
         StatusCode::OK,
         json!({
@@ -368,11 +376,28 @@ pub(crate) fn handle_logout(
     (StatusCode::OK, json!({ "status": true }), Some(clear))
 }
 
+pub(crate) async fn refresh_cookie(
+    state: &ApiState,
+    cfg: &Config,
+    headers: &HeaderMap,
+    client: &ClientAccess,
+    bootstrap: bool,
+) -> Option<String> {
+    let sid = extract_session_id(headers)?;
+    let days = sessions::renewal_days(state, cfg, sid, bootstrap).await?;
+    Some(format_session_cookie(
+        cfg,
+        headers,
+        client,
+        Some((sid, Some(days))),
+    ))
+}
+
 fn format_session_cookie(
     cfg: &Config,
     headers: &HeaderMap,
     client: &ClientAccess,
-    session: Option<(&str, i64)>,
+    session: Option<(&str, Option<i64>)>,
 ) -> String {
     let base = crate::ui::normalize_url_base(&cfg.url_base);
     let cookie_path = if base.is_empty() { "/" } else { base.as_str() };
@@ -381,9 +406,16 @@ fn format_session_cookie(
     } else {
         ""
     };
-    let (sid, max_age) = session.unwrap_or(("", 0));
+    let (sid, lifetime) = session.unwrap_or(("", None));
+    let age = match lifetime {
+        _ if session.is_none() => "; Max-Age=0".to_string(),
+        None => String::new(),
+        // Browsers cap persistent cookies. Reissue on each authenticated UI bootstrap.
+        Some(0) => format!("; Max-Age={}", 400 * 86400),
+        Some(days) => format!("; Max-Age={}", days * 86400),
+    };
     format!(
-        "nzbrush_session={sid}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure_attr}"
+        "nzbrush_session={sid}; Path={cookie_path}; HttpOnly; SameSite=Strict{age}{secure_attr}"
     )
 }
 
@@ -980,6 +1012,7 @@ macro_rules! special_spec {
 const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
     special_spec!("hard_linking", "boolean", "next_use", "Preview downloads via hard links in the completed folder (Direct Write, same disk). Editing a preview changes the download.", hard_linking),
     special_spec!(csv "hard_linking_ignore_ext", "next_use", "Skip preview links for these extensions (comma-separated, # matches a digit)", hard_linking_ignore_ext),
+    special_spec!("web_session_lifetime", "session_lifetime", "login", "Web login duration. While in use, timed sessions renew when less than half their lifetime remains.", web_session_lifetime),
     special_spec!("storage_io_profile", "profile", "next_use", "Storage type for download and extraction scheduling", storage_io_profile),
     special_spec!("adaptive_pipeline", "boolean", "hot", "Adapt NNTP pipeline depth to link speed and latency", adaptive_pipeline),
     special_spec!("max_concurrent_downloads", "integer", "hot", "Maximum simultaneous downloads", max_concurrent_downloads),
