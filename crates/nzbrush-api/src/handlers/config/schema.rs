@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
+pub(super) enum Kind {
     Bool,
     Int,
     Text,
@@ -26,6 +26,12 @@ enum Kind {
     File,
     Script,
     Multiline,
+    /// A password or key: shown blank, and left blank it keeps the saved one.
+    Secret,
+    /// Several of `options`, sent comma-separated.
+    Multi,
+    /// A list of rules, each with the `rules` fields, sent as a JSON array.
+    Rules,
 }
 
 impl Kind {
@@ -41,6 +47,9 @@ impl Kind {
             Kind::File => "file",
             Kind::Script => "script",
             Kind::Multiline => "multiline",
+            Kind::Secret => "secret",
+            Kind::Multi => "multi",
+            Kind::Rules => "rules",
         }
     }
 }
@@ -65,8 +74,8 @@ impl Platform {
     }
 }
 
-struct Field {
-    key: &'static str,
+pub(super) struct Field {
+    pub(super) key: &'static str,
     kind: Kind,
     label: &'static str,
     help: &'static str,
@@ -80,9 +89,19 @@ struct Field {
     platform: Platform,
     /// A number field that may be left blank.
     optional: bool,
+    /// In a list editor: the request parameter, when it is not `key`.
+    param: Option<&'static str>,
+    /// In a list editor: shown only while field `.0` holds one of `.1`.
+    when: Option<(&'static str, &'static [&'static str])>,
+    /// In a list editor: the item cannot be saved while this is blank.
+    required: bool,
+    /// For a secret: the parameter that clears the saved value.
+    clear: Option<&'static str>,
+    /// For rules: the fields of one rule.
+    rules: Vec<Field>,
 }
 
-fn field(key: &'static str, kind: Kind, label: &'static str) -> Field {
+pub(super) fn field(key: &'static str, kind: Kind, label: &'static str) -> Field {
     Field {
         key,
         kind,
@@ -97,14 +116,19 @@ fn field(key: &'static str, kind: Kind, label: &'static str) -> Field {
         confirm: None,
         platform: Platform::Any,
         optional: false,
+        param: None,
+        when: None,
+        required: false,
+        clear: None,
+        rules: Vec::new(),
     }
 }
 
-fn toggle(key: &'static str, label: &'static str) -> Field {
+pub(super) fn toggle(key: &'static str, label: &'static str) -> Field {
     field(key, Kind::Bool, label)
 }
 
-fn number(key: &'static str, label: &'static str, min: i64, max: Option<i64>) -> Field {
+pub(super) fn number(key: &'static str, label: &'static str, min: i64, max: Option<i64>) -> Field {
     Field {
         min: Some(min),
         max,
@@ -112,7 +136,7 @@ fn number(key: &'static str, label: &'static str, min: i64, max: Option<i64>) ->
     }
 }
 
-fn choice(key: &'static str, label: &'static str, options: &[(&str, &str)]) -> Field {
+pub(super) fn choice(key: &'static str, label: &'static str, options: &[(&str, &str)]) -> Field {
     Field {
         options: options
             .iter()
@@ -123,17 +147,48 @@ fn choice(key: &'static str, label: &'static str, options: &[(&str, &str)]) -> F
 }
 
 impl Field {
-    fn help(mut self, help: &'static str) -> Self {
+    pub(super) fn help(mut self, help: &'static str) -> Self {
         self.help = help;
         self
     }
-    fn example(mut self, example: &'static str) -> Self {
+    pub(super) fn example(mut self, example: &'static str) -> Self {
         self.example = example;
         self
     }
-    fn effect(mut self, effect: &'static str) -> Self {
+    pub(super) fn effect(mut self, effect: &'static str) -> Self {
         self.effect = Some(effect);
         self
+    }
+    pub(super) fn options(mut self, options: Vec<(String, String)>) -> Self {
+        self.options = options;
+        self
+    }
+    pub(super) fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+    pub(super) fn param(mut self, param: &'static str) -> Self {
+        self.param = Some(param);
+        self
+    }
+    pub(super) fn when(mut self, key: &'static str, values: &'static [&'static str]) -> Self {
+        self.when = Some((key, values));
+        self
+    }
+    pub(super) fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+    pub(super) fn clear(mut self, param: &'static str) -> Self {
+        self.clear = Some(param);
+        self
+    }
+    pub(super) fn rules(mut self, fields: Vec<Field>) -> Self {
+        self.rules = fields;
+        self
+    }
+    pub(super) fn kind_name(&self) -> &'static str {
+        self.kind.name()
     }
     fn only(mut self, platform: Platform) -> Self {
         self.platform = platform;
@@ -230,7 +285,7 @@ const DUPLICATE_ACTIONS: &[(&str, &str)] = &[
     ("4", "Tag"),
 ];
 
-const PP_LEVELS: &[(&str, &str)] = &[
+pub(super) const PP_LEVELS: &[(&str, &str)] = &[
     ("0", "Download only"),
     ("1", "+Repair"),
     ("2", "+Unpack"),
@@ -828,7 +883,7 @@ pub(crate) fn declared_keys() -> Vec<&'static str> {
     .collect()
 }
 
-fn text_value(value: &Value) -> String {
+pub(super) fn text_value(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
@@ -847,7 +902,7 @@ fn bool_value(value: &Value) -> bool {
     }
 }
 
-fn shown_value(kind: Kind, value: &Value) -> Value {
+pub(super) fn shown_value(kind: Kind, value: &Value) -> Value {
     if kind == Kind::Bool {
         json!(bool_value(value))
     } else {
@@ -955,6 +1010,7 @@ pub(in super::super) fn handle_settings_schema(
         json!({
             "status": true,
             "sections": sections,
+            "lists": super::lists::render(cfg, &scripts),
             "pending_restart": config["pending_restart"],
             "pending_restart_fields": config["pending_restart_fields"],
         }),
@@ -980,12 +1036,24 @@ fn render_field(
         .effect
         .or_else(|| web_api::setting_effect(f.key, cfg, engine))
         .unwrap_or(section_effect);
+    let kind = f.kind;
+    let mut out = describe(f, effect, scripts);
+    out["value"] = shown_value(kind, &current);
+    if let Some(special) = special {
+        out["default"] = shown_value(kind, &special.default);
+        out["resettable"] = json!(true);
+    }
+    out
+}
+
+/// A field's description, without its value: shared by the settings and the
+/// list editors.
+pub(super) fn describe(f: Field, effect: &'static str, scripts: &[String]) -> Value {
     let mut out = json!({
         "key": f.key,
         "kind": f.kind.name(),
         "label": f.label,
         "effect": effect,
-        "value": shown_value(f.kind, &current),
     });
     for (name, text) in [("help", f.help), ("example", f.example)] {
         if !text.is_empty() {
@@ -1018,9 +1086,24 @@ fn render_field(
     if let Some((value, message)) = f.confirm {
         out["confirm"] = json!({ "value": value, "message": message });
     }
-    if let Some(special) = special {
-        out["default"] = shown_value(f.kind, &special.default);
-        out["resettable"] = json!(true);
+    if let Some(param) = f.param {
+        out["param"] = json!(param);
+    }
+    if let Some((key, values)) = f.when {
+        out["when"] = json!({ "key": key, "values": values });
+    }
+    if f.required {
+        out["required"] = json!(true);
+    }
+    if let Some(clear) = f.clear {
+        out["clear"] = json!(clear);
+    }
+    if !f.rules.is_empty() {
+        out["rules"] = f
+            .rules
+            .into_iter()
+            .map(|rule| describe(rule, effect, scripts))
+            .collect();
     }
     out
 }

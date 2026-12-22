@@ -2022,3 +2022,513 @@ async fn settings_schema_hides_local_only_settings_from_remote_callers() {
         assert!(!remote.iter().any(|k| k == key), "{key}");
     }
 }
+
+async fn save_list_item(api: &TestApiHarness, mode: &str, form: &[(&str, &str)]) -> Value {
+    let resp = api.post_form_resp(&format!("mode={mode}"), form).await;
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], true, "{mode} {form:?}: {body}");
+    body
+}
+
+/// A list field's value as an editor sends it.
+fn list_text(value: &Value) -> String {
+    match value {
+        Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The request an editor sends to save `item` unchanged.
+fn list_item_params(list: &Value, item: &Value) -> Vec<(String, String)> {
+    let values = &item["values"];
+    let fields = list["fields"].as_array().unwrap();
+    let mut out = Vec::new();
+    if let Some(key) = list["key"].as_str().filter(|k| !k.is_empty()) {
+        if !fields.iter().any(|f| f["key"] == key) {
+            out.push((key.to_string(), item["key"].as_str().unwrap().to_string()));
+        }
+    }
+    for f in fields {
+        let key = f["key"].as_str().unwrap();
+        if let Some(when) = f.get("when") {
+            let current = list_text(&values[when["key"].as_str().unwrap()]);
+            if !when["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(current.as_str()))
+            {
+                continue;
+            }
+        }
+        let param = f["param"].as_str().unwrap_or(key);
+        out.push((param.to_string(), list_text(&values[key])));
+    }
+    if let Some(send) = item["send"].as_object() {
+        for (k, v) in send {
+            out.push((k.clone(), list_text(v)));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn settings_schema_lists_show_every_item_and_save_it_unchanged() {
+    use std::collections::HashSet;
+    let api = TestApiHarness::new(false).await;
+    for (mode, form) in [
+        (
+            "set_server",
+            vec![
+                ("name", "srv-test"),
+                ("displayname", "Backup news"),
+                ("host", "news.example.com"),
+                ("port", "563"),
+                ("ssl", "1"),
+                ("ssl_verify", "2"),
+                ("username", "reader"),
+                ("password", "server-pass-7731"),
+                ("connections", "8"),
+                ("priority", "1"),
+                ("retention_days", "3000"),
+                ("quota_bytes", "500G"),
+                ("expire_date", "2027-12-31"),
+                ("articles_per_request", "4"),
+                ("adaptive_pipeline", "0"),
+                ("adaptive_connections", "1"),
+                ("max_pipeline_depth", "8"),
+                ("proxy_name", "direct"),
+                ("notes", "first line\nsecond line"),
+                ("server_group", "2"),
+                ("send_group", "1"),
+                ("optional", "1"),
+                ("timeout", "30"),
+                ("ip_version", "v4_only"),
+            ],
+        ),
+        (
+            "set_category",
+            vec![
+                ("name", "tv"),
+                ("dir", "tv"),
+                ("order", "3"),
+                ("priority", "1"),
+                ("pp", "2"),
+                ("script", "None"),
+                ("aliases", "TV*, Series"),
+                ("groups", "tv, alt.binaries.tv"),
+            ],
+        ),
+        (
+            "set_indexer",
+            vec![
+                ("name", "idx"),
+                ("url", "https://indexer.example/api"),
+                ("api_key", "indexer-key-5521"),
+                ("categories", "5000,2000"),
+                ("api_limit_count", "100"),
+                ("api_limit_window_hours", "24"),
+                ("use_proxy", "0"),
+            ],
+        ),
+        (
+            "set_proxy",
+            vec![
+                (
+                    "socks5_url",
+                    "socks5h://user:proxy-pass-9912@127.0.0.1:1080",
+                ),
+                ("no_proxy", "localhost,.internal"),
+                ("nntp_over_http_connect", "disabled"),
+            ],
+        ),
+        (
+            "set_proxy",
+            vec![
+                ("proxy_name", "tunnel"),
+                ("proxy_url", "socks5://u:named-pass-3381@10.0.0.1:1080"),
+            ],
+        ),
+        (
+            "set_notification",
+            vec![
+                ("name", "hook"),
+                ("kind", "webhook"),
+                ("url", "https://hooks.example/x?token=hook-token-4410"),
+                ("events", "complete,failed"),
+            ],
+        ),
+        (
+            "set_notification",
+            vec![
+                ("name", "mail"),
+                ("kind", "smtp"),
+                ("host", "smtp.example.com"),
+                ("port", "587"),
+                ("tls_mode", "starttls"),
+                ("username", "mailer"),
+                ("password", "smtp-pass-6620"),
+                ("from", "nzbrush@example.com"),
+                ("to", "me@example.com, you@example.com"),
+                ("events", "queue_done"),
+            ],
+        ),
+        (
+            "set_notification",
+            vec![
+                ("name", "apprise"),
+                ("kind", "apprise"),
+                ("urls", "tgram://bot-token-8812/chat\nmailto://example.com"),
+                ("enabled", "0"),
+            ],
+        ),
+        (
+            "set_notification",
+            vec![
+                ("name", "desk"),
+                ("kind", "desktop"),
+                ("events", "complete"),
+                ("categories", "tv"),
+            ],
+        ),
+        (
+            "set_schedule",
+            vec![
+                ("action", "speedlimit"),
+                ("arg", "5M"),
+                ("hour", "1"),
+                ("minute", "30"),
+                ("days", "1,2"),
+            ],
+        ),
+        (
+            "set_schedule",
+            vec![
+                ("action", "set_priority"),
+                ("arg", "tv"),
+                ("arg2", "1"),
+                ("hour", "7"),
+                ("minute", "0"),
+            ],
+        ),
+        (
+            "set_schedule",
+            vec![
+                ("action", "disable_server"),
+                ("arg", "srv-test"),
+                ("hour", "23"),
+                ("minute", "5"),
+                ("enabled", "0"),
+            ],
+        ),
+        (
+            "set_schedule",
+            vec![("action", "pause"), ("hour", "2"), ("minute", "15")],
+        ),
+        (
+            "set_sorting",
+            vec![
+                ("name", "tvsort"),
+                ("sort_type", "tv"),
+                ("template", "%sn/Season %s/%sn - S%0sE%0e.%ext"),
+                ("categories", "tv"),
+                ("min_size_bytes", "50M"),
+                ("multipart_label", "CD%1"),
+                ("enabled", "1"),
+            ],
+        ),
+        (
+            "set_rss",
+            vec![
+                ("name", "feed"),
+                ("uris", "https://feed.example/rss?apikey=feed-key-2290&t=1"),
+                ("category", "tv"),
+                ("priority", "1"),
+                ("pp", "3"),
+                ("category_source", "nzb_first"),
+                ("dupe_score", "5"),
+                (
+                    "filters_json",
+                    r#"[{"action":"accept","pattern":"1080p","category":"tv","pp":2,"priority":1,"dupe_score":7,"dupe_mode":"all"},{"action":"reject","pattern":"cam","enabled":false}]"#,
+                ),
+            ],
+        ),
+    ] {
+        save_list_item(&api, mode, &form).await;
+    }
+
+    let schema = api.get_json("mode=settings_schema").await;
+    let lists = schema["lists"].as_array().unwrap().clone();
+    let ids: Vec<&str> = lists.iter().map(|l| l["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [
+            "servers",
+            "categories",
+            "indexers",
+            "proxy",
+            "named_proxies",
+            "notifications",
+            "schedules",
+            "sorting",
+            "rss"
+        ]
+    );
+    let shown = serde_json::to_string(&lists).unwrap();
+    for secret in [
+        "server-pass-7731",
+        "indexer-key-5521",
+        "proxy-pass-9912",
+        "named-pass-3381",
+        "hook-token-4410",
+        "smtp-pass-6620",
+        "bot-token-8812",
+        "feed-key-2290",
+    ] {
+        assert!(!shown.contains(secret), "{secret} is shown");
+    }
+    let expected_items = [
+        ("servers", 2),
+        ("categories", 2),
+        ("indexers", 1),
+        ("proxy", 1),
+        ("named_proxies", 1),
+        ("notifications", 4),
+        ("schedules", 4),
+        ("sorting", 1),
+        ("rss", 1),
+    ];
+    for (list, (id, count)) in lists.iter().zip(expected_items) {
+        assert_eq!(list["items"].as_array().unwrap().len(), count, "{id}");
+        let fields = list["fields"].as_array().unwrap();
+        let keys: Vec<&str> = fields.iter().map(|f| f["key"].as_str().unwrap()).collect();
+        let unique: HashSet<&str> = keys.iter().copied().collect();
+        assert_eq!(unique.len(), keys.len(), "{id}: a field appears twice");
+        assert!(!list["title"].as_str().unwrap().is_empty());
+        assert!(list["save"].is_string());
+        for item in list["items"].as_array().unwrap() {
+            assert!(!item["title"].as_str().unwrap().is_empty(), "{id}: {item}");
+            for f in fields {
+                let key = f["key"].as_str().unwrap();
+                let value = &item["values"][key];
+                match f["kind"].as_str().unwrap() {
+                    "bool" => assert!(value.is_boolean(), "{id}.{key}: {value}"),
+                    "rules" => assert!(value.is_array(), "{id}.{key}: {value}"),
+                    _ => assert!(value.is_string(), "{id}.{key}: {value}"),
+                }
+                let shown = f
+                    .get("when")
+                    .map(|w| {
+                        let current = list_text(&item["values"][w["key"].as_str().unwrap()]);
+                        w["values"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|v| v == &json!(current))
+                    })
+                    .unwrap_or(true);
+                if shown && f["kind"] == "choice" && !f["options"].as_array().unwrap().is_empty() {
+                    assert!(
+                        f["options"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|o| o["value"] == *value),
+                        "{id}.{key}: {value} is not an option"
+                    );
+                }
+            }
+        }
+    }
+
+    // Saving every item exactly as shown must succeed and change nothing.
+    let before = serde_json::to_value(api.engine.config_snapshot()).unwrap();
+    for list in &lists {
+        let mode = list["save"].as_str().unwrap();
+        for item in list["items"].as_array().unwrap() {
+            let params = list_item_params(list, item);
+            let form: Vec<(&str, &str)> = params
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            save_list_item(&api, mode, &form).await;
+        }
+    }
+    // Every indexer save takes a new revision, which the next save must send.
+    let unrevised = |mut v: Value| {
+        for idx in v["indexers"].as_array_mut().unwrap() {
+            idx.as_object_mut().unwrap().remove("revision");
+        }
+        v
+    };
+    let after = unrevised(serde_json::to_value(api.engine.config_snapshot()).unwrap());
+    let before = unrevised(before);
+    for key in before.as_object().unwrap().keys() {
+        assert_eq!(after[key], before[key], "saving as shown changed {key}");
+    }
+    let unsent = |mut v: Value| {
+        for list in v.as_array_mut().unwrap() {
+            for item in list["items"].as_array_mut().unwrap() {
+                item.as_object_mut().unwrap().remove("send");
+            }
+        }
+        v
+    };
+    let again = api.get_json("mode=settings_schema").await;
+    assert_eq!(
+        unsent(again["lists"].clone()),
+        unsent(schema["lists"].clone())
+    );
+}
+
+#[tokio::test]
+async fn settings_schema_lists_add_an_item_from_its_new_values() {
+    let api = TestApiHarness::new(false).await;
+    let schema = api.get_json("mode=settings_schema").await;
+    let samples = [
+        ("host", "news.example.com"),
+        ("url", "https://indexer.example/api"),
+        ("template", "%t/%t.%ext"),
+        ("uris", "https://feed.example/rss"),
+        ("proxy_url", "socks5://127.0.0.1:1080"),
+    ];
+    for list in schema["lists"].as_array().unwrap() {
+        let id = list["id"].as_str().unwrap();
+        if list["single"] == true {
+            assert!(list.get("new").is_none(), "{id}");
+            continue;
+        }
+        let mut values = list["new"].clone();
+        for f in list["fields"].as_array().unwrap() {
+            let key = f["key"].as_str().unwrap();
+            assert!(values.get(key).is_some(), "{id}: new has no {key}");
+            if f["required"] == true {
+                let sample = if key == "name" || key == "proxy_name" {
+                    "added"
+                } else {
+                    samples.iter().find(|(k, _)| *k == key).unwrap().1
+                };
+                values[key] = json!(sample);
+            }
+        }
+        let key = match list["new_key"].as_str().unwrap() {
+            "client" => "srv-added",
+            "typed" | "engine" => "",
+            other => panic!("{id}: unknown new_key {other}"),
+        };
+        let item = json!({ "key": key, "values": values });
+        let params: Vec<(String, String)> = list_item_params(list, &item)
+            .into_iter()
+            .filter(|(k, v)| !(k == list["key"].as_str().unwrap() && v.is_empty()))
+            .collect();
+        let form: Vec<(&str, &str)> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        save_list_item(&api, list["save"].as_str().unwrap(), &form).await;
+        let count = list["items"].as_array().unwrap().len();
+        let after = api.get_json("mode=settings_schema").await;
+        let now = after["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id)
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(now, count + 1, "{id}: no item was added");
+    }
+}
+
+#[tokio::test]
+async fn settings_schema_lists_edit_every_saved_field() {
+    // Each stored field is either edited, or named here with the reason it is not.
+    let not_edited: &[(&str, &str, &str)] = &[
+        ("servers", "name", "the item's key"),
+        ("servers", "display_name", "edited as displayname"),
+        ("servers", "timeout_secs", "edited as timeout"),
+        ("servers", "use_proxy", "edited through proxy_name"),
+        ("servers", "custom_ca_pem", "imported in the Web UI"),
+        ("indexers", "id", "bookkeeping"),
+        ("indexers", "revision", "bookkeeping, sent back unchanged"),
+        ("indexers", "credential_version", "bookkeeping"),
+        ("proxy", "named_proxies", "its own list"),
+        ("proxy", "https_ca_pem", "a general setting"),
+        ("notifications", "type", "edited as kind"),
+        ("notifications", "custom_ca_pem", "imported in the Web UI"),
+        ("notifications", "headers", "set in the Web UI"),
+        ("schedules", "id", "the item's key"),
+        ("schedules", "priority", "ordering, sent back unchanged"),
+        ("schedules", "action", "edited as action and its argument"),
+        ("rss", "uri", "edited in uris"),
+    ];
+    let api = TestApiHarness::new(false).await;
+    let cfg = serde_json::to_value(api.engine.config_snapshot()).unwrap();
+    let schema = api.get_json("mode=settings_schema").await;
+    let samples: [(&str, Value); 7] = [
+        ("servers", cfg["servers"][0].clone()),
+        (
+            "categories",
+            serde_json::to_value(nzbrush_core::config::CategoryConfig::default()).unwrap(),
+        ),
+        (
+            "indexers",
+            serde_json::to_value(nzbrush_core::config::IndexerConfig::default()).unwrap(),
+        ),
+        ("proxy", cfg["proxy"].clone()),
+        (
+            "notifications",
+            json!({"name": "", "enabled": true, "events": [], "categories": [],
+                   "kind": {"type": "smtp", "host": "", "port": 25, "username": "",
+                            "password": "", "from": "", "to": [], "template": null,
+                            "tls_mode": "plain", "custom_ca_pem": null}}),
+        ),
+        (
+            "sorting",
+            json!({"name": "", "enabled": true, "sort_type": "tv", "template": "",
+                   "categories": [], "min_size_bytes": 0, "multipart_label": ""}),
+        ),
+        (
+            "rss",
+            serde_json::to_value(
+                serde_json::from_value::<nzbrush_core::config::RssFeedConfig>(
+                    json!({"name": "", "uri": ""}),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        ),
+    ];
+    for (id, sample) in samples {
+        let list = schema["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id)
+            .unwrap();
+        let fields: Vec<&str> = list["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        let mut stored: Vec<(String, &Value)> = Vec::new();
+        for (key, value) in sample.as_object().unwrap() {
+            match value.as_object() {
+                Some(inner) if key == "kind" => {
+                    stored.extend(inner.iter().map(|(k, v)| (k.clone(), v)));
+                }
+                _ => stored.push((key.clone(), value)),
+            }
+        }
+        for (key, _) in stored {
+            let skipped = not_edited.iter().any(|(l, k, _)| *l == id && *k == key);
+            assert!(
+                fields.contains(&key.as_str()) || skipped,
+                "{id}.{key} is stored but has no field"
+            );
+        }
+    }
+}
