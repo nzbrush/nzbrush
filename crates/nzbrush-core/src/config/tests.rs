@@ -181,4 +181,13 @@ fn public_default_keys_are_replaced_with_distinct_random_keys() {
 
     cfg.nzb_key = PUBLIC_DEFAULT_NZB_KEY.into();
     assert!(cfg.uses_public_default_key());
+    assert!(cfg.replace_public_default_keys());
+    assert_eq!(cfg.api_key, chosen);
+
+    // A public key is still public if the two fields were swapped.
+    cfg.api_key = PUBLIC_DEFAULT_NZB_KEY.into();
+    cfg.nzb_key = PUBLIC_DEFAULT_API_KEY.into();
+    assert!(cfg.uses_public_default_key());
+    assert!(cfg.replace_public_default_keys());
+    assert!(!cfg.uses_public_default_key());
 }

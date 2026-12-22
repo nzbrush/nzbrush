@@ -1374,22 +1374,26 @@ impl Config {
     /// Replace each public default key with a new random one. Returns whether a key
     /// changed. Call it for a configuration that nothing uses yet.
     pub fn replace_public_default_keys(&mut self) -> bool {
-        let mut changed = false;
-        for (key, public) in [
-            (&mut self.api_key, PUBLIC_DEFAULT_API_KEY),
-            (&mut self.nzb_key, PUBLIC_DEFAULT_NZB_KEY),
-        ] {
-            if key == public {
-                *key = uuid::Uuid::new_v4().simple().to_string();
-                changed = true;
-            }
+        let admin = Self::replace_default_key(&mut self.api_key);
+        let nzb = Self::replace_default_key(&mut self.nzb_key);
+        admin || nzb
+    }
+
+    fn is_public_key(key: &str) -> bool {
+        matches!(key, PUBLIC_DEFAULT_API_KEY | PUBLIC_DEFAULT_NZB_KEY)
+    }
+
+    fn replace_default_key(key: &mut String) -> bool {
+        if !Self::is_public_key(key) {
+            return false;
         }
-        changed
+        *key = uuid::Uuid::new_v4().simple().to_string();
+        true
     }
 
     /// Whether the admin or NZB key is still a public default anyone can guess.
     pub fn uses_public_default_key(&self) -> bool {
-        self.api_key == PUBLIC_DEFAULT_API_KEY || self.nzb_key == PUBLIC_DEFAULT_NZB_KEY
+        Self::is_public_key(&self.api_key) || Self::is_public_key(&self.nzb_key)
     }
 
     pub fn with_base_dir(base: impl AsRef<Path>) -> Self {
