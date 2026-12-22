@@ -459,10 +459,11 @@ mod tests {
                 "{lang}: {speed}"
             );
             assert!(
-                catalog["Encrypted Archive Policy (pause_on_pwrar)"].contains("pause_on_pwrar"),
-                "{lang}: translated config key"
+                !catalog["Encrypted Archive Policy"].contains("pause_on_pwrar"),
+                "{lang}: internal key in archive policy label"
             );
             for source in [
+                "Encrypted Archive Policy",
                 "Next request in {wait}",
                 "{name} ({used}/{limit} in {hours}h, next request in {wait})",
                 "No results. Indexers queried: {n}.",
