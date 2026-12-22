@@ -12,6 +12,89 @@
 - **HTTP API, Web UI & Automation**: JSON/XML API, `apikey`/`nzbkey`/`config_lock`/`inet_exposure`, non-root `url_base` & `xff_trusted_hosts`, `scriptlog` API, `NZBRUSH_*` script environment variables, watch folder, multi-feed RSS with ordered rules, built-in Newznab indexer search, multi-channel SMTP/Webhook/Script notifications, schedules, and legacy INI migration.
 - **MIT Licensed**: Clean-room implementation with permissive MIT/Apache-2.0/BSD/ISC/Zlib dependencies.
 
+## Quick start
+
+NZBrush 0.1 ships a container image for `linux/amd64` and `linux/arm64`, plus
+static Linux binaries for x86-64 and ARM64 on the
+[Releases](https://github.com/nzbrush/nzbrush/releases) page. On macOS and
+Windows, [build from source](#build--usage).
+
+### Docker
+
+```bash
+docker run -d --name nzbrush \
+  -p 8080:8080 \
+  -e PUID=1000 -e PGID=1000 \
+  -v /srv/nzbrush:/data \
+  --restart unless-stopped \
+  ghcr.io/nzbrush/nzbrush:latest
+docker logs nzbrush
+```
+
+Everything lives under `/data`: `nzbrush.toml`, the `admin/` state and logs,
+and by default the `incomplete/` and `complete/` download folders. Set `PUID`
+and `PGID` to the owner of the host folder. Without them NZBrush runs as root.
+
+### Linux binary
+
+```bash
+tar -xzf nzbrush-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+./nzbrush --data-dir ~/nzbrush serve
+```
+
+The binary listens on `127.0.0.1:8080` until you change the address under
+**Config → General** or pass `--host 0.0.0.0`.
+
+### First sign-in
+
+On its first start NZBrush writes `nzbrush.toml` with a new random Admin API
+key and NZB key, and prints the Admin API key once to the console. For the
+container, that is `docker logs nzbrush`. The key is also saved as `api_key`
+in `nzbrush.toml`.
+
+Open `http://<host>:8080`, enter the key, and follow the setup wizard to add
+your news server. To sign in with a user name and password instead, set up a web
+login under **Config → General**. Rotate either key there at any time.
+
+If you upgrade from a build that used the old shared default keys, NZBrush keeps
+them working but shows a warning on every start until you rotate both.
+
+### Connecting Sonarr, Radarr and Prowlarr
+
+Add NZBrush as a **SABnzbd** download client with your host, port 8080 and the
+Admin API key. The **NZBGet** client type also works. See
+[NZBGet client compatibility](#nzbget-client-compatibility). When the apps run
+in other containers, mount the download folders at the same path in each
+container so imports can find finished files.
+
+### Disk space
+
+Leave free space of at least twice the size of the largest release you download.
+While archives are extracted, the downloaded parts and the extracted files both
+exist until cleanup. In one test, a 121 GiB release needed 242 GiB at its peak.
+
+### Moving from SABnzbd or NZBGet
+
+The setup wizard imports settings from `sabnzbd.ini` or `nzbget.conf`. To bring
+over the queue or history too, use the CLI with JSON from the SABnzbd API
+(`mode=queue&output=json` and `mode=history&output=json`), while NZBrush is
+stopped:
+
+```bash
+nzbrush migrate --ini sabnzbd.ini --output nzbrush.toml \
+  --queue queue.json --history history.json
+```
+
+See [Migration, routing and automation](#migration-routing-and-automation).
+
+### Privacy
+
+NZBrush collects no telemetry. It contacts your news servers, indexers and
+feeds, and any notification services you configure. Two features that reach
+the internet are off until you turn them on: the daily new release check, which
+asks `api.github.com` for the latest NZBrush release, and automatic Let's Encrypt
+certificates.
+
 ## Workspace Layout
 
 | Crate | Purpose |
@@ -34,7 +117,7 @@ cargo build --release --bin nzbrush
 # Run all unit, black-box integration, and property/fuzz tests
 cargo test --workspace
 
-# CLI usage
+# CLI usage (without --config or --data-dir, data goes to ./nzbrush_data)
 ./target/release/nzbrush init --output ./nzbrush.toml
 ./target/release/nzbrush serve --config ./nzbrush.toml
 ./target/release/nzbrush migrate --ini /path/to/legacy.ini --output ./nzbrush.toml
@@ -108,11 +191,7 @@ The popup’s **Recent downloads** shows recent and archived jobs together. The 
 
 For notifications on the machine hosting NZBrush, the Web UI also offers **Config → Notifications → OS Desktop Notification**.
 
-## Documentation
-
-- [Specification & Test Coverage Matrix](docs/SPEC_COVERAGE.md)
-- [Benchmarks & Resource Measurements](docs/BENCHMARKS.md)
-- [Dependency & License Inventory](docs/DEPENDENCIES.md)
+## Reference
 
 ### Scoped API clients
 
