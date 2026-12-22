@@ -1702,5 +1702,11 @@
   "Applies at the next check": "มีผลเมื่อตรวจสอบครั้งถัดไป",
   "Feeds are checked every {interval} by default.": "ตามค่าเริ่มต้น ระบบจะตรวจสอบฟีดทุก {interval}",
   "Scheduled tasks control when feeds are checked.": "ระบบจะตรวจสอบฟีดตามเวลาที่กำหนดไว้ในงานตามกำหนดการ",
-  "Unless noted otherwise, path changes apply at the start of the next job or processing stage.": "หากไม่ได้ระบุไว้เป็นอย่างอื่น การเปลี่ยนเส้นทางจะมีผลเมื่อเริ่มงานหรือขั้นตอนการประมวลผลถัดไป"
+  "Unless noted otherwise, path changes apply at the start of the next job or processing stage.": "หากไม่ได้ระบุไว้เป็นอย่างอื่น การเปลี่ยนเส้นทางจะมีผลเมื่อเริ่มงานหรือขั้นตอนการประมวลผลถัดไป",
+  "Queue and history are not imported here. To move them, stop NZBrush and run {command} with queue and history JSON from the SABnzbd API.": "คิวและประวัติจะไม่ถูกนำเข้าที่นี่ หากต้องการย้าย ให้หยุด NZBrush แล้วเรียกใช้ {command} พร้อม JSON ของคิวและประวัติจาก API ของ SABnzbd",
+  "Keep free space of at least twice the size of your largest download. Archives and the files extracted from them exist side by side until cleanup.": "เว้นพื้นที่ว่างอย่างน้อยสองเท่าของขนาดดาวน์โหลดที่ใหญ่ที่สุด ไฟล์บีบอัดและไฟล์ที่แตกออกมาจะอยู่ด้วยกันจนกว่าจะล้างข้อมูล",
+  "Tell me when a new NZBrush release is out (checks api.github.com once a day)": "แจ้งเมื่อมี NZBrush รุ่นใหม่ (ตรวจสอบ api.github.com วันละครั้ง)",
+  "Back up settings and the job database every day": "สำรองการตั้งค่าและฐานข้อมูลงานทุกวัน",
+  "Connect Sonarr, Radarr or Prowlarr": "เชื่อมต่อ Sonarr, Radarr หรือ Prowlarr",
+  "Add NZBrush as a SABnzbd download client with the address {address} and the Admin API key from {path}.": "เพิ่ม NZBrush เป็นไคลเอนต์ดาวน์โหลด SABnzbd ด้วยที่อยู่ {address} และคีย์ API ผู้ดูแลระบบจาก {path}"
 }

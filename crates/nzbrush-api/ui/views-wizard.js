@@ -378,6 +378,8 @@
   let wizardMigrateBusyMode = "";
   let wizardMigrateResult = null;
   let wizardMigrateFlags = defaultWizardMigrateFlags();
+  // Folders and free space shown on the last step, loaded once it opens.
+  let wizardStorage = null;
 
   function resetWizardMigrationState() {
     wizardMigrateOpen = false;
@@ -527,6 +529,7 @@
         <summary style="cursor:pointer;font-weight:600;">${esc(I18N.t("Import from SABnzbd or NZBGet"))}</summary>
         <div class="stack" style="margin-top:12px;">
           <p class="muted">${esc(I18N.t("Preview settings and choose what to import. Passwords and keys stay hidden. Existing download directories are preserved. Imported RSS feeds and schedules start disabled."))}</p>
+          <p class="muted">${textWithCode("Queue and history are not imported here. To move them, stop NZBrush and run {command} with queue and history JSON from the SABnzbd API.", { command: "nzbrush migrate --queue queue.json --history history.json" })}</p>
           <label class="field">
             <span>sabnzbd.ini / nzbget.conf</span>
             <input id="wiz-migrate-file" type="file" accept=".ini,.conf,.txt" ${isApplying ? "disabled" : ""} />
@@ -727,6 +730,72 @@
     }
   }
 
+  // Translate `key`, escape it, and show the `code` values as code so commands and addresses stay copyable.
+  function textWithCode(key, code, plain = {}) {
+    const marks = {};
+    Object.keys(code).forEach((name, i) => { marks[name] = `\u0000${i}\u0000`; });
+    let html = esc(I18N.t(key, { ...plain, ...marks }));
+    Object.entries(code).forEach(([name, value], i) => {
+      html = html.replace(`\u0000${i}\u0000`, `<code>${esc(value)}</code>`);
+    });
+    return html;
+  }
+
+  async function loadWizardStorage() {
+    const startIdentity = APP.getIdentitySeq();
+    const res = await APP.apiRequest("queue", { start: 0, limit: 1 }).catch(() => null);
+    if (APP.getIdentitySeq() !== startIdentity || wizardStep !== 3) return;
+    const q = res?.ok ? res.data?.queue : null;
+    wizardStorage = q
+      ? [
+          [I18N.t("Temporary folder"), q.download_dir, q.diskspace1_norm || `${q.diskspace1} GB`],
+          [I18N.t("Completed folder"), q.complete_dir, q.diskspace2_norm || `${q.diskspace2} GB`],
+        ]
+      : [];
+    renderWizard();
+  }
+
+  function renderWizardFinish() {
+    const misc = APP.state.config?.misc || {};
+    const base = String(misc.url_base || "").replace(/^\/+|\/+$/g, "");
+    const address = `${window.location?.origin || ""}${base ? `/${base}` : ""}`;
+    const storage = (wizardStorage || [])
+      .map(([label, dir, free]) => `<li>${esc(label)}: <code class="mono">${esc(dir || "—")}</code> · ${esc(I18N.t("Free space"))} ${esc(free)}</li>`)
+      .join("");
+    return `
+      <section class="stack" aria-labelledby="wiz-folders-h">
+        <h3 id="wiz-folders-h">${esc(I18N.configLabel("folders"))}</h3>
+        ${storage ? `<ul class="muted" style="margin:0;padding-inline-start:18px;">${storage}</ul>` : ""}
+        <p class="muted">${esc(I18N.t("Keep free space of at least twice the size of your largest download. Archives and the files extracted from them exist side by side until cleanup."))}</p>
+      </section>
+      <section class="stack" aria-labelledby="wiz-options-h">
+        <h3 id="wiz-options-h">${esc(I18N.t("Optional"))}</h3>
+        ${uiCheck({ id: "wiz-check-rel", label: I18N.t("Tell me when a new NZBrush release is out (checks api.github.com once a day)"), checked: !!misc.check_new_rel })}
+        ${uiCheck({ id: "wiz-auto-backup", label: I18N.t("Back up settings and the job database every day"), checked: !!misc.auto_backup_enabled })}
+      </section>
+      <section class="stack" aria-labelledby="wiz-arr-h">
+        <h3 id="wiz-arr-h">${esc(I18N.t("Connect Sonarr, Radarr or Prowlarr"))}</h3>
+        <p class="muted">${textWithCode("Add NZBrush as a SABnzbd download client with the address {address} and the Admin API key from {path}.", { address }, { path: `${I18N.t("navConfig")} → ${I18N.configLabel("general")}` })}</p>
+      </section>`;
+  }
+
+  function bindWizardFinishOption(id, keyword) {
+    const box = document.getElementById(id);
+    box.addEventListener("change", async () => {
+      const wanted = box.checked;
+      box.disabled = true;
+      const res = await APP.apiRequest("set_config", { section: "misc", keyword, value: wanted ? "1" : "0" }, { method: "POST" });
+      if (!box.isConnected) return;
+      box.disabled = false;
+      if (res.ok) {
+        if (APP.state.config?.misc) APP.state.config.misc[keyword] = wanted;
+      } else {
+        box.checked = !wanted;
+        APP.showToast(I18N.t("Could not save settings: {error}", { error: res.error || "" }), "danger", true);
+      }
+    });
+  }
+
   function renderWizard() {
     const panel = document.getElementById("panel-wizard");
     if (!panel || panel.hidden) return;
@@ -744,6 +813,7 @@
       migBusyMode: wizardMigrateBusyMode,
       migFlags: wizardMigrateFlags,
       migRes: wizardMigrateResult,
+      storage: wizardStorage,
     });
     if (wizKey === lastWizardRenderKey) return;
     lastWizardRenderKey = wizKey;
@@ -813,6 +883,7 @@
                        }) + automationSummary(wizardMigrateResult)
                      : I18N.t("Setup complete. Server settings saved.")
                  )}</span></div>
+                 ${renderWizardFinish()}
                  <div class="row">
                    <button type="button" class="primary" id="wiz-go-queue">${esc(I18N.t("Open Queue"))}</button>
                    <button type="button" class="secondary" id="wiz-go-servers">${esc(I18N.t("Manage Servers"))}</button>
@@ -899,6 +970,12 @@
       bindWizardMigrateEvents();
     } else {
       document.getElementById("wiz-go-queue").addEventListener("click", () => APP.navigate("queue"));
+      bindWizardFinishOption("wiz-check-rel", "check_new_rel");
+      bindWizardFinishOption("wiz-auto-backup", "auto_backup_enabled");
+      if (wizardStorage === null) {
+        wizardStorage = [];
+        loadWizardStorage();
+      }
       document.getElementById("wiz-go-servers").addEventListener("click", () => APP.navigate("config", "server"));
     }
   }
@@ -912,6 +989,7 @@
     }
     resetWizardMigrationState();
     wizardStep = 1;
+    wizardStorage = null;
   });
 
   SHARED.registerView({

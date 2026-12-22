@@ -1702,5 +1702,11 @@
   "Applies at the next check": "Prend effet à la prochaine vérification",
   "Feeds are checked every {interval} by default.": "L’intervalle de vérification par défaut des flux est de {interval}.",
   "Scheduled tasks control when feeds are checked.": "Les tâches planifiées déterminent quand vérifier les flux.",
-  "Unless noted otherwise, path changes apply at the start of the next job or processing stage.": "Sauf indication contraire, les changements de chemin prennent effet au début de la prochaine tâche ou étape de traitement."
+  "Unless noted otherwise, path changes apply at the start of the next job or processing stage.": "Sauf indication contraire, les changements de chemin prennent effet au début de la prochaine tâche ou étape de traitement.",
+  "Queue and history are not imported here. To move them, stop NZBrush and run {command} with queue and history JSON from the SABnzbd API.": "La file d’attente et l’historique ne sont pas importés ici. Pour les transférer, arrêtez NZBrush et lancez {command} avec le JSON de la file et de l’historique issu de l’API SABnzbd.",
+  "Keep free space of at least twice the size of your largest download. Archives and the files extracted from them exist side by side until cleanup.": "Gardez un espace libre d’au moins deux fois la taille de votre plus gros téléchargement. Les archives et les fichiers extraits coexistent jusqu’au nettoyage.",
+  "Tell me when a new NZBrush release is out (checks api.github.com once a day)": "Me prévenir d’une nouvelle version de NZBrush (interroge api.github.com une fois par jour)",
+  "Back up settings and the job database every day": "Sauvegarder chaque jour les paramètres et la base des tâches",
+  "Connect Sonarr, Radarr or Prowlarr": "Connecter Sonarr, Radarr ou Prowlarr",
+  "Add NZBrush as a SABnzbd download client with the address {address} and the Admin API key from {path}.": "Ajoutez NZBrush comme client de téléchargement SABnzbd avec l’adresse {address} et la clé API administrateur de {path}."
 }

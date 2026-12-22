@@ -457,7 +457,8 @@ test("wizard migration preview and apply append raw File directly without callin
   await new Promise((r) => setImmediate(r));
 
   assert.equal(textCalled, false);
-  assert.equal(calls.length, 2);
+  // The finished step then reads folder sizes; nothing else is sent.
+  assert.deepEqual(calls.slice(2).map(c => c.mode), ["queue"]);
   assert.equal(calls[1].mode, "migrate_apply");
   assert.equal(calls[1].opts.method, "POST");
   assert.ok(calls[1].opts.body instanceof MockFormData);
