@@ -618,6 +618,7 @@ pub(super) fn read_scrubbed_backup_bytes(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(db_err)?;
+    super::check_schema_version(&src)?;
     verify_sqlite_quick_check(&src, "Backup")?;
 
     let scrub_version = if table_exists(&src, "state_meta")? {
@@ -883,6 +884,7 @@ where
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(db_err)?;
+    super::check_schema_version(&src)?;
     verify_sqlite_quick_check(&src, "Backup")?;
     validate_backup_schema(&src)?;
 

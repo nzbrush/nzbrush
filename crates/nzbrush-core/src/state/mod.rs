@@ -453,6 +453,22 @@ pub struct StateStore {
     secret_store: Option<Arc<SecretStore>>,
 }
 
+// Version zero is the legacy, column-probed schema. Keep its idempotent
+// repairs on every open, but never attempt them on a newer writer's schema.
+const STATE_SCHEMA_VERSION: i64 = 1;
+
+fn check_schema_version(conn: &Connection) -> Result<i64> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(db_err)?;
+    if !(0..=STATE_SCHEMA_VERSION).contains(&version) {
+        return Err(NzbError::Database(format!(
+            "Unsupported state schema version {version} (maximum {STATE_SCHEMA_VERSION}); use a compatible NZBrush version"
+        )));
+    }
+    Ok(version)
+}
+
 impl StateStore {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         Self::open_internal(db_path, None)
@@ -488,6 +504,7 @@ impl StateStore {
             Connection::open(&db_path)
         }
         .map_err(|e| NzbError::Database(e.to_string()))?;
+        check_schema_version(&conn)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -1003,6 +1020,10 @@ impl StateStore {
         }
         secret_lifecycle::backfill_job_payload_secret_refs_if_needed(conn)?;
         segment_cleanup::upgrade(conn)?;
+        if check_schema_version(conn)? == 0 {
+            conn.pragma_update(None, "user_version", STATE_SCHEMA_VERSION)
+                .map_err(db_err)?;
+        }
         Ok(())
     }
 

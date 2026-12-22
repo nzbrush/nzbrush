@@ -886,3 +886,36 @@ fn auto_backup_last_run_persists_in_state_meta_across_reopen() {
         Some(1_775_086_523)
     );
 }
+
+#[test]
+fn schema_version_guards_open_preview_and_restore_before_migration() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    drop(StateStore::open(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA user_version=0; DROP INDEX idx_script_logs_job;")
+        .unwrap();
+    drop(db);
+    let store = StateStore::open(&path).unwrap();
+    assert_eq!(
+        check_schema_version(&store.conn.lock()).unwrap(),
+        STATE_SCHEMA_VERSION
+    );
+    let future = dir.path().join("future.db");
+    store.backup_to(&future).unwrap();
+    let db = Connection::open(&future).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=DELETE; PRAGMA user_version=999; DROP INDEX idx_script_logs_job;",
+    )
+    .unwrap();
+    drop(db);
+    let original = std::fs::read(&future).unwrap();
+    for err in [
+        StateStore::open(&future).err().unwrap(),
+        store.inspect_restore_from(&future).unwrap_err(),
+        store.restore_from(&future).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("schema version 999"), "{err}");
+    }
+    assert_eq!(original, std::fs::read(future).unwrap());
+}
