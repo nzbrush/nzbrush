@@ -160,6 +160,7 @@ pub async fn serve(
 ) -> Result<()> {
     // Listener restarts keep the same host process and uptime.
     let started_at = std::time::Instant::now();
+    let mut recovery_delay = Duration::from_secs(1);
     tokio::pin!(stop);
     loop {
         let cfg = load_or_default_config(Some(&opts.config_path), &opts.data_dir)?;
@@ -201,7 +202,7 @@ pub async fn serve(
             log_level = log_level_label,
             "NZBrush engine started"
         );
-        let _ = engine.queue_repair();
+        engine.queue_repair()?;
 
         let api = ApiState::with_start_time(engine.clone(), started_at);
         let (http_addr, server_handle, listener_guard) = if opts.http {
@@ -237,6 +238,7 @@ pub async fn serve(
         // 3. Watch-folder scanner
         // 4. Periodic RSS poller (yields to enabled ReadRss schedules)
         // 5. Periodic Schedule ticker
+        let started_loops = std::time::Instant::now();
         let bg_loops = engine.spawn_background_loops();
 
         // Discovery is tied to this particular listener. Dropping the future
@@ -248,11 +250,13 @@ pub async fn serve(
                 tracing::info!("Shutting down NZBrush gracefully...");
                 false
             }
-            _ = engine.wait_for_shutdown() => engine.restart_requested(),
+            _ = engine.wait_for_shutdown() => engine.restart_requested() || bg_loops.has_failed(),
         };
         if should_restart {
             tracing::info!("Restarting NZBrush with the saved configuration");
-            let _ = engine.persist_config();
+            if !bg_loops.has_failed() && engine.persist_config().is_err() {
+                tracing::error!("Failed to persist configuration before restart");
+            }
             on_lifecycle(Lifecycle::Restarting);
         } else {
             on_lifecycle(Lifecycle::Stopping);
@@ -265,7 +269,8 @@ pub async fn serve(
         engine.wait_for_active_flush(Duration::from_secs(5)).await;
         engine.notify_shutdown().await;
 
-        bg_loops.abort_all();
+        let recovering = bg_loops.has_failed();
+        bg_loops.stop_and_join().await;
         if let Some(mut server_handle) = server_handle {
             if tokio::time::timeout(Duration::from_secs(5), &mut server_handle)
                 .await
@@ -282,8 +287,21 @@ pub async fn serve(
         if !should_restart {
             return Ok(());
         }
-        // Brief pause so OS releases listening socket before re-binding
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let delay = if recovering {
+            if started_loops.elapsed() >= Duration::from_secs(300) {
+                recovery_delay = Duration::from_secs(1);
+            }
+            let delay = recovery_delay;
+            recovery_delay = (recovery_delay * 2).min(Duration::from_secs(60));
+            tracing::warn!(?delay, "Backing off before engine recovery");
+            delay
+        } else {
+            Duration::from_millis(100)
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = &mut stop => return Ok(()),
+        }
     }
 }
 

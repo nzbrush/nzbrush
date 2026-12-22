@@ -894,30 +894,28 @@ impl NzbEngine {
         // Resume or finalize any URL fetch placeholders left in `Fetching` state across restarts.
         self.recover_pending_fetches();
 
-        let mut handles = Vec::new();
-
-        // 1. Download, 2. Standard Post-Processing, and 3. Fast-Lane Post-Processing worker loops
+        let mut loops = BackgroundLoops {
+            handles: Vec::new(),
+            failed: Arc::new(AtomicBool::new(false)),
+        };
         for slot in 0..Config::MAX_DOWNLOAD_JOBS {
-            handles.push(tokio::spawn(
+            loops.supervise(
+                self,
+                "download",
                 self.clone()
                     .run_queue_worker_loop(QueueWorkerKind::Download(slot)),
-            ));
+            );
         }
-        handles.push(tokio::spawn(
-            self.clone()
-                .run_queue_worker_loop(QueueWorkerKind::PostProc),
-        ));
-        handles.push(tokio::spawn(
-            self.clone()
-                .run_queue_worker_loop(QueueWorkerKind::ParallelPostProc),
-        ));
-        handles.push(tokio::spawn(
-            self.clone()
-                .run_queue_worker_loop(QueueWorkerKind::FastPostProc),
-        ));
+        for (kind, name) in [
+            (QueueWorkerKind::PostProc, "postproc"),
+            (QueueWorkerKind::ParallelPostProc, "parallel_postproc"),
+            (QueueWorkerKind::FastPostProc, "fast_postproc"),
+        ] {
+            loops.supervise(self, name, self.clone().run_queue_worker_loop(kind));
+        }
 
         let disk_eng = self.clone();
-        handles.push(tokio::spawn(async move {
+        loops.supervise(self, "disk", async move {
             while !disk_eng.sleep_until_shutdown(Duration::from_secs(30)).await {
                 if disk_eng.config.lock().fulldisk_autoresume {
                     let engine = disk_eng.clone();
@@ -930,13 +928,13 @@ impl NzbEngine {
                     }
                 }
             }
-        }));
+        });
 
-        handles.push(tokio::spawn(self.clone().run_update_checks()));
+        loops.supervise(self, "updates", self.clone().run_update_checks());
 
         // 3. Watch-folder loop
         let w_eng = self.clone();
-        handles.push(tokio::spawn(async move {
+        loops.supervise(self, "watch", async move {
             loop {
                 if w_eng.is_shutdown_requested() {
                     break;
@@ -960,13 +958,13 @@ impl NzbEngine {
                     break;
                 }
             }
-        }));
+        });
 
         // 4. Periodic RSS polling loop
         // When an enabled schedule has `ScheduleAction::ReadRss`, scheduled execution owns
         // automatic RSS reads and regular periodic polling is paused (manual `rss_now` still works).
         let rss_eng = self.clone();
-        handles.push(tokio::spawn(async move {
+        loops.supervise(self, "rss", async move {
             let mut last = std::collections::HashMap::new();
             while !rss_eng.is_shutdown_requested() {
                 let (wait, batch) = {
@@ -1016,11 +1014,11 @@ impl NzbEngine {
                     break;
                 }
             }
-        }));
+        });
 
         // 5. Periodic Schedule ticker loop (event-driven sleep when idle, minute-boundary ticker when configured)
         let sch_eng = self.clone();
-        handles.push(tokio::spawn(async move {
+        loops.supervise(self, "scheduler", async move {
             let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
             let mut last_retention_key = None;
             let mut last_expiry_check_key: Option<(i16, i16, i8, i8)> = None;
@@ -1148,12 +1146,12 @@ impl NzbEngine {
                     break;
                 }
             }
-        }));
+        });
 
         // Keep progress-dependent ordering fresh even without schedules or new jobs.
         // Wait again after each pass so a slow disk cannot queue catch-up writes.
         let sorter = self.clone();
-        handles.push(tokio::spawn(async move {
+        loops.supervise(self, "sorter", async move {
             while !sorter.sleep_until_shutdown(Duration::from_secs(30)).await {
                 if !matches!(
                     sorter.config.lock().auto_sort.as_str(),
@@ -1175,8 +1173,8 @@ impl NzbEngine {
                     Err(e) => tracing::warn!("Queue progress sort worker failed: {e}"),
                 }
             }
-        }));
+        });
 
-        BackgroundLoops { handles }
+        loops
     }
 }

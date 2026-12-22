@@ -1568,3 +1568,34 @@ async fn check_gated_response(articles: usize) {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn supervisor_signals_recovery_on_panic_or_early_exit_but_not_abort() {
+    for mode in ["panic", "return", "abort", "shutdown"] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = NzbEngine::new(Config::with_base_dir(dir.path())).unwrap();
+        let mut loops = BackgroundLoops {
+            handles: Vec::new(),
+            failed: Arc::new(AtomicBool::new(false)),
+        };
+        if mode == "shutdown" {
+            engine.request_shutdown();
+        }
+        loops.supervise(&engine, "test", async move {
+            match mode {
+                "panic" => panic!("synthetic failure"),
+                "abort" => std::future::pending().await,
+                _ => (),
+            }
+        });
+        if mode == "abort" {
+            loops.abort_all();
+        }
+        let joined = tokio::time::timeout(Duration::from_secs(3), &mut loops.handles[0])
+            .await
+            .unwrap();
+        assert_eq!(joined.is_err(), mode == "abort");
+        assert_eq!(loops.has_failed(), matches!(mode, "panic" | "return"));
+        assert_eq!(engine.is_shutdown_requested(), mode != "abort");
+    }
+}
