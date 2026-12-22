@@ -2799,9 +2799,11 @@ pre.log-box {
   .topbar-main { gap: 0.3rem; align-items: center; }
   .topbar-main > .telemetry-strip {
     display: grid;
-    grid-template-columns: minmax(0, 4fr) minmax(0, 6fr);
+    /* The status column never gets narrower than its longest word. */
+    grid-template-columns: minmax(min-content, 4fr) minmax(0, 6fr);
     gap: 0.3rem;
   }
+  .telemetry-strip .metric-state .metric-val { overflow-wrap: break-word; }
   .telemetry-strip .metric {
     flex-direction: column;
     align-items: flex-start;
