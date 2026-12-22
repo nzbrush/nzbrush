@@ -1124,6 +1124,17 @@ fn parse_rss_feed_from_params(
     })
 }
 
+/// A rule's number, sent as a JSON number or, by the native editors, as text.
+fn rule_int(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// Null, or blank text: the rule leaves this unset.
+fn rule_value_blank(v: &Value) -> bool {
+    v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
+}
+
 fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, String> {
     let action_s = v
         .get("action")
@@ -1166,9 +1177,9 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
     }
     let dupe_score = v
         .get("dupe_score")
-        .filter(|v| !v.is_null())
+        .filter(|v| !rule_value_blank(v))
         .map(|v| {
-            v.as_i64()
+            rule_int(v)
                 .and_then(|x| i32::try_from(x).ok())
                 .ok_or("Invalid rule dupe_score")
         })
@@ -1186,7 +1197,7 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
     let dupe_mode = v
         .get("dupe_mode")
         .or_else(|| v.get("dupemode"))
-        .filter(|x| !x.is_null())
+        .filter(|x| !rule_value_blank(x))
         .map(|x| {
             x.as_str()
                 .and_then(nzbrush_core::config::DupeMode::parse)
@@ -1215,7 +1226,7 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
             .filter(|s| !s.is_empty() && s != "*"),
         pp: v
             .get("pp")
-            .and_then(|x| x.as_i64())
+            .and_then(rule_int)
             .and_then(|n| PostProcessLevel::from_i32(n as i32)),
         script: v
             .get("script")
@@ -1224,7 +1235,7 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
             .filter(|s| !s.is_empty()),
         priority: v
             .get("priority")
-            .and_then(|x| x.as_i64())
+            .and_then(rule_int)
             .and_then(|n| Priority::from_i32(n as i32)),
         enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
     })
