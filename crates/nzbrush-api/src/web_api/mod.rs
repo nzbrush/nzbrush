@@ -704,10 +704,27 @@ fn save_named_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
         .get("proxy_name")
         .map(|s| s.trim())
         .unwrap_or_default();
-    let url = params
+    let submitted = params
         .get("proxy_url")
         .map(|s| s.trim())
         .unwrap_or_default();
+    // The editors show a saved endpoint with its password masked: put it back.
+    let saved = engine
+        .config_snapshot()
+        .proxy
+        .named_proxies
+        .get(name)
+        .cloned();
+    let url = match rehydrate_masked_url(submitted, saved.as_deref(), false) {
+        Ok(url) => url,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": msg }),
+            )
+        }
+    };
+    let url = url.as_str();
     let delete = parse_bool_opt(params.get("delete_named")).unwrap_or(false);
     if name.is_empty()
         || name.len() > 64
