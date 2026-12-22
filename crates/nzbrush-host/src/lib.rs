@@ -3,7 +3,9 @@
 //! (native clients that run the engine inside their own process).
 
 mod discovery;
+mod instance_lock;
 mod tray;
+pub use instance_lock::{InstanceLock, INSTANCE_LOCK_FILENAME};
 pub use tray::https_ui_url;
 
 use anyhow::Result;
@@ -161,6 +163,8 @@ pub async fn serve(
     // Listener restarts keep the same host process and uptime.
     let started_at = std::time::Instant::now();
     let mut recovery_delay = Duration::from_secs(1);
+    // Held across restarts: another process must never repair or rewrite this queue.
+    let mut instance_lock: Option<InstanceLock> = None;
     tokio::pin!(stop);
     loop {
         let cfg = load_or_default_config(Some(&opts.config_path), &opts.data_dir)?;
@@ -177,6 +181,14 @@ pub async fn serve(
         let log_to_file = cfg.logging.log_to_file;
         let log_level_label =
             nzbrush_core::logging::log_level_name(cfg.logging.clamped_log_level());
+        if instance_lock
+            .as_ref()
+            .is_none_or(|held| held.dir() != cfg.admin_dir)
+        {
+            // Release the old directory first; a restart may point at a new one.
+            drop(instance_lock.take());
+            instance_lock = Some(InstanceLock::acquire(&cfg.admin_dir)?);
+        }
         if cfg.wait_for_dfolder {
             tokio::select! {
                 _ = &mut stop => {
@@ -391,6 +403,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(stopped && !cfg.download_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn second_process_on_the_same_state_refuses_before_starting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ServeOptions {
+            config_path: tmp.path().join("settings.toml"),
+            data_dir: tmp.path().join("data"),
+            host: Some("127.0.0.1".into()),
+            port: Some(0),
+            http: true,
+        };
+        let cfg = Config::with_base_dir(&opts.data_dir);
+        cfg.save_toml(&opts.config_path).unwrap();
+        let _running = InstanceLock::acquire(&cfg.admin_dir).unwrap();
+        let run = serve(&opts, std::future::pending(), |_| {
+            panic!("a second process must not start the engine")
+        });
+        let err = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("already using"), "{err:#}");
+        assert!(!cfg.admin_dir.join("nzbrush_state.db").exists());
     }
 
     #[tokio::test]
