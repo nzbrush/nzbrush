@@ -32,7 +32,7 @@
 //!   `values`;
 //! - `records`: a request for what the list's items did lately.
 
-use super::schema::{
+use super::{
     choice, describe, field, number, shown_value, text_value, toggle, Field, Kind, PP_LEVELS,
 };
 use crate::handlers::format_bandwidth_max;

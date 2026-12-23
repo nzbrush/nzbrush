@@ -21,8 +21,8 @@ pub(crate) mod volumes;
 
 pub use dispatch::{api_get_handler, api_post_handler};
 pub(crate) use dispatch::{route_api_mode, ApiCaller};
+pub(crate) use formatting::query_disk_space_bytes;
 pub use formatting::API_VERSION;
-pub(crate) use formatting::{parse_byte_size_with_units, query_disk_space_bytes};
 pub use upload::{
     MAX_CONCURRENT_NZB_UPLOAD_STREAMS, MAX_CONCURRENT_UPLOADS, MAX_CONCURRENT_UPLOAD_STREAMS,
     UPLOAD_CHUNK_IDLE_TIMEOUT, UPLOAD_MIN_RATE_BYTES, UPLOAD_MIN_RATE_WINDOW,

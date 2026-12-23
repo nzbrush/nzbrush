@@ -189,51 +189,6 @@ pub(super) fn parse_log_level_param(raw: &str) -> Option<u8> {
     }
 }
 
-const BYTE_UNIT_MULTIPLIERS: [(&str, u64); 9] = [
-    ("GIB", 1024 * 1024 * 1024),
-    ("GB", 1024 * 1024 * 1024),
-    ("G", 1024 * 1024 * 1024),
-    ("MIB", 1024 * 1024),
-    ("MB", 1024 * 1024),
-    ("M", 1024 * 1024),
-    ("KIB", 1024),
-    ("KB", 1024),
-    ("K", 1024),
-];
-
-/// Parse a non-negative integer or unit-suffixed byte count (`K`/`KB`/`KiB`/`M`/`MB`/`MiB`/`G`/`GB`/`GiB`,
-/// plus optional trailing `B`). Rejects empty, negative, or `%` inputs.
-pub(crate) fn parse_byte_size_with_units(raw: &str, allow_b_suffix: bool) -> Option<u64> {
-    let s = raw.trim();
-    if s.is_empty() || s.starts_with('-') || s.ends_with('%') {
-        return None;
-    }
-    if let Ok(bytes) = s.parse::<u64>() {
-        return Some(bytes);
-    }
-    let up = s.to_ascii_uppercase();
-    for (suffix, mult) in BYTE_UNIT_MULTIPLIERS {
-        if let Some(num) = up.strip_suffix(suffix) {
-            let v: f64 = num.trim().parse().ok()?;
-            if !v.is_finite() || v < 0.0 {
-                return None;
-            }
-            let scaled = (v * mult as f64).round();
-            return Some(if scaled >= u64::MAX as f64 {
-                u64::MAX
-            } else {
-                scaled as u64
-            });
-        }
-    }
-    if allow_b_suffix {
-        if let Some(num) = up.strip_suffix('B') {
-            return num.trim().parse::<u64>().ok();
-        }
-    }
-    None
-}
-
 /// Parse speedlimit value into `(effective_bps, optional_percent)`:
 /// - `"0"` or `"0%"` -> `(0, Some(0))` (unlimited)
 /// - `<N>%` or bare `1..=100` (when `allow_bare_percent`) -> percentage of `bandwidth_max_bps`
@@ -275,7 +230,7 @@ pub(super) fn parse_speed_limit_spec(
         }
         return Some((n, None));
     }
-    parse_byte_size_with_units(s, false).map(|b| (b, None))
+    crate::web_api::parse_byte_size_with_units(s, false).map(|b| (b, None))
 }
 
 pub(super) fn format_speed(bps: f64) -> String {

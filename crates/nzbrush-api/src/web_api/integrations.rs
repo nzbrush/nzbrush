@@ -646,7 +646,7 @@ pub(super) fn handle_set_schedule(
         "pause_post_proc" | "pause_pp" => ScheduleAction::PausePostProc,
         "resume_post_proc" | "resume_pp" => ScheduleAction::ResumePostProc,
         "speed_limit" | "speedlimit" => {
-            let Some(bps) = crate::handlers::parse_byte_size_with_units(arg, true) else {
+            let Some(bps) = super::parse_byte_size_with_units(arg, true) else {
                 return (
                     StatusCode::BAD_REQUEST,
                     json!({"status": false, "error": "Invalid speed limit: use bytes per second or a size such as 5M"}),
@@ -1265,7 +1265,7 @@ fn parse_optional_size_param(
     match params.get(key) {
         None => Ok(None),
         Some(raw) if raw.trim().is_empty() => Ok(None),
-        Some(raw) => crate::handlers::parse_byte_size_with_units(raw, true)
+        Some(raw) => super::parse_byte_size_with_units(raw, true)
             .map(Some)
             .ok_or_else(|| format!("Invalid size for '{key}'")),
     }

@@ -6,8 +6,8 @@ pub(crate) mod network_test;
 
 use helpers::resolve_path_within_roots;
 pub(crate) use helpers::{
-    matches_queue_search, parse_bool_opt, parse_bool_param, parse_ip_version,
-    refine_history_search, rehydrate_masked_url,
+    matches_queue_search, parse_bool_opt, parse_bool_param, parse_byte_size_with_units,
+    parse_ip_version, refine_history_search, rehydrate_masked_url,
 };
 use integrations::{
     handle_del_indexer, handle_del_notification, handle_del_rss, handle_del_schedule,

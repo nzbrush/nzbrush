@@ -6,6 +6,8 @@
 //! `set_config section=misc`. Settings that only make sense for the HTTP server
 //! (listener, web login, browser framing) are left out; see [`EXCLUDED`].
 
+mod lists;
+
 use super::read::handle_get_config;
 use crate::web_api::{self, SpecialField};
 use axum::http::StatusCode;
@@ -1010,8 +1012,8 @@ pub(in super::super) fn handle_settings_schema(
         json!({
             "status": true,
             "sections": sections,
-            "lists": super::lists::render(cfg, &scripts),
-            "job_options": super::lists::job_options(cfg, &scripts),
+            "lists": lists::render(cfg, &scripts),
+            "job_options": lists::job_options(cfg, &scripts),
             "pending_restart": config["pending_restart"],
             "pending_restart_fields": config["pending_restart_fields"],
         }),
