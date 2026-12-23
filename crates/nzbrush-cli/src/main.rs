@@ -169,6 +169,9 @@ async fn main() -> Result<()> {
             if nzbrush_core::migrate::is_nzbget_conf(&raw) {
                 nzbrush_engine::rss::validate_imported_feeds(&mut cfg, &mut report);
             }
+            // Even a config-only migration can overwrite the running instance's
+            // TOML. Hold its state lock across all writes, including key creation.
+            let _lock = InstanceLock::acquire(&cfg.admin_dir)?;
             if cfg.replace_public_default_keys() {
                 eprintln!(
                     "Generated new random keys; the Admin API key is saved as api_key in {}",
@@ -182,7 +185,6 @@ async fn main() -> Result<()> {
             let mut imported_queue_files = 0usize;
             let mut queue_warnings: Vec<String> = Vec::new();
             if history.is_some() || queue.is_some() {
-                let _lock = InstanceLock::acquire(&cfg.admin_dir)?;
                 let secret_store = Arc::new(SecretStore::open(&cfg.admin_dir)?);
                 let store = StateStore::open_with_secret_store(
                     cfg.admin_dir.join("nzbrush_state.db"),

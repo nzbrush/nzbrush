@@ -309,3 +309,37 @@ fn docker_entrypoint_and_dockerfile_preserve_mount_ownership_and_runtime_setting
         "Dockerfile CMD must not hardcode --port 8080"
     );
 }
+
+#[tokio::test]
+async fn migrate_locked_instance_preserves_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ini = tmp.path().join("sabnzbd.ini");
+    let output = tmp.path().join("nzbrush.toml");
+    std::fs::write(&ini, "[misc]\nport = 8123\n").unwrap();
+    let cfg = Config::with_base_dir(tmp.path());
+    cfg.save_toml(&output).unwrap();
+    let original = std::fs::read(&output).unwrap();
+    let lock = nzbrush_host::InstanceLock::acquire(&cfg.admin_dir).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nzbrush"));
+    cmd.arg("--data-dir")
+        .arg(tmp.path())
+        .args(["migrate", "--ini"])
+        .arg(&ini)
+        .arg("--output")
+        .arg(&output);
+    for extra in [None, Some("--history"), Some("--queue")] {
+        let mut attempt = Command::new(env!("CARGO_BIN_EXE_nzbrush"));
+        attempt.args(cmd.as_std().get_args());
+        if let Some(flag) = extra {
+            attempt.arg(flag).arg(tmp.path().join("missing.json"));
+        }
+        let result = attempt.output().await.unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(error.contains("already using"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), original);
+    }
+    drop(lock);
+    assert!(cmd.output().await.unwrap().status.success());
+    assert_eq!(Config::load_toml(&output).unwrap().port, 8123);
+}
