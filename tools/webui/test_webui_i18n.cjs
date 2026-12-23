@@ -377,6 +377,55 @@ test("NZBGet migration keeps feed and schedule imports opt-in", async () => {
   assert.equal(form.getEntry("import_schedules").value, "0");
 });
 
+async function finishWizardWithPendingStorage(misc = {}) {
+  const harness = createWebUiHarness();
+  const { window, getEl } = harness;
+  const app = window.NZB_APP;
+  app.state.config = { misc };
+  app.loadSharedMetadata = async () => {};
+  app.showToast = () => {};
+  let resolveStorage;
+  const storage = new Promise(resolve => { resolveStorage = resolve; });
+  app.apiRequest = async mode => {
+    if (mode === "queue") return storage;
+    if (mode === "migrate_apply") return { ok: true, data: { imported: { servers: 1 } } };
+    return { ok: true, data: { servers: [], categories: [], sorting: [], warnings: [] } };
+  };
+  window.NZB_VIEWS_MAIN.renderWizard();
+  const file = getEl("wiz-migrate-file");
+  file.files = [{ name: "test.ini", size: 12 }];
+  file.dispatch("change");
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise(resolve => setImmediate(resolve));
+  getEl("wiz-migrate-apply-btn").dispatch("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(getEl("panel-wizard").innerHTML, /wiz-auto-backup/);
+  return { ...harness, resolveStorage };
+}
+
+test("late wizard folder data leaves the live options and pending save intact", async () => {
+  const { window, getEl, resolveStorage } = await finishWizardWithPendingStorage();
+  const app = window.NZB_APP;
+  let finishSave;
+  app.apiRequest = () => new Promise(resolve => { finishSave = resolve; });
+  const box = getEl("wiz-auto-backup");
+  box.isConnected = true;
+  box.checked = true;
+  const pending = box.dispatch("change");
+  const panel = getEl("panel-wizard");
+  const before = panel.innerHTML;
+  resolveStorage({ ok: true, data: { queue: { download_dir: "/tmp/<test>", complete_dir: "/done" } } });
+  await new Promise(resolve => setImmediate(resolve));
+  window.NZB_VIEWS_MAIN.renderWizard();
+  assert.match(getEl("wiz-storage").innerHTML, /&lt;test&gt;/);
+  assert.equal(panel.innerHTML, before);
+  assert.ok(box.checked && box.disabled);
+  finishSave({ ok: true });
+  await pending;
+  assert.equal(box.disabled, false);
+  assert.equal(app.state.config.misc.auto_backup_enabled, true);
+});
+
 test("wizard migration preview and apply append raw File directly without calling file.text()", async () => {
   const { window, getEl, MockFormData } = createWebUiHarness();
   const app = window.NZB_APP;

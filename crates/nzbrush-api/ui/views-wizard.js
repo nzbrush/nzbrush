@@ -748,24 +748,32 @@
     const q = res?.ok ? res.data?.queue : null;
     wizardStorage = q
       ? [
-          [I18N.t("Temporary folder"), q.download_dir, q.diskspace1_norm || `${q.diskspace1} GB`],
-          [I18N.t("Completed folder"), q.complete_dir, q.diskspace2_norm || `${q.diskspace2} GB`],
+          ["Temporary folder", q.download_dir, q.diskspace1_norm || `${q.diskspace1} GB`],
+          ["Completed folder", q.complete_dir, q.diskspace2_norm || `${q.diskspace2} GB`],
         ]
       : [];
-    renderWizard();
+    // The user may already be editing or saving a choice. Only patch the list.
+    const list = document.getElementById("wiz-storage");
+    if (list) {
+      list.innerHTML = wizardStorageRows();
+      list.hidden = !wizardStorage.length;
+    }
+  }
+
+  function wizardStorageRows() {
+    return (wizardStorage || [])
+      .map(([label, dir, free]) => `<li>${esc(I18N.t(label))}: <code class="mono">${esc(dir || "—")}</code> · ${esc(I18N.t("Free space"))} ${esc(free)}</li>`)
+      .join("");
   }
 
   function renderWizardFinish() {
     const misc = APP.state.config?.misc || {};
     const base = String(misc.url_base || "").replace(/^\/+|\/+$/g, "");
     const address = `${window.location?.origin || ""}${base ? `/${base}` : ""}`;
-    const storage = (wizardStorage || [])
-      .map(([label, dir, free]) => `<li>${esc(label)}: <code class="mono">${esc(dir || "—")}</code> · ${esc(I18N.t("Free space"))} ${esc(free)}</li>`)
-      .join("");
     return `
       <section class="stack" aria-labelledby="wiz-folders-h">
         <h3 id="wiz-folders-h">${esc(I18N.configLabel("folders"))}</h3>
-        ${storage ? `<ul class="muted" style="margin:0;padding-inline-start:18px;">${storage}</ul>` : ""}
+        <ul id="wiz-storage" class="muted" style="margin:0;padding-inline-start:18px;" ${wizardStorage?.length ? "" : "hidden"}>${wizardStorageRows()}</ul>
         <p class="muted">${esc(I18N.t("Keep free space of at least twice the size of your largest download. Archives and the files extracted from them exist side by side until cleanup."))}</p>
       </section>
       <section class="stack" aria-labelledby="wiz-options-h">
@@ -813,7 +821,6 @@
       migBusyMode: wizardMigrateBusyMode,
       migFlags: wizardMigrateFlags,
       migRes: wizardMigrateResult,
-      storage: wizardStorage,
     });
     if (wizKey === lastWizardRenderKey) return;
     lastWizardRenderKey = wizKey;
