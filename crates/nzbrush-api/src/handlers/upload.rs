@@ -577,7 +577,21 @@ pub(super) fn handle_add_managed_indexer_url(
     fetch: ManagedIndexerFetch,
 ) -> (StatusCode, Value) {
     let safe_url = fetch.display_url.clone();
-    let opts = parse_add_opts(params, "indexer", &safe_url);
+    let mut opts = parse_add_opts(params, "indexer", &safe_url);
+    // A search result is an upstream hint, not a user-selected local category.
+    // Leave the header slot free for the actual NZB response on a miss.
+    if opts.category.is_none() {
+        if let Some(hint) = params
+            .get("search_category")
+            .filter(|s| !s.trim().is_empty())
+        {
+            let cfg = engine.config_snapshot();
+            if nzbrush_core::policy::category::match_auto_category(&cfg.categories, hint).is_some()
+            {
+                opts.indexer_header_cats.push(hint.clone());
+            }
+        }
+    }
     match engine.enqueue_managed_indexer_fetch_async(fetch, opts) {
         Ok(nzo_id) => (
             StatusCode::OK,

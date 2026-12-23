@@ -673,7 +673,7 @@
         }
         const res = await APP.apiRequest(
           "addurl",
-          { download_token: it.download_token, nzbname: it.title, cat: it.category || "" },
+          { download_token: it.download_token, nzbname: it.title, search_category: it.category || "" },
           { method: "POST" }
         );
         if (res.stale || res.status === 401 || res.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) {
@@ -938,7 +938,7 @@
       const cat = btn.dataset.searchCat;
       const res = await APP.apiRequest(
         "addurl",
-        { download_token: tok, nzbname: title, cat },
+        { download_token: tok, nzbname: title, search_category: cat },
         { method: "POST" }
       );
       if (res.stale || res.status === 401 || res.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) return;

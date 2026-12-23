@@ -74,6 +74,10 @@ async fn test_indexer_use_proxy_false_bypasses_unreachable_global_proxy_for_sear
     let mut cfg = Config::with_base_dir(tmp.path().join("data"));
     cfg.api_key = "test-api-key".into();
     cfg.nzb_key = "test-nzb-key".into();
+    cfg.categories.push(nzbrush_core::config::CategoryConfig {
+        name: "movie".into(),
+        ..Default::default()
+    });
     cfg.search_enabled = true;
     // Unreachable global proxy with empty no_proxy so proxied requests attempt 127.0.0.1:1.
     cfg.proxy.http_proxy = Some("http://127.0.0.1:1".into());
@@ -128,7 +132,13 @@ async fn test_indexer_use_proxy_false_bypasses_unreachable_global_proxy_for_sear
     // 2. Redeem idx-direct download_token via addurl: NZB fetch bypasses unreachable proxy and queues!
     let direct_tok = items[0]["download_token"].as_str().unwrap().to_string();
     let add_direct = api
-        .post_form_json("mode=addurl", &[("download_token", &direct_tok)])
+        .post_form_json(
+            "mode=addurl",
+            &[
+                ("download_token", &direct_tok),
+                ("search_category", "MOVIE: HD"),
+            ],
+        )
         .await;
     assert_eq!(add_direct["status"], true, "add_direct={add_direct}");
     let direct_nzo = add_direct["nzo_ids"][0].as_str().unwrap().to_string();
@@ -137,6 +147,7 @@ async fn test_indexer_use_proxy_false_bypasses_unreachable_global_proxy_for_sear
     while !deadline.expired() {
         if let Ok(Some(job)) = engine.get_job(&direct_nzo) {
             if job.status == JobStatus::Queued {
+                assert_eq!(job.category, "movie");
                 direct_queued = true;
                 break;
             }

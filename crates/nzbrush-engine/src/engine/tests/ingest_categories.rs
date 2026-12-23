@@ -850,7 +850,10 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
     let preview = engine.preview_rss_feed(&feed).await.unwrap();
     assert_eq!(preview.items.len(), 2);
     assert_eq!(preview.items[0].title, "Clip One 1080p");
-    assert_eq!(preview.items[0].effective_category.as_deref(), Some("movie"));
+    assert_eq!(
+        preview.items[0].effective_category.as_deref(),
+        Some("movie")
+    );
     assert_eq!(
         preview.items[0].effective_pp,
         Some(PostProcessLevel::Repair.as_i32())
@@ -869,7 +872,10 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
     let mut nzb_first = feed.clone();
     nzb_first.category_source = nzbrush_core::config::RssCategorySource::NzbFirst;
     let fallback = engine.preview_rss_feed(&nzb_first).await.unwrap();
-    assert_eq!(fallback.items[0].effective_category.as_deref(), Some("movie"));
+    assert_eq!(
+        fallback.items[0].effective_category.as_deref(),
+        Some("movie")
+    );
     nzb_first.category_source = nzbrush_core::config::RssCategorySource::NzbOnly;
     nzb_first.category = Some("movie".into());
     let no_feed = engine.preview_rss_feed(&nzb_first).await.unwrap();

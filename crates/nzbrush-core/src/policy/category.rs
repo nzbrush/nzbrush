@@ -649,6 +649,16 @@ mod tests {
     fn auto_category_matches_groups_then_exact_then_prefix() {
         let mut cfg = make_cfg();
 
+        for (hint, local) in [
+            ("MOVIE: HD", "movie"),
+            ("Movies > HD", "movies"),
+            ("TV > UHD", "tv"),
+        ] {
+            assert_eq!(
+                match_auto_category(&cfg.categories, hint).map(|c| c.name.as_str()),
+                Some(local)
+            );
+        }
         // Hierarchical and prefix matches work without configuring explicit `groups` aliases.
         assert_eq!(
             match_auto_category(&cfg.categories, "MOVIE > HD").map(|c| c.name.as_str()),
