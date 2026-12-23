@@ -1440,6 +1440,11 @@ impl Config {
     }
 
     fn validate_required_settings(&self) -> crate::error::Result<()> {
+        self.validate_required_dirs()?;
+        self.validate_process_priority()
+    }
+
+    fn validate_required_dirs(&self) -> crate::error::Result<()> {
         for (name, dir) in [
             ("download_dir", &self.download_dir),
             ("complete_dir", &self.complete_dir),
@@ -1451,6 +1456,10 @@ impl Config {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn validate_process_priority(&self) -> crate::error::Result<()> {
         if self.nice > 19 || !valid_ionice(&self.ionice) {
             return Err(crate::error::NzbError::Config(
                 "Invalid post-processing nice or ionice setting".into(),
