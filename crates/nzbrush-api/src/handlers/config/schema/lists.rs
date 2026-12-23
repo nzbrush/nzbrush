@@ -322,12 +322,12 @@ fn server_item(s: &ServerConfig) -> Item {
         s.display_name.clone()
     };
     let subtitle = format!(
-        "{}:{} · {} connection{}{}",
+        "{}:{}{} with {} connection{}",
         s.host,
         s.port,
+        if s.ssl { " over TLS" } else { "" },
         s.connections,
         if s.connections == 1 { "" } else { "s" },
-        if s.ssl { " · TLS" } else { "" }
     );
     let proxy = if !s.use_proxy {
         "direct".to_string()
