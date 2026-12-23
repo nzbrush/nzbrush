@@ -768,6 +768,7 @@
 
   function renderWizardFinish() {
     const misc = APP.state.config?.misc || {};
+    const backupInterval = misc.auto_backup_interval === "weekly" ? I18N.t("Weekly") : I18N.t("Daily");
     const base = String(misc.url_base || "").replace(/^\/+|\/+$/g, "");
     const address = `${window.location?.origin || ""}${base ? `/${base}` : ""}`;
     return `
@@ -779,7 +780,7 @@
       <section class="stack" aria-labelledby="wiz-options-h">
         <h3 id="wiz-options-h">${esc(I18N.t("Optional"))}</h3>
         ${uiCheck({ id: "wiz-check-rel", label: I18N.t("Tell me when a new NZBrush release is out (checks api.github.com once a day)"), checked: !!misc.check_new_rel })}
-        ${uiCheck({ id: "wiz-auto-backup", label: I18N.t("Back up settings and the job database every day"), checked: !!misc.auto_backup_enabled })}
+        ${uiCheck({ id: "wiz-auto-backup", label: I18N.t("Enable automatic backups ({interval})", { interval: backupInterval }), checked: !!misc.auto_backup_enabled })}
       </section>
       <section class="stack" aria-labelledby="wiz-arr-h">
         <h3 id="wiz-arr-h">${esc(I18N.t("Connect Sonarr, Radarr or Prowlarr"))}</h3>

@@ -403,6 +403,23 @@ async function finishWizardWithPendingStorage(misc = {}) {
   return { ...harness, resolveStorage };
 }
 
+test("wizard shows the configured backup interval and only toggles enablement", async () => {
+  for (const interval of ["weekly", "daily", undefined]) {
+    const { window, getEl } = await finishWizardWithPendingStorage({ auto_backup_interval: interval });
+    const label = interval === "weekly" ? "Weekly" : "Daily";
+    assert.ok(getEl("panel-wizard").innerHTML.includes(`Enable automatic backups (${label})`));
+    const calls = [];
+    window.NZB_APP.apiRequest = async (mode, params) => {
+      calls.push([mode, params.keyword, params.value]);
+      return { ok: true };
+    };
+    const box = getEl("wiz-auto-backup");
+    box.checked = true;
+    await box.dispatch("change");
+    assert.deepEqual(calls, [["set_config", "auto_backup_enabled", "1"]]);
+  }
+});
+
 test("late wizard folder data leaves the live options and pending save intact", async () => {
   const { window, getEl, resolveStorage } = await finishWizardWithPendingStorage();
   const app = window.NZB_APP;

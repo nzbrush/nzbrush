@@ -1706,7 +1706,7 @@
   "Queue and history are not imported here. To move them, stop NZBrush and run {command} with queue and history JSON from the SABnzbd API.": "대기열과 기록은 여기서 가져오지 않습니다. 옮기려면 NZBrush를 중지하고 SABnzbd API의 대기열 및 기록 JSON으로 {command}을(를) 실행하세요.",
   "Keep free space of at least twice the size of your largest download. Archives and the files extracted from them exist side by side until cleanup.": "가장 큰 다운로드의 두 배 이상 여유 공간을 확보하세요. 압축 파일과 압축을 푼 파일은 정리될 때까지 함께 남아 있습니다.",
   "Tell me when a new NZBrush release is out (checks api.github.com once a day)": "새 NZBrush 릴리스가 나오면 알림 (하루에 한 번 api.github.com 확인)",
-  "Back up settings and the job database every day": "설정과 작업 데이터베이스를 매일 백업",
+  "Enable automatic backups ({interval})": "자동 백업 사용 ({interval})",
   "Connect Sonarr, Radarr or Prowlarr": "Sonarr, Radarr 또는 Prowlarr 연결",
   "Add NZBrush as a SABnzbd download client with the address {address} and the Admin API key from {path}.": "주소 {address}와 {path}의 관리자 API 키로 NZBrush를 SABnzbd 다운로드 클라이언트로 추가하세요."
 }

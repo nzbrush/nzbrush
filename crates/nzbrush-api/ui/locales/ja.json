@@ -1706,7 +1706,7 @@
   "Queue and history are not imported here. To move them, stop NZBrush and run {command} with queue and history JSON from the SABnzbd API.": "キューと履歴はここではインポートされません。移行するには NZBrush を停止し、SABnzbd API から取得したキューと履歴の JSON を指定して {command} を実行してください。",
   "Keep free space of at least twice the size of your largest download. Archives and the files extracted from them exist side by side until cleanup.": "最大のダウンロードの 2 倍以上の空き容量を確保してください。アーカイブと展開したファイルはクリーンアップまで両方残ります。",
   "Tell me when a new NZBrush release is out (checks api.github.com once a day)": "NZBrush の新しいリリースを通知する（1 日 1 回 api.github.com を確認）",
-  "Back up settings and the job database every day": "設定とジョブデータベースを毎日バックアップする",
+  "Enable automatic backups ({interval})": "自動バックアップを有効にする（{interval}）",
   "Connect Sonarr, Radarr or Prowlarr": "Sonarr、Radarr、Prowlarr を接続",
   "Add NZBrush as a SABnzbd download client with the address {address} and the Admin API key from {path}.": "アドレス {address} と {path} の管理者 API キーを使い、NZBrush を SABnzbd ダウンロードクライアントとして追加してください。"
 }

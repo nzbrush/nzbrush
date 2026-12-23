@@ -1706,7 +1706,7 @@
   "Queue and history are not imported here. To move them, stop NZBrush and run {command} with queue and history JSON from the SABnzbd API.": "队列和历史不会在这里导入。要迁移它们，请先停止 NZBrush，再用 SABnzbd API 导出的队列和历史 JSON 运行 {command}。",
   "Keep free space of at least twice the size of your largest download. Archives and the files extracted from them exist side by side until cleanup.": "请保留至少为最大下载两倍的可用空间。压缩包和解压出的文件会同时存在，直到清理完成。",
   "Tell me when a new NZBrush release is out (checks api.github.com once a day)": "有新版 NZBrush 时通知我（每天查询一次 api.github.com）",
-  "Back up settings and the job database every day": "每天备份设置和任务数据库",
+  "Enable automatic backups ({interval})": "启用自动备份（{interval}）",
   "Connect Sonarr, Radarr or Prowlarr": "连接 Sonarr、Radarr 或 Prowlarr",
   "Add NZBrush as a SABnzbd download client with the address {address} and the Admin API key from {path}.": "将 NZBrush 添加为 SABnzbd 下载客户端：地址填 {address}，API 密钥使用 {path} 中的管理员 API 密钥。"
 }

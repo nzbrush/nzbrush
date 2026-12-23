@@ -1706,7 +1706,7 @@
   "Queue and history are not imported here. To move them, stop NZBrush and run {command} with queue and history JSON from the SABnzbd API.": "Wachtrij en geschiedenis worden hier niet geïmporteerd. Stop NZBrush om ze over te zetten en voer {command} uit met wachtrij- en geschiedenis-JSON uit de SABnzbd-API.",
   "Keep free space of at least twice the size of your largest download. Archives and the files extracted from them exist side by side until cleanup.": "Houd minstens twee keer de grootte van je grootste download vrij. Archieven en de uitgepakte bestanden staan naast elkaar tot de opschoning.",
   "Tell me when a new NZBrush release is out (checks api.github.com once a day)": "Meld nieuwe NZBrush-versies (raadpleegt api.github.com eenmaal per dag)",
-  "Back up settings and the job database every day": "Maak elke dag een back-up van instellingen en de takendatabase",
+  "Enable automatic backups ({interval})": "Automatische back-ups inschakelen ({interval})",
   "Connect Sonarr, Radarr or Prowlarr": "Sonarr, Radarr of Prowlarr koppelen",
   "Add NZBrush as a SABnzbd download client with the address {address} and the Admin API key from {path}.": "Voeg NZBrush toe als SABnzbd-downloadclient met het adres {address} en de beheerders-API-sleutel uit {path}."
 }
