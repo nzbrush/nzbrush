@@ -258,6 +258,7 @@ impl NzbEngine {
             .min(max_inflight)
             .max(1);
         let decode_budget = AsyncDecodeBudget::new(pipeline_limits.inflight_byte_budget);
+        let mut rate_window = pressure::RateWindow::default();
         let mut pressure = pressure::Pressure::new(
             dl_start.elapsed(),
             wire_max_inflight,
@@ -391,7 +392,13 @@ impl NzbEngine {
             }
             let wire_max_inflight = pressure.limit();
             let speed_limit = self.pool.speed_limit_bps();
-            let wire_byte_ceiling = pressure::wire_window(wire_byte_ceiling, speed_limit);
+            let wire_byte_ceiling = rate_window.ceiling(
+                wire_byte_ceiling,
+                speed_limit,
+                now,
+                self.pool.total_bytes_downloaded.load(Ordering::Relaxed),
+                budget_blocked_since.is_some_and(|(_, r)| r.has(BudgetBlockReasons::WIRE_BYTES)),
+            );
             if floor != 0
                 && last_space_check.elapsed() >= Duration::from_secs(2)
                 && !control.is_stop_sending()

@@ -1,23 +1,73 @@
 use std::time::Duration;
 
-/// Don't let a low global rate prefetch a full pool of BODY replies up front.
-/// Two seconds of estimated bytes per stream leaves room to overlap a request
-/// with delivery of the previous article. Dispatch always admits the first
-/// article even when a single segment is larger than the window.
-pub(super) fn wire_window(hard: usize, bytes_per_sec: u64) -> usize {
-    if bytes_per_sec == 0 {
-        return hard;
+/// Limit initial prefetch, then make room for slow BODY replies if the window
+/// is blocking dispatch and the global limiter is running short of data.
+/// Only adjust the request window, never the actual token rate.
+#[derive(Default)]
+pub(super) struct RateWindow {
+    rate: u64,
+    seconds: u64,
+    since: Duration,
+    bytes: u64,
+    blocked: bool,
+}
+
+impl RateWindow {
+    pub(super) fn ceiling(
+        &mut self,
+        hard: usize,
+        rate: u64,
+        now: Duration,
+        global_bytes: u64,
+        wire_blocked: bool,
+    ) -> usize {
+        if rate != self.rate {
+            *self = Self {
+                rate,
+                seconds: 2,
+                since: now,
+                bytes: global_bytes,
+                blocked: false,
+            };
+        }
+        if rate == 0 {
+            return hard;
+        }
+        self.blocked |= wire_blocked;
+        let elapsed = now.saturating_sub(self.since);
+        if elapsed >= Duration::from_secs(3) {
+            let delivered = global_bytes.saturating_sub(self.bytes);
+            if self.blocked && (delivered as f64) < rate as f64 * elapsed.as_secs_f64() * 0.97 {
+                // Keep a productive window for the rest of this rate setting.
+                // Shrinking as soon as throughput recovers recreates the gap.
+                self.seconds = (self.seconds * 2).min(8);
+            }
+            self.since = now;
+            self.bytes = global_bytes;
+            self.blocked = false;
+        }
+        hard.min(usize::try_from(rate.saturating_mul(self.seconds)).unwrap_or(usize::MAX))
     }
-    hard.min(usize::try_from(bytes_per_sec.saturating_mul(2)).unwrap_or(usize::MAX))
 }
 
 #[test]
 fn wire_window_tracks_live_rate_without_raising_the_hard_ceiling() {
     let hard = 128 << 20;
-    assert_eq!(wire_window(hard, 1 << 20), 2 << 20);
-    assert_eq!(wire_window(hard, 1), 2);
-    assert_eq!(wire_window(hard, u64::MAX), hard);
-    assert_eq!(wire_window(hard, 0), hard);
+    let mut window = RateWindow::default();
+    let mut sample = |s, rate, bytes, blocked| {
+        window.ceiling(hard, rate, Duration::from_secs(s), bytes, blocked)
+    };
+    let mib = 1 << 20;
+    assert_eq!(sample(0, mib, 0, true), 2 << 20);
+    assert_eq!(sample(3, mib, 2 * mib, true), 4 << 20);
+    assert_eq!(sample(6, mib, 5 * mib, true), 4 << 20);
+    assert_eq!(sample(9, mib, 6 * mib, false), 4 << 20);
+    assert_eq!(sample(12, mib, 8 * mib, true), 8 << 20);
+    assert_eq!(sample(15, mib, 9 * mib, true), 8 << 20);
+    assert_eq!(sample(16, 1, 10 * mib, true), 2);
+    assert_eq!(sample(17, u64::MAX, 10 * mib, false), hard);
+    assert_eq!(sample(18, 0, 10 * mib, false), hard);
+    assert_eq!(sample(19, mib, 10 * mib, false), 2 << 20);
 }
 
 /// Stream-local feedback. Never recalls submitted work or changes the hard
