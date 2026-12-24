@@ -1456,19 +1456,50 @@ impl ProviderPool {
         drop(permit);
     }
 
-    async fn record_downloaded_bytes(&self, blen: u64, control: &StreamControl) {
+    fn record_grant(&self, bytes: u64, control: &StreamControl) {
+        control.record_download(bytes);
         self.total_bytes_downloaded
-            .fetch_add(blen, Ordering::Relaxed);
-        self.speed_meter.record(blen);
-        if self.limiter.limit_bps() == 0 {
+            .fetch_add(bytes, Ordering::Relaxed);
+        self.speed_meter.record(bytes);
+    }
+
+    async fn record_downloaded_bytes(&self, blen: u64, control: &StreamControl) {
+        if self.limiter.limit_bps() == 0 || control.is_stream_stop_sending() {
+            self.record_grant(blen, control);
             return;
         }
-        if !control.is_stream_stop_sending() {
-            tokio::select! {
-                biased;
-                _ = control.wait_stream_stop_sending() => {}
-                _ = self.limiter.consume(blen) => {}
-            }
+        // Count the same grants in the global and stream meters. Charging a
+        // whole BODY up front makes every queued connection look like a burst.
+        let mut pending = PendingBody {
+            record: |n| self.record_grant(n, control),
+            remaining: blen,
+        };
+        tokio::select! {
+            biased;
+            _ = control.wait_stream_stop_sending() => {}
+            _ = self.limiter.consume_with(blen, |bytes| pending.grant(bytes)) => {}
+        }
+    }
+}
+
+struct PendingBody<F: Fn(u64)> {
+    record: F,
+    remaining: u64,
+}
+
+impl<F: Fn(u64)> PendingBody<F> {
+    fn grant(&mut self, bytes: u64) {
+        self.remaining -= bytes;
+        (self.record)(bytes);
+    }
+}
+
+impl<F: Fn(u64)> Drop for PendingBody<F> {
+    fn drop(&mut self) {
+        // The BODY was already received. A pause, tail stop or dropped
+        // worker must drain immediately without losing or re-counting bytes.
+        if self.remaining != 0 {
+            (self.record)(self.remaining);
         }
     }
 }
@@ -1548,4 +1579,34 @@ fn adaptive_tail_depth_never_raises_the_existing_cap() {
         assert_eq!(tail_depth(3, remaining, 32), expected.min(3));
     }
     assert_eq!(tail_depth(8, 128, 8), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn paced_body_counters_stay_in_sync_and_drain_once_on_stop() {
+    let pool = ProviderPool::new(vec![], Default::default(), 2, 1, 1024, &[]);
+    let stream = StreamControl::new();
+    let batch = pool.shallow_clone_for_batch();
+    let other = StreamControl::new();
+    tokio::join!(biased;
+        pool.record_downloaded_bytes(1024, &stream),
+        batch.record_downloaded_bytes(2048, &other),
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let partial = stream.download_counter();
+            assert!((450..=530).contains(&partial));
+            assert_eq!(pool.total_bytes_downloaded.load(Ordering::Relaxed), partial);
+            assert_eq!(other.download_counter(), 0);
+            stream.request_stop_sending();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(stream.download_counter(), 1024);
+            assert!((1..2048).contains(&other.download_counter()));
+            assert_eq!(
+                pool.total_bytes_downloaded.load(Ordering::Relaxed),
+                1024 + other.download_counter()
+            );
+            pool.set_speed_limit(0);
+        },
+    );
+    assert_eq!(other.download_counter(), 2048);
+    assert_eq!(pool.total_bytes_downloaded.load(Ordering::Relaxed), 3072);
 }

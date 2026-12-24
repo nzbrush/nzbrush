@@ -224,6 +224,28 @@ fn fulldisk_autoresume_only_resumes_recovered_disk_pauses() {
 }
 
 #[tokio::test]
+async fn download_stream_counter_is_scoped_to_one_job_and_transfer() {
+    let (dir, engine) = build_test_engine();
+    let job = insert_test_job(&engine, dir.path(), "movie", "Movies", Priority::Normal);
+    let control = StreamControl::new();
+    let first = engine.register_download_stream(&job, &control);
+    let initial = engine.download_stream_counter(&job.nzo_id).unwrap();
+    assert_eq!(initial.1, 0);
+    assert_eq!(engine.download_stream_counter("tv"), None);
+    assert_eq!(engine.download_stream_counter(&job.nzo_id), Some(initial));
+
+    control.request_stop_sending();
+    assert_eq!(engine.download_stream_counter(&job.nzo_id), None);
+    let resumed = engine.register_download_stream(&job, &StreamControl::new());
+    let current = engine.download_stream_counter(&job.nzo_id).unwrap();
+    assert_ne!(current.0, initial.0);
+    drop(first);
+    assert_eq!(engine.download_stream_counter(&job.nzo_id), Some(current));
+    drop(resumed);
+    assert_eq!(engine.download_stream_counter(&job.nzo_id), None);
+}
+
+#[tokio::test]
 async fn global_quota_stops_force_streams_and_notifies_once_per_hold() {
     let (dir, engine) = build_test_engine();
     engine.update_config(|cfg| {
@@ -233,13 +255,7 @@ async fn global_quota_stops_force_streams_and_notifies_once_per_hold() {
     });
     let job = insert_test_job(&engine, dir.path(), "forced", "Movies", Priority::Force);
     let control = StreamControl::new();
-    engine.active_streams.lock().push(ActiveStreamEntry {
-        id: 1,
-        nzo_id: job.nzo_id.clone(),
-        category_lower: "movies".into(),
-        is_force: true,
-        control: control.clone(),
-    });
+    let _guard = engine.register_download_stream(&job, &control);
     assert!(engine.update_quota(Timestamp::now, 100, false, false));
     assert!(control.is_stop_sending());
     assert!(engine.should_pause_download(&job));
@@ -284,13 +300,7 @@ async fn should_pause_download_covers_fast_path_global_job_category_and_force_mo
 
     // Register a live stream for `movies_job` and verify live Force promotion & demotion.
     let ctrl = StreamControl::new();
-    engine.active_streams.lock().push(ActiveStreamEntry {
-        id: 1,
-        nzo_id: movies_job.nzo_id.clone(),
-        category_lower: "movies".into(),
-        is_force: false,
-        control: ctrl.clone(),
-    });
+    let movies_guard = engine.register_download_stream(&movies_job, &ctrl);
     assert!(engine.should_pause_download(&movies_job));
     assert!(engine
         .change_job_priority(&movies_job.nzo_id, Priority::Force)
@@ -307,7 +317,7 @@ async fn should_pause_download_covers_fast_path_global_job_category_and_force_mo
         "live stream demoted from Priority::Force must immediately observe global pause"
     );
     assert!(ctrl.is_stop_sending());
-    engine.active_streams.lock().clear();
+    drop(movies_guard);
 
     engine.resume_global().await;
     assert!(!engine.should_pause_download(&movies_job));
@@ -321,18 +331,12 @@ async fn should_pause_download_covers_fast_path_global_job_category_and_force_mo
 
     // Live category switch on an active stream updates pause decision immediately without cloning sets.
     let tv_ctrl = StreamControl::new();
-    engine.active_streams.lock().push(ActiveStreamEntry {
-        id: 2,
-        nzo_id: tv_job.nzo_id.clone(),
-        category_lower: "tv".into(),
-        is_force: false,
-        control: tv_ctrl.clone(),
-    });
+    let tv_guard = engine.register_download_stream(&tv_job, &tv_ctrl);
     assert!(!engine.should_pause_download(&tv_job));
     engine.refresh_active_streams_for_job(&tv_job.nzo_id, Some("Movies"), Priority::Normal);
     assert!(engine.should_pause_download(&tv_job));
     assert!(tv_ctrl.is_stop_sending());
-    engine.active_streams.lock().clear();
+    drop(tv_guard);
 
     engine.resume_category("movies");
     assert!(engine.paused_categories.is_empty());

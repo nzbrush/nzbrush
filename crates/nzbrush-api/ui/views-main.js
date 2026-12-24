@@ -166,7 +166,7 @@
       const limit = Number(q.speedlimit_abs || 0);
       const limited = limit > 0;
       const limitTxt = limited ? ` · ${I18N.t("limitShort", { limit: I18N.formatSpeed(limit) })}` : "";
-      const speedText = downloading && q.rate && q.rate.bps == null ? "—" : I18N.formatSpeed(bps);
+      const speedText = downloading && q.rate && q.rate.bps == null ? "—" : I18N.formatSpeed(bps, limit);
       setMetric(speedEl, `${speedText}${limitTxt}`, downloading || bps > 0 || limited);
 
       const estimate = q.download_estimate === undefined ? q : q.download_estimate;

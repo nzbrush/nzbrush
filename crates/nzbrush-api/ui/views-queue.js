@@ -297,7 +297,7 @@
               const unknownTotal = !(total > 0);
               const pct = unknownTotal ? 0 : Math.min(100, Math.floor(done / total * 1000) / 10);
               const speed = q.sampledAtMs != null && Number.isFinite(s.rate?.bps)
-                ? I18N.formatSpeed(s.rate?.bps) : "—";
+                ? I18N.formatSpeed(s.rate.bps, Number(q.speedlimit_abs || 0)) : "—";
               let progressText = I18N.t("downloadedSize", { size: I18N.formatBytes(done) });
               // An ETA only means something for a job that will actually move; paused and
               // waiting rows leave the estimate blank.

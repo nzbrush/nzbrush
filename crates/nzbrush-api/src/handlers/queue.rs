@@ -590,6 +590,12 @@ fn handle_queue_sync(
                 slot["mbmissing"] = json!(wire_mb(p.missing_bytes));
                 slot["postproc_progress"] = json!(engine.postproc_progress(&j.nzo_id));
             }
+            if slot["activity"] == "Downloading" {
+                if let Some((id, bytes)) = engine.download_stream_counter(&j.nzo_id) {
+                    slot["download_stream_id"] = json!(id.simple().to_string());
+                    slot["download_counter"] = json!(bytes);
+                }
+            }
             slot
         })
         .collect();

@@ -447,19 +447,13 @@ impl ProviderPool {
         let control = StreamControl::new();
         let shared_pool = self.shallow_clone_for_batch();
         struct BatchSyncGuard<'a> {
-            origin_bytes: &'a std::sync::atomic::AtomicU64,
             origin_retries: &'a std::sync::atomic::AtomicU64,
-            shared_bytes: &'a std::sync::atomic::AtomicU64,
             shared_retries: &'a std::sync::atomic::AtomicU64,
             control: StreamControl,
         }
         impl Drop for BatchSyncGuard<'_> {
             fn drop(&mut self) {
                 self.control.request_abort();
-                let bytes = self.shared_bytes.swap(0, Ordering::Relaxed);
-                if bytes > 0 {
-                    self.origin_bytes.fetch_add(bytes, Ordering::Relaxed);
-                }
                 let retries = self.shared_retries.swap(0, Ordering::Relaxed);
                 if retries > 0 {
                     self.origin_retries.fetch_add(retries, Ordering::Relaxed);
@@ -467,9 +461,7 @@ impl ProviderPool {
             }
         }
         let sync_guard = BatchSyncGuard {
-            origin_bytes: &self.total_bytes_downloaded,
             origin_retries: &self.total_retries,
-            shared_bytes: &shared_pool.total_bytes_downloaded,
             shared_retries: &shared_pool.total_retries,
             control: control.clone(),
         };

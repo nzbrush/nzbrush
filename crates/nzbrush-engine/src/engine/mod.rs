@@ -415,7 +415,7 @@ impl PendingPostProcData {
 /// Active streaming download control entry registered on `NzbEngine` so pause/cancel/shutdown
 /// flip `StreamControl` synchronously before returning.
 pub(super) struct ActiveStreamEntry {
-    id: u64,
+    id: uuid::Uuid,
     nzo_id: String,
     category_lower: String,
     is_force: bool,
@@ -714,7 +714,6 @@ pub struct NzbEngine {
     flush_done_notify: Arc<tokio::sync::Notify>,
     active_streams: Arc<Mutex<Vec<ActiveStreamEntry>>>,
     stage_holds: Arc<AtomicUsize>,
-    next_stream_id: AtomicU64,
     #[cfg(test)]
     pub(super) retry_pre_apply_hook: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
@@ -1643,7 +1642,7 @@ impl<'a> Drop for ActiveWorkerGuard<'a> {
 
 struct ActiveStreamGuard<'a> {
     streams: &'a Mutex<Vec<ActiveStreamEntry>>,
-    id: u64,
+    id: uuid::Uuid,
 }
 
 impl<'a> Drop for ActiveStreamGuard<'a> {

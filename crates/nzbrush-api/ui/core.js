@@ -2301,6 +2301,13 @@
     return { points, bps: average(3000), etaBps: average(ETA_WINDOW_MS) };
   }
 
+  // Download counters restart with the stream, even when the job ID is reused.
+  // Old servers and jobs without a live stream only have durable file progress.
+  function slotRateStream(slot) {
+    return Number.isFinite(slot?.download_counter) && typeof slot.download_stream_id === "string"
+      ? slot.download_stream_id || null : null;
+  }
+
   function sampleJobRates(queue, previous, refreshSecs) {
     const now = performance.now();
     queue.sampledAtMs = now;
@@ -2313,7 +2320,11 @@
     const priorSlots = new Map((previous?.slots || []).map((s) => [s.nzo_id, s]));
     for (const slot of queue.slots || []) {
       if ((slot.activity ?? slot.status) !== "Downloading") continue;
-      slot.rate = sampleRate(priorSlots.get(slot.nzo_id)?.rate, slot.bytes_downloaded, now, refreshSecs);
+      const prior = priorSlots.get(slot.nzo_id);
+      const stream = slotRateStream(slot);
+      const baseline = stream === slotRateStream(prior) ? prior?.rate : null;
+      const bytes = stream ? slot.download_counter : slot.bytes_downloaded;
+      slot.rate = sampleRate(baseline, bytes, now, refreshSecs);
     }
   }
 

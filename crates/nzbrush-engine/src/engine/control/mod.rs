@@ -164,6 +164,37 @@ impl NzbEngine {
                 && self.active_postproc_workers.load(Ordering::SeqCst) != 0
     }
 
+    pub(super) fn register_download_stream(
+        &self,
+        job: &JobRecord,
+        control: &StreamControl,
+    ) -> ActiveStreamGuard<'_> {
+        // A fresh opaque ID also separates samples across daemon restarts.
+        let id = uuid::Uuid::new_v4();
+        self.active_streams.lock().push(ActiveStreamEntry {
+            id,
+            nzo_id: job.nzo_id.clone(),
+            category_lower: job.category.to_ascii_lowercase(),
+            is_force: job.priority == Priority::Force,
+            control: control.clone(),
+        });
+        ActiveStreamGuard {
+            streams: &self.active_streams,
+            id,
+        }
+    }
+
+    /// Live transfer bytes for rate sampling. Only compare counters with matching
+    /// stream IDs. Durable progress remains in `JobRecord::bytes_downloaded`.
+    pub fn download_stream_counter(&self, nzo_id: &str) -> Option<(uuid::Uuid, u64)> {
+        self.active_streams
+            .lock()
+            .iter()
+            .rfind(|entry| entry.nzo_id == nzo_id)
+            .filter(|entry| !entry.control.is_stop_sending())
+            .map(|entry| (entry.id, entry.control.download_counter()))
+    }
+
     pub(super) fn stop_active_streams_global(&self) {
         let streams = self.active_streams.lock();
         for entry in streams.iter() {

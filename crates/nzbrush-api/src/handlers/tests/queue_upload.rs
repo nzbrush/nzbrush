@@ -69,6 +69,82 @@ async fn queue_and_files_preserve_sub_mib_byte_counts_for_media_clients() {
 }
 
 #[tokio::test]
+async fn queue_stream_counter_advances_before_durable_progress() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let api = TestApiHarness::new(false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    api.engine.upsert_server(ServerConfig {
+        port: listener.local_addr().unwrap().port(),
+        connections: 1,
+        ssl: false,
+        ..default_test_server()
+    });
+    let xml = r#"<nzb><file subject="movie.mkv yEnc (1/2)" poster="user" date="1700000000">
+        <groups><group>alt.test</group></groups>
+        <segments>
+            <segment bytes="4" number="1">one@example.invalid</segment>
+            <segment bytes="4" number="2">two@example.invalid</segment>
+        </segments></file></nzb>"#;
+    let added = api
+        .upload_nzb("mode=addfile", "name", "movie.nzb", xml)
+        .await;
+    let id = added["nzo_ids"][0].as_str().unwrap();
+    let queued = api.get_json("mode=queue").await;
+    let slot = &queued["queue"]["slots"][0];
+    assert!(slot.get("download_stream_id").is_none());
+    assert!(slot.get("download_counter").is_none());
+
+    // Leave the second part outstanding so the first stays in the write cache.
+    let server = tokio::spawn(async move {
+        const FIRST: &str = concat!(
+            "222 0 <one@example.invalid>\r\n",
+            "=ybegin part=1 total=2 line=128 size=8 name=movie.mkv\r\n",
+            "=ypart begin=1 end=4\r\nabcd\r\n",
+            "=yend size=4 part=1 pcrc32=ae48ff24\r\n.\r\n",
+        );
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        writer.write_all(b"200 ready\r\n").await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if !line.starts_with("BODY ") {
+                writer.write_all(b"200 OK\r\n").await.unwrap();
+            } else if line.contains("one@example.invalid") {
+                writer.write_all(FIRST.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let engine = api.engine.clone();
+    let worker = tokio::spawn(async move { engine.download_next_job().await });
+    assert!(
+        nzbrush_test_support::until(Duration::from_secs(5), || {
+            api.engine.ui_event_fingerprint().download_counter > 0
+        })
+        .await
+    );
+    let live = api.get_json("mode=queue").await;
+    let slot = &live["queue"]["slots"][0];
+    assert_eq!(slot["nzo_id"], id);
+    assert_eq!(slot["bytes_downloaded"], 0);
+    assert_eq!(slot["download_counter"], live["queue"]["download_counter"]);
+    assert!(slot["download_counter"].as_u64().unwrap() > 0);
+    let stream_id = slot["download_stream_id"].as_str().unwrap();
+    assert_ne!(stream_id, id);
+    let again = api.get_json("mode=queue").await;
+    assert_eq!(again["queue"]["slots"][0]["download_stream_id"], stream_id);
+
+    api.engine.pause_global(None).await;
+    server.abort();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(api.engine.download_stream_counter(id).is_none());
+}
+
+#[tokio::test]
 async fn test_incomplete_label_and_queue_schema_fields() {
     let api = TestApiHarness::new(true).await;
     let engine = &api.engine;

@@ -242,16 +242,10 @@ mod control_housekeeping_tests {
         assert!(nzbrush_core::storage::article_buf_pool_stats().retained_bytes >= 20 * 1024 * 1024);
 
         // Active stream suppresses mid-stream trimming.
-        engine.active_streams.lock().push(ActiveStreamEntry {
-            id: 99,
-            nzo_id: "hk_job".into(),
-            category_lower: String::new(),
-            is_force: false,
-            control: StreamControl::new(),
-        });
+        let guard = engine.register_download_stream(&job, &StreamControl::new());
         engine.run_post_job_housekeeping();
         assert!(nzbrush_core::storage::article_buf_pool_stats().retained_bytes >= 20 * 1024 * 1024);
-        engine.active_streams.lock().clear();
+        drop(guard);
 
         // Once stream finishes with queued work still runnable, trims down to 16 MiB warm budget.
         engine.run_post_job_housekeeping();

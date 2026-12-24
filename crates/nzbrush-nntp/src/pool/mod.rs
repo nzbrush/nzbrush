@@ -201,6 +201,7 @@ pub struct StreamControl {
     hedge_enabled: bool,
     remaining_articles: Arc<AtomicU64>,
     active_connections: Arc<AtomicUsize>,
+    downloaded: Arc<AtomicU64>,
 }
 
 impl Default for StreamControl {
@@ -222,6 +223,7 @@ impl StreamControl {
             hedge_enabled: false,
             remaining_articles: Arc::new(AtomicU64::new(u64::MAX)),
             active_connections: Arc::default(),
+            downloaded: Arc::default(),
         }
     }
 
@@ -229,6 +231,16 @@ impl StreamControl {
     /// sockets are excluded. Read at sampling time without taking a lock.
     pub fn active_connection_count(&self) -> usize {
         self.active_connections.load(Ordering::Relaxed)
+    }
+
+    /// NNTP body bytes released by the limiter for this stream, including
+    /// retries. This is a rate sample source, not resumable file progress.
+    pub fn download_counter(&self) -> u64 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+
+    fn record_download(&self, bytes: u64) {
+        self.downloaded.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Outstanding logical articles across all files, including undispatched work.
@@ -728,7 +740,7 @@ pub struct ProviderPool {
     retry_ms: AtomicUsize,
     max_art_tries: AtomicUsize,
     limiter: Arc<BandwidthLimiter>,
-    pub total_bytes_downloaded: AtomicU64,
+    pub total_bytes_downloaded: Arc<AtomicU64>,
     pub total_retries: AtomicU64,
     speed_meter: Arc<SpeedMeter>,
     connection_limit_backoff_base: Arc<Mutex<Duration>>,
@@ -773,7 +785,7 @@ impl ProviderPool {
             retry_ms: AtomicUsize::new(50),
             max_art_tries: AtomicUsize::new(max_art_tries.max(1) as usize),
             limiter: Arc::new(BandwidthLimiter::new(bandwidth_limit_bps)),
-            total_bytes_downloaded: AtomicU64::new(0),
+            total_bytes_downloaded: Arc::default(),
             total_retries: AtomicU64::new(0),
             speed_meter: Arc::new(SpeedMeter::default()),
             connection_limit_backoff_base: Arc::new(Mutex::new(
@@ -798,7 +810,7 @@ impl ProviderPool {
             retry_ms: AtomicUsize::new(self.retry_ms.load(Ordering::Relaxed)),
             max_art_tries: AtomicUsize::new(self.max_art_tries.load(Ordering::Relaxed)),
             limiter: Arc::clone(&self.limiter),
-            total_bytes_downloaded: AtomicU64::new(0),
+            total_bytes_downloaded: Arc::clone(&self.total_bytes_downloaded),
             total_retries: AtomicU64::new(0),
             speed_meter: Arc::clone(&self.speed_meter),
             connection_limit_backoff_base: Arc::clone(&self.connection_limit_backoff_base),

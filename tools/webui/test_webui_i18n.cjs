@@ -1729,6 +1729,66 @@ test("queue smooths speed and ETA separately and discards obsolete baselines", a
   assert.equal((await sample(86000, 500, "b")).rate.bps, undefined);
 });
 
+test("queue rates near the limit keep its unit without clamping measured speed", () => {
+  const { window } = createWebUiHarness();
+  window.NZB_APP.onPrefsChanged = () => {};
+  const fmt = (n, limit) => window.NZB_I18N.formatSpeed(n, limit);
+  const mib = 1024 * 1024;
+  assert.equal(fmt(mib * 0.99, mib), "0.99 MiB/s");
+  assert.equal(fmt(mib * 1.01, mib), "1.01 MiB/s");
+  assert.equal(fmt(mib / 2, mib), "512 KiB/s");
+  assert.equal(fmt(mib - 1024), "1023 KiB/s");
+  assert.equal(fmt(0, mib), "0 B/s");
+  window.NZB_PREFS.set({ sizeUnit: "decimal" });
+  assert.equal(fmt(990000, 1000000), "0.99 MB/s");
+  window.NZB_PREFS.set({ speedUnit: "bits" });
+  assert.equal(fmt(123750, 125000), "0.99 Mbit/s");
+});
+
+test("queue samples live stream bytes through delayed disk flushes and resets on source changes", async () => {
+  const mib = 1024 * 1024;
+  let now = 0, queue;
+  const { window, getEl } = createWebUiHarness({
+    performance: { now: () => now },
+    async fetch() {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ queue }) };
+    },
+  });
+  const app = window.NZB_APP;
+  app.state.authStatus = "authenticated";
+  app.state.route.tab = "queue";
+  window.NZB_VIEWS_MAIN.renderHeaderAndAuth = () => {};
+  async function sample(sec, stream, counter, done = 50) {
+    now = sec * 1000;
+    const activity = "Downloading";
+    queue = { activity, speedlimit_abs: mib, download_counter: sec * mib, transfer_key: "movie",
+      slots: [{ activity, nzo_id: "movie", filename: "Movie", bytes_total: 100 * mib,
+        bytes_downloaded: done * mib, bytes_left: (100 - done) * mib,
+        download_stream_id: stream, download_counter: counter == null ? undefined : counter * mib }] };
+    await app.refreshActiveView(true, new Set(["speed"]));
+    return app.state.queue.slots[0].rate;
+  }
+  await sample(0, "first", 0);
+  for (let sec = 1; sec <= 12; ++sec) {
+    const rate = await sample(sec, "first", sec);
+    assert.equal(rate.bps, mib);
+    assert.equal(rate.etaBps, mib);
+  }
+  const html = getEl("queue-body").innerHTML;
+  assert.match(html, /style="width:50%"/);
+  assert.match(html, /data-label="ETA">50s<\/td>/);
+  assert.ok(html.includes(window.NZB_I18N.formatSpeed(mib)));
+
+  // All counters increase, so a reset cannot rely on detecting a byte rollback.
+  assert.equal((await sample(13, "second", 20)).bps, undefined);
+  assert.equal((await sample(14, "second", 20.5)).bps, mib / 2);
+  assert.equal(app.state.queue.rate.bps, mib);
+  assert.equal((await sample(15)).bps, undefined);
+  assert.equal((await sample(16, undefined, undefined, 50.25)).bps, mib / 4);
+  assert.equal((await sample(17, "third", 60)).bps, undefined);
+  assert.equal((await sample(18, "third", 61)).bps, mib);
+});
+
 test("queue progress keeps speed inline and groups optional diagnostics in the meter hint", () => {
   const { window, getEl } = createWebUiHarness();
   const { state } = window.NZB_APP;

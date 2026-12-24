@@ -89,20 +89,7 @@ impl NzbEngine {
 
         self.refresh_user_editable_job_fields(job);
         let control = StreamControl::new();
-        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        {
-            self.active_streams.lock().push(ActiveStreamEntry {
-                id: stream_id,
-                nzo_id: job.nzo_id.clone(),
-                category_lower: job.category.to_ascii_lowercase(),
-                is_force: job.priority == Priority::Force,
-                control: control.clone(),
-            });
-        }
-        let _stream_guard = ActiveStreamGuard {
-            streams: &self.active_streams,
-            id: stream_id,
-        };
+        let _stream_guard = self.register_download_stream(job, &control);
 
         // Race-free check after registering `ActiveStreamEntry`
         if self.is_job_cancelled(&job.nzo_id) {
@@ -403,6 +390,8 @@ impl NzbEngine {
                     .reset((dl_start + pressure.next_due()).into());
             }
             let wire_max_inflight = pressure.limit();
+            let speed_limit = self.pool.speed_limit_bps();
+            let wire_byte_ceiling = pressure::wire_window(wire_byte_ceiling, speed_limit);
             if floor != 0
                 && last_space_check.elapsed() >= Duration::from_secs(2)
                 && !control.is_stop_sending()
@@ -1138,7 +1127,7 @@ impl NzbEngine {
                                 signal,
                                 decode_tasks.len() >= decode_limit,
                                 control.has_retrying_work(),
-                                self.pool.speed_limit_bps() > 0,
+                                speed_limit > 0,
                             ),
                         },
                     );

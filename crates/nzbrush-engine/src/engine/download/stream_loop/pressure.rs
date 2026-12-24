@@ -1,5 +1,25 @@
 use std::time::Duration;
 
+/// Don't let a low global rate prefetch a full pool of BODY replies up front.
+/// Two seconds of estimated bytes per stream leaves room to overlap a request
+/// with delivery of the previous article. Dispatch always admits the first
+/// article even when a single segment is larger than the window.
+pub(super) fn wire_window(hard: usize, bytes_per_sec: u64) -> usize {
+    if bytes_per_sec == 0 {
+        return hard;
+    }
+    hard.min(usize::try_from(bytes_per_sec.saturating_mul(2)).unwrap_or(usize::MAX))
+}
+
+#[test]
+fn wire_window_tracks_live_rate_without_raising_the_hard_ceiling() {
+    let hard = 128 << 20;
+    assert_eq!(wire_window(hard, 1 << 20), 2 << 20);
+    assert_eq!(wire_window(hard, 1), 2);
+    assert_eq!(wire_window(hard, u64::MAX), hard);
+    assert_eq!(wire_window(hard, 0), hard);
+}
+
 /// Stream-local feedback. Never recalls submitted work or changes the hard
 /// reservation limit. The soft budget controls assembler spilling only.
 pub(super) struct Pressure {

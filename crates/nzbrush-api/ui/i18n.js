@@ -276,6 +276,20 @@
     return catalog && Object.hasOwn(catalog, source) ? catalog[source] : source;
   }
 
+  function formatScaled(value, base, units, reference = 0) {
+    if (!Number.isFinite(value) || value <= 0) return `0 ${units[0]}`;
+    // Near a limit like 1 MiB/s keep its unit on both sides of the boundary.
+    // Only the unit follows the limit. The displayed number is always measured.
+    let scale = reference > 0 && Math.abs(value - reference) <= reference * 0.1 ? reference : value;
+    let idx = 0;
+    while (scale >= base && idx < units.length - 1) {
+      scale /= base;
+      value /= base;
+      idx++;
+    }
+    return `${value >= 100 || idx === 0 ? value.toFixed(0) : value.toFixed(2)} ${units[idx]}`;
+  }
+
   window.NZB_I18N = {
     languages,
     normalize,
@@ -322,36 +336,22 @@
         ? this.t(EN.stageLabels[s])
         : this.t("Unknown stage ({stage})", { stage: s });
     },
-    formatBytes(bytes, forceUnit) {
+    formatBytes(bytes, forceUnit, reference = 0) {
       const n = Number(bytes || 0);
       const prefs = window.NZB_PREFS ? window.NZB_PREFS.get() : {};
       const binary = (forceUnit || prefs.sizeUnit || "binary") === "binary";
       const base = binary ? 1024 : 1000;
       const units = binary ? ["B", "KiB", "MiB", "GiB", "TiB"] : ["B", "KB", "MB", "GB", "TB"];
-      if (!Number.isFinite(n) || n <= 0) return "0 B";
-      let v = n;
-      let idx = 0;
-      while (v >= base && idx < units.length - 1) {
-        v /= base;
-        idx++;
-      }
-      return `${v >= 100 || idx === 0 ? v.toFixed(0) : v.toFixed(2)} ${units[idx]}`;
+      return formatScaled(n, base, units, reference);
     },
-    formatSpeed(bps) {
+    formatSpeed(bps, limitBps = 0) {
       const n = Number(bps || 0);
       const prefs = window.NZB_PREFS ? window.NZB_PREFS.get() : {};
       if (prefs.speedUnit === "bits") {
-        const bits = n * 8;
         const units = ["bit/s", "Kbit/s", "Mbit/s", "Gbit/s"];
-        let v = bits;
-        let idx = 0;
-        while (v >= 1000 && idx < units.length - 1) {
-          v /= 1000;
-          idx++;
-        }
-        return `${v >= 100 || idx === 0 ? v.toFixed(0) : v.toFixed(2)} ${units[idx]}`;
+        return formatScaled(n * 8, 1000, units, limitBps * 8);
       }
-      return `${this.formatBytes(n)}/s`;
+      return `${this.formatBytes(n, undefined, limitBps)}/s`;
     },
     scriptOptions(scripts) {
       return (scripts || ["None"]).map((name) => [name, name === "None" ? this.t("None (Disabled)") : name]);
