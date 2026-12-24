@@ -103,6 +103,89 @@
   const selectedSearchTokens = new Set();
   const queuedSearchTokens = new Set();
 
+  // Newznab parameter names, shared by the search request and the page URL.
+  const STRUCTURED_FIELDS = [
+    { param: "season", key: "searchSeason", input: "search-season", types: ["tvsearch"] },
+    { param: "ep", key: "searchEp", input: "search-ep", types: ["tvsearch"] },
+    { param: "tvdbid", key: "searchTvdbId", input: "search-tvdbid", types: ["tvsearch"] },
+    { param: "rid", key: "searchRageId", input: "search-rid", types: ["tvsearch"] },
+    { param: "traktid", key: "searchTraktId", input: "search-traktid", types: ["tvsearch"] },
+    { param: "tvmazeid", key: "searchMazeId", input: "search-tvmazeid", types: ["tvsearch"] },
+    { param: "imdbid", key: "searchImdbId", input: "search-imdbid", types: ["tvsearch", "movie"] },
+    { param: "tmdbid", key: "searchTmdbId", input: "search-tmdbid", types: ["tvsearch", "movie"] },
+  ];
+  const SEARCH_TYPES = ["search", "tvsearch", "movie"];
+
+  function structuredParams(st) {
+    const params = {};
+    for (const f of STRUCTURED_FIELDS) {
+      const value = String(st[f.key] || "").trim();
+      if (value && f.types.includes(st.searchType)) params[f.param] = value;
+    }
+    return params;
+  }
+
+  // The URL describes the last submitted search, so reload, bookmarks and shared
+  // links repeat it. Paging and result filters stay out of it.
+  function searchUrlQuery(st) {
+    const qs = new URLSearchParams();
+    const q = String(st.searchQuery || "").trim();
+    if (q) qs.set("q", q);
+    if (st.searchType && st.searchType !== "search") qs.set("t", st.searchType);
+    const cat = String(st.searchCat || "").trim();
+    if (cat) qs.set("cat", cat);
+    for (const [k, v] of Object.entries(structuredParams(st))) qs.set(k, v);
+    const text = qs.toString();
+    return text ? `?${text}` : "";
+  }
+
+  function syncSearchUrl(st) {
+    st.searchUrlQuery = searchUrlQuery(st);
+    if (st.route.tab !== "search") return;
+    const target = window.location.pathname + st.searchUrlQuery;
+    if (target !== window.location.pathname + window.location.search) {
+      window.history.replaceState(window.history.state, "", target);
+    }
+  }
+
+  // Read once at page load and kept until the session is authenticated, so a link
+  // opened before signing in still runs after sign-in.
+  let pendingUrlSearch = null;
+
+  function readUrlSearch() {
+    const qs = new URLSearchParams(window.location.search);
+    if (![...qs.keys()].length) return null;
+    const t = qs.get("t") || "search";
+    const pending = {
+      searchQuery: qs.get("q") || "",
+      searchType: SEARCH_TYPES.includes(t) ? t : "search",
+      searchCat: qs.get("cat") || "",
+    };
+    for (const f of STRUCTURED_FIELDS) pending[f.key] = qs.get(f.param) || "";
+    return pending;
+  }
+
+  function fillSearchForm(st) {
+    const qEl = document.getElementById("search-q");
+    if (qEl) qEl.value = st.searchQuery || "";
+    for (const f of STRUCTURED_FIELDS) {
+      const el = document.getElementById(f.input);
+      if (el) el.value = st[f.key] || "";
+    }
+    syncSearchFormControls(st, I18N.renderKey());
+  }
+
+  function runPendingUrlSearch(st) {
+    if (!pendingUrlSearch || st.authStatus !== "authenticated") return false;
+    Object.assign(st, pendingUrlSearch);
+    pendingUrlSearch = null;
+    st.searchOffset = 0;
+    fillSearchForm(st);
+    if (!hasRunnableSearch(st)) return false;
+    executeIndexerSearch();
+    return true;
+  }
+
   function hasActiveStructuredId(st) {
     if (st.searchType === "tvsearch") {
       return Boolean(
@@ -254,6 +337,7 @@
     const st = APP.state;
     const panel = document.getElementById("panel-search");
     if (!panel || panel.hidden || st.authStatus === "scoped_nzb_only") return;
+    if (runPendingUrlSearch(st)) return;
     const statusBox = document.getElementById("search-status-box");
     const toolbar = document.getElementById("search-toolbar");
     const tbody = document.getElementById("search-body");
@@ -610,26 +694,15 @@
     st.searchLoading = true;
     st.searchError = "";
     renderSearch();
+    syncSearchUrl(st);
     const params = {
       q,
       search_type: st.searchType || "search",
       cat: String(st.searchCat || "").trim(),
       offset: st.searchOffset,
       limit: st.searchLimit,
+      ...structuredParams(st),
     };
-    if (st.searchType === "tvsearch") {
-      if (String(st.searchSeason || "").trim()) params.season = String(st.searchSeason).trim();
-      if (String(st.searchEp || "").trim()) params.ep = String(st.searchEp).trim();
-      if (String(st.searchTvdbId || "").trim()) params.tvdbid = String(st.searchTvdbId).trim();
-      if (String(st.searchRageId || "").trim()) params.rid = String(st.searchRageId).trim();
-      if (String(st.searchTraktId || "").trim()) params.traktid = String(st.searchTraktId).trim();
-      if (String(st.searchMazeId || "").trim()) params.tvmazeid = String(st.searchMazeId).trim();
-      if (String(st.searchImdbId || "").trim()) params.imdbid = String(st.searchImdbId).trim();
-      if (String(st.searchTmdbId || "").trim()) params.tmdbid = String(st.searchTmdbId).trim();
-    } else if (st.searchType === "movie") {
-      if (String(st.searchImdbId || "").trim()) params.imdbid = String(st.searchImdbId).trim();
-      if (String(st.searchTmdbId || "").trim()) params.tmdbid = String(st.searchTmdbId).trim();
-    }
     if (opts && opts.nocache) params.nocache = "1";
     const res = await APP.apiRequest(
       "search_indexers",
@@ -815,18 +888,9 @@
     document.getElementById("search-q").addEventListener("input", (ev) => {
       APP.state.searchQuery = ev.target.value;
     });
-    for (const [id, key] of [
-      ["search-season", "searchSeason"],
-      ["search-ep", "searchEp"],
-      ["search-tvdbid", "searchTvdbId"],
-      ["search-rid", "searchRageId"],
-      ["search-traktid", "searchTraktId"],
-      ["search-tvmazeid", "searchMazeId"],
-      ["search-imdbid", "searchImdbId"],
-      ["search-tmdbid", "searchTmdbId"],
-    ]) {
-      document.getElementById(id).addEventListener("input", (ev) => {
-        APP.state[key] = ev.target.value;
+    for (const f of STRUCTURED_FIELDS) {
+      document.getElementById(f.input).addEventListener("input", (ev) => {
+        APP.state[f.key] = ev.target.value;
         const qEl = document.getElementById("search-q");
         if (qEl) qEl.required = !hasActiveStructuredId(APP.state);
       });
@@ -836,14 +900,7 @@
       APP.state.searchType = document.getElementById("search-type").value || "search";
       APP.state.searchQuery = document.getElementById("search-q").value;
       APP.state.searchCat = document.getElementById("search-cat").value;
-      APP.state.searchSeason = document.getElementById("search-season").value;
-      APP.state.searchEp = document.getElementById("search-ep").value;
-      APP.state.searchTvdbId = document.getElementById("search-tvdbid").value;
-      APP.state.searchRageId = document.getElementById("search-rid").value;
-      APP.state.searchTraktId = document.getElementById("search-traktid").value;
-      APP.state.searchMazeId = document.getElementById("search-tvmazeid").value;
-      APP.state.searchImdbId = document.getElementById("search-imdbid").value;
-      APP.state.searchTmdbId = document.getElementById("search-tmdbid").value;
+      for (const f of STRUCTURED_FIELDS) APP.state[f.key] = document.getElementById(f.input).value;
       if (!hasRunnableSearch(APP.state)) {
         stopSearch();
         searchRun = null;
@@ -999,6 +1056,9 @@
     if (structuredRow) structuredRow.hidden = true;
   });
 
-  window.addEventListener("DOMContentLoaded", bindSearchControls);
+  window.addEventListener("DOMContentLoaded", () => {
+    if (APP.state.route.tab === "search") pendingUrlSearch = readUrlSearch();
+    bindSearchControls();
+  });
   SHARED.registerView({ renderSearch });
 })();

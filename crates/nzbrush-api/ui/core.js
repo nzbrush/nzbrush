@@ -546,6 +546,7 @@
     searchQuery: "",
     searchType: "search",
     searchCat: "",
+    searchUrlQuery: "",
     searchSeason: "",
     searchEp: "",
     searchImdbId: "",
@@ -901,6 +902,7 @@
     state.searchQuery = "";
     state.searchType = "search";
     state.searchCat = "";
+    state.searchUrlQuery = "";
     state.searchSeason = "";
     state.searchEp = "";
     state.searchImdbId = "";
@@ -982,6 +984,8 @@
         ? "/queue"
         : route.tab === "config"
         ? `/config/${route.configSection || "general"}`
+        : route.tab === "search"
+        ? `/search${state.searchUrlQuery}`
         : `/${route.tab}`;
     return `${BASE}${p}`;
   }
@@ -1055,7 +1059,7 @@
     if (!push && Number.isInteger(targetPosition)) historyPosition = targetPosition;
     if (push) {
       const targetUrl = routeToPath(next);
-      if (window.location.pathname !== targetUrl) {
+      if (window.location.pathname + window.location.search !== targetUrl) {
         window.history.pushState({ ...next, nzPosition: ++historyPosition }, "", targetUrl);
       }
     }
