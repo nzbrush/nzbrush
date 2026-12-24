@@ -17,7 +17,7 @@ fn same_host(a: &str, b: &str) -> bool {
         || matches!((a.parse::<IpAddr>(),b.parse::<IpAddr>()), (Ok(x),Ok(y)) if x==y)
 }
 
-fn authority_host(raw: &str) -> Option<&str> {
+pub(crate) fn authority_host(raw: &str) -> Option<&str> {
     let (host, suffix) = if raw.starts_with('[') {
         raw.split_at(raw.find(']')? + 1)
     } else {

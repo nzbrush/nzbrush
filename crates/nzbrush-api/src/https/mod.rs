@@ -263,7 +263,8 @@ pub(super) async fn start(
         }
         services.spawn(maintain(state.clone()));
         let app = build_router_with_state(state.clone())
-            .layer(axum::middleware::map_response(secure_cookie));
+            .layer(axum::middleware::map_response(secure_cookie))
+            .layer(Extension(crate::opensearch::TlsRequest));
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {

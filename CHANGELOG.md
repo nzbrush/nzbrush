@@ -13,6 +13,7 @@ change configuration or API behaviour; such changes are listed under
 - Search links: opening `/search?q=…` runs that search once, and the address
   follows each search so it can be reloaded, bookmarked or shared. Links take
   the Newznab parameters `t`, `cat`, `season`, `ep` and the ID fields.
+- Browsers can add NZBrush as a search engine through `/opensearch.xml`.
 
 ## [0.1.0]
 

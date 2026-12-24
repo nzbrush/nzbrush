@@ -4,6 +4,7 @@ pub mod handlers;
 pub mod host;
 mod https;
 pub mod metrics;
+pub mod opensearch;
 mod rpc;
 pub mod search_cache;
 pub mod search_tokens;
@@ -230,6 +231,7 @@ pub fn build_router_with_state(state: ApiState) -> Router {
 
     ui_pages = ui_pages
         .route(&p("/ui/app.css"), get(ui_stylesheet_handler))
+        .route(&p("/opensearch.xml"), get(opensearch::description_handler))
         .route(&p("/ui/js/:file"), get(ui_script_handler))
         .route(&p("/ui/locales/:file"), get(ui_locale_handler))
         .layer(CompressionLayer::new());

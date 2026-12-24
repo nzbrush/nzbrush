@@ -89,7 +89,7 @@ fn singularize_tag(tag: &str) -> String {
     "item".to_string()
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
