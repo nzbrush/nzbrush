@@ -54,8 +54,11 @@ pub(crate) fn valid_path(path: &str) -> bool {
 }
 
 fn bandwidth_sample(http: u16, elapsed: Duration, bytes: usize, valid: bool) -> Value {
-    let bytes_per_sec = (valid && bytes >= 64 * 1024 && !elapsed.is_zero())
-        .then(|| (bytes as f64 / elapsed.as_secs_f64()) as u64);
+    let bytes_per_sec = if valid && bytes >= 64 * 1024 && !elapsed.is_zero() {
+        Some((bytes as f64 / elapsed.as_secs_f64()) as u64)
+    } else {
+        None
+    };
     json!({"http":http,"elapsed_ms":elapsed.as_millis(),"bytes":bytes,"bytes_per_sec":bytes_per_sec})
 }
 

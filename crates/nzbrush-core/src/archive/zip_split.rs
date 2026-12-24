@@ -315,9 +315,9 @@ impl SplitZipReader {
 
         let search_len = total_len.min(65536 + 22 + 20 + 128) as usize;
         let search_start = total_len - search_len as u64;
-        inner.seek(SeekFrom::Start(search_start)).map_err(&map_io)?;
+        inner.seek(SeekFrom::Start(search_start)).map_err(map_io)?;
         let mut tail_buf = vec![0u8; search_len];
-        inner.read_exact(&mut tail_buf).map_err(&map_io)?;
+        inner.read_exact(&mut tail_buf).map_err(map_io)?;
 
         let mut eocd_rel_opt = None;
         for i in (0..=search_len - 22).rev() {
@@ -368,9 +368,9 @@ impl SplitZipReader {
                     "Split ZIP64 EOCD record is truncated".into(),
                 ));
             }
-            inner.seek(SeekFrom::Start(z64_abs)).map_err(&map_io)?;
+            inner.seek(SeekFrom::Start(z64_abs)).map_err(map_io)?;
             let mut z64 = [0u8; 56];
-            inner.read_exact(&mut z64).map_err(&map_io)?;
+            inner.read_exact(&mut z64).map_err(map_io)?;
             if z64[0..4] != ZIP64_EOCD_SIG {
                 return Err(SplitZipOpenError::Corrupt(
                     "Split ZIP64 EOCD signature mismatch".into(),
@@ -417,9 +417,9 @@ impl SplitZipReader {
 
         inner
             .seek(SeekFrom::Start(virtual_cd_offset))
-            .map_err(&map_io)?;
+            .map_err(map_io)?;
         let mut raw_cd = vec![0u8; cd_size as usize];
-        inner.read_exact(&mut raw_cd).map_err(&map_io)?;
+        inner.read_exact(&mut raw_cd).map_err(map_io)?;
 
         let new_cd = rewrite_split_central_directory(&raw_cd, total_entries, &disk_starts)?;
         let new_cd_size = new_cd.len() as u64;
@@ -462,7 +462,7 @@ impl SplitZipReader {
         rebuilt.extend_from_slice(&comment);
 
         let virtual_len = virtual_cd_offset + rebuilt.len() as u64;
-        inner.seek(SeekFrom::Start(0)).map_err(&map_io)?;
+        inner.seek(SeekFrom::Start(0)).map_err(map_io)?;
         inner.clear_eof_flag();
 
         Ok(Self {

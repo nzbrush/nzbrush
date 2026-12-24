@@ -40,8 +40,11 @@ impl NntpBenchmarkReport {
         let elapsed = start.elapsed();
         self.elapsed_ms = elapsed.as_millis() as u64;
         self.peak_connections = self.peak_connections.max(control.active_connection_count());
-        self.bytes_per_sec = (self.payload_bytes > 0 && self.elapsed_ms > 0)
-            .then(|| (self.payload_bytes as f64 / elapsed.as_secs_f64()) as u64);
+        self.bytes_per_sec = if self.payload_bytes > 0 && self.elapsed_ms > 0 {
+            Some((self.payload_bytes as f64 / elapsed.as_secs_f64()) as u64)
+        } else {
+            None
+        };
     }
 
     fn accept(&mut self, result: FetchWorkResult, start: Instant) -> u64 {
