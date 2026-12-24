@@ -74,7 +74,6 @@
   "Abort": "Отмена",
   "Stop post-processing and mark this job Failed. Files already published are kept.": "Остановить пост-обработку и пометить задание как неудачное. Уже опубликованные файлы сохранены.",
   "Abort requested": "Отмена запрошена",
-  "Average download speed over the last 3 seconds": "Средняя скорость загрузки за последние 3 секунды",
   "Downloaded {size}": "{size} загружено",
   "{pct}% · {done} / {total}": "{pct}% · {done} / {total}",
   "Unknown size": "Неизвестный размер",

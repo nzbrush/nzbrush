@@ -70,7 +70,6 @@
     abortPostProc: "Abort",
     abortPostProcTitle: "Stop post-processing and mark this job Failed. Files already published are kept.",
     abortPostProcSent: "Abort requested",
-    speedHint: "Average download speed over the last 3 seconds",
     downloadedSize: "Downloaded {size}",
     downloadProgress: "{pct}% · {done} / {total}",
     unknownSize: "Unknown size",

@@ -1832,6 +1832,28 @@ tbody tr.selected-row:hover {
   opacity: 0.6;
 }
 
+[data-cursor-hint] { cursor: help; }
+
+/* Keep the painted track thin, with a larger hit area for touch and narrow bars. */
+.progress-bar[data-cursor-hint] {
+  position: relative;
+  overflow: visible;
+}
+.progress-bar[data-cursor-hint]::after {
+  content: "";
+  position: absolute;
+  inset: 50% 0 auto;
+  height: max(100%, 12px);
+  transform: translateY(-50%);
+}
+@media (any-pointer: coarse) {
+  /* Keep the expanded touch target clear of the adjacent speed readout. */
+  #queue-body .progress-bar[data-cursor-hint] {
+    margin-block: max(0px, (24px - var(--progress-h)) / 2);
+  }
+  .progress-bar[data-cursor-hint]::after { height: 24px; }
+}
+
 .dropzone {
   padding: 1.5rem 1.25rem;
   border: 2px dashed var(--border-strong);
@@ -4238,8 +4260,8 @@ tr.q-drop-invalid td {
     font-size: 0.82rem;
   }
   #queue-body td:nth-child(5) .progress-bar { grid-column: 1 / -1; grid-row: 2; }
-  #queue-body td:nth-child(5) .muted[title] { grid-area: 1 / 2; text-align: end; }
-  #queue-body td:nth-child(5) .muted:not([title]) { grid-column: 1 / -1; }
+  #queue-body td:nth-child(5) .queue-speed { grid-area: 1 / 2; text-align: end; }
+  #queue-body td:nth-child(5) .muted:not(.queue-speed) { grid-column: 1 / -1; }
   #queue-body td:nth-child(5) { gap: 0.16rem; }
   #queue-body td:nth-child(5) .muted { font-size: 0.8rem; }
 }
@@ -4280,6 +4302,7 @@ tr.q-drop-invalid td {
 
 .app-hint {
   position: fixed;
+  width: max-content;
   z-index: 2500;
   pointer-events: none;
   max-width: min(34rem, calc(100vw - 16px));

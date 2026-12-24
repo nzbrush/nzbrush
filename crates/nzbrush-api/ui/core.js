@@ -2,9 +2,21 @@
   // Delegate to dynamic rows as well as controls mounted at startup.
   function installTooltips() {
     let anchor, bubble, timer, hint, touch, suppress;
+    let cursor, size, dismissedId, gap;
     const id = "nzbrush-hint";
     const watch = new MutationObserver(() => {
-      if (!anchor?.isConnected) return hide();
+      if (!anchor) return;
+      if (!anchor.isConnected) {
+        // Live queue updates replace the entire row, even under a stationary pointer.
+        const next = anchor.dataset.cursorHint && document.getElementById(anchor.id);
+        if (!next?.dataset.cursorHint || !next.getClientRects().length) return hide();
+        if (cursor && !next.contains(document.elementFromPoint(cursor.x, cursor.y))) return hide();
+        anchor = next;
+        hint = next.dataset.cursorHint;
+        anchor.setAttribute("aria-describedby", id);
+        place();
+        return;
+      }
       if (anchor.hasAttribute("title")) {
         hint = anchor.getAttribute("title");
         anchor.removeAttribute("title");
@@ -17,34 +29,46 @@
       watch.disconnect();
       bubble?.remove();
       if (anchor) {
-        if (!anchor.hasAttribute("title")) anchor.setAttribute("title", hint);
+        if (!anchor.dataset.cursorHint && !anchor.hasAttribute("title")) anchor.setAttribute("title", hint);
         const refs = (anchor.getAttribute("aria-describedby") || "").split(/\s+/).filter(x => x && x !== id);
         if (refs.length) anchor.setAttribute("aria-describedby", refs.join(" "));
         else anchor.removeAttribute("aria-describedby");
       }
-      anchor = bubble = touch = null;
+      anchor = bubble = touch = cursor = size = null;
     }
     function place() {
-      bubble.textContent = hint;
-      const a = anchor.getBoundingClientRect();
-      const b = bubble.getBoundingClientRect();
-      const left = Math.max(8, Math.min(innerWidth - b.width - 8, a.left + (a.width - b.width) / 2));
-      const top = a.top >= b.height + 16 ? a.top - b.height - 8 : a.bottom + 8;
-      bubble.style.left = left + "px";
-      bubble.style.top = Math.max(8, Math.min(innerHeight - b.height - 8, top)) + "px";
+      if (bubble.textContent !== hint) bubble.textContent = hint;
+      size = bubble.getBoundingClientRect();
+      // A narrow card can wrap the percentage onto two lines. Measure only
+      // when opening or refreshing the hint, never on pointer movement.
+      gap = anchor.dataset.cursorHint ? 16 + (anchor.previousElementSibling?.offsetHeight || 0) : 8;
+      position();
     }
-    function show(target, delay, finger) {
+    function position() {
+      const rect = cursor ? null : anchor.getBoundingClientRect();
+      const x = (cursor ? cursor.x : rect.left + rect.width / 2) - size.width / 2;
+      const above = (cursor ? cursor.y : rect.top) - size.height - gap;
+      const y = above >= 8 ? above : (cursor ? cursor.y : rect.bottom) + gap;
+      bubble.style.left = Math.max(8, Math.min(innerWidth - size.width - 8, x)) + "px";
+      bubble.style.top = Math.max(8, Math.min(innerHeight - size.height - 8, y)) + "px";
+    }
+    function show(target, delay, pointer) {
       if (anchor?.contains(target)) return;
       hide();
-      const node = target.closest?.("[title]");
-      if (!node?.getAttribute("title")) return;
+      const node = target.closest?.("[data-cursor-hint], [title]");
+      const follows = node?.dataset.cursorHint;
+      hint = follows || node?.getAttribute("title");
+      if (!hint) return;
       anchor = node;
-      hint = node.getAttribute("title");
-      node.removeAttribute("title");
-      watch.observe(node, { attributes: true, attributeFilter: ["title"] });
+      touch = pointer?.pointerType === "touch" ? pointer : null;
+      if (follows) {
+        if (pointer && !touch) cursor = { x: pointer.clientX, y: pointer.clientY };
+      } else {
+        node.removeAttribute("title");
+        watch.observe(node, { attributes: true, attributeFilter: ["title"] });
+      }
       watch.observe(document.body, { childList: true, subtree: true });
-      touch = finger;
-      timer = setTimeout(() => {
+      function open() {
         if (!node.isConnected) return hide();
         bubble = document.createElement("div");
         bubble.className = "app-hint";
@@ -53,19 +77,30 @@
         document.body.append(bubble);
         node.setAttribute("aria-describedby", ((node.getAttribute("aria-describedby") || "") + " " + id).trim());
         place();
-        if (finger) suppress = node;
-      }, delay);
+        if (touch && !follows) suppress = node;
+      }
+      if (follows) open();
+      else timer = setTimeout(open, delay);
     }
     document.addEventListener("pointerover", e => {
-      if (e.pointerType !== "touch") show(e.target, 350);
+      if (e.pointerType !== "touch") show(e.target, 350, e);
     }, true);
     document.addEventListener("pointerout", e => {
-      if (e.pointerType !== "touch" && anchor && !anchor.contains(e.relatedTarget)) hide();
+      if (e.pointerType !== "touch" && anchor?.contains(e.target) && !anchor.contains(e.relatedTarget)) hide();
     }, true);
     document.addEventListener("focusin", e => {
+      if (dismissedId && e.target.id === dismissedId) return;
+      dismissedId = null;
+      if (anchor?.dataset.cursorHint && anchor.id === e.target.id) return;
       if (e.target.matches(":focus-visible")) show(e.target, 0);
     });
-    document.addEventListener("focusout", e => { if (anchor?.contains(e.target)) hide(); });
+    document.addEventListener("focusout", e => {
+      if (!anchor?.contains(e.target)) return;
+      // Removing a focused meter can fire blur before the replacement is mounted.
+      if (anchor.dataset.cursorHint && !e.relatedTarget) {
+        queueMicrotask(() => { if (anchor === e.target && anchor.isConnected) hide(); });
+      } else hide();
+    });
     document.addEventListener("pointerdown", e => {
       suppress = null;
       hide();
@@ -73,6 +108,10 @@
     }, true);
     document.addEventListener("pointermove", e => {
       if (touch && Math.hypot(touch.clientX - e.clientX, touch.clientY - e.clientY) > 10) hide();
+      if (!touch && anchor?.dataset.cursorHint && anchor.contains(e.target) && e.pointerType !== "touch") {
+        cursor = { x: e.clientX, y: e.clientY };
+        position();
+      }
     }, true);
     document.addEventListener("pointerup", () => {
       if (touch && !bubble) hide();
@@ -96,6 +135,7 @@
     }, true);
     document.addEventListener("keydown", e => {
       if (anchor && e.key === "Escape") {
+        if (anchor.dataset.cursorHint) dismissedId = anchor.id;
         if (bubble) e.stopImmediatePropagation();
         hide();
       }

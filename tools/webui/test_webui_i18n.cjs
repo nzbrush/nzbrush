@@ -1729,6 +1729,34 @@ test("queue smooths speed and ETA separately and discards obsolete baselines", a
   assert.equal((await sample(86000, 500, "b")).rate.bps, undefined);
 });
 
+test("queue progress keeps speed inline and groups optional diagnostics in the meter hint", () => {
+  const { window, getEl } = createWebUiHarness();
+  const { state } = window.NZB_APP;
+  state.authStatus = "authenticated";
+  getEl("panel-queue").hidden = false;
+  const slot = {
+    filename: "Movie", nzo_id: "movie", status: "Downloading", rate: { bps: 1024 },
+    bytes_total: 100, bytes_left: 50, bytes_downloaded: 50,
+    download_health: { health_percent: 100, missing_articles: 0, estimated_critical_percent: 89.97 },
+    direct_unpack: "16/51",
+  };
+  state.queue = { sampledAtMs: 1, slots: [slot] };
+  function render() {
+    window.NZB_VIEWS_MAIN.renderQueue();
+    return getEl("queue-body").innerHTML;
+  }
+  const html = render();
+  assert.match(html, /data-cursor-hint="Health 100\.00% · missing articles: 0\nEstimated critical level: 89\.97%\nDirect Unpack 16\/51"/);
+  assert.match(html, /role="progressbar" aria-valuenow="50"/);
+  assert.match(html, /<div class="muted queue-speed">Speed [^<]+<\/div>/);
+  assert.doesNotMatch(html.replace(/<[^>]*>/g, ""), /Health|missing articles|critical level|Direct Unpack/);
+  delete slot.download_health;
+  slot.direct_unpack = '17/51"><img>';
+  assert.match(render(), /data-cursor-hint="Direct Unpack 17\/51&quot;&gt;&lt;img&gt;"/);
+  delete slot.direct_unpack;
+  assert.doesNotMatch(render(), /data-cursor-hint/);
+});
+
 test("queue ETA distinguishes a baseline from measured zero throughput", () => {
   const { window, getEl } = createWebUiHarness();
   const app = window.NZB_APP;

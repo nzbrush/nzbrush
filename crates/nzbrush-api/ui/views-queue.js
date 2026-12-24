@@ -22,14 +22,18 @@
     onSubmit: submitQueueInlinePassword,
   });
 
-  function downloadHealthHtml(health) {
-    if (!health || !Number.isFinite(health.health_percent)) return "";
-    const data = { pct: health.health_percent.toFixed(2), n: health.missing_articles };
-    const parts = [I18N.t("Health {pct}% · missing articles: {n}", data)];
-    if (Number.isFinite(health.estimated_critical_percent)) {
-      parts.push(I18N.t("Estimated critical level: {pct}%", { pct: health.estimated_critical_percent.toFixed(2) }));
+  function progressHint(slot) {
+    const health = slot.download_health;
+    const parts = [];
+    if (Number.isFinite(health?.health_percent)) {
+      const data = { pct: health.health_percent.toFixed(2), n: health.missing_articles };
+      parts.push(I18N.t("Health {pct}% · missing articles: {n}", data));
+      if (Number.isFinite(health.estimated_critical_percent)) {
+        parts.push(I18N.t("Estimated critical level: {pct}%", { pct: health.estimated_critical_percent.toFixed(2) }));
+      }
     }
-    return '<div class="muted">' + esc(parts.join(" · ")) + '</div>';
+    if (slot.direct_unpack) parts.push(I18N.t("directUnpackProgress", { progress: slot.direct_unpack }));
+    return parts.join("\n");
   }
 
   function canSlotMoveUp(slot, totalCount, fallbackIdx = -1) {
@@ -322,6 +326,13 @@
               // moved or deleted from the queue.
               const isFetching = s.status === "Fetching";
               const name = esc(I18N.jobText(s.filename));
+              const hint = progressHint(s);
+              const hintAttrs = hint
+                ? `id="q-progress-${esc(s.nzo_id)}" data-cursor-hint="${esc(hint)}" tabindex="0" aria-label="${esc(I18N.t("Progress"))} · ${name}"`
+                : "";
+              const barAttrs = hint
+                ? `${hintAttrs} role="progressbar"${unknownTotal ? "" : ` aria-valuenow="${pct}"`}`
+                : 'aria-hidden="true"';
               const menuKey = `q:${s.nzo_id}`;
               const menuBtn = `<button type="button" class="ghost icon-btn sm" data-q-act="menu" data-id="${esc(s.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="${esc(I18N.t("More actions"))} ${name}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>`;
               const actionsHtml = isFetching
@@ -357,12 +368,10 @@
                   <td data-label="${esc(I18N.t("Stage"))}"><span class="pill ${pillClass}">${esc(stage)}</span>${prioHtml}</td>
                   <td data-label="${esc(I18N.t("Category"))}"${s.cat && s.cat !== "*" ? "" : ` class="cell-empty"`}>${cat}</td>
                   <td data-label="${esc(I18N.t("Progress"))}">
-                    <div>${esc(progressText)}</div>
+                    <div${!showTransferProgress && hint ? ` role="group" ${hintAttrs}` : ""}>${esc(progressText)}</div>
                     ${Number.isFinite(s.postproc_progress?.bytes_per_sec) ? `<div class="muted">${esc(I18N.formatSpeed(s.postproc_progress.bytes_per_sec))}</div>` : ""}
-                    ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
-                    ${activity === "Downloading" && speed !== "—" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
-                    ${downloadHealthHtml(s.download_health)}
-                    ${s.direct_unpack ? `<div class="muted">${esc(I18N.t("directUnpackProgress", { progress: s.direct_unpack }))}</div>` : ""}
+                    ${showTransferProgress ? `<div class="progress-bar" ${barAttrs}><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
+                    ${activity === "Downloading" && speed !== "—" ? `<div class="muted queue-speed">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
                   </td>
                   <td data-label="${esc(I18N.etaLabel())}"${etaText ? "" : ` class="cell-empty"`}>${esc(etaText)}</td>
                   <td data-label="${esc(I18N.t("Age / Script"))}" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">
@@ -385,10 +394,13 @@
       } else if (nextQueueHtml !== lastQueueBodyHtml) {
         const savedPwSel = inlinePw.captureSelection(tbody);
         const savedDragId = savedPwSel ? null : captureActiveDragHandle(tbody);
+        const focused = document.activeElement;
+        const progressId = focused?.dataset?.cursorHint && tbody.contains(focused) ? focused.id : null;
         lastQueueBodyHtml = nextQueueHtml;
         tbody.innerHTML = nextQueueHtml;
         inlinePw.restoreSelection(tbody, savedPwSel);
         if (savedDragId) focusQueueDragHandle(tbody, savedDragId);
+        if (progressId) document.getElementById(progressId)?.focus({ preventScroll: true });
       }
     }
 

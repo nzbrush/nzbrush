@@ -74,7 +74,6 @@
   "Abort": "Interrompi",
   "Stop post-processing and mark this job Failed. Files already published are kept.": "Interrompi la post-elaborazione e contrassegna questa attività come Fallita. I file già pubblicati vengono mantenuti.",
   "Abort requested": "Interruzione richiesta",
-  "Average download speed over the last 3 seconds": "Velocità media di download negli ultimi 3 secondi",
   "Downloaded {size}": "Scaricati {size}",
   "{pct}% · {done} / {total}": "{pct}% · {done} / {total}",
   "Unknown size": "Dimensione sconosciuta",

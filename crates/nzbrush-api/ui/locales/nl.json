@@ -74,7 +74,6 @@
   "Abort": "Afbreken",
   "Stop post-processing and mark this job Failed. Files already published are kept.": "Stop de nabewerking en markeer deze taak als Mislukt. Reeds gepubliceerde bestanden blijven behouden.",
   "Abort requested": "Afbreken aangevraagd",
-  "Average download speed over the last 3 seconds": "Gemiddelde downloadsnelheid over de laatste 3 seconden",
   "Downloaded {size}": "{size} gedownload",
   "{pct}% · {done} / {total}": "{pct}% · {done} / {total}",
   "Unknown size": "Onbekende grootte",

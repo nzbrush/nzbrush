@@ -74,7 +74,6 @@
   "Abort": "中止",
   "Stop post-processing and mark this job Failed. Files already published are kept.": "後処理を停止し、このジョブを失敗とマークします。すでに公開されたファイルは保持されます。",
   "Abort requested": "中止を要求",
-  "Average download speed over the last 3 seconds": "直近3秒間の平均ダウンロード速度",
   "Downloaded {size}": "{size} がダウンロードされました",
   "{pct}% · {done} / {total}": "{pct}% · {done} / {total}",
   "Unknown size": "サイズ不明",
