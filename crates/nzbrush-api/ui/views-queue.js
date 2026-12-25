@@ -183,12 +183,12 @@
     if (live) {
       const rows = q?.postproc_progress || [];
       live.hidden = !rows.length;
-      live.innerHTML = rows.map(({ filename, progress }) => `
+      live.innerHTML = rows.map(({ nzo_id, filename, progress }) => `
         <div class="pp-live-item">
           <div class="pp-job"><span class="pill info">${esc(I18N.stageLabel(progress.stage))}</span>
             <strong dir="auto">${esc(I18N.jobText(filename))}</strong>
           </div>
-          <div class="pp-readout">${SHARED.postprocReadout(progress)}</div>
+          <div class="pp-readout">${SHARED.postprocReadout(progress, "queue-pp:" + nzo_id)}</div>
         </div>`).join("");
     }
     const pagerEl = document.getElementById("queue-pager");
@@ -360,7 +360,7 @@
                     <input type="checkbox" class="q-select" data-nzo-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} />
                   </td>
                   <td data-label="${esc(I18N.t("Job"))}">
-                    <div class="job-title" title="${name}">${name}</div>
+                    <div class="job-title" id="q-title-${esc(s.nzo_id)}" data-live-hint>${name}</div>
                     ${meta ? `<div class="job-meta">${meta}</div>` : ""}
                     ${s.fail_message ? `<div class="field-error">${esc(I18N.jobText(s.fail_message))}</div>` : ""}
                     ${inlinePwHtml}

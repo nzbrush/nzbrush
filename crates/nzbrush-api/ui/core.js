@@ -2,39 +2,78 @@
   // Delegate to dynamic rows as well as controls mounted at startup.
   function installTooltips() {
     let anchor, bubble, timer, hint, touch, suppress;
-    let cursor, size, dismissedId, gap;
+    let cursor, hoverPoint, size, gap;
     const id = "nzbrush-hint";
-    const watch = new MutationObserver(() => {
+    function describeAnchor() {
+      anchor.setAttribute("aria-describedby", ((anchor.getAttribute("aria-describedby") || "") + " " + id).trim());
+    }
+    const selector = "[data-cursor-hint], [data-live-hint], [title]";
+    function identity(node) {
+      if (!node) return "";
+      const d = node.dataset;
+      if (node.id) return "id:" + node.id;
+      if (d.hintKey) return "key:" + d.hintKey;
+      if (d.dragId) return "drag:" + d.dragId;
+      if (d.qAct && d.id) return "queue:" + d.qAct + ":" + d.id;
+      if (d.hAct && d.id) return "history:" + d.hAct + ":" + d.id;
+      if (d.fAct && d.nzf) return "file:" + d.fAct + ":" + d.nzf;
+      if (d.abRestore) return "backup:" + d.abRestore;
+      return "";
+    }
+    function readHint(node) {
+      return node.dataset.cursorHint || (node.hasAttribute("data-live-hint") ? node.textContent : node.getAttribute("title"));
+    }
+    function observeAnchor() {
+      watch.disconnect();
+      if (anchor.hasAttribute("title")) {
+        // Suppress native hints (including an ancestor's inherited title).
+        // An explicit removal by the renderer must still be observable.
+        anchor.setAttribute("title", "");
+        watch.observe(anchor, { attributes: true, attributeFilter: ["title"] });
+      }
+      watch.observe(document.body, { childList: true, subtree: true });
+    }
+    const watch = new MutationObserver(records => {
       if (!anchor) return;
       if (!anchor.isConnected) {
-        // Live queue updates replace the entire row, even under a stationary pointer.
-        const next = anchor.dataset.cursorHint && document.getElementById(anchor.id);
-        if (!next?.dataset.cursorHint || !next.getClientRects().length) return hide();
-        if (cursor && !next.contains(document.elementFromPoint(cursor.x, cursor.y))) return hide();
+        // Rebind only to the same action on the same record under the pointer.
+        const point = cursor || hoverPoint;
+        const target = point ? document.elementFromPoint(point.x, point.y) : document.activeElement;
+        const next = target?.closest?.(selector);
+        const key = identity(anchor);
+        if (!key || identity(next) !== key || !next.getClientRects().length) return hide();
+        const text = readHint(next);
+        if (!text) return hide();
+        if (suppress === anchor) suppress = next;
         anchor = next;
-        hint = next.dataset.cursorHint;
-        anchor.setAttribute("aria-describedby", id);
-        place();
-        return;
-      }
-      if (anchor.hasAttribute("title")) {
-        hint = anchor.getAttribute("title");
-        anchor.removeAttribute("title");
+        hint = text;
+        observeAnchor();
+        // Preserve both the opening deadline and an already visible bubble.
+        if (bubble) {
+          describeAnchor();
+          place();
+        }
+      } else if (records.some(record => record.type === "attributes")) {
+        hint = readHint(anchor);
         if (!hint) return hide();
+        observeAnchor();
         if (bubble) place();
       }
     });
-    function hide() {
+    function closeBubble() {
       clearTimeout(timer);
+      if (!bubble) return;
+      bubble.remove();
+      bubble = null;
+      const refs = (anchor.getAttribute("aria-describedby") || "").split(/\s+/).filter(x => x && x !== id);
+      if (refs.length) anchor.setAttribute("aria-describedby", refs.join(" "));
+      else anchor.removeAttribute("aria-describedby");
+    }
+    function hide() {
       watch.disconnect();
-      bubble?.remove();
-      if (anchor) {
-        if (!anchor.dataset.cursorHint && !anchor.hasAttribute("title")) anchor.setAttribute("title", hint);
-        const refs = (anchor.getAttribute("aria-describedby") || "").split(/\s+/).filter(x => x && x !== id);
-        if (refs.length) anchor.setAttribute("aria-describedby", refs.join(" "));
-        else anchor.removeAttribute("aria-describedby");
-      }
-      anchor = bubble = touch = cursor = size = null;
+      closeBubble();
+      if (hint && anchor?.getAttribute("title") === "") anchor.setAttribute("title", hint);
+      anchor = touch = cursor = hoverPoint = size = null;
     }
     function place() {
       if (bubble.textContent !== hint) bubble.textContent = hint;
@@ -53,31 +92,31 @@
       bubble.style.top = Math.max(8, Math.min(innerHeight - size.height - 8, y)) + "px";
     }
     function show(target, delay, pointer) {
-      if (anchor?.contains(target)) return;
+      const node = target.closest?.(selector);
+      if (anchor && node === anchor) return;
       hide();
-      const node = target.closest?.("[data-cursor-hint], [title]");
-      const follows = node?.dataset.cursorHint;
-      hint = follows || node?.getAttribute("title");
+      if (!node) return;
+      const follows = node.dataset.cursorHint;
+      hint = readHint(node);
       if (!hint) return;
       anchor = node;
       touch = pointer?.pointerType === "touch" ? pointer : null;
-      if (follows) {
-        if (pointer && !touch) cursor = { x: pointer.clientX, y: pointer.clientY };
-      } else {
-        node.removeAttribute("title");
-        watch.observe(node, { attributes: true, attributeFilter: ["title"] });
+      if (pointer) {
+        const point = { x: pointer.clientX, y: pointer.clientY };
+        if (follows && !touch) cursor = point;
+        else hoverPoint = point;
       }
-      watch.observe(document.body, { childList: true, subtree: true });
+      observeAnchor();
       function open() {
-        if (!node.isConnected) return hide();
+        if (!anchor?.isConnected) return hide();
         bubble = document.createElement("div");
         bubble.className = "app-hint";
         bubble.id = id;
         bubble.setAttribute("role", "tooltip");
         document.body.append(bubble);
-        node.setAttribute("aria-describedby", ((node.getAttribute("aria-describedby") || "") + " " + id).trim());
+        describeAnchor();
         place();
-        if (touch && !follows) suppress = node;
+        if (touch && !follows) suppress = anchor;
       }
       if (follows) open();
       else timer = setTimeout(open, delay);
@@ -89,15 +128,13 @@
       if (e.pointerType !== "touch" && anchor?.contains(e.target) && !anchor.contains(e.relatedTarget)) hide();
     }, true);
     document.addEventListener("focusin", e => {
-      if (dismissedId && e.target.id === dismissedId) return;
-      dismissedId = null;
-      if (anchor?.dataset.cursorHint && anchor.id === e.target.id) return;
+      if (anchor && !anchor.isConnected && identity(anchor) && identity(anchor) === identity(e.target)) return;
       if (e.target.matches(":focus-visible")) show(e.target, 0);
     });
     document.addEventListener("focusout", e => {
       if (!anchor?.contains(e.target)) return;
       // Removing a focused meter can fire blur before the replacement is mounted.
-      if (anchor.dataset.cursorHint && !e.relatedTarget) {
+      if (identity(anchor) && !e.relatedTarget) {
         queueMicrotask(() => { if (anchor === e.target && anchor.isConnected) hide(); });
       } else hide();
     });
@@ -108,9 +145,10 @@
     }, true);
     document.addEventListener("pointermove", e => {
       if (touch && Math.hypot(touch.clientX - e.clientX, touch.clientY - e.clientY) > 10) hide();
+      if (hoverPoint && !touch) { hoverPoint.x = e.clientX; hoverPoint.y = e.clientY; }
       if (!touch && anchor?.dataset.cursorHint && anchor.contains(e.target) && e.pointerType !== "touch") {
         cursor = { x: e.clientX, y: e.clientY };
-        position();
+        if (bubble) position();
       }
     }, true);
     document.addEventListener("pointerup", () => {
@@ -135,9 +173,9 @@
     }, true);
     document.addEventListener("keydown", e => {
       if (anchor && e.key === "Escape") {
-        if (anchor.dataset.cursorHint) dismissedId = anchor.id;
         if (bubble) e.stopImmediatePropagation();
-        hide();
+        // Keep the anchor until leave/blur so a refresh cannot reopen a dismissed hint.
+        closeBubble();
       }
     }, true);
     document.addEventListener("scroll", hide, true);

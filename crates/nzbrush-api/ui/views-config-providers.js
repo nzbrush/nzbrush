@@ -442,7 +442,7 @@
                       i.api_limit_exceeded && i.api_limit_retry_after_secs != null
                         ? I18N.t("Next request in {wait}", { wait: I18N.formatQuotaWait(i.api_limit_retry_after_secs) })
                         : "";
-                    return `<span class="pill ${cls}"${retryHint ? ` title="${esc(retryHint)}"` : ""}>${esc(`${used}/${limit} (${winHours}h)`)}</span>${retryHint ? ` <span class="muted">${esc(retryHint)}</span>` : ""}`;
+                    return `<span class="pill ${cls}">${esc(`${used}/${limit} (${winHours}h)`)}</span>${retryHint ? ` <span class="muted">${esc(retryHint)}</span>` : ""}`;
                   })()
                 : `<span class="muted">${esc(I18N.t("{used} / 24h (Unlimited)", { used: i.api_calls_used || 0 }))}</span>`;
             return `

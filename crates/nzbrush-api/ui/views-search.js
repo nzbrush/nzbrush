@@ -636,8 +636,8 @@
     const errText = errors.map(([n, e]) => `${esc(n)}: ${esc(e)}`).join(" | ");
     const cacheAgeSecs = Number(d.cache_age_secs || 0);
     const cacheBadge = !queriedCount && !d.cached ? "" : d.cached
-      ? `<span class="pill info" title="${esc(I18N.t("Served from cache ({secs}s ago)", { secs: cacheAgeSecs }))}">${esc(I18N.t("Cached ({secs}s ago)", { secs: cacheAgeSecs }))}</span>`
-      : `<span class="pill ok" title="${esc(I18N.t("Live results from indexers"))}">${esc(I18N.t("Live"))}</span>`;
+      ? `<span class="pill info" id="search-cached-hint" title="${esc(I18N.t("Served from cache ({secs}s ago)", { secs: cacheAgeSecs }))}">${esc(I18N.t("Cached ({secs}s ago)", { secs: cacheAgeSecs }))}</span>`
+      : `<span class="pill ok" id="search-live-hint" title="${esc(I18N.t("Live results from indexers"))}">${esc(I18N.t("Live"))}</span>`;
     const cachedControls = `<span class="search-cache-meta">${cacheBadge}<button type="button" class="secondary sm" id="btn-search-refresh" title="${esc(I18N.t("Bypass cache and re-query indexers"))}">${esc(I18N.t("Refresh"))}</button></span>`;
     const banners = [];
     if (d.enabled === false) {

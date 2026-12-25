@@ -16,7 +16,7 @@
 
   // Work resets for each pass or archive set. Never show it as the percentage
   // of an entire job, or turn an unknown denominator into a 0% bar.
-  function postprocReadout(p) {
+  function postprocReadout(p, key) {
     if (!p) return "";
     const step = {
       scan: I18N.t("Scanning for PAR2 blocks"),
@@ -33,7 +33,7 @@
     const eta = pct != null && p.bytes_per_sec > 0 && Number.isFinite(p.eta_secs)
       ? `${I18N.etaLabel()} ${I18N.formatEta(p.eta_secs)}` : "";
     const percent = pct == null ? "" : `<strong>${esc(pct.toLocaleString(I18N.locale(), { maximumFractionDigits: 1 }))}%</strong>`;
-    return `<div class="pp-stats" title="${esc(elapsed)}">
+    return `<div class="pp-stats" data-hint-key="${esc(key)}" title="${esc(elapsed)}">
       <span>${esc(step)} ${percent}</span>
       <span class="muted">${esc(sizes.join(" / "))}</span>
       ${speed ? `<span>${esc(speed)}</span>` : ""}

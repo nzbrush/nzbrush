@@ -1789,6 +1789,87 @@ test("queue samples live stream bytes through delayed disk flushes and resets on
   assert.equal((await sample(18, "third", 61)).bps, mib);
 });
 
+test("live tooltips survive refresh and respect dismissal, identity changes and title removal", () => {
+  let current, refresh, deadline, bubble;
+  const events = {};
+  const node = textContent => ({
+    textContent, id: "q-title-movie", isConnected: true, dataset: {}, style: {},
+    hasAttribute(key) { return key === "data-live-hint" ? !!this.id : Object.hasOwn(this, key); },
+    getAttribute(key) { return this[key] ?? null; },
+    setAttribute(key, value) { this[key] = value; },
+    removeAttribute(key) { delete this[key]; },
+    closest() { return this; },
+    contains(target) { return target === this; },
+    getClientRects: () => [{}],
+    getBoundingClientRect: () => ({ left: 0, top: 100, width: 80, height: 20 }),
+    remove() { bubble = null; },
+  });
+  const core = read("core.js");
+  vm.runInNewContext(core.slice(core.indexOf("function installTooltips()"), core.indexOf("const BASE =")) + "\ninstallTooltips()", {
+    document: {
+      addEventListener(type, fn) { events[type] = fn; },
+      body: { append(el) { bubble = el; } },
+      createElement: () => node(""),
+      elementFromPoint: () => current,
+    },
+    window: { addEventListener() {} }, innerWidth: 800, innerHeight: 600,
+    MutationObserver: class { constructor(fn) { refresh = fn; } observe() {} disconnect() {} },
+    setTimeout(fn) { deadline = fn; },
+    clearTimeout() { deadline = null; },
+  });
+  current = node("Movie");
+  events.pointerover({ target: current, pointerType: "mouse", clientX: 40, clientY: 110 });
+  current.isConnected = false;
+  current = node("Movie");
+  refresh();
+  deadline();
+  const original = bubble;
+  assert.equal(original.textContent, "Movie");
+  current.isConnected = false;
+  current = node("Movie renamed");
+  refresh();
+  assert.equal(bubble, original);
+  assert.equal(bubble.textContent, current.textContent);
+  assert.equal(current["aria-describedby"], bubble.id);
+  current.isConnected = false;
+  current = null;
+  refresh();
+  assert.equal(bubble, null);
+
+  const button = (id, title) => ({
+    ...node(""), id: "", dataset: { qAct: "pause", id }, title, "aria-describedby": "help",
+  });
+  const hover = () => events.pointerover({ target: current, pointerType: "mouse", clientX: 40, clientY: 110 });
+  current = button("movie", "Pause");
+  hover();
+  deadline();
+  const actionHint = bubble;
+  current.isConnected = false;
+  current = button("movie", "Pause download");
+  refresh();
+  assert.equal(bubble, actionHint);
+  assert.equal(bubble.textContent, "Pause download");
+  assert.equal(current["aria-describedby"], "help nzbrush-hint");
+  events.keydown({ key: "Escape", stopImmediatePropagation() {} });
+  assert.equal(current["aria-describedby"], "help");
+  current.isConnected = false;
+  current = button("movie", "Pause");
+  refresh();
+  hover();
+  assert.equal(deadline, null);
+  assert.equal(bubble, null);
+  current.isConnected = false;
+  current = button("tv", "Pause");
+  refresh();
+  hover();
+  deadline();
+  assert.equal(bubble.textContent, "Pause");
+  current.removeAttribute("title");
+  refresh([{ type: "attributes" }]);
+  assert.equal(bubble, null);
+  assert.equal(current.hasAttribute("title"), false);
+});
+
 test("queue progress keeps speed inline and groups optional diagnostics in the meter hint", () => {
   const { window, getEl } = createWebUiHarness();
   const { state } = window.NZB_APP;
@@ -1806,6 +1887,7 @@ test("queue progress keeps speed inline and groups optional diagnostics in the m
     return getEl("queue-body").innerHTML;
   }
   const html = render();
+  assert.match(html, /id="q-title-movie" data-live-hint>Movie<\/div>/);
   assert.match(html, /data-cursor-hint="Health 100\.00% · missing articles: 0\nEstimated critical level: 89\.97%\nDirect Unpack 16\/51"/);
   assert.match(html, /role="progressbar" aria-valuenow="50"/);
   assert.match(html, /<div class="muted queue-speed">Speed [^<]+<\/div>/);

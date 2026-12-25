@@ -322,7 +322,7 @@
           ? I18N.t("{count} legacy pre-upgrade failure(s) excluded from Other Errors", { count: unclassified })
           : "";
         const legacySuffix = unclassified > 0
-          ? ` <span class="muted" title="${esc(legacyNote)}">(${esc(I18N.t("+{count} legacy", { count: unclassified }))})</span>`
+          ? ` <span class="muted" data-hint-key="legacy:${esc(sv.servername)}" title="${esc(legacyNote)}">(${esc(I18N.t("+{count} legacy", { count: unclassified }))})</span>`
           : "";
         const errCell = (errPct == null
           ? '<span class="muted">—</span>'
@@ -336,7 +336,7 @@
           <td data-label="${esc(headers[0])}" class="col-job"><span class="job-title">${esc(sv.displayname || sv.servername)}</span> <span class="pill${isBackup ? "" : " ok"}">${esc(roleLabel)}</span>${sv.serveractive ? "" : ` <span class="pill">${esc(I18N.t("Disabled"))}</span>`}</td>
           <td data-label="${esc(headers[1])}">${compCell}</td>
           <td data-label="${esc(headers[2])}" class="mono">${missingCell}</td>
-          <td data-label="${esc(headers[3])}" class="mono${otherErrs > 0 ? " field-error" : ""}" title="${esc(otherErrorsTip)}">${errCell}</td>
+          <td data-label="${esc(headers[3])}" class="mono${otherErrs > 0 ? " field-error" : ""}" data-hint-key="errors:${esc(sv.servername)}" title="${esc(otherErrorsTip)}">${errCell}</td>
           <td data-label="${esc(headers[4])}" class="mono">${shareCell}</td>
           <td data-label="${esc(headers[5])}" class="mono">${rttCell}</td>
         </tr>`;
@@ -1052,7 +1052,7 @@
       telemetryHost.innerHTML = telemetryHtml;
     }
 
-    const commit = s.commit_id ? ` <span title="${esc(s.commit_id)}">(${esc(s.commit_id.slice(0, 7))})</span>` : "";
+    const commit = s.commit_id ? ` <span id="st-commit-hint" title="${esc(s.commit_id)}">(${esc(s.commit_id.slice(0, 7))})</span>` : "";
     const healthLabels = {
       no_enabled_server: I18N.t("Enable a server with at least one connection"),
       download_unknown: I18N.t("Temp Folder Free") + " · " + I18N.t("Unknown"),

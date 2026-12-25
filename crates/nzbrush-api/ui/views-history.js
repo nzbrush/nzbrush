@@ -422,7 +422,7 @@
       }
       // A progress tick must not replace a row, steal focus or close details.
       tbody.querySelectorAll("[data-pp-id]").forEach(el => {
-        el.innerHTML = SHARED.postprocReadout(slotById.get(el.dataset.ppId)?.postproc_progress);
+        el.innerHTML = SHARED.postprocReadout(slotById.get(el.dataset.ppId)?.postproc_progress, "history-pp:" + el.dataset.ppId);
       });
     }
 
