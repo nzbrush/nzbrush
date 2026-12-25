@@ -1625,7 +1625,7 @@
           : ""
       }
       ${pathPreview.length ? `<div class="muted"><strong>${pathHeadingHtml}:</strong><br><span class="mono">${pathPreview.map(path => esc(window.NZB_I18N.jobText(path, "…"))).join("<br>")}</span></div>` : ""}
-      <div class="detail-box stack">${optionsHtml}</div>
+      ${optionsHtml ? `<div class="detail-box stack">${optionsHtml}</div>` : ""}
       <div id="${feedbackId}" class="field-error" role="alert"></div>
     `;
 

@@ -334,6 +334,8 @@
   "Save Changes": "儲存更改",
   "Job update failed: {error}": "工作更新失敗：{error}",
   "Updated {name}": "已更新 {name}",
+  "File options apply to {n} jobs.": "以下檔案選項僅適用於其中 {n} 個任務。",
+  "Removed {n} jobs.": "已移除 {n} 個任務。",
   "Confirm deletion ({n})": "確認刪除 ({n})",
   "Remove {n} jobs from the active queue?": "從活動佇列中移除 {n} 個工作？",
   "Working folders deleted if selected": "勾選後會刪除任務的工作目錄",

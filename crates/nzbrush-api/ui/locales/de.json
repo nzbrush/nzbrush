@@ -334,6 +334,8 @@
   "Save Changes": "Änderungen speichern",
   "Job update failed: {error}": "Aktualisierung des Auftrags fehlgeschlagen: {error}",
   "Updated {name}": "{name} aktualisiert",
+  "File options apply to {n} jobs.": "Die Dateioptionen gelten für {n} Aufträge.",
+  "Removed {n} jobs.": "{n} Aufträge entfernt.",
   "Confirm deletion ({n})": "Löschen bestätigen ({n})",
   "Remove {n} jobs from the active queue?": "{n} Aufträge aus der aktiven Warteschlange entfernen?",
   "Working folders deleted if selected": "Arbeitsordner werden gelöscht, falls ausgewählt",

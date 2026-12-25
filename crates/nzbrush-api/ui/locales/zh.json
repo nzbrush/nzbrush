@@ -334,6 +334,8 @@
   "Save Changes": "保存更改",
   "Job update failed: {error}": "任务更新失败：{error}",
   "Updated {name}": "已更新 {name}",
+  "File options apply to {n} jobs.": "以下文件选项仅适用于其中 {n} 个任务。",
+  "Removed {n} jobs.": "已移除 {n} 个任务。",
   "Confirm deletion ({n})": "确认删除 ({n})",
   "Remove {n} jobs from the active queue?": "从活动队列中移除 {n} 个任务？",
   "Working folders deleted if selected": "勾选后将删除任务的工作目录",

@@ -131,6 +131,34 @@ pub(super) async fn handle_queue(
     .await
 }
 
+// Only simplify the dialog on positive evidence. Zero progress alone can
+// also mean a resumed job or a preallocated file awaiting its first article.
+fn pristine_for_removal(job: &JobRecord, root: &std::path::Path) -> bool {
+    if !matches!(
+        job.status,
+        JobStatus::Queued | JobStatus::Paused | JobStatus::Fetching
+    ) || job.bytes_downloaded != 0
+        || job.retry_count != 0
+        || job.work_dir.parent() != Some(root)
+        || job.work_dir.file_name() != Some(std::ffi::OsStr::new(&job.nzo_id))
+    {
+        return false;
+    }
+    match job.work_dir.symlink_metadata() {
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) if !meta.is_dir() => return false,
+        _ => {}
+    }
+    job.work_dir.read_dir().is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|e| {
+                // Ingest creates this recovery marker before any download.
+                e.file_name() == "__nzbrush_job.nzb" && e.file_type().is_ok_and(|ty| ty.is_file())
+            })
+        })
+    })
+}
+
 fn handle_queue_sync(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
@@ -168,7 +196,28 @@ fn handle_queue_sync(
                     }),
                 );
             }
+            "delete_preview" => {
+                let selected: std::collections::HashSet<_> = ids.into_iter().collect();
+                let root = engine.config_snapshot().download_dir;
+                let Ok(jobs) = engine.list_active_jobs() else {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, json!({"status": false}));
+                };
+                let pristine: Vec<_> = jobs
+                    .iter()
+                    .filter(|j| {
+                        selected.contains(j.nzo_id.as_str()) && pristine_for_removal(j, &root)
+                    })
+                    .map(|j| &j.nzo_id)
+                    .collect();
+                return (
+                    StatusCode::OK,
+                    json!({"status": true, "pristine_ids": pristine}),
+                );
+            }
             "delete" => {
+                let file_ids = params
+                    .get("delete_file_ids")
+                    .map(|v| v.split(',').collect::<std::collections::HashSet<_>>());
                 let del_files = params
                     .get("del_files")
                     .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
@@ -199,7 +248,10 @@ fn handle_queue_sync(
                 return (
                     StatusCode::OK,
                     run_batch_delete(target_ids, del_files, "queue", |id, df| {
-                        engine.delete_job_detailed(id, df)
+                        engine.delete_job_detailed(
+                            id,
+                            df && file_ids.as_ref().is_none_or(|set| set.contains(id)),
+                        )
                     }),
                 );
             }

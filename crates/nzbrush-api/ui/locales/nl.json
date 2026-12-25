@@ -334,6 +334,8 @@
   "Save Changes": "Wijzigingen opslaan",
   "Job update failed: {error}": "Bijwerken van taak mislukt: {error}",
   "Updated {name}": "{name} bijgewerkt",
+  "File options apply to {n} jobs.": "De bestandsopties gelden voor {n} taken.",
+  "Removed {n} jobs.": "{n} taken verwijderd.",
   "Confirm deletion ({n})": "Verwijderen bevestigen ({n})",
   "Remove {n} jobs from the active queue?": "{n} taken uit de actieve wachtrij verwijderen?",
   "Working folders deleted if selected": "Werkmappen worden verwijderd indien aangevinkt",

@@ -607,16 +607,27 @@
   }
 
   /* Queue Delete Confirmation Modal */
-  function confirmQueueDelete(ids, names, triggerEl, paths = []) {
+  async function confirmQueueDelete(ids, names, triggerEl, paths = []) {
     const idList = Array.from(ids);
     if (!idList.length) return;
+    const value = idList.join(",");
+    const preview = await APP.apiRequest("queue", { name: "delete_preview", value },
+      { method: "POST", channel: "queue-delete-preview" });
+    if (preview.stale || document.getElementById("panel-queue")?.hidden ||
+        document.getElementById("active-modal-backdrop")) return;
+    // Unknown jobs and older servers keep the full confirmation.
+    const pristine = new Set(preview.ok && Array.isArray(preview.data?.pristine_ids) ? preview.data.pristine_ids : []);
+    const fileIds = idList.filter(id => !pristine.has(id));
+    const simple = !fileIds.length;
+    const mixed = !simple && fileIds.length < idList.length;
     openDeleteConfirmModal({
       title: I18N.t("Confirm deletion ({n})", { n: idList.length }),
       headerHtml: `<p>${esc(I18N.t("Remove {n} jobs from the active queue?", { n: idList.length }))}</p>`,
       names,
-      paths,
+      paths: paths.filter((_, i) => !pristine.has(idList[i])),
       pathHeadingHtml: `${esc(I18N.t("Working folders deleted if selected"))}`,
-      optionsHtml:
+      optionsHtml: simple ? "" :
+        (mixed ? `<p>${esc(I18N.t("File options apply to {n} jobs.", { n: fileIds.length }))}</p>` : "") +
         uiCheck({ type: "radio", name: "q-del-mode", value: "0", checked: true, labelHtml: `<strong>${esc(I18N.t("Remove from queue only"))}</strong> ${esc(I18N.t("— keep downloaded working files on disk"))}` }) +
         uiCheck({ type: "radio", name: "q-del-mode", value: "1", labelHtml: `<strong>${esc(I18N.t("Remove from queue AND delete working files on disk"))}</strong>` }),
       feedbackId: "q-del-feedback",
@@ -625,7 +636,11 @@
       confirmLabel: I18N.t("Confirm Delete"),
       triggerEl,
       mode: "queue",
-      buildParams: (wrap) => ({ name: "delete", value: idList.join(","), del_files: wrap.querySelector('input[name="q-del-mode"]:checked').value }),
+      buildParams: (wrap) => ({
+        name: "delete", value,
+        del_files: simple ? "0" : wrap.querySelector('input[name="q-del-mode"]:checked').value,
+        ...(mixed ? { delete_file_ids: fileIds.join(",") } : {}),
+      }),
       partialRecordLabel: I18N.t("queue record removed, but disk files NOT deleted"),
       defaultErrMsg: I18N.t("Delete failed"),
       onError: (res) => {
@@ -639,7 +654,7 @@
           APP.state.openFilesData = null;
         }
       },
-      okMsg: (delFiles) =>
+      okMsg: (delFiles) => simple || mixed ? I18N.t("Removed {n} jobs.", { n: idList.length }) :
         delFiles === "1"
           ? I18N.t("Deleted {n} jobs and their working files.", { n: idList.length })
           : I18N.t("Removed {n} jobs. Working files kept.", { n: idList.length }),

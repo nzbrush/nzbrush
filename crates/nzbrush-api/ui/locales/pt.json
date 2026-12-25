@@ -334,6 +334,8 @@
   "Save Changes": "Salvar alterações",
   "Job update failed: {error}": "Falha ao atualizar tarefa: {error}",
   "Updated {name}": "{name} atualizado",
+  "File options apply to {n} jobs.": "As opções de arquivo se aplicam a {n} tarefas.",
+  "Removed {n} jobs.": "Tarefas removidas: {n}.",
   "Confirm deletion ({n})": "Confirmar exclusão ({n})",
   "Remove {n} jobs from the active queue?": "Remover {n} tarefas da fila ativa?",
   "Working folders deleted if selected": "As pastas de trabalho serão excluídas se selecionado",

@@ -334,6 +334,8 @@
   "Save Changes": "Сохранить изменения",
   "Job update failed: {error}": "Ошибка обновления задачи: {error}",
   "Updated {name}": "Обновлено {name}",
+  "File options apply to {n} jobs.": "Настройки файлов применяются к заданиям в количестве {n}.",
+  "Removed {n} jobs.": "Удалено заданий: {n}.",
   "Confirm deletion ({n})": "Подтвердите удаление ({n})",
   "Remove {n} jobs from the active queue?": "Удалить {n} задач из активной очереди?",
   "Working folders deleted if selected": "Каталоги выполнения будут удалены, если выбраны",

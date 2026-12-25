@@ -3181,3 +3181,30 @@ test("job feedback omits internal identifiers while retaining release names in e
     }
   }
 });
+
+test("queue removal limits file deletion to jobs that needed a choice at preview", async () => {
+  const js = read("views-queue.js");
+  let modal;
+  let preview = { ok: true, data: { pristine_ids: ["a"] } };
+  const confirm = vm.runInNewContext(
+    js.slice(js.indexOf("async function confirmQueueDelete"), js.indexOf("/* ==================== QUEUE ROW ACTIONS")) + "\nconfirmQueueDelete",
+    {
+      APP: { apiRequest: async () => preview }, I18N: i18n, document: { getElementById: () => null },
+      esc: String, uiCheck: ({ name }) => name, openDeleteConfirmModal: opts => { modal = opts; },
+    }
+  );
+  await confirm(["a"], ["movie"], null, ["/first"]);
+  assert.equal(modal.optionsHtml, "");
+  assert.equal(modal.paths.length, 0);
+  assert.equal(modal.buildParams().del_files, "0");
+  await confirm(["a", "b"], ["movie", "tv"], null, ["/first", "/second"]);
+  assert.deepEqual([...modal.paths], ["/second"]);
+  assert.equal(modal.buildParams({ querySelector: () => ({ value: "1" }) }).delete_file_ids, "b");
+  preview = { ok: false };
+  await confirm(["a"], ["movie"]);
+  assert.match(modal.optionsHtml, /q-del-mode/);
+  preview = { stale: true };
+  modal = null;
+  await confirm(["a"], ["movie"]);
+  assert.equal(modal, null);
+});

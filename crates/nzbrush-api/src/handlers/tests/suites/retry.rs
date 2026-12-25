@@ -874,3 +874,40 @@ async fn test_retry_space_padded_password_unlocks_paused_queue_and_failed_histor
         assert_eq!(slot["needs_password"], false, "completed slot: {slot}");
     }
 }
+
+#[tokio::test]
+async fn queue_delete_preview_checks_disk_and_progress() {
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
+    engine.pause_global(None).await;
+    let id = engine
+        .add_nzb_bytes(
+            "movie.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let query = format!("mode=queue&name=delete_preview&value={id},absent");
+    let mut job = engine.get_job(&id).unwrap().unwrap();
+    assert_eq!(api.post_json(&query).await["pristine_ids"], json!([id]));
+    let file = job.work_dir.join("movie.part");
+    std::fs::write(&file, []).unwrap();
+    assert_eq!(api.post_json(&query).await["pristine_ids"], json!([]));
+    std::fs::remove_file(&file).unwrap();
+    job.bytes_downloaded = 1;
+    job.status = JobStatus::Paused;
+    engine.update_job_record(&job).unwrap();
+    assert_eq!(api.post_json(&query).await["pristine_ids"], json!([]));
+    std::fs::write(&file, b"late").unwrap();
+    let result = api
+        .post_json(&format!(
+            "mode=queue&name=delete&value={id}&del_files=1&delete_file_ids=other"
+        ))
+        .await;
+    assert_eq!(result["status"], true);
+    assert!(engine.get_job(&id).unwrap().is_none());
+    assert!(file.exists());
+}

@@ -78,7 +78,7 @@ pub(super) fn run_batch_delete<E: std::fmt::Display>(
     for id in target_ids {
         match delete_one(&id, del_files) {
             Ok(rep) => {
-                let item_ok = rep.record_removed && (!del_files || rep.files_deleted);
+                let item_ok = rep.record_removed && (!rep.files_requested || rep.files_deleted);
                 if !item_ok {
                     failed_ids.push(id.clone());
                     if let Some(ref fe) = rep.file_error {

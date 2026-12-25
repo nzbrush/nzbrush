@@ -334,6 +334,8 @@
   "Save Changes": "บันทึกการเปลี่ยนแปลง",
   "Job update failed: {error}": "อัปเดตงานไม่สำเร็จ: {error}",
   "Updated {name}": "อัปเดต {name} แล้ว",
+  "File options apply to {n} jobs.": "ตัวเลือกไฟล์มีผลกับ {n} งานเท่านั้น",
+  "Removed {n} jobs.": "นำออกแล้ว {n} งาน",
   "Confirm deletion ({n})": "ยืนยันการลบ ({n})",
   "Remove {n} jobs from the active queue?": "ลบ {n} งานออกจากคิวที่กำลังทำงานหรือไม่?",
   "Working folders deleted if selected": "โฟลเดอร์ชั่วคราวจะถูกลบหากเลือกตัวเลือกนี้",

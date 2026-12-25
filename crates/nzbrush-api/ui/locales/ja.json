@@ -334,6 +334,8 @@
   "Save Changes": "変更を保存",
   "Job update failed: {error}": "ジョブ更新に失敗しました: {error}",
   "Updated {name}": "更新: {name}",
+  "File options apply to {n} jobs.": "ファイルの操作は対象の {n} 件にのみ適用されます。",
+  "Removed {n} jobs.": "{n} 件のジョブを削除しました。",
   "Confirm deletion ({n})": "削除の確認 ({n})",
   "Remove {n} jobs from the active queue?": "アクティブキューから {n} ジョブを削除しますか？",
   "Working folders deleted if selected": "選択された場合、作業フォルダが削除されます",
