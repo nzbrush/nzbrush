@@ -331,6 +331,10 @@ fn test_article_buf_pool_reuse_and_bounds() {
     assert_eq!(st_full.dropped_over_budget, 4);
     assert_eq!(pool.buffered_count(), 16);
 
+    pool.trim(16 * 1024 * 1024);
+    assert_eq!(pool.stats().retained_bytes, 16 * 1024 * 1024);
+    assert_eq!(pool.buffered_count(), 4);
+
     // `trim(12 MiB)` decays retained memory down to <= 12 MiB, and `trim(0)` drains completely.
     pool.trim(12 * 1024 * 1024);
     assert_eq!(pool.stats().retained_bytes, 12 * 1024 * 1024);

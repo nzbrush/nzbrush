@@ -148,12 +148,17 @@ impl NzbEngine {
     /// Run inter-job SQLite passive WAL compaction and article buffer pool trimming once a worker
     /// releases its job claim and no live NNTP streams are active.
     pub(super) fn run_post_job_housekeeping(&self) {
+        if let Some(bytes) = self.checkpoint_and_pool_budget() {
+            nzbrush_core::storage::trim_article_buf_pool(bytes);
+        }
+    }
+
+    fn checkpoint_and_pool_budget(&self) -> Option<usize> {
         if !self.active_streams.lock().is_empty() {
-            return;
+            return None;
         }
         if self.is_shutdown_requested() {
-            nzbrush_core::storage::trim_article_buf_pool(0);
-            return;
+            return Some(0);
         }
         let _ = self.store.passive_wal_checkpoint();
         let has_runnable_work = !self.active_download_ids.lock().is_empty()
@@ -164,12 +169,11 @@ impl NzbEngine {
                 .ok()
                 .flatten()
                 .is_some();
-        let retain_bytes = if has_runnable_work {
+        Some(if has_runnable_work {
             INTER_JOB_WARM_BUF_POOL_BYTES
         } else {
             0
-        };
-        nzbrush_core::storage::trim_article_buf_pool(retain_bytes);
+        })
     }
 }
 
@@ -190,11 +194,6 @@ mod control_housekeeping_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = Config::with_base_dir(dir.path());
         let engine = NzbEngine::new(cfg).expect("engine");
-
-        let seed_24_mib = || {
-            let bufs: Vec<Vec<u8>> = (0..24).map(|_| Vec::with_capacity(1024 * 1024)).collect();
-            nzbrush_core::storage::release_article_bufs(bufs);
-        };
 
         // 1. With a runnable queued job, housekeeping retains up to 16 MiB of warm buffers.
         let nzb = parse_nzb(SAMPLE_NZB.as_bytes(), false)
@@ -238,30 +237,14 @@ mod control_housekeeping_tests {
         };
         engine.store.insert_job(&job, &nzb).expect("insert job");
 
-        seed_24_mib();
-        assert!(nzbrush_core::storage::article_buf_pool_stats().retained_bytes >= 20 * 1024 * 1024);
-
-        // Active stream suppresses mid-stream trimming.
+        // Other parallel engine tests can drain the process-wide pool at any time.
+        // Assert policy here and exact retention on a private pool in storage tests.
         let guard = engine.register_download_stream(&job, &StreamControl::new());
-        engine.run_post_job_housekeeping();
-        assert!(nzbrush_core::storage::article_buf_pool_stats().retained_bytes >= 20 * 1024 * 1024);
+        assert_eq!(engine.checkpoint_and_pool_budget(), None);
         drop(guard);
-
-        // Once stream finishes with queued work still runnable, trims down to 16 MiB warm budget.
-        engine.run_post_job_housekeeping();
-        let between_retained = nzbrush_core::storage::article_buf_pool_stats().retained_bytes;
-        assert!(
-            (15 * 1024 * 1024..=INTER_JOB_WARM_BUF_POOL_BYTES).contains(&between_retained),
-            "expected ~16 MiB warm pool between jobs, got {between_retained}"
-        );
-
-        // 2. Once no runnable jobs remain (engine transitioning to idle), trims retained pool to 0.
+        assert_eq!(engine.checkpoint_and_pool_budget(), Some(16 * 1024 * 1024));
         engine.store.delete_job("hk_job").expect("delete job");
-        engine.run_post_job_housekeeping();
-        assert_eq!(
-            nzbrush_core::storage::article_buf_pool_stats().retained_bytes,
-            0
-        );
+        assert_eq!(engine.checkpoint_and_pool_budget(), Some(0));
     }
 
     #[test]
