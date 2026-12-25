@@ -1301,7 +1301,7 @@ async fn release_metadata_binds_origin_charges_quota_and_preserves_download_toke
                 let q=uri.query().unwrap();
                 assert!(q.contains("apikey=MockSecret1234"));
                 if q.contains("t=search"){
-                    return format!(r#"<rss version="2.0"><channel><item><title>Demo</title><guid>{origin}/details/9ca52909ba9b9e5e6758d815fef4ecda</guid><enclosure url="{origin}/api?t=get&amp;apikey=MockSecret1234" length="8192" type="application/x-nzb"/></item></channel></rss>"#);
+                    return format!(r#"<rss version="2.0"><channel><item><title>Demo</title><newznab:attr name="nfo" value="1"/><newznab:attr name="hasMediaInfo" value="true"/><newznab:attr name="resolution" value="1080p"/><newznab:attr name="language" value="MockSecret1234"/><guid>{origin}/details/9ca52909ba9b9e5e6758d815fef4ecda</guid><enclosure url="{origin}/api?t=get&amp;apikey=MockSecret1234" length="8192" type="application/x-nzb"/></item></channel></rss>"#);
                 }
                 assert!(q.contains("id=9ca52909ba9b9e5e6758d815fef4ecda"));
                 if q.contains("t=info"){
@@ -1350,6 +1350,15 @@ async fn release_metadata_binds_origin_charges_quota_and_preserves_download_toke
             .unwrap()
             .to_owned()
     };
+    let meta = &first["search"]["items"][0]["metadata"];
+    assert_eq!(
+        meta,
+        &serde_json::json!({"fields":[["resolution","1080p"]],"nfo":true,"mediainfo":true})
+    );
+    assert_eq!(meta, &cached["search"]["items"][0]["metadata"]);
+    let key = &first["search"]["items"][0]["metadata_key"];
+    assert!(key.is_string());
+    assert_eq!(key, &cached["search"]["items"][0]["metadata_key"]);
     let tok = token(&cached);
     let mode = "mode=release_metadata";
     let form = [

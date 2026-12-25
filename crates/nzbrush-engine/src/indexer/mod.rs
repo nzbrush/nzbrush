@@ -687,6 +687,8 @@ pub struct IndexerSearchItem {
     pub download_url: String,
     #[serde(default)]
     pub details_url: String,
+    #[serde(skip)]
+    pub metadata: metadata::SearchMetadata,
     #[serde(default)]
     pub password: bool,
     pub category: String,
@@ -1529,6 +1531,7 @@ async fn query_single_indexer_scheduled(
                 } else {
                     e.details_url
                 },
+                metadata: e.metadata,
                 password: e.password,
                 category: e.category,
                 size_bytes: e.size_bytes,

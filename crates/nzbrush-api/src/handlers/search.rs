@@ -252,6 +252,8 @@ async fn search_response(
                         "download_token": tok,
                         "thumbnail_url": item.thumbnail_url,
                         "details_url": item.details_url,
+                        "metadata": item.metadata,
+                        "metadata_key": item.metadata_key,
                         "password": item.password,
                         "category": item.category,
                         "size_bytes": item.size_bytes,
@@ -390,6 +392,15 @@ async fn search_response(
                 .find_map(|c| sanitize_thumbnail_url(Some(c.as_str()), &item_secrets))
                 .or_else(|| sanitize_thumbnail_url(it.thumbnail_url.as_deref(), &item_secrets));
             let safe_category = sanitize_upstream_field(&it.category, &item_secrets);
+            let mut metadata = it.metadata;
+            metadata.nfo &= release_id.is_some();
+            metadata.mediainfo &= release_id.is_some();
+            metadata
+                .fields
+                .retain(|(_, value)| sanitize_upstream_field(value, &item_secrets) == *value);
+            // Scope browser lookups to this result across token remints, never across refreshes.
+            let metadata_key = (metadata.nfo || metadata.mediainfo)
+                .then(|| uuid::Uuid::new_v4().simple().to_string());
             safe_items.push(json!({
                 "indexer": safe_indexer,
                 "guid": safe_guid,
@@ -398,6 +409,8 @@ async fn search_response(
                 "download_token": tok,
                 "thumbnail_url": thumb,
                 "details_url": details,
+                "metadata": metadata,
+                "metadata_key": metadata_key,
                 "password": it.password,
                 "category": safe_category,
                 "size_bytes": it.size_bytes,
@@ -415,6 +428,8 @@ async fn search_response(
                     download_url: safe_url,
                     thumbnail_url: thumb,
                     details_url: details,
+                    metadata,
+                    metadata_key,
                     password: it.password,
                     category: safe_category,
                     size_bytes: it.size_bytes,
@@ -958,6 +973,7 @@ pub(super) async fn handle_release_metadata(
     };
     let rows = match state.engine.lookup_release(idx, kind, id).await {
         Ok(rows) => rows,
+        Err(LookupError::Missing) => return fail(StatusCode::NOT_FOUND, "metadata_missing"),
         Err(LookupError::Quota) => return fail(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
         Err(LookupError::Changed) => return invalid(),
         Err(LookupError::Unavailable) => {

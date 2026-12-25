@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::Value;
 
+use crate::rss::metadata::push;
+pub use crate::rss::metadata::SearchMetadata;
+
 #[derive(Debug, Clone, Copy)]
 pub enum ReleaseLookup {
     Details,
@@ -19,6 +22,7 @@ impl ReleaseLookup {
 
 #[derive(Debug, PartialEq)]
 pub enum LookupError {
+    Missing,
     Quota,
     Unavailable,
     Changed,
@@ -61,6 +65,7 @@ pub(crate) async fn lookup(
         }
     }
     let scope = AuthScopeKey::for_indexer(&idx.id, &idx.name, idx.credential_version);
+    let mut trace = IndexerTestDiagnostics::default();
     let (body, permit) = fetch_indexer_xml_scheduled(
         req.cfg,
         idx,
@@ -72,25 +77,60 @@ pub(crate) async fn lookup(
         Some(req.check.clone()),
         guard,
         matches!(kind, ReleaseLookup::Nfo),
-        None,
+        Some(&mut trace),
     )
     .await
-    .map_err(|_| LookupError::Unavailable)?;
+    .map_err(|_| match (trace.api_code, trace.http_status) {
+        (Some(300), _) => LookupError::Missing,
+        (Some(429 | 500 | 501), _) | (_, Some(429)) => LookupError::Quota,
+        _ => LookupError::Unavailable,
+    })?;
     if let Some(p) = permit {
         p.finish_success();
     }
     (req.check)().map_err(|_| LookupError::Changed)?;
+    tokio::task::spawn_blocking(move || decode_lookup(kind, body))
+        .await
+        .map_err(|_| LookupError::Unavailable)?
+}
+
+fn decode_lookup(kind: ReleaseLookup, body: String) -> Result<Vec<(String, String)>, LookupError> {
     if body.len() > 1024 * 1024 {
         return Err(LookupError::Unavailable);
     }
-    if matches!(kind, ReleaseLookup::Nfo) {
+    if body.trim().is_empty() {
+        return Err(LookupError::Missing);
+    }
+    let mut rows = Vec::new();
+    if let Ok(json) = serde_json::from_str::<Value>(&body) {
+        if let Some(code) = json
+            .pointer("/error/code")
+            .or_else(|| json.get("code"))
+            .or_else(|| json.pointer("/error/@attributes/code"))
+            .or_else(|| json.pointer("/@attributes/code"))
+        {
+            return Err(
+                match code
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| code.as_u64())
+                {
+                    Some(300) => LookupError::Missing,
+                    Some(429 | 500 | 501) => LookupError::Quota,
+                    _ => LookupError::Unavailable,
+                },
+            );
+        }
+        if json.get("error").is_none() && !matches!(kind, ReleaseLookup::Nfo) {
+            json_fields(&mut rows, "", &json);
+        }
+    } else if matches!(kind, ReleaseLookup::Nfo) {
         return nfo_text(body)
             .map(|text| vec![("nfo".to_owned(), text)])
             .ok_or(LookupError::Unavailable);
+    } else {
+        rows = parse(&body);
     }
-    let rows = tokio::task::spawn_blocking(move || parse(&body))
-        .await
-        .map_err(|_| LookupError::Unavailable)?;
     if rows.is_empty() {
         Err(LookupError::Unavailable)
     } else {
@@ -169,78 +209,6 @@ fn nfo_text(mut text: String) -> Option<String> {
     }
     text.retain(|c| !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'));
     Some(text)
-}
-
-// Only export recognized scalars. Never return URL, raw metadata, local paths,
-// NFO/description HTML, attributes supplied as labels, or diagnostics.
-fn push(rows: &mut Vec<(String, String)>, key: &str, value: &str) {
-    let v = value.trim();
-    if rows.len() >= 128
-        || key.len() > 48
-        || v.is_empty()
-        || v.len() > 512
-        || v.contains(['<', '>', '\\', '?', '='])
-        || v.contains("://")
-        || v.starts_with('/')
-        || v.chars().any(char::is_control)
-    {
-        return;
-    }
-    let key = key.to_ascii_lowercase().replace(['_', '-', ' ', '@'], "");
-    if matches!(
-        key.as_str(),
-        "title"
-            | "category"
-            | "pubdate"
-            | "group"
-            | "size"
-            | "date"
-            | "grabs"
-            | "comments"
-            | "imdb"
-            | "imdbid"
-            | "tvdbid"
-            | "tmdbid"
-            | "season"
-            | "episode"
-            | "resolution"
-            | "codec"
-            | "videocodec"
-            | "audiocodec"
-            | "videobitrate"
-            | "audiobitrate"
-            | "audiochannels"
-            | "audiolanguage"
-            | "audiolanguages"
-            | "video"
-            | "audio"
-            | "subtitles"
-            | "subtitle"
-            | "language"
-            | "languages"
-            | "format"
-            | "formatprofile"
-            | "duration"
-            | "filesize"
-            | "overallbitrate"
-            | "bitrate"
-            | "framerate"
-            | "width"
-            | "height"
-            | "bitdepth"
-            | "channels"
-            | "channelcount"
-            | "channellayout"
-            | "displayaspectratio"
-            | "hdrformat"
-            | "samplingrate"
-            | "type"
-            | "codecid"
-            | "default"
-            | "forced"
-    ) {
-        rows.push((key, v.into()));
-    }
 }
 
 fn json_fields(rows: &mut Vec<(String, String)>, name: &str, val: &Value) {
@@ -338,6 +306,36 @@ fn parse(body: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn distinguishes_missing_from_errors_and_untrusted_flags() {
+        use super::{decode_lookup, LookupError, ReleaseLookup, SearchMetadata};
+        for kind in [ReleaseLookup::Nfo, ReleaseLookup::MediaInfo] {
+            assert_eq!(
+                decode_lookup(kind, r#"{"error":{"code":"300"}}"#.into()),
+                Err(LookupError::Missing)
+            );
+            assert_eq!(
+                decode_lookup(kind, r#"{"code":500}"#.into()),
+                Err(LookupError::Quota)
+            );
+            assert_eq!(
+                decode_lookup(kind, "<html>denied</html>".into()),
+                Err(LookupError::Unavailable)
+            );
+        }
+        let mut meta = SearchMetadata::default();
+        for (name, value) in [
+            ("nfo", "0"),
+            ("hasmediainfo", "unknown"),
+            ("filename", "secret"),
+            ("language", "https://secret"),
+            ("imdbid", "0"),
+        ] {
+            meta.attribute(name, value);
+        }
+        assert!(!meta.nfo && !meta.mediainfo && meta.fields.is_empty());
+    }
+
     #[test]
     fn dos_nfo_trailers_and_arrows_do_not_hide_release_text() {
         let parse = |raw| super::nfo_text(super::decode_nfo(raw));

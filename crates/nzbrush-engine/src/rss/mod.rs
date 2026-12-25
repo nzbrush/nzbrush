@@ -1,5 +1,6 @@
 mod expression;
 mod feed_script;
+pub mod metadata;
 mod options;
 use crate::http_client::{
     feed_client, parse_retry_after_header, read_bounded_response_text, FIXED_USER_AGENT,
@@ -39,6 +40,8 @@ pub struct ParsedRssEntry {
     // Search-only metadata. Keep the serialized RSS preview contract unchanged.
     #[serde(skip)]
     pub details_url: String,
+    #[serde(skip)]
+    pub metadata: metadata::SearchMetadata,
     #[serde(skip)]
     pub password: bool,
     pub pub_date: i64,
@@ -206,6 +209,7 @@ pub(crate) fn parse_rss_page(xml: &str) -> Result<(Vec<ParsedRssEntry>, Option<u
     let mut total = None;
     let mut comments = String::new();
     let mut details = String::new();
+    let mut metadata = metadata::SearchMetadata::default();
     let mut fields = std::collections::HashMap::new();
     let mut password = false;
     let mut reader = Reader::from_str(xml);
@@ -298,6 +302,7 @@ pub(crate) fn parse_rss_page(xml: &str) -> Result<(Vec<ParsedRssEntry>, Option<u
                     if !final_url.is_empty() && !title.is_empty() {
                         entries.push(ParsedRssEntry {
                             fields: std::mem::take(&mut fields),
+                            metadata: std::mem::take(&mut metadata),
                             guid: final_guid,
                             title: title.clone(),
                             details_url: [&comments, &details, &guid, &link]
@@ -436,6 +441,7 @@ pub(crate) fn parse_rss_page(xml: &str) -> Result<(Vec<ParsedRssEntry>, Option<u
                 comments.clear();
                 details.clear();
                 fields.clear();
+                metadata = Default::default();
                 password = false;
                 category.clear();
                 pub_date = 0;
@@ -526,6 +532,7 @@ pub(crate) fn parse_rss_page(xml: &str) -> Result<(Vec<ParsedRssEntry>, Option<u
                     "value" => aval = v,
                     _ => {}
                 });
+                metadata.attribute(&aname, &aval);
                 if aname == "size" {
                     if let Ok(sz) = aval.parse::<u64>() {
                         size_bytes = sz;
@@ -1262,6 +1269,7 @@ pub fn reevaluate_stored_feed_items(
             title: item.title.clone(),
             url: item.url.clone(),
             details_url: String::new(),
+            metadata: Default::default(),
             fields: item.filter_fields.clone(),
             password: false,
             pub_date: item.pub_date,
