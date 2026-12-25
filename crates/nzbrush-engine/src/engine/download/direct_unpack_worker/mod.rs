@@ -1158,6 +1158,15 @@ mod tests {
         let ps = Arc::clone(&pause_signaled);
 
         let mut shared1 = WorkerShared::new();
+        // Hold the first volume before dequeue accounting so the measured
+        // backlog reaches three regardless of producer/worker scheduling.
+        let backlog_ready = Arc::new(Barrier::new(2));
+        let worker_ready = Arc::clone(&backlog_ready);
+        shared1.test_on_before_volume = Some(Arc::new(move |order_idx| {
+            if order_idx == 0 {
+                worker_ready.wait();
+            }
+        }));
         shared1.test_on_after_volume = Some(Arc::new(move |order_idx| {
             if order_idx == 0 {
                 av0.wait();
@@ -1190,6 +1199,7 @@ mod tests {
             session1.record_completed_volume(idx, name, Some(path.clone()));
         }
         tokio::task::spawn_blocking(move || {
+            backlog_ready.wait();
             after_vol0_entered.wait();
         })
         .await
