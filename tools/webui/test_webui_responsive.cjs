@@ -936,6 +936,23 @@ test("views-config.js renders responsive cards with data-labels across config se
   assert.equal(testCalls, 2);
   cooldowns.shift()();
   assert.equal(draftTest.disabled, false);
+  const output = getEl("idx-test-out");
+  output.isConnected = true;
+  output.insertAdjacentHTML = (_, html) => { output.innerHTML += html; };
+  app.apiRequest = async (mode, params, opts) => {
+    assert.equal(mode, "test_indexer");
+    assert.equal(params.response_preview, "1");
+    assert.equal(opts.method, "POST");
+    return { ok: false, data: {
+      diagnostics: { http_status: 403, connection: { path: "/", route: "direct" } },
+      response_preview: { headers: ["CF-Ray: 1234567890abcdef-SIN"], excerpts: ["Access denied <img>"] },
+    } };
+  };
+  await testClick("#btn-idx-test-draft");
+  assert.match(output.innerHTML, /<details class="disclosure response-preview">/);
+  assert.match(output.innerHTML, /CF-Ray: 1234567890abcdef-SIN/);
+  assert.match(output.innerHTML, /Access denied &lt;img&gt;/);
+  cooldowns.shift()();
   doc.querySelectorAll = savedQuery;
   app.apiRequest = savedTestRequest;
   ctx.setTimeout = () => {};

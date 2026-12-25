@@ -35,6 +35,17 @@ impl MockIndexerServer {
             .fallback(any(
                 move |State(st): State<MockIndexerState>, uri: Uri| async move {
                     st.requests.lock().push(uri.to_string());
+                    if uri.path() == "/denied" {
+                        return axum::response::IntoResponse::into_response((
+                            axum::http::StatusCode::FORBIDDEN,
+                            [
+                                ("content-type", "text/html; charset=utf-8"),
+                                ("cf-ray", "1234567890abcdef-SIN"),
+                                ("set-cookie", "session=private-cookie"),
+                            ],
+                            format!("<html><h1>Sorry, you have been blocked</h1><script>{FAKE_KEY_A}</script>private-body 192.0.2.2</html>"),
+                        ));
+                    }
                     let xml = format!(
                         r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
@@ -49,11 +60,11 @@ impl MockIndexerServer {
   </channel>
 </rss>"#
                     );
-                    (
+                    axum::response::IntoResponse::into_response((
                         axum::http::StatusCode::OK,
                         [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
                         xml,
-                    )
+                    ))
                 },
             ))
             .with_state(state.clone());
@@ -1216,4 +1227,50 @@ async fn test_indexer_api_quota_and_use_proxy_config_lifecycle_and_validation() 
         .indexer_api_quota_status(&idx_id, None, 24, now_secs)
         .unwrap();
     assert_eq!(post_del_status.used, 0);
+}
+
+#[tokio::test]
+async fn test_indexer_response_preview_is_opt_in_redacted_and_separate_from_logs() {
+    let server = MockIndexerServer::spawn("preview").await;
+    let api = TestApiHarness::new(false).await;
+    let url = server.url("/denied");
+    for preview in ["1", "0"] {
+        let body = api
+            .post_form_json(
+                "mode=test_indexer",
+                &[
+                    ("name", "test-preview"),
+                    ("url", &url),
+                    ("api_key", FAKE_KEY_A),
+                    ("response_preview", preview),
+                ],
+            )
+            .await;
+        assert_eq!(body["diagnostics"]["http_status"], 403);
+        for sensitive in [
+            FAKE_KEY_A,
+            "private-cookie",
+            "private-body",
+            "192.0.2.2",
+            "<script>",
+        ] {
+            assert!(!body.to_string().contains(sensitive));
+        }
+        assert!(!body["diagnostics"].to_string().contains("1234567890abcdef"));
+        assert!(!body["diagnostics"]
+            .to_string()
+            .contains("you have been blocked"));
+        if preview == "1" {
+            assert_eq!(
+                body["response_preview"]["excerpts"][0],
+                "Sorry, you have been blocked"
+            );
+            assert!(body["response_preview"]["headers"]
+                .to_string()
+                .contains("1234567890abcdef-SIN"));
+        } else {
+            assert!(body.get("response_preview").is_none());
+        }
+    }
+    assert_eq!(server.recorded().len(), 2);
 }

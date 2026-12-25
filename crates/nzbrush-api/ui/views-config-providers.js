@@ -345,7 +345,17 @@
     if (c.redirects != null) {
       lines.push(I18N.t("Redirects: {n}", { n: c.redirects }) + (c.path_changed ? " · " + I18N.t("Path changed") : ""));
     }
-    return lines.map(line => `<div>${esc(line)}</div>`).join("");
+    const summary = lines.map(line => `<div>${esc(line)}</div>`).join("");
+    const preview = data.response_preview;
+    if (!preview) return summary;
+    const headers = preview.headers.map(line => `<div class="mono">${esc(line)}</div>`).join("");
+    const excerpts = preview.excerpts.map(line => `<div dir="auto">${esc(line)}</div>`).join("");
+    return summary + `<details class="disclosure response-preview">
+      <summary>${esc(I18N.t("Response diagnostics"))}</summary>
+      ${headers ? `<strong>${esc(I18N.t("Response headers"))}</strong>${headers}` : ""}
+      <strong>${esc(I18N.t("Recognized error text"))}</strong>
+      ${excerpts || `<div class="muted">${esc(I18N.t("No recognized error text in the response."))}</div>`}
+    </details>`;
   }
 
   function indexerTestSummary(data) {
@@ -733,7 +743,7 @@
         onClick: (btn) => runIndexerTest(btn, async () => {
           const out = document.getElementById("idx-test-out");
           out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing indexer draft (configuration will NOT be modified)..."))}</span></div>`;
-          const r = await APP.apiRequest("test_indexer", buildIndexerParams(), { method: "POST" });
+          const r = await APP.apiRequest("test_indexer", { ...buildIndexerParams(), response_preview: "1" }, { method: "POST" });
           if (r.stale || !out.isConnected) return;
           if (!r.ok && r.httpStatus === 409) {
             const msg = I18N.t("Indexer was modified elsewhere. Refresh and try again.");
@@ -753,7 +763,7 @@
         selector: "[data-idx-test]",
         onClick: (btn) => runIndexerTest(btn, async () => {
           const name = btn.dataset.idxTest;
-          const r = await APP.apiRequest("test_indexer", { name }, { method: "POST" });
+          const r = await APP.apiRequest("test_indexer", { name, response_preview: "1" }, { method: "POST" });
           if (r.stale || !btn.isConnected) return;
           if (r.ok) return APP.showToast(`${name} · ${indexerTestSummary(r.data)}`, "ok");
           const message = indexerTestFailure(r);

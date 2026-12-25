@@ -1954,6 +1954,10 @@ details.disclosure > summary .muted {
   font-weight: 400;
 }
 
+.response-preview { margin-top: .75rem; }
+.response-preview > strong { display: block; margin: .65rem 0 .25rem; }
+.response-preview > div { overflow-wrap: anywhere; white-space: normal; }
+
 /* ------------------------------------------------------------- config -- */
 
 #settings-search {

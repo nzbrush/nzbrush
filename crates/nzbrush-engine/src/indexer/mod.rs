@@ -1322,11 +1322,13 @@ async fn fetch_indexer_xml_scheduled(
     if code == 429 {
         let retry_after = parse_retry_after_header(&headers, scheduler);
         let permit = guarded.permit.take();
-        drop(guarded);
         let wait = match permit {
             Some(p) => p.finish_rate_limited(retry_after),
             None => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
         };
+        if let Some(info) = trace.and_then(|t| t.connection.as_mut()) {
+            info.inspect_denial(&mut guarded.response).await;
+        }
         let secs = duration_ceil_secs(wait).max(1);
         return Err(format!("Rate limited; retry after {secs}s"));
     }
@@ -1344,7 +1346,10 @@ async fn fetch_indexer_xml_scheduled(
         return Err(format!("Authentication failed (HTTP {status})"));
     }
     if !status.is_success() {
-        drop(guarded);
+        drop(guarded.permit.take());
+        if let Some(info) = trace.and_then(|t| t.connection.as_mut()) {
+            info.inspect_denial(&mut guarded.response).await;
+        }
         return Err(format!("HTTP {status}"));
     }
 
@@ -1377,7 +1382,7 @@ async fn fetch_indexer_xml_scheduled(
     if let Some(t) = trace.as_deref_mut() {
         t.decoded_bytes = Some(body.len());
         if let Some(info) = t.connection.as_mut() {
-            info.classify(body.as_bytes());
+            info.inspect_body(body.as_bytes());
         }
     }
     if let Some(api_err) = detect_newznab_xml_error(&body) {

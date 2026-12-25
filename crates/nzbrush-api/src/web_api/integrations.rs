@@ -1658,14 +1658,24 @@ async fn run_indexer_test(
             }
             (StatusCode::OK, payload)
         }
-        Err(err) => (
-            StatusCode::OK,
-            json!({
+        Err(err) => {
+            let mut payload = json!({
                 "status": false,
                 "diagnostics": diagnostics,
                 "latency_ms": elapsed_ms,
                 "error": scrub_secrets_in_text(&err, &secrets),
-            }),
-        ),
+            });
+            if let Some(info) = diagnostics
+                .connection
+                .as_ref()
+                .filter(|_| parse_bool_opt(params.get("response_preview")).unwrap_or(false))
+            {
+                secrets.extend(collect_config_secrets(&cfg_snap));
+                secrets.extend(collect_url_secret_values(&idx.url));
+                let (headers, excerpts) = info.response_preview(&secrets);
+                payload["response_preview"] = json!({ "headers": headers, "excerpts": excerpts });
+            }
+            (StatusCode::OK, payload)
+        }
     }
 }
