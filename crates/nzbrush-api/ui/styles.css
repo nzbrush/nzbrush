@@ -3822,12 +3822,36 @@ body:has(.image-overlay) { overflow: hidden; }
   align-items: center;
 }
 
-.search-title-wrap {
-  display: inline-flex;
+/* Keep title wrapping stable and leave the actions in the keyboard tab order. */
+@media (hover: hover) and (pointer: fine) {
+  #search-body tr:not(:hover):not(:has(:focus-visible)) :is([data-search-details], [data-search-nfo]) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.search-title-wrap,
+.search-title-label,
+.search-title-actions {
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 0.4rem;
   min-width: 0;
+}
+
+.search-title-wrap {
+  flex: 1;
+}
+
+.search-title-label {
+  flex: 1 1 12ch;
+  overflow-wrap: anywhere;
+}
+
+.search-title-actions {
+  margin-inline-start: auto;
+  justify-content: flex-end;
 }
 
 .search-dup-pill {

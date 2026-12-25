@@ -752,7 +752,8 @@
                 ? it.thumbnail_url
                 : "";
             const details = isQueued ? "" : `<button type="button" class="secondary sm" data-search-details="${esc(tok)}" aria-label="${esc(I18N.t("Details"))} · ${esc(it.title)}">${esc(I18N.t("Details"))}</button>`;
-            const titleBody = `<span class="search-title-wrap"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}${details}${isQueued ? "" : `<button type="button" class="secondary sm" data-search-nfo="${esc(tok)}" aria-label="NFO · ${esc(it.title)}">NFO</button>`}</span>`;
+            const actions = isQueued ? "" : `<span class="search-title-actions">${details}<button type="button" class="secondary sm" data-search-nfo="${esc(tok)}" aria-label="NFO · ${esc(it.title)}">NFO</button></span>`;
+            const titleBody = `<span class="search-title-wrap"><span class="search-title-label"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}</span>${actions}</span>`;
             const titleCell = thumb
               ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" role="button" tabindex="0" alt="${esc(it.title)}" aria-label="${esc(I18N.t("View image"))} · ${esc(it.title)}" />${titleBody}</div>`
               : titleBody;
