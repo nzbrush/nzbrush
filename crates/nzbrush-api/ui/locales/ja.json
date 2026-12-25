@@ -300,6 +300,7 @@
   "Clear Key": "キーのクリア",
   "Web Account Sign-In": "Webアカウントログイン",
   "Username": "ユーザ名",
+  "Show plaintext": "平文で表示",
   "Password": "パスワード",
   "Sign In with Web Session": "Webセッションでログイン",
   "Sign-in failed": "認証失敗",

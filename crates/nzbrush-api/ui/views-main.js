@@ -528,11 +528,12 @@
       if (!ed) {
         return `<div class="inline-pw-bar"><button type="button" class="secondary sm inline-pw-open" ${actAttr}="inline-pw" data-id="${esc(id)}">${esc(openLabel)}</button></div>`;
       }
-      return `<div class="inline-pw-form" data-pw-scope="${esc(scope)}" data-id="${esc(id)}"><div class="inline-pw-row"><input type="password" class="inline-pw-input sm" data-pw-input="${esc(pwKey)}" autocomplete="new-password" aria-label="${esc(I18N.t("Archive password"))}" placeholder="${esc(I18N.t("Archive password"))}" value="${esc(ed.draft)}" ${ed.busy ? "disabled" : ""} /><button type="button" class="primary sm" data-pw-act="submit" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(submitLabel)}</button><button type="button" class="secondary sm" data-pw-act="cancel" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(I18N.t("cancel"))}</button></div>${ed.error ? `<div class="field-error" role="alert">${esc(ed.error)}</div>` : ""}</div>`;
+      return `<div class="inline-pw-form" data-pw-scope="${esc(scope)}" data-id="${esc(id)}"><div class="inline-pw-row">${APP.secretControl(`<input type="password" spellcheck="false" autocapitalize="off" autocorrect="off" class="inline-pw-input sm" data-pw-input="${esc(pwKey)}" autocomplete="new-password" aria-label="${esc(I18N.t("Archive password"))}" placeholder="${esc(I18N.t("Archive password"))}" value="${esc(ed.draft)}" ${ed.busy ? "disabled" : ""} />`, I18N.t("Archive password"))}<button type="button" class="primary sm" data-pw-act="submit" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(submitLabel)}</button><button type="button" class="secondary sm" data-pw-act="cancel" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(I18N.t("cancel"))}</button></div>${ed.error ? `<div class="field-error" role="alert">${esc(ed.error)}</div>` : ""}</div>`;
     }
 
     function captureSelection(tbody) {
-      const ae = document.activeElement;
+      const toggle = document.activeElement?.matches?.(".secret-toggle");
+      const ae = toggle ? document.activeElement.previousElementSibling : document.activeElement;
       if (!ae || !ae.dataset || !ae.dataset.pwInput) return null;
       const pwKey = String(ae.dataset.pwInput);
       if (!pwKey.startsWith(scopePrefix)) return null;
@@ -543,18 +544,20 @@
         start = ae.selectionStart;
         end = ae.selectionEnd;
       } catch {}
-      return { pwKey, start, end };
+      return { pwKey, start, end, toggle, visible: ae.type === "text" };
     }
 
     function restoreSelection(tbody, saved) {
       if (!saved || !tbody || typeof tbody.querySelector !== "function") return;
       const el = tbody.querySelector(`input[data-pw-input="${cssEsc(saved.pwKey)}"]`);
       if (!el || !el.dataset || el.dataset.pwInput !== saved.pwKey) return;
+      if (saved.visible) APP.setSecretVisible(el, true);
+      const target = saved.toggle ? el.nextElementSibling : el;
       try {
-        el.focus({ preventScroll: true });
+        target.focus({ preventScroll: true });
       } catch {
         try {
-          el.focus();
+          target.focus();
         } catch {}
       }
       if (typeof saved.start === "number" && typeof saved.end === "number" && typeof el.setSelectionRange === "function") {

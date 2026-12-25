@@ -49,7 +49,7 @@
           <summary><span>${esc(I18N.t("Job options"))}</span> <span class="muted" id="add-options-summary"></span></summary>
           <div class="grid-3">
             <label class="field"><span>${esc(I18N.t("Job name"))}</span><input id="add-name" type="text" placeholder="${esc(I18N.t("From the file name"))}" /></label>
-            <label class="field"><span>${esc(I18N.t("Archive password"))}</span><input id="add-pw" type="password" placeholder="${esc(I18N.t("Optional"))}" autocomplete="new-password" /></label>
+            ${APP.uiField({ id: "add-pw", type: "password", autocomplete: "new-password", label: I18N.t("Archive password"), placeholder: I18N.t("Optional") })}
             <label class="field"><span>${esc(I18N.t("Category"))}</span><select id="add-cat"></select></label>
             ${uiSelect({ id: "add-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, I18N.t("Default")] }) })}
             ${uiSelect({ id: "add-pp", label: I18N.t("postProcessing"), optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, I18N.t("Default (inherit)")] }) })}
@@ -867,7 +867,7 @@
                      <label class="field"><span>${esc(I18N.t("Port"))}</span><input id="wiz-port" type="number" value="563" min="1" max="65535" required /></label>
                      <label class="field"><span>${esc(I18N.t("Connections"))}</span><input id="wiz-conns" type="number" value="8" min="1" max="100" required /></label>
                      <label class="field"><span>${esc(I18N.t("Username"))}</span><input id="wiz-user" type="text" /></label>
-                     <label class="field"><span>${esc(I18N.t("Password"))}</span><input id="wiz-pass" type="password" /></label>
+                     ${APP.uiField({ id: "wiz-pass", type: "password", autocomplete: "new-password", label: I18N.t("Password") })}
                      <label class="field"><span>TLS</span><select id="wiz-ssl"><option value="1">${esc(I18N.t("Enabled (TLS)"))}</option><option value="0">${esc(I18N.t("Plain"))}</option></select></label>
                      <label class="field"><span>${esc(I18N.t("Cert Verification"))}</span><select id="wiz-verify"><option value="2">${esc(I18N.t("Medium (Chain + Hostname)"))}</option><option value="3">${esc(I18N.t("Strict"))}</option><option value="1">${esc(I18N.t("Minimal"))}</option><option value="0">${esc(I18N.t("Disabled"))}</option></select></label>
                    </div>

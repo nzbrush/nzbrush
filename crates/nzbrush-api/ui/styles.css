@@ -1505,10 +1505,47 @@ td.col-actions {
   max-width: 100%;
 }
 
-.inline-pw-input {
+.secret-control {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+.secret-control > input:is([type="password"], [type="text"]) {
+  width: 100%;
+  min-width: 0;
+  padding-inline-end: 2.8rem;
+}
+.secret-control > input::-ms-reveal { display: none; }
+.secret-control > input:disabled + button { display: none; }
+button.plain.secret-toggle {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: .15rem;
+  margin-block: auto;
+  height: calc(100% - 6px);
+  width: 2.4rem;
+  min-height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+button.secret-toggle .icon { width: 18px; height: 18px; pointer-events: none; }
+button.secret-toggle:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  color: var(--text);
+  background: var(--accent-soft);
+  outline-offset: -2px;
+}
+.inline-pw-row > .secret-control {
   flex: 1 1 11rem;
   min-width: 0;
   max-width: 20rem;
+}
+.inline-pw-input {
   min-height: var(--btn-sm-h);
   padding: 0.25rem 0.55rem;
   font-size: 0.82rem;
@@ -3135,7 +3172,7 @@ pre.log-box {
     #queue-body td.q-extra-col { grid-column: 1 / -1; grid-row: 5; }
   }
 
-  .inline-pw-input {
+  .inline-pw-row > .secret-control {
     min-height: 40px;
     max-width: 100%;
     flex: 1 1 10rem;
@@ -4067,7 +4104,7 @@ body:has(.image-overlay) { overflow: hidden; }
     width: 100%;
   }
 
-  .inline-pw-input {
+  .inline-pw-row > .secret-control {
     flex: 1 1 100%;
     width: 100%;
     max-width: 100%;
@@ -4403,7 +4440,7 @@ body:has(.image-overlay) { overflow: hidden; }
 /* Error text grows downwards without moving the other controls in a row. */
 .tls-grid:has(.config-field-error) { align-items: start; }
 /* Match the line box of the shared select trigger. */
-.tls-grid :is(label, div).field > input { line-height: 1.25; }
+.tls-grid :is(label, div).field input { line-height: 1.25; }
 #tls-credentials { display: contents; }
 #tls-dns-note {
   grid-column: 1 / -1;

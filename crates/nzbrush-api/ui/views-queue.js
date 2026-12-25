@@ -557,7 +557,7 @@
     wrap.className = "stack";
     wrap.innerHTML = `
       ${uiField({ id: "edit-job-name", label: I18N.t("Job Name"), value: slot.filename })}
-      ${uiField({ id: "edit-job-pw", label: I18N.t("Archive Password"), value: slot.password || "", placeholder: I18N.t("Leave empty for none") })}
+      ${uiField({ id: "edit-job-pw", type: "password", autocomplete: "new-password", label: I18N.t("Archive Password"), value: slot.password || "", placeholder: I18N.t("Leave empty for none") })}
       <div class="grid-2">
         ${uiSelect({ id: "edit-job-cat", label: I18N.t("Category"), options: st.cats, selected: slot.cat })}
         ${uiSelect({ id: "edit-job-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: slot.priority, withCode: false, matchLabel: true }) })}

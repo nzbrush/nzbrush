@@ -61,7 +61,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
     message.className = "field-error config-field-error";
     message.textContent = text;
     // Keep compact input/button rows intact when a message appears.
-    const row = target.closest(".add-url-row, .search-controls");
+    const row = target.closest(".add-url-row, .search-controls, .secret-control");
     (row || target).after(message);
     target.setAttribute("aria-invalid", "true");
     target.setAttribute("aria-describedby", [target.getAttribute("aria-describedby"), message.id].filter(Boolean).join(" "));

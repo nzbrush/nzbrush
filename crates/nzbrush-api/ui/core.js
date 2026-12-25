@@ -1270,12 +1270,61 @@
     return uiOptions(opts, selected);
   }
 
-  function labeledField({ id, label = "", labelHtml = "", style, help }, input) {
+  function secretControl(input, label) {
+    const action = label ? tr("Show plaintext") + " · " + label : tr("Show plaintext");
+    return `<div class="secret-control">${input}<button type="button" class="plain secret-toggle" aria-label="${esc(action)}" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg></button></div>`;
+  }
+
+  function setSecretVisible(input, visible) {
+    if ((input.type === "text") === visible) return;
+    const button = input.nextElementSibling;
+    input.type = visible ? "text" : "password";
+    button.setAttribute("aria-pressed", String(visible));
+    button.querySelector("use").setAttribute("href", visible ? "#i-eye-off" : "#i-eye");
+  }
+
+  document.addEventListener("click", event => {
+    const button = event.target.closest?.("button.secret-toggle");
+    if (!button) return;
+    const input = button.previousElementSibling;
+    if (input.disabled) return;
+    const { selectionStart, selectionEnd, selectionDirection } = input;
+    setSecretVisible(input, input.type === "password");
+    if (event.detail) input.focus({ preventScroll: true });
+    input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+  });
+
+  document.addEventListener("pointerdown", event => {
+    const control = document.activeElement?.closest?.(".secret-control");
+    if (control && !control.contains(event.target)) setSecretVisible(control.firstElementChild, false);
+  }, true);
+  document.addEventListener("focusout", event => {
+    const control = event.target.closest?.(".secret-control");
+    if (control && event.relatedTarget && !control.contains(event.relatedTarget)) {
+      setSecretVisible(control.firstElementChild, false);
+    }
+  });
+
+  function maskSecrets(root) {
+    for (const input of root.querySelectorAll('.secret-control > input[type="text"]')) setSecretVisible(input, false);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) maskSecrets(document);
+  });
+  document.addEventListener("reset", event => maskSecrets(event.target));
+  window.addEventListener("pagehide", () => maskSecrets(document));
+  window.addEventListener("blur", () => maskSecrets(document));
+
+  function labeledField({ id, label = "", labelHtml = "", style, help, type }, input) {
     const lblStyle = style ? ` style="${esc(style)}"` : "";
     const spanHtml = `<span>${labelHtml || esc(label)}</span>`;
+    if (type === "password") input = secretControl(input, label);
     if (help && id) {
       const button = `<button type="button" class="plain field-help" aria-label="${esc(label)} · ${esc(tr("Help"))}" title="${esc(help)}"><span aria-hidden="true">i</span></button>`;
       return `<div class="field"${lblStyle}><span class="field-heading"><label for="${esc(id)}">${labelHtml || esc(label)}</label>${button}</span>${input}</div>`;
+    }
+    if (type === "password" && id) {
+      return `<div class="field"${lblStyle}><span><label for="${esc(id)}">${labelHtml || esc(label)}</label></span>${input}</div>`;
     }
     return `<label class="field"${lblStyle}>${spanHtml}${input}</label>`;
   }
@@ -1313,6 +1362,7 @@
     attrs.splice(id ? 1 : 0, 0, `type="${esc(type)}"`);
     if (min !== undefined) attrs.push(`min="${esc(min)}"`);
     if (max !== undefined) attrs.push(`max="${esc(max)}"`);
+    if (type === "password") attrs.push('spellcheck="false" autocapitalize="off" autocorrect="off"');
     if (autocomplete) attrs.push(`autocomplete="${esc(autocomplete)}"`);
     if (accept) attrs.push(`accept="${esc(accept)}"`);
     if (multiple) attrs.push("multiple");
@@ -1501,6 +1551,7 @@
   function formSaved(form) {
     state.dirtyForms.delete(form);
     if (!baselines.has(form)) return;
+    maskSecrets(form);
     for (const field of form.querySelectorAll('input[type="password"]')) field.value = "";
     baselines.get(form)();
   }
@@ -2984,6 +3035,8 @@
     ppOptions,
     tlsVerifyOptions,
     uiField,
+    secretControl,
+    setSecretVisible,
     uiSelect,
     uiCheck,
     collectFormEntries,

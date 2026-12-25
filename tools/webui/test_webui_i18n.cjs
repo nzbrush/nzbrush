@@ -2622,7 +2622,7 @@ function trackDraft(harness, id) {
   const app = harness.window.NZB_APP;
   const form = harness.getEl(id);
   const field = harness.getEl(id + "-input");
-  form.querySelectorAll = (selector) => selector.includes("password") ? [] : [field];
+  form.querySelectorAll = (selector) => selector === "input, select, textarea" ? [field] : [];
   app.trackConfigForms({ querySelectorAll: () => [form] });
   field.value = "draft";
   form.dispatch("input");
@@ -3207,4 +3207,35 @@ test("queue removal limits file deletion to jobs that needed a choice at preview
   modal = null;
   await confirm(["a"], ["movie"]);
   assert.equal(modal, null);
+});
+
+test("credential controls mask on leaving the page and clear even when revealed on save", () => {
+  const h = createWebUiHarness();
+  const app = h.window.NZB_APP;
+  const html = app.uiField({ id: "key", type: "password", label: "API Key" });
+  assert.match(html, /<label for="key">API Key<\/label>/);
+  assert.match(html, /<button type="button" class="plain secret-toggle".*aria-pressed="false"/);
+  assert.doesNotMatch(app.uiField({ id: "username" }), /secret-toggle/);
+  const { form, field } = trackDraft(h, "secret-form");
+  const attrs = {};
+  field.type = "password";
+  field.value = " a b ";
+  field.nextElementSibling = {
+    setAttribute(k, v) { attrs[k] = v; },
+    querySelector() { return this; },
+  };
+  h.document.querySelectorAll = form.querySelectorAll = selector =>
+    selector === "input, select, textarea" || selector.includes('type="' + field.type + '"') ? [field] : [];
+  app.setSecretVisible(field, true);
+  assert.equal(field.type, "text");
+  assert.equal(attrs["aria-pressed"], "true");
+  assert.equal(attrs.href, "#i-eye-off");
+  h.fireWindow("pagehide");
+  assert.equal(field.type, "password");
+  assert.equal(field.value, " a b ");
+  assert.equal(attrs["aria-pressed"], "false");
+  app.setSecretVisible(field, true);
+  app.formSaved(form);
+  assert.equal(field.type, "password");
+  assert.equal(field.value, "");
 });
