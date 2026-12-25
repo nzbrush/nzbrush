@@ -1714,9 +1714,13 @@ test("queue smooths speed and ETA separately and discards obsolete baselines", a
   assert.equal(q.slots[0].rate.bps, q.rate.bps);
   assert.equal(q.bytespersec, 12345);
   assert.equal((await sample(4010, 6200)).rate.bps, q.rate.bps);
-  for (let ms = 6000; ms <= 24000; ms += 2000) await sample(ms, 6200);
-  assert.equal(app.state.queue.rate.bps, 0);
-  assert.equal(app.state.queue.rate.etaBps, 10);
+  await sample(6000, 6200);
+  const slowing = await sample(8000, 6200);
+  // The five-second window starts at 3s, interpolated to 4000 bytes.
+  assert.equal(slowing.rate.etaBps, 440);
+  assert.equal(slowing.slots[0].rate.etaBps, 440);
+  assert.equal((await sample(9000, 6200)).rate.bps, 0);
+  assert.equal((await sample(11000, 6200)).rate.etaBps, 0);
   assert.equal((await sample(26000, 8200, "b")).rate.bps, undefined);
   assert.equal((await sample(28000, 10200, "b", true)).rate, undefined);
   assert.equal((await sample(30000, 11200, "b")).slots[0].rate.bps, undefined);
