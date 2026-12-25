@@ -44,7 +44,7 @@ pub(crate) async fn lookup(
 ) -> Result<Vec<(String, String)>, LookupError> {
     let guard = LocalAbortGuard::new(Some(req.on_abort));
     let idx = req.idx;
-    let mut url = Url::parse(&idx.url).map_err(|_| LookupError::Unavailable)?;
+    let mut url = super::indexer_endpoint(&idx.url).map_err(|_| LookupError::Unavailable)?;
     let credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
     validate_credentialed_http_scheme(&url, credentials).map_err(|_| LookupError::Unavailable)?;
     {

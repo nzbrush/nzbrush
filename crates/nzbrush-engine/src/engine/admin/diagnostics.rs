@@ -890,9 +890,29 @@ impl NzbEngine {
         idx: &IndexerConfig,
         trace: &mut crate::indexer::IndexerTestDiagnostics,
     ) -> std::result::Result<IndexerTestResult, String> {
-        *trace = crate::indexer::IndexerTestDiagnostics::default();
-        trace.stage = crate::indexer::TestStage::Quota;
+        let started = std::time::Instant::now();
         let cfg = self.config_snapshot();
+        *trace = crate::indexer::IndexerTestDiagnostics::default();
+        let caps = self.run_test_probe(&cfg, idx, trace).await?.caps;
+        // Reuse the original snapshot to enforce the same credential binding on
+        // both requests, but acquire an independent quota reservation for each.
+        *trace = crate::indexer::IndexerTestDiagnostics {
+            search_probe: true,
+            ..Default::default()
+        };
+        let mut result = self.run_test_probe(&cfg, idx, trace).await?;
+        result.caps = caps;
+        result.latency_ms = started.elapsed().as_millis() as u64;
+        Ok(result)
+    }
+
+    async fn run_test_probe(
+        &self,
+        cfg: &nzbrush_core::config::Config,
+        idx: &IndexerConfig,
+        trace: &mut crate::indexer::IndexerTestDiagnostics,
+    ) -> std::result::Result<IndexerTestResult, String> {
+        trace.stage = crate::indexer::TestStage::Quota;
         let saved_match = if !idx.id.is_empty() {
             cfg.indexers.iter().find(|saved| saved.id == idx.id)
         } else {
@@ -990,7 +1010,7 @@ impl NzbEngine {
             base_pre_send_check
         };
         crate::indexer::test_indexer_traced(
-            &cfg,
+            cfg,
             idx,
             Some(self.http_scheduler.as_ref()),
             Some(&self.shutdown_notify),

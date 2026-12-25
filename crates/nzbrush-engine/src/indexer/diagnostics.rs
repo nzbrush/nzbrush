@@ -12,6 +12,7 @@ const PREFIX: usize = 16 * 1024;
 pub struct Connection {
     user_agent: &'static str,
     path: &'static str,
+    final_path: Option<&'static str>,
     has_api_key: bool,
     route: &'static str,
     final_route: Option<&'static str>,
@@ -127,15 +128,20 @@ impl Connection {
         (safe(&self.preview.headers), safe(&self.preview.excerpts))
     }
 
+    fn safe_path(url: &Url) -> &'static str {
+        match url.path() {
+            "/" => "/",
+            "/api" => "/api",
+            "/api/" => "/api/",
+            _ => "custom",
+        }
+    }
+
     pub(super) fn new(url: &Url, proxy: &ProxyConfig) -> Self {
         Self {
             user_agent: FIXED_USER_AGENT,
-            path: match url.path() {
-                "/" => "/",
-                "/api" => "/api",
-                "/api/" => "/api/",
-                _ => "custom",
-            },
+            path: Self::safe_path(url),
+            final_path: None,
             has_api_key: url
                 .query_pairs()
                 .any(|(k, _)| k.eq_ignore_ascii_case("apikey")),
@@ -154,6 +160,9 @@ impl Connection {
         self.final_route = Some(route(&result.final_url, proxy));
         self.redirects = Some(result.redirect_count);
         self.path_changed = result.path_changed;
+        self.final_path = result
+            .path_changed
+            .then(|| Self::safe_path(&result.final_url));
         self.peer_family =
             result
                 .response

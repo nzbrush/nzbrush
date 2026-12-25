@@ -583,14 +583,15 @@ async fn test_search_cache_pagination_nocache_invalidation_errors_and_caps_detec
     );
     fail_search.store(false, Ordering::SeqCst);
 
-    // 5. mode=test_indexer returns parsed Newznab caps without extra outbound calls and scrubs secrets.
+    // 5. mode=test_indexer returns parsed Newznab caps alongside one search probe and scrubs secrets.
     let caps_before = caps_hits.load(Ordering::SeqCst);
     let search_before = search_hits.load(Ordering::SeqCst);
     let test_resp = api
         .post_form_json("mode=test_indexer", &[("name", "cache-idx")])
         .await;
     assert_eq!(test_resp["status"], true, "test_resp={test_resp}");
-    assert_eq!(test_resp["diagnostics"]["stage"], "caps");
+    assert_eq!(test_resp["diagnostics"]["stage"], "feed");
+    assert_eq!(test_resp["diagnostics"]["search_probe"], true);
     assert_eq!(test_resp["diagnostics"]["http_status"], 200);
     assert!(test_resp["diagnostics"]["decoded_bytes"].as_u64().unwrap() > 0);
     assert_eq!(
@@ -600,8 +601,8 @@ async fn test_search_cache_pagination_nocache_invalidation_errors_and_caps_detec
     );
     assert_eq!(
         search_hits.load(Ordering::SeqCst),
-        search_before,
-        "test_indexer must make 0 extra search requests"
+        search_before + 1,
+        "test_indexer must make exactly one search probe"
     );
     assert!(
         !test_resp.to_string().contains(CACHE_KEY_2),
@@ -1176,6 +1177,13 @@ async fn test_indexer_caps_caching_refresh_test_warming_auth_and_structured_sear
         3,
         "test_indexer must warm IndexerCapsCache"
     );
+
+    assert_eq!(search_hits.swap(0, Ordering::SeqCst), 1);
+    let probe = recorded_queries.lock().pop().unwrap();
+    assert_eq!(probe["t"], "search");
+    assert_eq!(probe["limit"], "1");
+    assert_eq!(probe["o"], "xml");
+    assert!(!probe.contains_key("q"));
 
     // 6. Structured tvsearch & movie queries + invalid ID 400 validation.
     for bad in [

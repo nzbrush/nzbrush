@@ -1487,7 +1487,7 @@
   "Effective limit": "实际上限",
   "Storage type": "存储介质",
   "Fixed depth": "固定深度",
-  "Enter the full API URL. NZBrush does not append /api.": "请填写完整的 API 地址，NZBrush 不会自动补上 /api。",
+  "Domain only? NZBrush adds /api. Custom paths stay unchanged. Testing sends up to two requests.": "只填域名时自动补上 /api，自定义路径保持不变。测试最多发送两次请求。",
   "Received an HTML page. Check the API URL and access restrictions.": "收到的是 HTML 网页。请检查 API 地址和访问限制。",
   "Invalid XML response. Check the API URL.": "返回的 XML 无效，请检查 API 地址。",
   "Possible browser verification": "疑似浏览器验证页",

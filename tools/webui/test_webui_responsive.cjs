@@ -948,12 +948,13 @@ test("views-config.js renders responsive cards with data-labels across config se
     assert.equal(params.response_preview, "1");
     assert.equal(opts.method, "POST");
     return { ok: false, data: {
-      diagnostics: { http_status: 403, connection: { path: "/", route: "direct" } },
+      diagnostics: { search_probe: true, http_status: 403, connection: { path: "/api", route: "direct" } },
       response_preview: { headers: ["CF-Ray: 1234567890abcdef-SIN"], excerpts: ["Access denied <img>"] },
     } };
   };
   await testClick("#btn-idx-test-draft");
   assert.match(output.innerHTML, /<details class="disclosure response-preview">/);
+  assert.match(output.innerHTML, /GET · \/api · t=search&amp;limit=1&amp;o=xml/);
   assert.match(output.innerHTML, /CF-Ray: 1234567890abcdef-SIN/);
   assert.match(output.innerHTML, /Access denied &lt;img&gt;/);
   cooldowns.shift()();

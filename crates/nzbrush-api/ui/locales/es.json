@@ -1487,7 +1487,7 @@
   "Effective limit": "Límite efectivo",
   "Storage type": "Tipo de almacenamiento",
   "Fixed depth": "Profundidad fija",
-  "Enter the full API URL. NZBrush does not append /api.": "Introduce la URL completa de la API. NZBrush no añade /api.",
+  "Domain only? NZBrush adds /api. Custom paths stay unchanged. Testing sends up to two requests.": "Si solo indicas el dominio, se añade /api. Se conservan las rutas personalizadas. La prueba envía hasta dos solicitudes.",
   "Received an HTML page. Check the API URL and access restrictions.": "Se recibió una página HTML. Comprueba la URL de la API y las restricciones de acceso.",
   "Invalid XML response. Check the API URL.": "Respuesta XML no válida. Comprueba la URL de la API.",
   "Possible browser verification": "Posible verificación del navegador",

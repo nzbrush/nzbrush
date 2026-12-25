@@ -1487,7 +1487,7 @@
   "Effective limit": "ขีดจำกัดที่ใช้จริง",
   "Storage type": "ประเภทที่จัดเก็บ",
   "Fixed depth": "ความลึกคงที่",
-  "Enter the full API URL. NZBrush does not append /api.": "ป้อน URL ของ API ให้ครบถ้วน NZBrush จะไม่เติม /api ให้โดยอัตโนมัติ",
+  "Domain only? NZBrush adds /api. Custom paths stay unchanged. Testing sends up to two requests.": "หากระบุเฉพาะโดเมน ระบบจะเพิ่ม /api โดยคงเส้นทางที่กำหนดเองไว้ การทดสอบจะส่งคำขอไม่เกินสองครั้ง",
   "Received an HTML page. Check the API URL and access restrictions.": "ได้รับหน้า HTML โปรดตรวจสอบ URL ของ API และข้อจำกัดการเข้าถึง",
   "Invalid XML response. Check the API URL.": "การตอบกลับ XML ไม่ถูกต้อง โปรดตรวจสอบ URL ของ API",
   "Possible browser verification": "อาจมีการตรวจสอบเบราว์เซอร์",

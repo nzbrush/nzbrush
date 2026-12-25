@@ -145,9 +145,9 @@ async fn test_indexer_five_row_save_and_test_matrix_with_two_listeners() {
         let test_res = api.post_form_json("mode=test_indexer", &key_params).await;
         assert_eq!(test_res["status"], true);
         let reqs_a = srv_a.recorded();
-        assert_eq!(reqs_a.len(), 1);
+        assert_eq!(reqs_a.len(), 2);
         assert!(
-            reqs_a[0].contains(FAKE_KEY_A),
+            reqs_a.iter().all(|r| r.contains(FAKE_KEY_A)),
             "same-URL test must send bound key A: {reqs_a:?}"
         );
 
@@ -177,9 +177,11 @@ async fn test_indexer_five_row_save_and_test_matrix_with_two_listeners() {
             .await;
         assert_eq!(draft_res["status"], true);
         let reqs_b = srv_b.recorded();
-        assert_eq!(reqs_b.len(), 1);
+        assert_eq!(reqs_b.len(), 2);
         assert!(
-            !reqs_b[0].contains(FAKE_KEY_A) && !reqs_b[0].contains("apikey="),
+            reqs_b
+                .iter()
+                .all(|r| !r.contains(FAKE_KEY_A) && !r.contains("apikey=")),
             "Row 2 draft test leaked key to B: {reqs_b:?}"
         );
         // Saved config untouched after draft test
@@ -282,8 +284,8 @@ async fn test_indexer_five_row_save_and_test_matrix_with_two_listeners() {
         .await;
     assert_eq!(draft_r4["status"], true);
     let reqs_b = srv_b.recorded();
-    assert_eq!(reqs_b.len(), 1);
-    assert!(reqs_b[0].contains(FAKE_KEY_B));
+    assert_eq!(reqs_b.len(), 2);
+    assert!(reqs_b.iter().all(|r| r.contains(FAKE_KEY_B)));
     assert!(!reqs_b[0].contains(FAKE_KEY_A));
     assert_eq!(api.engine.config_snapshot().indexers[0].url, url_a);
     assert_eq!(api.engine.config_snapshot().indexers[0].api_key, FAKE_KEY_A);
@@ -318,8 +320,10 @@ async fn test_indexer_five_row_save_and_test_matrix_with_two_listeners() {
         .await;
     assert_eq!(draft_r5["status"], true);
     let reqs_b = srv_b.recorded();
-    assert_eq!(reqs_b.len(), 1);
-    assert!(!reqs_b[0].contains(FAKE_KEY_B) && !reqs_b[0].contains("apikey="));
+    assert_eq!(reqs_b.len(), 2);
+    assert!(reqs_b
+        .iter()
+        .all(|r| !r.contains(FAKE_KEY_B) && !r.contains("apikey=")));
     assert_eq!(api.engine.config_snapshot().indexers[0].api_key, FAKE_KEY_B);
 
     //   - Save clears key on same URL and bumps version.
@@ -1347,4 +1351,52 @@ async fn test_indexer_rename_preserves_identity_and_rejects_conflicts() {
             .status(),
         409
     );
+}
+
+#[tokio::test]
+async fn indexer_probe_resolves_paths_and_enforces_quota_between_requests() {
+    let srv = MockIndexerServer::spawn("probe").await;
+    let api = TestApiHarness::new(false).await;
+    for (suffix, path) in [
+        ("", "/api"),
+        ("/", "/api"),
+        ("/api", "/api"),
+        ("/custom/", "/custom/"),
+    ] {
+        srv.clear_recorded();
+        let url = srv.url(suffix);
+        let result = api
+            .post_form_json(
+                "mode=test_indexer",
+                &[("name", "probe"), ("url", &url), ("api_key", FAKE_KEY_A)],
+            )
+            .await;
+        assert_eq!(result["status"], true, "{result}");
+        let requests = srv.recorded();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with(&format!("{path}?t=caps&")));
+        assert!(requests[1].starts_with(&format!("{path}?t=search&limit=1&o=xml&")));
+        assert!(requests.iter().all(|r| r.contains(FAKE_KEY_A)));
+    }
+    srv.clear_recorded();
+    let saved = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "probe"),
+                ("url", &srv.base_url),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "1"),
+                ("api_limit_window_hours", "24"),
+            ],
+        )
+        .await;
+    assert_eq!(saved["status"], true);
+    let result = api
+        .post_form_json("mode=test_indexer", &[("name", "probe")])
+        .await;
+    assert_eq!(result["status"], false);
+    assert_eq!(result["diagnostics"]["stage"], "quota");
+    assert_eq!(result["diagnostics"]["search_probe"], true);
+    assert_eq!(srv.recorded(), ["/api?t=caps"]);
 }

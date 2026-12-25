@@ -315,7 +315,7 @@
   function indexerTestFailure(r) {
     const d = r.data?.diagnostics;
     if (!d) return r.error;
-    const parts = ["t=caps"];
+    const parts = [d.search_probe ? "t=search" : "t=caps"];
     if (d.http_status != null) parts.push(`HTTP ${d.http_status}`);
     if (d.api_code != null) parts.push(`Newznab ${d.api_code}`);
     if (d.decoded_bytes != null) parts.push(`${d.decoded_bytes} B`);
@@ -327,18 +327,30 @@
     else if (hint === "denied" || d.http_status === 403) parts.push(I18N.t("Access denied by the server"));
     else if (d.stage === "html" || hint === "html") parts.push(I18N.t("Received an HTML page. Check the API URL and access restrictions."));
     else if (d.stage === "parse") parts.push(I18N.t("Invalid XML response. Check the API URL."));
-    else if (d.http_status === 404) parts.push(I18N.t("Enter the full API URL. NZBrush does not append /api."));
+    else if (d.http_status === 404) parts.push(I18N.t("Domain only? NZBrush adds /api. Custom paths stay unchanged. Testing sends up to two requests."));
     else parts.push(r.error);
     return parts.join(" · ");
   }
 
-  function indexerConnectionDetails(data) {
+  function indexerTestPath(data, input) {
+    const c = data?.diagnostics?.connection;
+    if (!c) return "";
+    let path = c.path;
+    // Only display custom paths already visible in the form, never a server-supplied token.
+    if (path === "custom") {
+      try { path = new URL(input).pathname; } catch { path = I18N.t("Custom"); }
+    }
+    return c.final_path ? path + " → " + (c.final_path === "custom" ? I18N.t("Custom") : c.final_path) : path;
+  }
+
+  function indexerConnectionDetails(data, input) {
     const c = data?.diagnostics?.connection;
     if (!c) return "";
     const route = value => value === "direct" ? I18N.t("Direct") : value;
-    const path = c.path === "custom" ? I18N.t("Custom") : c.path;
+    const path = indexerTestPath(data, input);
+    const query = data.diagnostics.search_probe ? "t=search&limit=1&o=xml" : "t=caps";
     const lines = [
-      `GET · ${path} · t=caps${c.has_api_key ? " · apikey=•••" : ""}`,
+      `GET · ${path} · ${query}${c.has_api_key ? " · apikey=•••" : ""}`,
       `User-Agent · ${c.user_agent}`,
       [route(c.route), c.final_route && c.final_route !== c.route ? "→ " + route(c.final_route) : "", c.peer_family, c.server_hint].filter(Boolean).join(" · "),
     ];
@@ -501,7 +513,7 @@
             ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), value: editing ? editing.url : "", example: "https://indexer.example/api", required: true })}
             ${uiField({ id: "idx-key", type: "password", autocomplete: "new-password", label: keyLabel, value: "", placeholder: editingKeyConfigured ? I18N.t("Configured — leave blank to keep") : I18N.t("Optional API key") })}
           </div>
-          <p class="muted" id="idx-url-hint">${esc(I18N.t("Enter the full API URL. NZBrush does not append /api."))}</p>
+          <p class="muted" id="idx-url-hint">${esc(I18N.t("Domain only? NZBrush adds /api. Custom paths stay unchanged. Testing sends up to two requests."))}</p>
           <div id="idx-url-change-banner" aria-live="polite" hidden></div>
           <div class="row">
             ${uiCheck({ id: "idx-en", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
@@ -755,6 +767,7 @@
           if (nameInUse()) return;
           const out = document.getElementById("idx-test-out");
           out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing indexer draft (configuration will NOT be modified)..."))}</span></div>`;
+          const testedUrl = urlInput?.value;
           const r = await APP.apiRequest("test_indexer", { ...buildIndexerParams(), response_preview: "1" }, { method: "POST" });
           if (r.stale || !out.isConnected) return;
           if (!r.ok && r.httpStatus === 409) {
@@ -766,7 +779,7 @@
             out.innerHTML = r.ok
               ? `<div class="banner ok" role="status"><span>${esc(indexerTestSummary(r.data))} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
               : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(indexerTestFailure(r))} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
-            const details = indexerConnectionDetails(r.data);
+            const details = indexerConnectionDetails(r.data, testedUrl);
             if (details) out.insertAdjacentHTML("beforeend", `<div class="banner info"><div>${details}</div></div>`);
           }
         }),
@@ -775,15 +788,16 @@
         selector: "[data-idx-test]",
         onClick: (btn) => runIndexerTest(btn, async () => {
           const name = btn.dataset.idxTest;
+          const testedUrl = idxs.find(i => i.name === name)?.url;
           const r = await APP.apiRequest("test_indexer", { name, response_preview: "1" }, { method: "POST" });
           if (r.stale || !btn.isConnected) return;
-          if (r.ok) return APP.showToast(`${name} · ${indexerTestSummary(r.data)}`, "ok");
+          if (r.ok) return APP.showToast([name, indexerTestPath(r.data, testedUrl), indexerTestSummary(r.data)].filter(Boolean).join(" · "), "ok");
           const message = indexerTestFailure(r);
           if (document.getElementById("active-modal-backdrop") || !btn.getClientRects().length) {
             return APP.showToast(message, "danger", true);
           }
           const body = document.createElement("div");
-          const details = indexerConnectionDetails(r.data);
+          const details = indexerConnectionDetails(r.data, testedUrl);
           body.innerHTML = `<div class="banner danger"><div>${esc(message)}</div></div>`
             + (details ? `<div class="banner info"><div>${details}</div></div>` : "");
           APP.openModal({ title: `${I18N.t("Test failed")} · ${name}`, bodyEl: body,

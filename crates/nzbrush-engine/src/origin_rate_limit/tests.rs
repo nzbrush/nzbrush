@@ -606,8 +606,14 @@ async fn retry_after_429_and_exp_backoff_share_cooldown_without_stalling_other_o
     // 4. Advance past HTTP-date cooldown, recover with 200 (resets streak), then test missing Retry-After exp backoff + jitter.
     *mode_a.lock() = "ok";
     clock.advance(Duration::from_secs(75));
-    let ok = engine.test_indexer_config(&cfg.indexers[0]).await.unwrap();
-    assert_eq!(ok.0, 1);
+    // The search probe must respect the same origin spacing after caps.
+    let (ok, ()) = tokio::join!(engine.test_indexer_config(&cfg.indexers[0]), async {
+        wait_for_pending_sleeps(&clock, 1).await;
+        assert_eq!(srv_a.hit_count(), 3);
+        clock.advance(Duration::from_secs(2));
+    });
+    assert_eq!(ok.unwrap().0, 1);
+    assert_eq!(srv_a.hit_count(), 4);
 
     // Missing Retry-After: streak 1 -> [2s, 2.5s], streak 2 -> [4s, 5s], streak 9 -> capped 300s.
     *mode_a.lock() = "429_missing";

@@ -98,6 +98,7 @@ pub enum TestStage {
 #[derive(Debug, Default, Serialize)]
 pub struct IndexerTestDiagnostics {
     pub stage: TestStage,
+    pub search_probe: bool,
     pub http_status: Option<u16>,
     pub decoded_bytes: Option<usize>,
     pub api_code: Option<u32>,
@@ -1098,6 +1099,15 @@ pub(crate) async fn search_with_progress(
     resp
 }
 
+// Resolve at request time so stored URLs and credential bindings remain unchanged.
+fn indexer_endpoint(raw: &str) -> Result<Url, url::ParseError> {
+    let mut url = Url::parse(raw)?;
+    if url.path() == "/" {
+        url.set_path("/api");
+    }
+    Ok(url)
+}
+
 /// Test a single indexer configuration without modifying saved config.
 pub async fn test_indexer(cfg: &Config, idx: &IndexerConfig) -> Result<(usize, u64), String> {
     test_indexer_scheduled(cfg, idx, None, None).await
@@ -1162,13 +1172,20 @@ pub(crate) async fn test_indexer_traced(
 ) -> Result<IndexerTestResult, String> {
     trace.stage = TestStage::Config;
     let started = std::time::Instant::now();
-    let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
+    let mut url = indexer_endpoint(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
     let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
     validate_credentialed_http_scheme(&url, has_credentials)
         .map_err(|e| redact_urls_in_text(&e.to_string()))?;
     {
         let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("t", "caps");
+        if trace.search_probe {
+            pairs
+                .append_pair("t", "search")
+                .append_pair("limit", "1")
+                .append_pair("o", "xml");
+        } else {
+            pairs.append_pair("t", "caps");
+        }
         if !idx.api_key.is_empty() {
             pairs.append_pair("apikey", &idx.api_key);
         }
@@ -1190,6 +1207,9 @@ pub(crate) async fn test_indexer_traced(
 
     trace.stage = TestStage::Parse;
     if let Some(caps) = parse_newznab_caps_xml(&body).map_err(|e| redact_urls_in_text(&e))? {
+        if trace.search_probe {
+            return Err("Expected a search feed, received capabilities".into());
+        }
         if let Some(p) = permit {
             p.finish_success();
         }
@@ -1430,7 +1450,7 @@ async fn query_single_indexer_scheduled(
     pre_send_check: Option<PreSendCheck>,
     guard: LocalAbortGuard,
 ) -> Result<(Vec<IndexerSearchItem>, Option<u64>), String> {
-    let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
+    let mut url = indexer_endpoint(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
     let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
     validate_credentialed_http_scheme(&url, has_credentials)
         .map_err(|e| redact_urls_in_text(&e.to_string()))?;
