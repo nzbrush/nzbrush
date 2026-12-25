@@ -751,8 +751,9 @@
               typeof it.thumbnail_url === "string" && thumbSchemeRe.test(it.thumbnail_url)
                 ? it.thumbnail_url
                 : "";
-            const details = isQueued ? "" : `<button type="button" class="secondary sm" data-search-details="${esc(tok)}" aria-label="${esc(I18N.t("Details"))} · ${esc(it.title)}">${esc(I18N.t("Details"))}</button>`;
-            const actions = isQueued ? "" : `<span class="search-title-actions">${details}<button type="button" class="secondary sm" data-search-nfo="${esc(tok)}" aria-label="NFO · ${esc(it.title)}">NFO</button></span>`;
+            const details = isQueued || !hasDetails(it) ? "" : `<button type="button" class="secondary sm" data-search-details="${esc(tok)}" aria-label="${esc(I18N.t("Details"))} · ${esc(it.title)}">${esc(I18N.t("Details"))}</button>`;
+            const nfo = isQueued || !canLookup(it, "nfo") ? "" : `<button type="button" class="secondary sm" data-search-nfo="${esc(tok)}" aria-label="NFO · ${esc(it.title)}">NFO</button>`;
+            const actions = details || nfo ? `<span class="search-title-actions">${details}${nfo}</span>` : "";
             const titleBody = `<span class="search-title-wrap"><span class="search-title-label"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}</span>${actions}</span>`;
             const titleCell = thumb
               ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" role="button" tabindex="0" alt="${esc(it.title)}" aria-label="${esc(I18N.t("View image"))} · ${esc(it.title)}" />${titleBody}</div>`
@@ -910,6 +911,48 @@
   // Keep the search summary available without spending quota. Only explicit
   // requests load metadata. Reopening a loaded section costs nothing.
   let releasePanel = null;
+  // Keep pending lookups, successful responses and explicit misses in memory only.
+  const releaseCache = new Map();
+  function lookupKey(item, kind) {
+    return [APP.getIdentitySeq(), item.metadata_key || item.download_token, kind].join(":");
+  }
+  function canLookup(item, kind) {
+    return item.metadata?.[kind] === true && !releaseCache.get(lookupKey(item, kind))?.missing;
+  }
+  function hasDetails(item) {
+    return item.metadata?.fields?.length > 0 || canLookup(item, "mediainfo");
+  }
+  function lookup(item, kind) {
+    const key = lookupKey(item, kind);
+    const cached = releaseCache.get(key);
+    if (cached) return cached.promise;
+    const entry = {};
+    entry.promise = APP.apiRequest("release_metadata", { download_token: item.download_token, kind }, { method: "POST" }).then(res => {
+      if (releaseCache.get(key) !== entry) return res;
+      if (!res.stale && res.data?.error === "metadata_missing") {
+        entry.missing = true;
+        const current = APP.state.searchData?.items?.find(row => lookupKey(row, kind) === key);
+        if (current && (kind === "nfo" || !hasDetails(current))) {
+          const attr = kind === "nfo" ? "data-search-nfo" : "data-search-details";
+          for (const button of document.querySelectorAll(`#search-body [${attr}]`)) {
+            if (button.getAttribute(attr) === current.download_token) button.remove();
+          }
+        }
+      } else if (res.stale || !res.ok || !(kind === "nfo" ? res.data?.nfo : res.data?.fields?.length)) {
+        releaseCache.delete(key);
+      }
+      return res;
+    });
+    if (releaseCache.size >= 24) releaseCache.delete(releaseCache.keys().next().value);
+    releaseCache.set(key, entry);
+    return entry.promise;
+  }
+  function lookupError(res) {
+    if (res.httpStatus === 429) return I18N.t("Quota reached");
+    if (res.data?.error === "expired_result") return I18N.t("Search again to refresh this result.");
+    if (res.data?.error === "metadata_missing") return I18N.t("No metadata available from this indexer.");
+    return I18N.t("Could not load this information. Try again later.");
+  }
   async function openNfo(item, triggerEl) {
     const identity = APP.getIdentitySeq();
     const panel = document.createElement("pre");
@@ -923,12 +966,9 @@
       onClose: () => { releasePanel = null; },
     });
     releasePanel = panel;
-    const res = await APP.apiRequest("release_metadata", { download_token:item.download_token, kind:"nfo" }, { method:"POST" });
+    const res = await lookup(item, "nfo");
     if (panel !== releasePanel || res.stale || identity !== APP.getIdentitySeq()) return;
-    panel.textContent = res.ok && res.data?.nfo ? res.data.nfo
-      : res.httpStatus === 429 ? I18N.t("Quota reached")
-      : res.data?.error === "expired_result" ? I18N.t("Search again to refresh this result.")
-      : I18N.t("No metadata available from this indexer.");
+    panel.textContent = res.ok && res.data?.nfo ? res.data.nfo : lookupError(res);
   }
 
   function openReleasePanel(item, triggerEl) {
@@ -940,11 +980,12 @@
     const summary = document.createElement("div");
     summary.className = "muted";
     summary.textContent = [item.indexer, item.category, I18N.formatBytes(item.size_bytes), I18N.formatTimestamp(item.pub_date)].filter(Boolean).join(" · ");
-    const hint = document.createElement("small");
-    hint.className = "muted";
-    hint.textContent = I18N.t("Each lookup uses one indexer API request.");
-    panel.append(name, summary, hint);
+    panel.append(name, summary);
     const labels = {
+      genre: I18N.t("Genre"), rating: I18N.t("Rating"), imdbrating: I18N.t("IMDb rating"),
+      group: I18N.t("Newsgroup"), codec: I18N.t("Codec"),
+      videocodec: I18N.t("Video codec"), audiocodec: I18N.t("Audio codec"),
+      season: I18N.t("Season"), episode: I18N.t("Episode"),
       title: I18N.t("Title"), category: I18N.t("Category"), language: I18N.t("Language"),
       size: I18N.t("Size"), pubdate: I18N.t("Published"), imdbid: "IMDb", tvdbid: "TVDB",
       tmdbid: "TMDB", codecid: "Codec ID", hdrformat: "HDR", displayaspectratio: "DAR",
@@ -964,37 +1005,50 @@
       grabs: I18N.t("Downloads"),
       type: I18N.t("Type"),
     };
-    for (const [kind, label] of [["details", I18N.t("Release details")], ["mediainfo", I18N.t("Media information")]]) {
+    function renderFields(rows) {
+      const fields = document.createElement("dl");
+      for (const [key, value] of rows) {
+        const term = document.createElement("dt");
+        term.textContent = labels[key] || key;
+        const description = document.createElement("dd");
+        description.textContent = value;
+        fields.append(term, description);
+      }
+      return fields;
+    }
+    if (item.metadata.fields?.length) {
+      const heading = document.createElement("strong");
+      heading.textContent = I18N.t("Release details");
+      panel.append(heading, renderFields(item.metadata.fields));
+    }
+    if (canLookup(item, "mediainfo")) {
       const section = document.createElement("details");
       const header = document.createElement("summary");
-      header.textContent = label;
+      header.textContent = I18N.t("Media information");
       const body = document.createElement("div");
       body.setAttribute("aria-live", "polite");
       section.append(header, body);
       panel.appendChild(section);
+      const hint = document.createElement("small");
+      if (!releaseCache.has(lookupKey(item, "mediainfo"))) {
+        hint.className = "muted";
+        hint.textContent = I18N.t("Loading media information uses one indexer API request.");
+        panel.appendChild(hint);
+      }
       let loaded = false;
       section.addEventListener("toggle", async () => {
         if (!section.open || loaded || panel !== releasePanel || identity !== APP.getIdentitySeq()) return;
         loaded = true;
+        hint.hidden = true;
         body.textContent = I18N.t("Loading...");
-        const res = await APP.apiRequest("release_metadata", { download_token: item.download_token, kind }, { method: "POST" });
+        const res = await lookup(item, "mediainfo");
         if (panel !== releasePanel || res.stale || identity !== APP.getIdentitySeq()) return;
         if (!res.ok || !res.data?.fields?.length) {
-          loaded = false;
-          body.textContent = res.httpStatus === 429 ? I18N.t("Quota reached")
-            : res.data?.error === "expired_result" ? I18N.t("Search again to refresh this result.")
-            : I18N.t("No metadata available from this indexer.");
+          loaded = res.data?.error === "metadata_missing";
+          body.textContent = lookupError(res);
           return;
         }
-        const fields = document.createElement("dl");
-        for (const [key, value] of res.data.fields) {
-          const term = document.createElement("dt");
-          term.textContent = labels[key] || key.charAt(0).toUpperCase() + key.slice(1);
-          const description = document.createElement("dd");
-          description.textContent = value;
-          fields.append(term, description);
-        }
-        body.replaceChildren(fields);
+        body.replaceChildren(renderFields(res.data.fields));
       });
     }
     APP.openModal({
@@ -1107,13 +1161,13 @@
       const nfo = ev.target.closest("button[data-search-nfo]");
       if (nfo) {
         const item = APP.state.searchData.items.find(it => it.download_token === nfo.dataset.searchNfo);
-        if (item) await openNfo(item, nfo);
+        if (item && canLookup(item, "nfo")) await openNfo(item, nfo);
         return;
       }
       const details = ev.target.closest("button[data-search-details]");
       if (details) {
         const item = APP.state.searchData.items.find(it => it.download_token === details.dataset.searchDetails);
-        if (item) openReleasePanel(item, details);
+        if (item && hasDetails(item)) openReleasePanel(item, details);
         return;
       }
       const btn = ev.target.closest("button[data-search-add]");
@@ -1142,6 +1196,7 @@
   }
 
   SHARED.registerReset(() => {
+    releaseCache.clear();
     if (releasePanel || document.querySelector(".image-overlay")) APP.closeModal(true);
     stopSearch();
     cancelled = false;

@@ -2863,7 +2863,7 @@ test("release metadata loads on demand without consuming the result or rendering
   const { window, document, getEl, fireDomReady } = createWebUiHarness();
   fireDomReady();
   const app = window.NZB_APP;
-  app.state.searchData = { items: [{ title: "demo", download_token: "st_test", size_bytes: 8192 }] };
+  app.state.searchData = { items: [{ title: "demo", download_token: "st_test", size_bytes: 8192, metadata_key:"result", metadata:{fields:[["language","English"]],nfo:true,mediainfo:true} }] };
   const sections = [], values = [], calls = [];
   const create = document.createElement;
   document.createElement = tag => {
@@ -2881,18 +2881,39 @@ test("release metadata loads on demand without consuming the result or rendering
   };
   await getEl("search-body").dispatch("click", { target: { closest: q => q.includes("data-search-details") && ({ dataset: { searchDetails: "st_test" } }) } });
   assert.equal(calls.length, 0);
-  assert.equal(sections.length, 2);
+  assert.equal(sections.length, 1);
+  assert.equal(values[0].textContent, "English");
   for (const el of sections) {
     el.open = true;
     await Promise.all([el.dispatch("toggle"), el.dispatch("toggle")]);
   }
-  assert.deepEqual(calls, [["release_metadata", "details", "st_test", "POST"], ["release_metadata", "mediainfo", "st_test", "POST"]]);
-  assert.equal(values[0].textContent, "<b>HEVC</b>");
-  assert.equal(values[0].innerHTML, "");
+  assert.deepEqual(calls, [["release_metadata", "mediainfo", "st_test", "POST"]]);
+  assert.equal(values[1].textContent, "<b>HEVC</b>");
+  assert.equal(values[1].innerHTML, "");
   await getEl("search-body").dispatch("click",{ target:{closest: q => q.includes("data-search-nfo") && ({ dataset:{searchNfo:"st_test"} })} });
-  assert.deepEqual(calls[2], ["release_metadata","nfo","st_test","POST"]);
+  assert.deepEqual(calls[1], ["release_metadata","nfo","st_test","POST"]);
   assert.equal(viewer.textContent, "  <b>title</b>");
   assert.equal(viewer.innerHTML, "");
+  const item = app.state.searchData.items[0];
+  const click = () => getEl("search-body").dispatch("click",{ target:{closest: q => q.includes("data-search-nfo") && ({ dataset:{searchNfo:item.download_token} })} });
+  item.download_token = "reminted";
+  await click();
+  assert.equal(calls.length, 2);
+  item.metadata_key = "fresh";
+  item.metadata.nfo = false;
+  await click();
+  delete item.metadata.nfo;
+  await click();
+  assert.equal(calls.length, 2);
+  item.metadata.nfo = true;
+  let attempts = 0;
+  app.apiRequest = async () => (++attempts === 1 ? {ok:false,httpStatus:502} : {ok:false,data:{error:"metadata_missing"}});
+  await click();
+  const failure = viewer.textContent;
+  await click();
+  assert.notEqual(failure, viewer.textContent);
+  await click();
+  assert.equal(attempts, 2);
 });
 
 test("queue file controls show verified parts and discard stale selections", () => {
