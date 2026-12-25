@@ -1,6 +1,8 @@
 //! Race a bounded number of stale final BODY requests on the existing pool.
 //! Only inline yEnc streams participate: success must be known before handing
 //! a single result to the normal decode / assembly / persistence pipeline.
+mod selection;
+
 use super::*;
 
 const MAX_TAIL: usize = 16;
@@ -173,11 +175,11 @@ impl TailHedges {
             );
         if !valid && !stop {
             if let Race::FirstFailed(first) = previous {
-                // Keep a retryable deferral in either order. Otherwise report the
-                // original request's error, not a synthetic 430 from a skipped copy.
-                if matches!(first.outcome, Err(NntpError::ProviderDeferred(_)))
-                    || (duplicate && !matches!(result.outcome, Err(NntpError::ProviderDeferred(_))))
-                {
+                if selection::keep_first(
+                    matches!(first.outcome, Err(NntpError::ProviderDeferred(_))),
+                    matches!(result.outcome, Err(NntpError::ProviderDeferred(_))),
+                    duplicate,
+                ) {
                     return Some(*first);
                 }
             } else {
@@ -247,6 +249,59 @@ mod tests {
             wire_bytes: 2,
             tried_providers: Vec::new(),
             memory_permit: None,
+        }
+    }
+
+    #[test]
+    fn failed_pair_preserves_deferral_or_original_in_both_orders() {
+        for copy_first in [false, true] {
+            for original_waits in [false, true] {
+                for copy_waits in [false, true] {
+                    let mut slab = SegmentDispatchSlab::new();
+                    let id = slab.insert(super::super::tests::make_test_dispatch_meta(0, 1, None));
+                    let mut races = TailHedges {
+                        extra: 1,
+                        extra_bytes: 1024,
+                        ..Default::default()
+                    };
+                    races.pairs.insert(
+                        id,
+                        Pair {
+                            budget: 1024,
+                            sent_at: Instant::now(),
+                            state: Race::Pending,
+                        },
+                    );
+                    let mut stats = DownloadPipelineTelemetry::default();
+                    let streaming = StreamingPar2Verifier::default();
+                    let files = HashMap::new();
+                    let mut deliver = |copy: bool| {
+                        let waits = if copy { copy_waits } else { original_waits };
+                        let error = if waits {
+                            NntpError::ProviderDeferred("later".into())
+                        } else {
+                            NntpError::ArticleNotFound
+                        };
+                        let mut response = reply(if copy { !id } else { id }, Some(error));
+                        response.provider_id = if copy { "copy" } else { "original" }.into();
+                        races.accept(response, &slab, &streaming, &files, &mut stats)
+                    };
+                    assert!(deliver(copy_first).is_none());
+                    let chosen = deliver(!copy_first).unwrap();
+                    assert_eq!(chosen.id, id);
+                    assert_eq!(
+                        matches!(chosen.outcome, Err(NntpError::ProviderDeferred(_))),
+                        original_waits || copy_waits
+                    );
+                    let expect_copy = copy_waits && (copy_first || !original_waits);
+                    assert_eq!(
+                        chosen.provider_id,
+                        if expect_copy { "copy" } else { "original" }
+                    );
+                    assert!(races.pairs.is_empty());
+                    assert_eq!((races.extra, races.extra_bytes), (0, 0));
+                }
+            }
         }
     }
 

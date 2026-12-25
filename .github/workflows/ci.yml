@@ -19,6 +19,40 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  anneal:
+    name: Anneal tail hedge verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ANNEAL_VERSION: 0.2.0-alpha.19
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: anneal-cache
+        with:
+          path: |
+            ~/.cargo/bin/cargo-anneal
+            ~/.cache/anneal
+          key: anneal-${{ runner.os }}-${{ runner.arch }}-${{ env.ANNEAL_VERSION }}
+      - name: Install Anneal
+        if: steps.anneal-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-anneal --version "=$ANNEAL_VERSION"
+      - name: Prepare pinned toolchain
+        run: cargo-anneal setup
+      - name: Verify selection and check receipt
+        run: |
+          tools/anneal/verify.sh --receipt-out "$RUNNER_TEMP/anneal.json" --color never
+          jq -e '.status == "selected_unit_verified" and .taint_reasons == [] and
+            (.elaboration_sandbox == "linux_bwrap" or .elaboration_sandbox == "linux_landlock_seccomp")' \
+            "$RUNNER_TEMP/anneal.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anneal-receipt
+          path: ${{ runner.temp }}/anneal.json
+          if-no-files-found: error
+
   rust:
     name: Rust fmt, clippy, unit and integration tests
     runs-on: ubuntu-24.04
