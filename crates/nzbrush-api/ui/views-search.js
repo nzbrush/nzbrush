@@ -333,6 +333,129 @@
     return filtered.map((x) => x.item);
   }
 
+  function viewSearchImage(thumb) {
+    const stage = document.createElement("div");
+    stage.className = "image-stage";
+    const image = new Image();
+    image.draggable = false;
+    image.referrerPolicy = "no-referrer";
+    image.alt = thumb.alt;
+    const bar = document.createElement("div");
+    bar.className = "image-controls";
+    const size = document.createElement("span");
+    size.textContent = "…";
+    bar.append(size);
+    const pointers = new Map();
+    let fit = 1, fullWidth = 1, zoom = 1, x = 0, y = 0, tap = null;
+    const clamp = (n, bound) => Math.max(-bound, Math.min(bound, n));
+    function paint() {
+      const w = image.naturalWidth * zoom, h = image.naturalHeight * zoom;
+      x = clamp(x, Math.max(0, (w - stage.clientWidth) / 2));
+      y = clamp(y, Math.max(0, (h - stage.clientHeight) / 2));
+      image.style.width = w + "px";
+      image.style.height = h + "px";
+      image.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px)`;
+      image.style.cursor = zoom > fit ? "grab" : zoom < 1 ? "zoom-in" : "zoom-out";
+      size.textContent = `${image.naturalWidth} × ${image.naturalHeight} · ${Math.round(zoom * 100)}%`;
+    }
+    function scaleTo(value, px = 0, py = 0) {
+      if (!image.naturalWidth) return;
+      const next = Math.min(Math.max(4, fullWidth * 2), Math.max(Math.min(1, fit), value));
+      x = px - (px - x) * next / zoom;
+      y = py - (py - y) * next / zoom;
+      zoom = next;
+      paint();
+    }
+    function reset() {
+      if (!image.naturalWidth || !stage.clientWidth) return;
+      fullWidth = stage.clientWidth / image.naturalWidth;
+      fit = Math.min(fullWidth, stage.clientHeight / image.naturalHeight);
+      zoom = fullWidth;
+      x = 0;
+      y = Math.max(0, (image.naturalHeight * zoom - stage.clientHeight) / 2);
+      paint();
+    }
+    function fitScreen() {
+      x = y = 0;
+      scaleTo(fit);
+    }
+    function control(text, label, fn) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary sm";
+      button.textContent = text;
+      button.setAttribute("aria-label", label);
+      button.addEventListener("click", fn);
+      bar.append(button);
+    }
+    control("−", I18N.t("Zoom out"), () => scaleTo(zoom / 1.25));
+    control("1:1", I18N.t("Actual size"), () => scaleTo(1));
+    control("+", I18N.t("Zoom in"), () => scaleTo(zoom * 1.25));
+    control("⛶", I18N.t("Fit to screen"), fitScreen);
+    stage.append(image, bar);
+    const observer = new ResizeObserver(reset);
+    const dialog = APP.openModal({
+      title: I18N.t("View image"), bodyEl: stage, triggerEl: thumb,
+      onClose: () => observer.disconnect(),
+    });
+    dialog.classList.add("image-viewer");
+    dialog.parentElement.classList.add("image-overlay");
+    dialog.addEventListener("keydown", e => {
+      if (e.key === "+" || e.key === "=") scaleTo(zoom * 1.25);
+      else if (e.key === "-") scaleTo(zoom / 1.25);
+      else if (e.key === "0") reset();
+      else return;
+      e.preventDefault();
+    });
+    dialog.addEventListener("wheel", e => {
+      e.preventDefault();
+      if (!image.naturalWidth) return;
+      const unit = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+        : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? stage.clientHeight : 1;
+      x -= e.deltaX * unit;
+      y -= e.deltaY * unit;
+      paint();
+    }, { passive: false });
+    stage.addEventListener("pointerdown", e => {
+      if (e.button !== 0 || bar.contains(e.target) || pointers.size >= 2) return;
+      e.preventDefault();
+      stage.setPointerCapture(e.pointerId);
+      pointers.set(e.pointerId, e);
+      tap = pointers.size === 1 ? e : null;
+    });
+    stage.addEventListener("pointermove", e => {
+      const prev = pointers.get(e.pointerId);
+      if (!prev || !image.naturalWidth) return;
+      if (tap && Math.hypot(e.clientX - tap.clientX, e.clientY - tap.clientY) < 5) return;
+      tap = null;
+      pointers.set(e.pointerId, e);
+      if (pointers.size === 2) {
+        const other = [...pointers.values()].find(p => p !== e);
+        const distance = p => Math.hypot(p.clientX - other.clientX, p.clientY - other.clientY);
+        scaleTo(zoom * distance(e) / Math.max(1, distance(prev)),
+          (other.clientX + prev.clientX - stage.clientWidth) / 2,
+          (other.clientY + prev.clientY - stage.clientHeight) / 2);
+      }
+      x += (e.clientX - prev.clientX) / pointers.size;
+      y += (e.clientY - prev.clientY) / pointers.size;
+      paint();
+    });
+    stage.addEventListener("pointerup", e => {
+      if (!pointers.delete(e.pointerId) || !tap) return;
+      if (tap.target === stage) APP.closeModal(true);
+      else if (zoom === fullWidth) scaleTo(fullWidth === 1 ? 2 : 1, e.clientX - stage.clientWidth / 2, e.clientY - stage.clientHeight / 2);
+      else reset();
+      tap = null;
+    });
+    stage.addEventListener("lostpointercapture", e => {
+      if (pointers.delete(e.pointerId)) tap = null;
+    });
+    image.onload = reset;
+    image.onerror = () => { bar.textContent = I18N.t("Unable to load image"); };
+    observer.observe(stage);
+    image.src = thumb.currentSrc || thumb.src;
+  }
+
   function renderSearch() {
     const st = APP.state;
     const panel = document.getElementById("panel-search");
@@ -631,7 +754,7 @@
             const details = isQueued ? "" : `<button type="button" class="secondary sm" data-search-details="${esc(tok)}" aria-label="${esc(I18N.t("Details"))} · ${esc(it.title)}">${esc(I18N.t("Details"))}</button>`;
             const titleBody = `<span class="search-title-wrap"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}${details}${isQueued ? "" : `<button type="button" class="secondary sm" data-search-nfo="${esc(tok)}" aria-label="NFO · ${esc(it.title)}">NFO</button>`}</span>`;
             const titleCell = thumb
-              ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" />${titleBody}</div>`
+              ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" role="button" tabindex="0" alt="${esc(it.title)}" aria-label="${esc(I18N.t("View image"))} · ${esc(it.title)}" />${titleBody}</div>`
               : titleBody;
             const actionBtn = isQueued
               ? `<button type="button" class="sm ok" disabled>${esc(I18N.stageLabel("Queued"))}</button>`
@@ -651,6 +774,12 @@
       : `<tr><td colspan="7" class="muted">${esc(items.length ? I18N.t("No results match the active filters.") : I18N.t("No items to display."))}</td></tr>`;
 
     tbody.querySelectorAll("img.search-thumb").forEach((img) => {
+      img.addEventListener("click", () => viewSearchImage(img));
+      img.addEventListener("keydown", e => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        if (!e.repeat) viewSearchImage(img);
+      });
       img.addEventListener(
         "error",
         () => {
@@ -1012,7 +1141,7 @@
   }
 
   SHARED.registerReset(() => {
-    if (releasePanel) APP.closeModal(true);
+    if (releasePanel || document.querySelector(".image-overlay")) APP.closeModal(true);
     stopSearch();
     cancelled = false;
     searchRun = null;
