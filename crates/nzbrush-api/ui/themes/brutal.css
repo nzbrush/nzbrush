@@ -417,30 +417,10 @@
 [data-ui="brutal"][data-mode="dark"] .banner {
   box-shadow: 4px 4px 0 #f4f1e8;
 }
-[data-ui="brutal"] .banner.warn {
-  background: #ffe2bd;
-  border-color: #000000;
-  color: #000000;
-}
-[data-ui="brutal"] .banner.danger {
-  background: #ffd0d0;
-  border-color: #000000;
-  color: #000000;
-}
-[data-ui="brutal"] .banner.ok {
-  background: #c9f7d9;
-  border-color: #000000;
-  color: #000000;
-}
-[data-ui="brutal"] .banner.info {
-  background: #d9ecff;
-  border-color: #000000;
-  color: #000000;
-}
-[data-ui="brutal"] .banner button.secondary {
-  background: #ffffff;
-  color: #000000;
-  border-color: #000000;
+/* Keep the hard outline, but let each severity use its mode's paired
+   background and foreground, including nested diagnostics and search pills. */
+[data-ui="brutal"] .banner:is(.warn, .danger, .ok, .info) {
+  border-color: var(--border);
 }
 [data-ui="brutal"] .dropzone {
   border: 3px dashed var(--border);

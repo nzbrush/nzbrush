@@ -1709,9 +1709,12 @@ button.job-toggle {
   color: var(--ok-text);
 }
 
-.banner.warn strong,
-.banner.danger strong,
-.banner.ok strong {
+.banner code {
+  background: transparent;
+}
+
+.banner :is(strong, .muted),
+.banner details.disclosure > summary {
   color: inherit;
 }
 
@@ -1954,6 +1957,12 @@ details.disclosure > summary .muted {
   font-weight: 400;
 }
 
+.banner details.disclosure {
+  border-top-color: color-mix(in srgb, currentColor 40%, transparent);
+}
+.banner details.disclosure > summary::before {
+  border-color: currentColor;
+}
 .response-preview { margin-top: .75rem; }
 .response-preview > strong { display: block; margin: .65rem 0 .25rem; }
 .response-preview > div { overflow-wrap: anywhere; white-space: normal; }

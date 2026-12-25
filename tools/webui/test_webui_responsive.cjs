@@ -1175,3 +1175,16 @@ test("proxy editors split pasted credentials and never forward masked passwords"
     assert.equal((id === "px-url" ? forms["cfg-named-proxy-form"] : collect)()[key], full);
   }
 });
+
+test("banner diagnostics and selection counts use the banner foreground in every theme", () => {
+  const css = stripCssComments(readUi("styles.css"));
+  assert.match(css, /\.banner :is\(strong, \.muted\),\s*\.banner details\.disclosure > summary\s*\{\s*color: inherit;/);
+  assert.match(css, /\.banner details\.disclosure > summary::before\s*\{\s*border-color: currentColor;/);
+  for (const file of THEME_FILES) {
+    // A fixed light fill breaks nested dark-mode labels, pills and focus rings.
+    const theme = stripCssComments(readUi(file));
+    for (const [, rule] of theme.matchAll(/[^{}]*\.banner\b[^{}]*\{([^{}]*)\}/g)) {
+      assert.doesNotMatch(rule, /(?:^|;)\s*background(?:-color)?:\s*#/, file);
+    }
+  }
+});
