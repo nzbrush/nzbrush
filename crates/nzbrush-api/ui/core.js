@@ -2364,6 +2364,7 @@
     }
   });
 
+  const RATE_SAMPLE_MIN_GAP_MS = 500;
   const ETA_WINDOW_MS = 5000;
   // Keep the baseline through the 15s SSE reconciliation gap during stalls.
   const MIN_BASELINE_EXPIRY_MS = 20000;
@@ -2378,7 +2379,7 @@
         now - last.ms > Math.max(MIN_BASELINE_EXPIRY_MS, (refreshSecs || 2) * 3000)) {
       return { points: [{ ms: now, bytes }] };
     }
-    if (now - last.ms < 500) return previous;
+    if (now - last.ms < RATE_SAMPLE_MIN_GAP_MS) return previous;
     points.push({ ms: now, bytes });
     while (points.length > 2 && points[1].ms <= now - ETA_WINDOW_MS) points.shift();
     function average(windowMs) {
@@ -2621,7 +2622,7 @@
 
   const SSE_BACKOFF_MS = [2000, 5000, 15000, 30000];
   const SSE_RECONCILE_MIN_SECS = 15;
-  const SSE_REFRESH_MIN_GAP_MS = 400;
+  const SSE_REFRESH_MIN_GAP_MS = RATE_SAMPLE_MIN_GAP_MS;
   let sseAbort = null;
   let sseGen = 0;
   let sseReconnectTimer = null;
