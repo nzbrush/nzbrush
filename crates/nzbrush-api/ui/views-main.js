@@ -511,6 +511,15 @@
       : s.replace(/["\\]/g, "\\$&");
   }
 
+  function jobFailure(message) {
+    if (!message) return "";
+    const blocks = /^PAR2 repair failed for set [a-f0-9]{8}: need (\d+) blocks?, only (\d+) available$/i.exec(message);
+    const reason = blocks
+      ? I18N.t("PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}", { needed: blocks[1], available: blocks[2] })
+      : I18N.jobText(I18N.message(message));
+    return `<div class="job-failure"><svg class="icon" aria-hidden="true"><use href="#i-job-error"/></svg><span dir="auto">${esc(reason)}</span></div>`;
+  }
+
   function isPasswordFailure(msg) {
     return /archive requires a password|tried password sources:/i.test(String(msg || ""));
   }
@@ -1002,6 +1011,7 @@
     openCatFilterMenu,
     cssEsc,
     isPasswordFailure,
+    jobFailure,
     createInlinePasswordController,
     registerReset,
     registerView,

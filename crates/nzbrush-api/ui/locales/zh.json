@@ -390,6 +390,7 @@
   "No post-processing script ran for this job.": "该任务未运行任何后处理脚本。",
   "Script Output": "脚本输出",
   "Copy Log": "复制日志",
+  "PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}": "PAR2 修复失败 · 恢复块不足（{available}/{needed}）",
   "Failure Reason:": "失败原因：",
   "Unknown failure": "未知错误",
   "Completed:": "完成于：",

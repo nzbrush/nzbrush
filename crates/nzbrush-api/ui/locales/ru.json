@@ -390,6 +390,7 @@
   "No post-processing script ran for this job.": "Для этой задачи не запустили скрипт пост-обработки.",
   "Script Output": "Вывод скрипта",
   "Copy Log": "Скопировать журнал",
+  "PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}": "Ошибка восстановления PAR2 · Блоков требуется: {needed}, доступно: {available}",
   "Failure Reason:": "Причина сбоя:",
   "Unknown failure": "Неизвестный сбой",
   "Completed:": "Завершено:",

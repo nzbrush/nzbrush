@@ -3239,3 +3239,16 @@ test("credential controls mask on leaving the page and clear even when revealed 
   assert.equal(field.type, "password");
   assert.equal(field.value, "");
 });
+
+test("task failure summaries localize PAR2 counts and escape unrecognized diagnostics", () => {
+  const { window } = createWebUiHarness();
+  const render = window.NZB_VIEWS_SHARED.jobFailure;
+  window.NZB_PREFS.get = () => ({ lang: "zh" });
+  const msg = "PAR2 repair failed for set 299375ef: need 4 blocks, only 0 available";
+  const html = render(msg);
+  assert.match(html, /恢复块不足（0\/4）/);
+  assert.doesNotMatch(html, /299375ef/);
+  assert.match(render(msg + " <extra>"), /299375ef.*&lt;extra&gt;/);
+  assert.doesNotMatch(render("NZBrush_nzo_" + "a".repeat(32)), /NZBrush_nzo_/);
+  assert.equal(render(""), "");
+});

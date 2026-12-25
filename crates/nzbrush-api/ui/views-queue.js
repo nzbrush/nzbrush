@@ -362,7 +362,7 @@
                   <td data-label="${esc(I18N.t("Job"))}">
                     <div class="job-title" id="q-title-${esc(s.nzo_id)}" data-live-hint>${name}</div>
                     ${meta ? `<div class="job-meta">${meta}</div>` : ""}
-                    ${s.fail_message ? `<div class="field-error">${esc(I18N.jobText(s.fail_message))}</div>` : ""}
+                    ${SHARED.jobFailure(s.fail_message)}
                     ${inlinePwHtml}
                   </td>
                   <td data-label="${esc(I18N.t("Stage"))}"><span class="pill ${pillClass}">${esc(stage)}</span>${prioHtml}</td>

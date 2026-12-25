@@ -390,6 +390,7 @@
   "No post-processing script ran for this job.": "該工作未執行任何後續處理指令碼。",
   "Script Output": "指令碼輸出",
   "Copy Log": "複製日誌",
+  "PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}": "PAR2 修復失敗 · 修復區塊不足（{available}/{needed}）",
   "Failure Reason:": "失敗原因：",
   "Unknown failure": "未知錯誤",
   "Completed:": "完成於：",

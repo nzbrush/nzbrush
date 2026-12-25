@@ -390,6 +390,7 @@
   "No post-processing script ran for this job.": "Nenhum script de pós-processamento foi executado para esta tarefa.",
   "Script Output": "Saída do script",
   "Copy Log": "Copiar log",
+  "PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}": "Falha no reparo PAR2 · Blocos necessários: {needed}, disponíveis: {available}",
   "Failure Reason:": "Motivo da falha:",
   "Unknown failure": "Falha desconhecida",
   "Completed:": "Concluído:",

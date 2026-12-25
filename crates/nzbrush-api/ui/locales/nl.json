@@ -390,6 +390,7 @@
   "No post-processing script ran for this job.": "Er is geen nabewerkingsscript uitgevoerd voor deze taak.",
   "Script Output": "Scriptuitvoer",
   "Copy Log": "Logboek kopiëren",
+  "PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}": "PAR2-herstel mislukt · Herstelblokken nodig: {needed}, beschikbaar: {available}",
   "Failure Reason:": "Reden van mislukking:",
   "Unknown failure": "Onbekende fout",
   "Completed:": "Voltooid:",

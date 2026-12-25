@@ -378,7 +378,7 @@
                     <button type="button" class="plain job-toggle" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}" title="${esc(expanded ? I18N.t("hideDetails") : I18N.t("showDetails"))}">
                       <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron"/></svg><span class="job-title">${name}</span>
                     </button>
-                    ${isFailed && item.fail_message ? `<div class="field-error">${esc(I18N.jobText(item.fail_message))}</div>` : ""}
+                    ${isFailed ? SHARED.jobFailure(item.fail_message) : ""}
                     ${isActive && item.postproc_progress ? `<div class="pp-readout" data-pp-id="${esc(item.nzo_id)}"></div>` : ""}
                     ${inlinePwHtml}
                   </td>

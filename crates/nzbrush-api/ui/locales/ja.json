@@ -390,6 +390,7 @@
   "No post-processing script ran for this job.": "このジョブに対してPPスクリプトが実行されませんでした。",
   "Script Output": "スクリプト出力",
   "Copy Log": "ログをコピー",
+  "PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}": "PAR2 修復失敗 · 必要な復旧ブロック数 {needed}、利用可能 {available}",
   "Failure Reason:": "失敗理由：",
   "Unknown failure": "未知の失敗",
   "Completed:": "完了：",

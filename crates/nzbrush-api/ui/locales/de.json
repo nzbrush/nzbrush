@@ -390,6 +390,7 @@
   "No post-processing script ran for this job.": "Für diesen Auftrag wurde kein Nachbearbeitungsskript ausgeführt.",
   "Script Output": "Skriptausgabe",
   "Copy Log": "Protokoll kopieren",
+  "PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}": "PAR2-Reparatur fehlgeschlagen · {needed} Wiederherstellungsblöcke benötigt, {available} verfügbar",
   "Failure Reason:": "Fehlerursache:",
   "Unknown failure": "Unbekannter Fehler",
   "Completed:": "Abgeschlossen:",

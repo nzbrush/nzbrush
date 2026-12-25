@@ -390,6 +390,7 @@
   "No post-processing script ran for this job.": "Aucun script de post-traitement n'a été exécuté pour cette tâche.",
   "Script Output": "Sortie du script",
   "Copy Log": "Copier le journal",
+  "PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}": "Échec de la réparation PAR2 · Blocs nécessaires : {needed}, disponibles : {available}",
   "Failure Reason:": "Raison de l'échec :",
   "Unknown failure": "Échec inconnu",
   "Completed:": "Terminé :",

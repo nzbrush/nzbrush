@@ -1551,10 +1551,49 @@ button.secret-toggle:is(:hover, :focus-visible, [aria-pressed="true"]) {
   font-size: 0.82rem;
 }
 
+/* In history, align the failure icon with the title after the disclosure. */
+.job-toggle,
+.job-toggle + .job-failure {
+  --disclosure-size: 14px;
+  --disclosure-gap: .35rem;
+}
+.job-toggle + .job-failure {
+  margin-inline-start: calc(var(--disclosure-size) + var(--disclosure-gap));
+}
+
+.job-failure {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: start;
+  gap: .35rem;
+  margin-block-start: .25rem;
+  color: var(--text);
+  font-size: .82rem;
+  font-weight: 400;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.job-failure .icon {
+  width: 14px;
+  height: 14px;
+  margin-block-start: calc((1lh - 14px) / 2);
+  color: var(--danger-text);
+  stroke-width: 2;
+}
+.job-toggle[aria-expanded="false"] + .job-failure > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
 button.job-toggle {
   display: inline-flex;
   align-items: flex-start;
-  gap: 0.35rem;
+  gap: var(--disclosure-gap);
   max-width: 100%;
   padding: 0;
   border: 0;
@@ -1565,8 +1604,8 @@ button.job-toggle {
 
 .job-toggle .disclosure {
   flex: none;
-  width: 14px;
-  height: 14px;
+  width: var(--disclosure-size);
+  height: var(--disclosure-size);
   margin-top: 0.2em;
   color: var(--muted);
   transform: rotate(-90deg);

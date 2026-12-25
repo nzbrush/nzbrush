@@ -390,6 +390,7 @@
   "No post-processing script ran for this job.": "ไม่มีการรันสคริปต์หลังดาวน์โหลดสำหรับงานนี้",
   "Script Output": "ผลลัพธ์สคริปต์",
   "Copy Log": "คัดลอกบันทึก",
+  "PAR2 repair failed · Recovery blocks needed: {needed}, available: {available}": "ซ่อมแซม PAR2 ไม่สำเร็จ · ต้องใช้ {needed} บล็อก มี {available} บล็อก",
   "Failure Reason:": "สาเหตุที่ล้มเหลว:",
   "Unknown failure": "ข้อผิดพลาดที่ไม่ทราบสาเหตุ",
   "Completed:": "เสร็จสิ้นเมื่อ:",
