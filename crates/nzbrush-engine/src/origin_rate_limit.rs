@@ -14,7 +14,7 @@ use url::{Host, Url};
 /// Default maximum concurrent in-flight HTTP requests per origin.
 pub const DEFAULT_MAX_CONCURRENCY_PER_ORIGIN: usize = 1;
 /// Default minimum spacing between consecutive HTTP request starts on the same origin.
-pub const DEFAULT_MIN_START_INTERVAL: Duration = Duration::from_secs(2);
+pub const DEFAULT_MIN_START_INTERVAL: Duration = Duration::from_secs(1);
 /// Default maximum queued waiters per origin before returning backpressure errors.
 pub const DEFAULT_MAX_WAITERS_PER_ORIGIN: usize = 64;
 /// Default maximum number of distinct origins tracked in memory at once.
@@ -565,7 +565,8 @@ impl SchedulerInner {
         bucket.rate_limit_streak = bucket.rate_limit_streak.saturating_add(1);
         let computed = match retry_after {
             Some(d) if !d.is_zero() => d,
-            Some(_) => self.config.min_start_interval.max(Duration::from_secs(1)),
+            // Keep the zero Retry-After cooldown independent of faster normal requests.
+            Some(_) => self.config.min_start_interval.max(DEFAULT_BASE_429_BACKOFF),
             None => self.compute_jittered_backoff(origin, bucket.rate_limit_streak, unix_now),
         };
         let candidate = now + computed;

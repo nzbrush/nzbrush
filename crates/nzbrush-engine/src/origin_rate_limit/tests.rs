@@ -380,7 +380,7 @@ async fn same_origin_enforces_concurrency_one_and_two_second_spacing_while_disti
     assert_eq!(b_res.0, 1);
     assert_eq!(srv_b.hit_count(), 1);
 
-    // Release first Origin A request; remaining 4 Origin A requests must serialize with >=2s spacing.
+    // Release first Origin A request; remaining 4 Origin A requests must serialize with >=1s spacing.
     release_first_req.notify_one();
 
     for completed_hits in 1..=4 {
@@ -397,9 +397,9 @@ async fn same_origin_enforces_concurrency_one_and_two_second_spacing_while_disti
         assert_eq!(
             srv_a.hit_count(),
             completed_hits,
-            "next Origin A request must wait for 2s start interval before advancing clock"
+            "next Origin A request must wait for 1s start interval before advancing clock"
         );
-        clock.advance(Duration::from_secs(2));
+        clock.advance(Duration::from_secs(1));
     }
 
     let search_res = tokio::time::timeout(Duration::from_secs(10), search_task)
@@ -438,8 +438,8 @@ async fn same_origin_enforces_concurrency_one_and_two_second_spacing_while_disti
     assert_eq!(starts.len(), 5);
     for pair in starts.windows(2) {
         assert!(
-            pair[1].saturating_duration_since(pair[0]) >= Duration::from_secs(2),
-            "start interval must be >= 2s, got {:?}",
+            pair[1].saturating_duration_since(pair[0]) >= Duration::from_secs(1),
+            "start interval must be >= 1s, got {:?}",
             pair[1].saturating_duration_since(pair[0])
         );
     }
@@ -524,7 +524,7 @@ async fn retry_after_429_and_exp_backoff_share_cooldown_without_stalling_other_o
 
     // 2. While cooled down: search, test, RSS, and NZB fetch ALL share the cooldown
     // and make ZERO outbound requests to Origin A; Origin B completes immediately!
-    clock.advance(Duration::from_secs(5)); // 40s remaining on A; clears B's 2s spacing
+    clock.advance(Duration::from_secs(5)); // 40s remaining on A; clears B's 1s spacing
     let r2 = engine.search_indexers("sample", None, 0, 10).await;
     assert_eq!(r2.items.len(), 1);
     assert_eq!(r2.items[0].title, "Healthy.B");
@@ -610,14 +610,14 @@ async fn retry_after_429_and_exp_backoff_share_cooldown_without_stalling_other_o
     let (ok, ()) = tokio::join!(engine.test_indexer_config(&cfg.indexers[0]), async {
         wait_for_pending_sleeps(&clock, 1).await;
         assert_eq!(srv_a.hit_count(), 3);
-        clock.advance(Duration::from_secs(2));
+        clock.advance(Duration::from_secs(1));
     });
     assert_eq!(ok.unwrap().0, 1);
     assert_eq!(srv_a.hit_count(), 4);
 
     // Missing Retry-After: streak 1 -> [2s, 2.5s], streak 2 -> [4s, 5s], streak 9 -> capped 300s.
     *mode_a.lock() = "429_missing";
-    clock.advance(Duration::from_secs(2));
+    clock.advance(Duration::from_secs(1));
     let _ = engine
         .test_indexer_config(&cfg.indexers[0])
         .await
@@ -922,10 +922,10 @@ async fn cancellation_mid_flight_drop_and_cross_origin_redirect_never_leak_permi
         "cancelled/aborted waiters must not leak"
     );
 
-    // Drop p1 mid-flight -> active count returns to 0, next acquire succeeds after 2s!
+    // Drop p1 mid-flight -> active count returns to 0, next acquire succeeds after 1s!
     drop(p1);
     assert_eq!(scheduler.active_permits_for(&origin), 0);
-    clock.advance(Duration::from_secs(2));
+    clock.advance(Duration::from_secs(1));
     let p2 = scheduler
         .acquire(&origin, None, Duration::from_secs(30), None, false)
         .await
@@ -1131,7 +1131,7 @@ async fn nzb_fetch_handles_http_200_xml_quota_and_short_429_retry_and_same_origi
     });
     wait_for_pending_sleeps(&clock, 1).await;
     assert_eq!(scheduler.active_permits_for(&srv_same.origin()), 0);
-    clock.advance(Duration::from_secs(2));
+    clock.advance(Duration::from_secs(1));
     let guarded = redir_task.await.unwrap().unwrap();
     assert_eq!(guarded.redirect_count, 1);
     assert_eq!(scheduler.active_permits_for(&srv_same.origin()), 1);
@@ -1412,7 +1412,7 @@ async fn finish_rate_limited_publishes_cooldown_atomically_before_waking_waiters
     ));
     let origin = OriginKey::from_url_str("http://127.0.0.1:4455").unwrap();
 
-    // Acquire permit p1, then advance clock PAST min_start_interval (5s > 2s) so that if
+    // Acquire permit p1, then advance clock PAST min_start_interval (5s > 1s) so that if
     // permit release happened before cooldown publication, a woken waiter WOULD sneak through!
     let p1 = scheduler
         .acquire(&origin, None, Duration::from_secs(30), None, false)
@@ -1524,4 +1524,18 @@ async fn finish_rate_limited_publishes_cooldown_atomically_before_waking_waiters
     let draft_guard = w_draft.await.unwrap().unwrap();
     draft_guard.finish_success();
     assert_eq!(scheduler.active_permits_for(&origin), 0);
+}
+
+#[test]
+fn faster_requests_keep_zero_retry_after_cooldown() {
+    let scheduler = OriginHttpScheduler::with_clock(
+        OriginSchedulerConfig::default(),
+        Arc::new(ManualRateLimitClock::new(1_700_000_000)),
+    );
+    let origin = OriginKey::from_url_str("https://example.org").unwrap();
+    assert_eq!(DEFAULT_MIN_START_INTERVAL, Duration::from_secs(1));
+    assert_eq!(
+        scheduler.record_rate_limit(&origin, Some(Duration::ZERO)),
+        Duration::from_secs(2)
+    );
 }
