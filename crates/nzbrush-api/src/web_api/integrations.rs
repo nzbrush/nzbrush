@@ -1449,7 +1449,9 @@ pub(super) fn handle_set_indexer(
             );
         }
     };
-    match engine.save_indexer_atomic(input) {
+    match engine
+        .save_indexer_target_atomic(input, params.get("expected_indexer_id").map(String::as_str))
+    {
         Ok(outcome) => {
             let idx = &outcome.indexer;
             let notice = if outcome.key_cleared && outcome.url_changed {
@@ -1558,15 +1560,19 @@ async fn run_indexer_test(
         }
     };
     let cfg_snap = engine.config_snapshot();
-    let existing = cfg_snap
-        .indexers
-        .iter()
-        .position(|i| i.name.eq_ignore_ascii_case(input.name.trim()))
-        .map(|n| {
-            *slot = n + 1;
-            &cfg_snap.indexers[n]
+    let draft = input
+        .target_position(
+            &cfg_snap.indexers,
+            params.get("expected_indexer_id").map(String::as_str),
+        )
+        .and_then(|position| {
+            let existing = position.map(|n| {
+                *slot = n + 1;
+                &cfg_snap.indexers[n]
+            });
+            resolve_indexer_test_draft(existing, &input)
         });
-    let idx = match resolve_indexer_test_draft(existing, &input) {
+    let idx = match draft {
         Ok(i) => i,
         Err(IndexerPolicyError::Validation(msg)) => {
             return (

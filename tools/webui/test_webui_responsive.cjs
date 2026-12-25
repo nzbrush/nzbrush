@@ -635,7 +635,7 @@ test("views-config.js renders responsive cards with data-labels across config se
     notifications: [{ name: "hook-1", kind: { type: "webhook" }, events: ["complete", "nzb_added", "post_process_start"], categories: ["tv"], enabled: true }],
     scheduling: [{ id: "sch-1", hour: 2, minute: 30, days: [1, 2], action: { action: "pause_download" }, enabled: true }],
     rss: [{ name: "feed-1", uri: ["https://example.test/rss"], filters: [], enabled: true }],
-    indexers: [{ name: "idx-1", url: "https://indexer.example.test", api_key_configured: true, enabled: true, use_proxy: true }],
+    indexers: [{ id: "stable-id", revision: 3, credential_version: 2, name: "idx-1", url: "https://indexer.example.test", api_key_configured: true, enabled: true, use_proxy: true }],
     proxy: { socks5_url: "", http_proxy: "", https_proxy: "", no_proxy: [] },
   };
 
@@ -902,6 +902,7 @@ test("views-config.js renders responsive cards with data-labels across config se
     });
   }
   buttons.find(b => b.selector === "[data-idx-edit]").onClick({ dataset: { idxEdit: "idx-1" } });
+  assert.doesNotMatch(getEl("config-content").innerHTML, /id="idx-name"[^>]*readonly/);
   assert.deepEqual(focusEditors, ["cfg-idx-form"]);
   assert.deepEqual(scrolls, [1184]);
   const savedTestRequest = app.apiRequest;
@@ -915,7 +916,7 @@ test("views-config.js renders responsive cards with data-labels across config se
   const listTest = makeEl("list-test");
   listTest.dataset.idxTest = "idx-1";
   const draftTest = getEl("btn-idx-test-draft");
-  getEl("idx-name").value = " IDX-1 ";
+  getEl("idx-name").value = "renamed";
   doc.querySelectorAll = selector => selector.includes("[data-idx-test]") ? [listTest, draftTest] : savedQuery(selector);
   const pending = testClick("[data-idx-test]");
   for (const btn of [listTest, draftTest]) {
@@ -923,7 +924,7 @@ test("views-config.js renders responsive cards with data-labels across config se
     assert.equal(btn.disabled, true);
   }
   win.NZB_VIEWS_CONFIG.renderConfig();
-  getEl("idx-name").value = " IDX-1 ";
+  getEl("idx-name").value = "renamed";
   await testClick("#btn-idx-test-draft");
   await pending;
   assert.equal(listTest.textContent, win.NZB_I18N.t("Test"));
@@ -941,6 +942,9 @@ test("views-config.js renders responsive cards with data-labels across config se
   output.insertAdjacentHTML = (_, html) => { output.innerHTML += html; };
   app.apiRequest = async (mode, params, opts) => {
     assert.equal(mode, "test_indexer");
+    assert.equal(params.expected_indexer_id, "stable-id");
+    assert.equal(params.expected_revision, "3");
+    assert.equal(params.expected_version, "2");
     assert.equal(params.response_preview, "1");
     assert.equal(opts.method, "POST");
     return { ok: false, data: {

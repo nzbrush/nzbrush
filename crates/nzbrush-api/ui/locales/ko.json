@@ -1036,6 +1036,7 @@
   "New Indexer": "새 인덱서",
   "Configured": "설정됨",
   "Not set": "미설정",
+  "Indexer name already in use.": "이미 사용 중인 인덱서 이름입니다.",
   "Edit indexer: {name}": "인덱서 편집: {name}",
   "Add Indexer": "인덱서 추가",
   "Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.": "비파괴 편집: URL이 변경되지 않으면 수정하지 않은 필드와 기존 API 키가 유지됩니다. URL을 변경하면 저장된 키가 자동으로 지워집니다.",

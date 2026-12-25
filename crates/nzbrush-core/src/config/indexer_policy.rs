@@ -132,6 +132,40 @@ pub enum IndexerPolicyError {
     Conflict(String),
 }
 
+impl IndexerFormInput {
+    /// An edit targets an immutable identity even if its proposed name changes.
+    /// Legacy callers without an ID retain name-based upsert semantics.
+    pub fn target_position(
+        &self,
+        indexers: &[IndexerConfig],
+        expected_id: Option<&str>,
+    ) -> Result<Option<usize>, IndexerPolicyError> {
+        let matches_name = |idx: &IndexerConfig| idx.name.eq_ignore_ascii_case(self.name.trim());
+        let Some(id) = expected_id else {
+            return Ok(indexers.iter().position(matches_name));
+        };
+        if id.trim().is_empty() || self.expected_revision.is_none() {
+            return Err(IndexerPolicyError::Validation(
+                "Editing by ID requires an indexer ID and expected revision".into(),
+            ));
+        }
+        let pos = indexers
+            .iter()
+            .position(|idx| idx.id == id)
+            .ok_or_else(|| IndexerPolicyError::Conflict("Indexer no longer exists".into()))?;
+        if indexers
+            .iter()
+            .enumerate()
+            .any(|(i, idx)| i != pos && matches_name(idx))
+        {
+            return Err(IndexerPolicyError::Validation(
+                "Indexer name already in use.".into(),
+            ));
+        }
+        Ok(Some(pos))
+    }
+}
+
 /// Returns true when a query parameter name is treated as credential-bearing in an indexer URL.
 pub(crate) fn is_sensitive_indexer_query_param(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();

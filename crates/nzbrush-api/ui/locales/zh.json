@@ -1036,6 +1036,7 @@
   "New Indexer": "添加索引器",
   "Configured": "已配置",
   "Not set": "未设置",
+  "Indexer name already in use.": "该索引器名称已被使用，请换一个名称。",
   "Edit indexer: {name}": "编辑索引器：{name}",
   "Add Indexer": "添加索引器",
   "Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.": "非破坏性编辑：地址未变化时会自动保留未修改的字段与现有 API 密钥；更改地址会自动清除已保存的旧密钥。",

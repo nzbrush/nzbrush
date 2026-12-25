@@ -1036,6 +1036,7 @@
   "New Indexer": "新增索引器",
   "Configured": "已設定",
   "Not set": "未設定",
+  "Indexer name already in use.": "此索引器名稱已被使用，請換一個名稱。",
   "Edit indexer: {name}": "編輯索引器：{name}",
   "Add Indexer": "新增索引器",
   "Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.": "非破壞性編輯：網址未變更時會自動保留未修改的欄位與既有 API 金鑰；變更網址會自動清除已儲存的舊金鑰。",

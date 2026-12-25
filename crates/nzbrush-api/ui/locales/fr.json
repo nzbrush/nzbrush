@@ -1036,6 +1036,7 @@
   "New Indexer": "Nouvel indexeur",
   "Configured": "Configuré",
   "Not set": "Non défini",
+  "Indexer name already in use.": "Ce nom d’indexeur est déjà utilisé.",
   "Edit indexer: {name}": "Modifier l'indexeur : {name}",
   "Add Indexer": "Ajouter un indexeur",
   "Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.": "Modification non destructive : les champs inchangés et la clé API existante sont conservés tant que l'URL ne change pas. Modifier l'URL efface automatiquement la clé enregistrée.",

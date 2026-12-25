@@ -817,14 +817,18 @@ impl NzbEngine {
         &self,
         input: IndexerFormInput,
     ) -> std::result::Result<IndexerSaveOutcome, IndexerMutationError> {
+        self.save_indexer_target_atomic(input, None)
+    }
+
+    pub fn save_indexer_target_atomic(
+        &self,
+        input: IndexerFormInput,
+        expected_id: Option<&str>,
+    ) -> std::result::Result<IndexerSaveOutcome, IndexerMutationError> {
         let mut prev_url: Option<String> = None;
         let outcome = self.try_update_config_with::<_, IndexerMutationError, _>(|cfg| {
             normalize_loaded_indexers(cfg);
-            let name = input.name.trim();
-            let existing_pos = cfg
-                .indexers
-                .iter()
-                .position(|i| i.name.eq_ignore_ascii_case(name));
+            let existing_pos = input.target_position(&cfg.indexers, expected_id)?;
             let existing_snapshot = existing_pos.map(|pos| cfg.indexers[pos].clone());
             prev_url = existing_snapshot.as_ref().map(|i| i.url.clone());
             let resolution = resolve_indexer_save(existing_snapshot.as_ref(), &input, || {

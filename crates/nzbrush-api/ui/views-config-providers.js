@@ -28,7 +28,7 @@
   // Keep the lock across table re-renders, never retaining credentials or URLs.
   const indexerTests = new Map();
   function indexerTestKey(btn) {
-    return (btn.dataset.idxTest ?? document.getElementById("idx-name")?.value ?? "").trim().toLowerCase();
+    return (btn.dataset.idxTest ?? editingIndexer?.name ?? document.getElementById("idx-name")?.value ?? "").trim().toLowerCase();
   }
   function syncIndexerTests() {
     for (const btn of document.querySelectorAll("[data-idx-test], #btn-idx-test-draft")) {
@@ -392,9 +392,10 @@
   function renderIndexers(host, cfg, lockBanner) {
     const idxs = cfg.indexers || [];
     const m = cfg.misc || {};
-    const editingRecord = editingIndexer ? idxs.find((i) => i.name === editingIndexer.name) || null : null;
+    const editingRecord = editingIndexer ? idxs.find((i) => i.id === editingIndexer.id) || null : null;
     if (editingRecord) {
       editingIndexer = {
+        id: editingRecord.id,
         name: editingRecord.name,
         originalUrl: String(editingRecord.url || "").trim(),
         credentialVersion: editingRecord.credential_version,
@@ -496,7 +497,7 @@
         )}</p>
         <form id="cfg-idx-form" class="stack">
           <div class="grid-3">
-            ${uiField({ id: "idx-name", param: "name", trim: true, label: I18N.t("Name"), value: editing ? editing.name : "", readonly: !!editing, placeholder: I18N.t("e.g. my-indexer"), required: true })}
+            ${uiField({ id: "idx-name", param: "name", trim: true, label: I18N.t("Name"), value: editing ? editing.name : "", placeholder: I18N.t("e.g. my-indexer"), required: true })}
             ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), value: editing ? editing.url : "", example: "https://indexer.example/api", required: true })}
             ${uiField({ id: "idx-key", type: "password", autocomplete: "new-password", label: keyLabel, value: "", placeholder: editingKeyConfigured ? I18N.t("Configured — leave blank to keep") : I18N.t("Optional API key") })}
           </div>
@@ -635,13 +636,21 @@
       });
     }
 
+    const nameInUse = () => {
+      const input = document.getElementById("idx-name");
+      const name = input.value.trim().toLowerCase();
+      if (!idxs.some(i => i !== editing && i.name.toLowerCase() === name)) return false;
+      CFG.revealError(CFG.markFieldError(input, I18N.t("Indexer name already in use.")));
+      return true;
+    };
     const buildIndexerParams = () => {
       const p = APP.collectFormParams(idxForm);
-      if (editingIndexer && editingIndexer.credentialVersion != null) {
-        p.expected_version = String(editingIndexer.credentialVersion);
-      }
-      if (editingIndexer && editingIndexer.revision != null) {
-        p.expected_revision = String(editingIndexer.revision);
+      if (editing) {
+        p.expected_indexer_id = editing.id;
+        p.expected_version = String(editing.credential_version);
+        p.expected_revision = String(editing.revision);
+        // The displayed URL may contain redacted values. Keep the stored URL on a rename.
+        if (p.url === editing.url.trim()) delete p.url;
       }
       const kVal = keyInput ? keyInput.value : "";
       const clearChecked = Boolean(clearChk && clearChk.checked);
@@ -669,6 +678,7 @@
 
     if (idxForm) {
       bindSave(idxForm, async (submitted) => {
+        if (nameInUse()) return;
         const r = await APP.apiRequest("set_indexer", buildIndexerParams(), { method: "POST" });
         if (!r.ok) {
           if (r.httpStatus === 409) {
@@ -729,6 +739,7 @@
           clearIndexerSecretInput();
           setCreatingSection(null);
           editingIndexer = {
+            id: rec.id,
             name: rec.name,
             originalUrl: String(rec.url || "").trim(),
             credentialVersion: rec.credential_version,
@@ -741,6 +752,7 @@
       {
         selector: "#btn-idx-test-draft",
         onClick: (btn) => runIndexerTest(btn, async () => {
+          if (nameInUse()) return;
           const out = document.getElementById("idx-test-out");
           out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing indexer draft (configuration will NOT be modified)..."))}</span></div>`;
           const r = await APP.apiRequest("test_indexer", { ...buildIndexerParams(), response_preview: "1" }, { method: "POST" });
@@ -1094,7 +1106,7 @@
   CFG.registerSection("nzbsearch", renderIndexers, {
     extraHash: (_st, creatingFlag) => {
       const sig = editingIndexer
-        ? `${editingIndexer.name}|${editingIndexer.credentialVersion}|${editingIndexer.revision}`
+        ? `${editingIndexer.id}|${editingIndexer.name}|${editingIndexer.credentialVersion}|${editingIndexer.revision}`
         : "";
       return `${creatingFlag}|${sig}`;
     },

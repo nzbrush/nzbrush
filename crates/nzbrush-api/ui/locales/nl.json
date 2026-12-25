@@ -1036,6 +1036,7 @@
   "New Indexer": "Indexer toevoegen",
   "Configured": "Geconfigureerd",
   "Not set": "Niet ingesteld",
+  "Indexer name already in use.": "Deze indexernaam is al in gebruik.",
   "Edit indexer: {name}": "Indexer bewerken: {name}",
   "Add Indexer": "Indexer toevoegen",
   "Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.": "Niet-destructief bewerken: ongewijzigde velden en de bestaande API-sleutel blijven behouden zolang de URL niet wijzigt. Het wijzigen van de URL wist de opgeslagen sleutel automatisch.",

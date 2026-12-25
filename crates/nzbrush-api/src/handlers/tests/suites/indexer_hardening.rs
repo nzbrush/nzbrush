@@ -1274,3 +1274,77 @@ async fn test_indexer_response_preview_is_opt_in_redacted_and_separate_from_logs
     }
     assert_eq!(server.recorded().len(), 2);
 }
+
+#[tokio::test]
+async fn test_indexer_rename_preserves_identity_and_rejects_conflicts() {
+    let server = MockIndexerServer::spawn("A").await;
+    let api = TestApiHarness::new(false).await;
+    let url = server.url("/api");
+    let created = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "original"),
+                ("url", &url),
+                ("api_key", FAKE_KEY_A),
+                ("api_limit_count", "40"),
+                ("categories", "TV,Movie"),
+            ],
+        )
+        .await;
+    let original = &created["indexer"];
+    let id = original["id"].as_str().unwrap();
+    let revision = original["revision"].to_string();
+    let edit = |name| {
+        [
+            ("expected_indexer_id", id),
+            ("expected_revision", revision.as_str()),
+            ("name", name),
+        ]
+    };
+    api.post_form_json(
+        "mode=set_indexer",
+        &[("name", "Other"), ("url", &url), ("api_key", FAKE_KEY_B)],
+    )
+    .await;
+    for mode in ["mode=set_indexer", "mode=test_indexer"] {
+        assert_eq!(
+            api.post_form_resp(mode, &edit(" other ")).await.status(),
+            400
+        );
+        let mut stale = edit("renamed");
+        stale[0].1 = "deleted-id";
+        assert_eq!(api.post_form_resp(mode, &stale).await.status(), 409);
+    }
+    assert!(server.recorded().is_empty());
+    let draft = api
+        .post_form_json("mode=test_indexer", &edit("renamed"))
+        .await;
+    assert_eq!(draft["status"], true);
+    assert!(server.recorded()[0].contains(FAKE_KEY_A));
+    let before = api.engine.config_snapshot().indexers[0].clone();
+    assert_eq!(before.name, "original");
+    let usage = api.engine.indexer_api_quota_status(&before).used;
+    assert!(usage > 0);
+    let saved = api
+        .post_form_json("mode=set_indexer", &edit("renamed"))
+        .await;
+    assert_eq!(saved["indexer"]["id"], id);
+    let cfg = api.engine.config_snapshot();
+    let mut expected = before;
+    expected.name = "renamed".into();
+    expected.revision += 1;
+    assert_eq!(cfg.indexers.len(), 2);
+    assert_eq!(cfg.indexers[0], expected);
+    assert_eq!(cfg.indexers[1].api_key, FAKE_KEY_B);
+    assert_eq!(
+        api.engine.indexer_api_quota_status(&cfg.indexers[0]).used,
+        usage
+    );
+    assert_eq!(
+        api.post_form_resp("mode=set_indexer", &edit("stale"))
+            .await
+            .status(),
+        409
+    );
+}

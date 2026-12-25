@@ -1036,6 +1036,7 @@
   "New Indexer": "เพิ่ม Indexer",
   "Configured": "ตั้งค่าแล้ว",
   "Not set": "ยังไม่ได้ตั้งค่า",
+  "Indexer name already in use.": "ชื่อดัชนีนี้มีผู้ใช้แล้ว",
   "Edit indexer: {name}": "แก้ไข Indexer: {name}",
   "Add Indexer": "เพิ่ม Indexer",
   "Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.": "การแก้ไขแบบไม่ทำลายข้อมูลเดิม: ช่องที่ไม่ได้แก้ไขและคีย์ API เดิมจะถูกเก็บไว้เมื่อ URL ไม่เปลี่ยน การเปลี่ยน URL จะล้างคีย์ที่บันทึกไว้โดยอัตโนมัติ",

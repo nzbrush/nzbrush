@@ -1036,6 +1036,7 @@
   "New Indexer": "Новый индексатор",
   "Configured": "Настроен",
   "Not set": "Не задан",
+  "Indexer name already in use.": "Это имя индексатора уже используется.",
   "Edit indexer: {name}": "Редактировать индексатор: {name}",
   "Add Indexer": "Добавить индексатор",
   "Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.": "Неразрушающее редактирование: при неизменном URL сохраняются неизменённые поля и текущий ключ API. Изменение URL автоматически очищает сохранённый ключ.",
