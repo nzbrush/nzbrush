@@ -841,6 +841,8 @@
   "SOCKS5 takes precedence over HTTP and HTTPS proxies.": "SOCKS5 优先于 HTTP 和 HTTPS 代理。",
   "In Auto mode NNTP uses HTTP CONNECT with an http:// proxy. If only an https:// proxy is configured, NNTP connects directly.": "自动模式下，NNTP 通过 http:// 代理使用 HTTP CONNECT 隧道。仅配置 https:// 代理时，NNTP 直接连接。",
   "Targets matching no_proxy connect directly. Saved credentials stay masked until you replace or clear them.": "匹配 no_proxy 的目标会直接连接。已保存的凭据会保持隐藏，除非你替换或清除它们。",
+  "Clear proxy credentials": "清除代理凭据",
+  "Re-enter the proxy password or clear the credentials.": "请重新输入代理密码，或勾选“清除代理凭据”。",
   "SOCKS5 Proxy URL": "SOCKS5 代理 URL",
   "or": "或",
   "HTTP Proxy URL": "HTTP 代理 URL",

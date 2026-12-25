@@ -841,6 +841,8 @@
   "SOCKS5 takes precedence over HTTP and HTTPS proxies.": "SOCKS5는 HTTP 및 HTTPS 프록시보다 우선됩니다.",
   "In Auto mode NNTP uses HTTP CONNECT with an http:// proxy. If only an https:// proxy is configured, NNTP connects directly.": "자동 모드에서는 NNTP가 HTTP CONNECT를 사용하여 http:// 프록시에 연결합니다. https:// 프록시만 설정되어 있을 경우 NNTP는 직접 연결합니다.",
   "Targets matching no_proxy connect directly. Saved credentials stay masked until you replace or clear them.": "no_proxy와 일치하는 대상에는 직접 연결합니다. 저장된 인증 정보는 교체하거나 지우기 전까지 숨겨집니다.",
+  "Clear proxy credentials": "프록시 인증 정보 삭제",
+  "Re-enter the proxy password or clear the credentials.": "프록시 비밀번호를 다시 입력하거나 인증 정보를 삭제하세요.",
   "SOCKS5 Proxy URL": "SOCKS5 프록시 URL",
   "or": "또는",
   "HTTP Proxy URL": "HTTP 프록시 URL",

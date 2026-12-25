@@ -841,6 +841,8 @@
   "SOCKS5 takes precedence over HTTP and HTTPS proxies.": "SOCKS5 ha la precedenza sui proxy HTTP e HTTPS.",
   "In Auto mode NNTP uses HTTP CONNECT with an http:// proxy. If only an https:// proxy is configured, NNTP connects directly.": "In modalità Automatica, NNTP usa HTTP CONNECT con un proxy http://. Se è configurato solo un proxy https://, NNTP si connette direttamente.",
   "Targets matching no_proxy connect directly. Saved credentials stay masked until you replace or clear them.": "Le destinazioni che corrispondono a no_proxy si connettono direttamente. Le credenziali salvate restano mascherate finché non le sostituisci o le cancelli.",
+  "Clear proxy credentials": "Cancella credenziali del proxy",
+  "Re-enter the proxy password or clear the credentials.": "Reinserisci la password del proxy o cancella le credenziali.",
   "SOCKS5 Proxy URL": "URL proxy SOCKS5",
   "or": "oppure",
   "HTTP Proxy URL": "URL proxy HTTP",

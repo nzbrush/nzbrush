@@ -1463,6 +1463,8 @@
 
   window.NZB_VIEWS_CONFIG_SHARED = {
     listField,
+    markFieldError,
+    revealError,
     optionLabel,
     revealEditor,
     invalidateHash,

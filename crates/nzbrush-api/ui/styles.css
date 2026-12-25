@@ -1009,6 +1009,17 @@ hr {
   color: var(--muted);
 }
 
+:is(#cfg-proxy-form, #cfg-named-proxy-form) { container: proxy-settings / inline-size; min-width: 0; }
+.grid-3.proxy-fields { grid-template-columns: minmax(0, 1fr); align-items: end; }
+@container proxy-settings (min-width: 31rem) {
+  .grid-3.proxy-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .proxy-fields > :first-child { grid-column: 1 / -1; }
+}
+@container proxy-settings (min-width: 48rem) {
+  .grid-3.proxy-fields { grid-template-columns: minmax(0, 1.5fr) repeat(2, minmax(0, 1fr)); }
+  .proxy-fields > :first-child { grid-column: auto; }
+}
+
 #cfg-general-form { container: general-settings / inline-size; min-width: 0; }
 #cfg-general-form > .grid-3 { grid-template-columns: minmax(0, 1fr); }
 @container general-settings (min-width: 33rem) {

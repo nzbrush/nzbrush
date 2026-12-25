@@ -812,8 +812,102 @@
   }
 
   /* ==================== 12. PROXY (NZBrush Extension) ==================== */
+  // Preserve the endpoint verbatim (including explicit default ports and IPv6).
+  function splitProxy(raw) {
+    const match = raw.match(/^([a-z0-9]+:\/\/)([^/?#]*)@([^/?#]+.*)$/i);
+    if (!match) return { address: raw, user: "", password: "" };
+    const [, scheme, auth, rest] = match;
+    const colon = auth.indexOf(":");
+    const decode = value => {
+      try { return decodeURIComponent(value); } catch { return value; }
+    };
+    return {
+      address: scheme + rest,
+      user: decode(colon < 0 ? auth : auth.slice(0, colon)),
+      password: colon < 0 ? "" : decode(auth.slice(colon + 1)),
+    };
+  }
+
+  function proxyFields(id, param, label, help, saved = "") {
+    const initial = splitProxy(saved || "");
+    const maskedUser = initial.user === "**********";
+    const username = maskedUser ? "" : initial.user;
+    const keep = I18N.t("Saved — leave blank to keep");
+    const html = `<div class="grid-3 proxy-fields">
+      ${uiField({ id, param, label, help, required: param === "proxy_url", trim: true, value: initial.address, autocomplete: "off" })}
+      ${uiField({ id: id + "-user", label: I18N.t("Username (optional)"), value: username, placeholder: maskedUser ? keep : "", autocomplete: "off" })}
+      ${uiField({ id: id + "-pass", label: I18N.t("Password (optional)"), type: "password", placeholder: initial.password ? keep : "", autocomplete: "new-password" })}
+    </div>
+    ${initial.password || maskedUser ? uiCheck({ id: id + "-clear", label: I18N.t("Clear proxy credentials") }) : ""}`;
+    function bind() {
+      const address = document.getElementById(id);
+      const user = document.getElementById(id + "-user");
+      const pass = document.getElementById(id + "-pass");
+      const clear = document.getElementById(id + "-clear");
+      const unpack = () => {
+        const raw = address.value.trim();
+        const parts = splitProxy(raw);
+        if (parts.address === raw) return;
+        address.value = parts.address;
+        user.value = parts.user;
+        pass.value = parts.password;
+        if (clear) clear.checked = false;
+      };
+      let previousAddress = initial.address;
+      address.addEventListener("input", () => {
+        if (previousAddress && address.value.trim() !== previousAddress) pass.value = "";
+        unpack();
+        previousAddress = address.value.trim();
+      });
+      for (const field of [user, pass]) {
+        field.addEventListener("input", () => { if (clear) clear.checked = false; });
+      }
+      clear?.addEventListener("change", () => {
+        user.value = clear.checked ? "" : username;
+        pass.value = "";
+      });
+      return params => {
+        unpack();
+        const url = address.value.trim();
+        const changed = url !== initial.address || user.value !== username;
+        if (!changed && !clear?.checked && !pass.value) {
+          delete params[param]; // Never send the redaction mask back as a credential.
+          return true;
+        }
+        if (!url && (pass.value || (user.value && user.value !== username))) {
+          CFG.revealError(CFG.markFieldError(address, I18N.t("Required")));
+          return false;
+        }
+        if (url && !clear?.checked && !pass.value && changed && (initial.password || maskedUser)) {
+          CFG.revealError(CFG.markFieldError(pass, I18N.t("Re-enter the proxy password or clear the credentials.")));
+          return false;
+        }
+        const encode = value => encodeURIComponent(value).replaceAll("*", "%2A");
+        const auth = encode(user.value) + (pass.value ? ":" + encode(pass.value) : "");
+        params[param] = auth && !clear?.checked ? url.replace("://", "://" + auth + "@") : url;
+        return true;
+      };
+    }
+    return { html, bind };
+  }
+
+  function proxyParams(rows) {
+    const collect = rows.map(row => row.bind());
+    return form => {
+      const params = APP.collectFormParams(form);
+      return collect.every(write => write(params)) ? params : null;
+    };
+  }
+
   function renderProxy(host, cfg, lockBanner) {
     const px = cfg.proxy || {};
+    const example = example => I18N.t("e.g. {example}", { example });
+    const rows = [
+      proxyFields("px-socks5", "socks5_url", I18N.t("SOCKS5 Proxy URL"), example("socks5://127.0.0.1:1080 · socks5h://127.0.0.1:1080"), px.socks5_url),
+      proxyFields("px-http", "http_proxy", I18N.t("HTTP Proxy URL"), example("http://127.0.0.1:8888"), px.http_proxy),
+      proxyFields("px-https", "https_proxy", I18N.t("HTTPS Proxy URL"), example("http://127.0.0.1:8888"), px.https_proxy),
+    ];
+    const named = proxyFields("px-url", "proxy_url", I18N.t("NNTP proxy") + " URL", "socks5:// · socks5h:// · http://");
     const nntpConnectMode =
       px.nntp_over_http_connect === true ? "enabled"
       : px.nntp_over_http_connect === false ? "disabled"
@@ -827,10 +921,8 @@
           ${esc(I18N.t("In Auto mode NNTP uses HTTP CONNECT with an http:// proxy. If only an https:// proxy is configured, NNTP connects directly."))}
           ${esc(I18N.t("Targets matching no_proxy connect directly. Saved credentials stay masked until you replace or clear them."))}</p>
         <form id="cfg-proxy-form" class="stack">
+          ${rows.map(row => row.html).join("")}
           <div class="grid-2">
-            ${uiField({ id: "px-socks5", param: "socks5_url", trim: true, label: I18N.t("SOCKS5 Proxy URL"), value: px.socks5_url || "", help: I18N.t("e.g. {example}", { example: "socks5://127.0.0.1:1080 · socks5h://127.0.0.1:1080" }) })}
-            ${uiField({ id: "px-http", param: "http_proxy", trim: true, label: I18N.t("HTTP Proxy URL"), value: px.http_proxy || "", help: I18N.t("e.g. {example}", { example: "http://127.0.0.1:8888" }) })}
-            ${uiField({ id: "px-https", param: "https_proxy", trim: true, label: I18N.t("HTTPS Proxy URL"), value: px.https_proxy || "", help: I18N.t("e.g. {example}", { example: "http://127.0.0.1:8888" }) })}
             ${uiField({ id: "px-noproxy", param: "no_proxy", trim: true, ...listField(I18N.t("Bypass Rules"), I18N.t("e.g. {example}", { example: "localhost, 127.0.0.1, .internal" })), value: (px.no_proxy || []).join(", ") })}
           </div>
           ${uiSelect({
@@ -860,8 +952,8 @@
         <form id="cfg-named-proxy-form" class="stack">
           <div class="grid-2">
             ${uiField({ id: "px-name", param: "proxy_name", required: true, trim: true, label: I18N.t("Name") })}
-            ${uiField({ id: "px-url", param: "proxy_url", required: true, trim: true, type: "password", label: I18N.t("NNTP proxy") + " URL", help: "socks5:// · socks5h:// · http://" })}
           </div>
+          ${named.html}
           <div class="row form-actions"><button type="submit">${esc(I18N.t("save"))}</button></div>
         </form>
       </div>
@@ -884,6 +976,7 @@
     `;
 
     bindPostForm("cfg-named-proxy-form", "set_proxy", {
+      params: proxyParams([named]),
       okMsg: I18N.t("Proxy configuration saved."),
       onSuccess: () => {
         const form = document.getElementById("cfg-named-proxy-form");
@@ -891,7 +984,11 @@
         invalidateHash();
       },
     });
-    bindPostForm("cfg-proxy-form", "set_proxy", { okMsg: I18N.t("Proxy configuration saved.") });
+    bindPostForm("cfg-proxy-form", "set_proxy", {
+      params: proxyParams(rows),
+      okMsg: I18N.t("Proxy configuration saved."),
+      onSuccess: invalidateHash,
+    });
 
     const explainForm = document.getElementById("cfg-proxy-explain-form");
     const target = document.getElementById("px-test-url");

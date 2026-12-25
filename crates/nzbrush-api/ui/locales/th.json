@@ -841,6 +841,8 @@
   "SOCKS5 takes precedence over HTTP and HTTPS proxies.": "พร็อกซี SOCKS5 มีลำดับความสำคัญเหนือกว่าพร็อกซี HTTP และ HTTPS",
   "In Auto mode NNTP uses HTTP CONNECT with an http:// proxy. If only an https:// proxy is configured, NNTP connects directly.": "ในโหมดอัตโนมัติ NNTP จะใช้ HTTP CONNECT ผ่านพร็อกซี http:// หากตั้งค่าไว้เฉพาะพร็อกซี https:// ระบบจะเชื่อมต่อ NNTP โดยตรง",
   "Targets matching no_proxy connect directly. Saved credentials stay masked until you replace or clear them.": "ปลายทางที่ตรงกับกฎ no_proxy จะเชื่อมต่อโดยตรง ข้อมูลรับรองที่บันทึกไว้จะถูกปิดบังไว้จนกว่าคุณจะแทนที่หรือล้างออก",
+  "Clear proxy credentials": "ล้างข้อมูลเข้าสู่ระบบพร็อกซี",
+  "Re-enter the proxy password or clear the credentials.": "ป้อนรหัสผ่านพร็อกซีอีกครั้งหรือล้างข้อมูลเข้าสู่ระบบ",
   "SOCKS5 Proxy URL": "URL ของพร็อกซี SOCKS5",
   "or": "หรือ",
   "HTTP Proxy URL": "URL ของพร็อกซี HTTP",

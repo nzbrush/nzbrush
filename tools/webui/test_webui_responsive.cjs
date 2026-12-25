@@ -1104,3 +1104,57 @@ test("implicit text inputs follow explicit text fields in every layout and focus
     }
   }
 });
+
+test("proxy editors split pasted credentials and never forward masked passwords", () => {
+  const controls = new Map();
+  function field(id) {
+    if (!controls.has(id)) controls.set(id, {
+      value: "", checked: false,
+      addEventListener(name, fn) { this[name] = fn; },
+    });
+    return controls.get(id);
+  }
+  const forms = {};
+  let render, errorField;
+  const shared = {
+    registerSection(name, fn) { if (name === "proxy") render = fn; },
+    listField: () => ({}),
+    markFieldError(input) { return input; },
+    revealError(input) { errorField = input; },
+  };
+  const app = {
+    esc: String, uiField: ({ id, value }) => { field(id).value = value || ""; return ""; },
+    uiSelect: () => "", uiCheck: () => "", bindActionButtons() {},
+    apiRequest: async () => ({ ok: false, error: "offline" }),
+    bindPostForm(id, mode, opts) { forms[id] = opts.params; },
+    collectFormParams: () => ({ http_proxy: field("px-http").value, no_proxy: "localhost" }),
+  };
+  vm.runInNewContext(readUi("views-config-providers.js"), {
+    window: { NZB_APP: app, NZB_I18N: { t: key => key }, NZB_VIEWS_CONFIG_SHARED: shared },
+    document: { getElementById: field },
+  });
+  render({}, { proxy: { http_proxy: "http://me%40example:**********@host:80" } }, "");
+  const collect = forms["cfg-proxy-form"];
+  assert.equal(field("px-http").value, "http://host:80");
+  assert.equal(field("px-http-user").value, "me@example");
+  assert.equal(field("px-http-pass").value, "");
+  assert.deepEqual(collect(), { no_proxy: "localhost" });
+  field("px-http-pass").value = " @#/%: ";
+  assert.equal(collect().http_proxy, "http://me%40example:%20%40%23%2F%25%3A%20@host:80");
+  field("px-http").value = "http://other:80";
+  field("px-http").input();
+  assert.equal(collect(), null);
+  assert.equal(errorField, field("px-http-pass"));
+  field("px-http-clear").checked = true;
+  field("px-http-clear").change();
+  assert.equal(collect().http_proxy, "http://other:80");
+  for (const [id, key, scheme] of [["px-socks5", "socks5_url", "socks5h"], ["px-https", "https_proxy", "http"], ["px-url", "proxy_url", "socks5"]]) {
+    const full = scheme + "://alice:p%40ss%23%2F@[::1]:1080";
+    field(id).value = full;
+    field(id).input();
+    assert.equal(field(id).value, scheme + "://[::1]:1080");
+    assert.equal(field(id + "-user").value, "alice");
+    assert.equal(field(id + "-pass").value, "p@ss#/");
+    assert.equal((id === "px-url" ? forms["cfg-named-proxy-form"] : collect)()[key], full);
+  }
+});
