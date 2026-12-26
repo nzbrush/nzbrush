@@ -2317,9 +2317,19 @@ test("history keeps actions visible outside independent reports and escapes deta
     storage: "/tv/<series>", stage_timings: { download_secs: 30, verify_secs: 15, repair_secs: 0 },
     stage_log: [{ name: "Verify", actions: ["<test>"] }], perf_telemetry: { unpack_ms: 250 } }] };
   st.scriptLogCache.set("a", { entries: [{ script_name: "test", exit_code: 0, output: "<output>" }] });
+  const toggle = /<button\b[^>]*data-h-act="toggle"[^>]*>/;
+  const tbody = getEl("history-body");
+  window.NZB_VIEWS_MAIN.renderHistory();
+  const collapsedButton = tbody.innerHTML.match(toggle)[0];
+  assert.match(collapsedButton, /aria-expanded="false"/);
+  assert.doesNotMatch(collapsedButton, /\s(?:title|data-(?:live|cursor)-hint)(?:[\s=>])/);
+
   st.expandedHistoryIds.add("a");
   window.NZB_VIEWS_MAIN.renderHistory();
-  const html = getEl("history-body").innerHTML;
+  const html = tbody.innerHTML;
+  const expandedButton = html.match(toggle)[0];
+  assert.match(expandedButton, /aria-expanded="true"/);
+  assert.doesNotMatch(expandedButton, /\s(?:title|data-(?:live|cursor)-hint)(?:[\s=>])/);
   const beforeReports = html.split("<details")[0];
   assert.doesNotMatch(beforeReports, /data-h-act="inspect"/);
   assert.match(beforeReports, /history-overview[\s\S]*data-h-act="timeline"[\s\S]*history-reports/);

@@ -375,7 +375,7 @@
                 <tr data-h-id="${esc(item.nzo_id)}" class="${checked ? "selected-row" : ""}${expanded ? " expanded-row" : ""}">
                   <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="h-select" data-h-id="${esc(item.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} /></td>
                   <td data-label="${esc(I18N.t("Job"))}">
-                    <button type="button" class="plain job-toggle" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}" title="${esc(expanded ? I18N.t("hideDetails") : I18N.t("showDetails"))}">
+                    <button type="button" class="plain job-toggle" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}">
                       <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron"/></svg><span class="job-title">${name}</span>
                     </button>
                     ${isFailed ? SHARED.jobFailure(item.fail_message) : ""}
