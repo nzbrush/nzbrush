@@ -3,11 +3,27 @@ use super::read::{category_to_config_json, server_to_config_json};
 use crate::web_api::{self, parse_bool_opt, parse_bool_param};
 use axum::http::StatusCode;
 use nzbrush_core::config::{
-    CategoryConfig, PostProcessLevel, Priority, ServerConfig, TlsVerifyLevel, SECRET_MASK,
+    CategoryConfig, PipelineMode, PostProcessLevel, Priority, ServerConfig, TlsVerifyLevel,
+    SECRET_MASK,
 };
 use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+
+fn parse_pipeline_mode(raw: &str) -> Result<Option<PipelineMode>, ()> {
+    Ok(match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "inherit" => None,
+        "auto" => Some(PipelineMode::Auto),
+        "fixed" => Some(PipelineMode::Fixed),
+        "sequential" => Some(PipelineMode::Sequential),
+        "pipelined" => Some(PipelineMode::Pipelined),
+        _ => match parse_bool_opt(Some(raw)) {
+            Some(true) => Some(PipelineMode::Auto),
+            Some(false) => Some(PipelineMode::Fixed),
+            None => return Err(()),
+        },
+    })
+}
 
 fn invalid_tuning(params: &HashMap<String, String>) -> Option<(StatusCode, Value)> {
     if params.contains_key("use_proxy") && parse_bool_opt(params.get("use_proxy")).is_none() {
@@ -20,6 +36,7 @@ fn invalid_tuning(params: &HashMap<String, String>) -> Option<(StatusCode, Value
         return Some(super::bad_request("Invalid server_group"));
     }
     for key in [
+        "pipeline_mode",
         "adaptive_pipeline",
         "adaptive_connections",
         "max_pipeline_depth",
@@ -28,7 +45,9 @@ fn invalid_tuning(params: &HashMap<String, String>) -> Option<(StatusCode, Value
         if raw.trim().is_empty() {
             continue;
         }
-        let ok = if key == "max_pipeline_depth" {
+        let ok = if matches!(key, "pipeline_mode" | "adaptive_pipeline") {
+            parse_pipeline_mode(raw).is_ok()
+        } else if key == "max_pipeline_depth" {
             raw.trim().parse::<usize>().is_ok_and(|n| n <= 64)
         } else {
             raw.trim().eq_ignore_ascii_case("inherit") || parse_bool_opt(Some(raw)).is_some()
@@ -176,16 +195,18 @@ fn upsert_server_from_params(
             srv.articles_per_request = Some(pipe.max(1));
         }
     }
-    for key in ["adaptive_pipeline", "adaptive_connections"] {
-        if let Some(raw) = params.get(key) {
-            let selected = parse_bool_opt(Some(raw));
-            if key == "adaptive_pipeline" {
-                srv.adaptive_pipeline = selected.unwrap_or(true);
-                srv.adaptive_pipeline_override = selected;
-            } else {
-                srv.adaptive_connections = selected;
-            }
-        }
+    if let Some(raw) = params
+        .get("pipeline_mode")
+        .or_else(|| params.get("adaptive_pipeline"))
+    {
+        srv.pipeline_mode = parse_pipeline_mode(raw).ok().flatten();
+        srv.adaptive_pipeline_override = srv
+            .pipeline_mode
+            .map(|m| matches!(m, PipelineMode::Auto | PipelineMode::Pipelined));
+        srv.adaptive_pipeline = srv.adaptive_pipeline_override.unwrap_or(true);
+    }
+    if let Some(raw) = params.get("adaptive_connections") {
+        srv.adaptive_connections = parse_bool_opt(Some(raw));
     }
     if let Some(raw) = params.get("max_pipeline_depth") {
         srv.max_pipeline_depth = raw.trim().parse().unwrap_or(0);

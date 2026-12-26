@@ -279,7 +279,17 @@ fn servers(cfg: &Config) -> List {
         number("articles_per_request", "Pipelining", 1, Some(64))
             .help("Articles requested at once. Blank uses the global setting.")
             .optional(),
-        choice("adaptive_pipeline", "Adaptive pipeline", POLICY),
+        choice(
+            "adaptive_pipeline",
+            "NNTP request mode",
+            &[
+                ("", "Use the global setting"),
+                ("1", "Automatic"),
+                ("pipelined", "Pipelined"),
+                ("sequential", "Sequential"),
+                ("0", "Fixed depth"),
+            ],
+        ),
         number("max_pipeline_depth", "Maximum pipeline depth", 0, Some(64))
             .help("0 uses the global setting."),
         choice("adaptive_connections", "Adaptive connections", POLICY),
@@ -383,10 +393,12 @@ fn server_item(s: &ServerConfig) -> Item {
         .set("articles_per_request", opt_num(s.articles_per_request))
         .set(
             "adaptive_pipeline",
-            opt_bool(
-                s.adaptive_pipeline_override
-                    .or((!s.adaptive_pipeline).then_some(false)),
-            ),
+            match s.configured_pipeline_mode() {
+                Some(nzbrush_core::config::PipelineMode::Auto) => json!("1"),
+                Some(nzbrush_core::config::PipelineMode::Fixed) => json!("0"),
+                Some(mode) => json!(mode),
+                None => json!(""),
+            },
         )
         .set("max_pipeline_depth", s.max_pipeline_depth.to_string())
         .set("adaptive_connections", opt_bool(s.adaptive_connections))

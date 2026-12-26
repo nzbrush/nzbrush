@@ -1603,6 +1603,30 @@ async fn special_performance_settings_and_provider_overrides() {
     assert!(resolved().adaptive_pipeline);
     assert_eq!(resolved().adaptive_connections, Some(true));
     assert_eq!(resolved().max_pipeline_depth, 7);
+    for (mode, adaptive, depth) in [
+        ("pipelined", true, 4),
+        ("sequential", false, 1),
+        ("auto", true, 4),
+        ("fixed", false, 4),
+    ] {
+        let resp = api
+            .post_json(&format!(
+                "{server}&pipeline_mode={mode}&articles_per_request=4"
+            ))
+            .await;
+        assert_eq!(resp["server"]["pipeline_mode"], mode);
+        assert_eq!(resp["server"]["articles_per_request"], 4);
+        assert_eq!(resolved().adaptive_pipeline, adaptive);
+        assert_eq!(resolved().articles_per_request, Some(depth));
+    }
+    assert_eq!(
+        api.authed_post(&format!("{server}&pipeline_mode=unknown"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     let resp = api
         .post_json(&format!(
             "{server}&adaptive_pipeline=Inherit&adaptive_connections=%20INHERIT%20&max_pipeline_depth=0"

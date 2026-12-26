@@ -40,6 +40,7 @@ pub(super) fn server_to_config_json(s: &ServerConfig, cfg: &Config) -> Value {
         "optional": if s.optional { 1 } else { 0 },
         "pipelining_requests": s.articles_per_request.unwrap_or(cfg.articles_per_request),
         "articles_per_request": s.articles_per_request,
+        "pipeline_mode": s.configured_pipeline_mode(),
         "adaptive_pipeline": s.adaptive_pipeline_override.or((!s.adaptive_pipeline).then_some(false)),
         "adaptive_connections":s.adaptive_connections.or((!s.adaptive_pipeline && s.adaptive_pipeline_override.is_none()).then_some(false)),
         "max_pipeline_depth":s.max_pipeline_depth,
