@@ -147,6 +147,31 @@ pub enum TlsVerifyLevel {
     Strict = 3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PipelineMode {
+    Auto,
+    Pipelined,
+    Sequential,
+    Fixed,
+}
+
+impl ServerConfig {
+    pub fn configured_pipeline_mode(&self) -> Option<PipelineMode> {
+        self.pipeline_mode.or_else(|| {
+            self.adaptive_pipeline_override
+                .or((!self.adaptive_pipeline).then_some(false))
+                .map(|adaptive| {
+                    if adaptive {
+                        PipelineMode::Auto
+                    } else {
+                        PipelineMode::Fixed
+                    }
+                })
+        })
+    }
+}
+
 /// NNTP server configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -218,6 +243,8 @@ pub struct ServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_pipeline_override: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_mode: Option<PipelineMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_connections: Option<bool>,
     /// Upper ceiling for adaptive NNTP pipeline depth (`0` = automatic ceiling `12`;
     /// when `> 0`, clamped to `1..=64`).
@@ -256,6 +283,7 @@ impl Default for ServerConfig {
             articles_per_request: None,
             adaptive_pipeline: true,
             adaptive_pipeline_override: None,
+            pipeline_mode: None,
             adaptive_connections: None,
             max_pipeline_depth: 0,
         }
@@ -1315,10 +1343,18 @@ impl Config {
 
     /// Resolve a runtime copy only. Never persist inherited settings as overrides.
     pub fn runtime_server(&self, mut server: ServerConfig) -> ServerConfig {
-        let legacy_fixed = !server.adaptive_pipeline && server.adaptive_pipeline_override.is_none();
-        server.adaptive_pipeline = server
-            .adaptive_pipeline_override
-            .unwrap_or(server.adaptive_pipeline && self.adaptive_pipeline);
+        let legacy_fixed = server.pipeline_mode.is_none()
+            && !server.adaptive_pipeline
+            && server.adaptive_pipeline_override.is_none();
+        server.adaptive_pipeline = match server.configured_pipeline_mode() {
+            Some(PipelineMode::Sequential) => {
+                server.articles_per_request = Some(1);
+                false
+            }
+            Some(PipelineMode::Fixed) => false,
+            Some(PipelineMode::Auto | PipelineMode::Pipelined) => true,
+            None => self.adaptive_pipeline,
+        };
         server.adaptive_connections = Some(
             server
                 .adaptive_connections

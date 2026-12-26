@@ -135,6 +135,8 @@ pub struct ProviderPipelineStatus {
     pub first_byte_rtt_ms: Option<f64>,
     pub backoff_secs: u64,
     pub auth_locked: bool,
+    pub pipeline_rejected: bool,
+    pub pipeline_blocked: bool,
 }
 
 /// A single article fetch request submitted to [`ProviderPool::fetch_stream`].

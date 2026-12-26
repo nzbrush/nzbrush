@@ -53,6 +53,32 @@ pub enum NntpError {
 }
 
 impl NntpError {
+    pub(crate) fn is_pipeline_refusal(&self) -> bool {
+        let (Self::Protocol(msg) | Self::ServiceUnavailable(msg)) = self else {
+            return false;
+        };
+        let Some((code, reason)) = msg.split_once(' ') else {
+            return false;
+        };
+        let reason = reason.to_ascii_lowercase();
+        matches!(code, "400" | "500" | "501" | "502" | "503")
+            && reason.contains("pipelin")
+            && [
+                "not support",
+                "unsupported",
+                "not allowed",
+                "not permitted",
+                "disabled",
+                "reject",
+                "denied",
+                "forbidden",
+                "no pipelin",
+                "too many pipelin",
+            ]
+            .iter()
+            .any(|phrase| reason.contains(phrase))
+    }
+
     /// Returns `true` if this error is a transient transport or server condition where
     /// dropping the current connection, reconnecting, and retrying unconfirmed in-flight
     /// articles is appropriate.

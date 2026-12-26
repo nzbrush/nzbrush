@@ -1,6 +1,59 @@
 use super::*;
 
 #[tokio::test]
+async fn explicit_pipeline_refusals_replay_or_fail_over_without_losing_articles() {
+    use nzbrush_core::config::PipelineMode;
+    let (ids, bodies) = make_numbered_bodies(
+        24,
+        |i| format!("<mode{i}@test>"),
+        |i| format!("payload{i}\r\n"),
+    );
+    for mode in [PipelineMode::Auto, PipelineMode::Pipelined] {
+        let primary = MockServerState::raw(bodies.clone())
+            .with_action(
+                ids[0].clone(),
+                MockAction::StatusOnce {
+                    code: 502,
+                    msg: "Pipelining not supported".into(),
+                    remaining: Arc::new(AtomicUsize::new(2)),
+                },
+            )
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp(primary.clone()).await;
+        let (backup, _backup) = spawn_mock_nntp(MockServerState::new(bodies.clone())).await;
+        let mut cfg = make_server_cfg("primary", port, 0, 1, 4);
+        cfg.pipeline_mode = Some(mode);
+        let pool = ProviderPool::new(
+            vec![cfg, make_server_cfg("backup", backup, 1, 1, 2)],
+            ProxyConfig::default(),
+            4,
+            1,
+            0,
+            &[],
+        );
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), pool.fetch_batch(&ids, None, None))
+                .await
+                .unwrap();
+        let auto = mode == PipelineMode::Auto;
+        let status = pool.provider_pipeline_status();
+        assert!(status["primary"].pipeline_rejected, "{status:?}");
+        assert_eq!(status["primary"].pipeline_blocked, !auto);
+        assert_eq!(result.results.len(), ids.len());
+        for (id, result) in ids.iter().zip(result.results) {
+            let (name, body) = result.unwrap();
+            assert_eq!(name, if auto { "primary" } else { "backup" });
+            assert_eq!(body, bodies[id]);
+        }
+        if auto {
+            assert_eq!(status["primary"].target_depth, 1);
+        } else {
+            assert!(!result.provider_warnings.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_503_mid_pipeline_reconnects_and_retries_batch_and_stream() {
     let (ids, bodies) = make_numbered_bodies(
         12,

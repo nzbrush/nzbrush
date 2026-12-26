@@ -389,7 +389,13 @@ impl ProviderPool {
         let mut st = ctx.shared.lock();
         st.in_flight_total = st.in_flight_total.saturating_sub(total_accounted);
 
-        if err.is_temporary_provider_backoff() {
+        let blocked = ctx.provider.pipeline_blocked();
+        if blocked && st.alive_providers[p_idx] {
+            st.provider_warnings.push(format!(
+                "Provider '{srv_name}' rejected pipelining; suspended until reconfigured"
+            ));
+        }
+        if !blocked && err.is_temporary_provider_backoff() {
             if err.is_connection_limit() && is_connect_phase && !st.alive_providers[p_idx] {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
@@ -701,7 +707,7 @@ impl ProviderPool {
             }
         }
 
-        if err.is_transient_reconnectable() {
+        if !blocked && err.is_transient_reconnectable() {
             let collateral_len = collateral.len();
             ctx.requeue_collateral(Some(&esc), &mut st, collateral, None, terminal_errors);
 
@@ -770,7 +776,11 @@ impl ProviderPool {
             return should_exit;
         }
 
-        if matches!(err, NntpError::Protocol(_)) && !is_connect_phase && had_failing_head {
+        if !blocked
+            && matches!(err, NntpError::Protocol(_))
+            && !is_connect_phase
+            && had_failing_head
+        {
             ctx.requeue_collateral(Some(&esc), &mut st, collateral, None, terminal_errors);
             if let Some(mut h) = head {
                 h.done_providers[p_idx] = true;

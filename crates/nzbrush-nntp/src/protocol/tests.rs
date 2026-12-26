@@ -67,6 +67,40 @@ async fn test_truncated_body_fails_cleanly() {
 }
 
 #[test]
+fn pipeline_refusal_requires_explicit_evidence() {
+    for msg in [
+        "500 Pipelining not supported",
+        "502 Pipelining disabled",
+        "502 Pipelining rejected",
+        "502 Pipelining denied",
+        "400 No pipelining",
+        "503 Pipelined commands not allowed",
+    ] {
+        assert!(
+            StatusLine::parse(msg.as_bytes())
+                .unwrap()
+                .classify_error()
+                .is_pipeline_refusal(),
+            "{msg}"
+        );
+    }
+    for msg in [
+        "430 Missing",
+        "502 Too many connections",
+        "502 Download quota exceeded",
+        "481 Authentication failed",
+        "503 Server busy",
+        "500 Unknown command",
+        "400 idle timeout",
+    ] {
+        assert!(!StatusLine::parse(msg.as_bytes())
+            .unwrap()
+            .classify_error()
+            .is_pipeline_refusal());
+    }
+}
+
+#[test]
 fn test_status_classification_503_502_451_482() {
     let s503 = StatusLine::parse(b"503 Server busy")
         .unwrap()

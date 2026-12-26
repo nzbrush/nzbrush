@@ -255,6 +255,11 @@ impl StatusLine {
                     NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
                 } else if has_quota_keyword(&lower) {
                     NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
+                } else if lower.starts_with("pipelining rejected")
+                    || lower.starts_with("pipelining denied")
+                {
+                    // "rejected" and "denied" alone would be mistaken for account errors.
+                    NntpError::Protocol(format!("502 {}", self.message))
                 } else if has_auth_keyword(&lower) && is_temporary_auth_unavailable(&lower) {
                     NntpError::TemporaryAuthUnavailable(format!("{} {}", self.code, self.message))
                 } else if has_auth_keyword(&lower) {
@@ -270,6 +275,13 @@ impl StatusLine {
                     NntpError::ConnectionClosed
                 } else if has_quota_keyword(&lower) {
                     NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
+                } else if lower.contains("pipelin") {
+                    let err = NntpError::Protocol(format!("400 {}", self.message));
+                    if err.is_pipeline_refusal() {
+                        err
+                    } else {
+                        NntpError::ConnectionClosed
+                    }
                 } else {
                     NntpError::ConnectionClosed
                 }

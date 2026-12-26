@@ -8,7 +8,7 @@ use super::ProviderWaitScope;
 use crate::client::NntpConnection;
 use crate::protocol::NntpResult;
 use jiff::Timestamp;
-use nzbrush_core::config::ServerConfig;
+use nzbrush_core::config::{PipelineMode, ServerConfig};
 use nzbrush_core::state::ServerStatsRecord;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,6 +77,10 @@ impl HpPreemptTestHook {
 /// health/backoff state machine, traffic statistics, and connection slots.
 pub struct ProviderRuntime {
     config: Mutex<ServerConfig>,
+    // Serialized with config updates. The flags are read on the worker hot path.
+    last_rejection: Mutex<Option<Instant>>,
+    sequential_fallback: AtomicBool,
+    pipeline_blocked: AtomicBool,
     enabled_flag: AtomicBool,
     required_flag: AtomicBool,
     has_local_quota_flag: AtomicBool,
@@ -125,6 +129,9 @@ impl ProviderRuntime {
                 cfg.adaptive_connections.unwrap_or(cfg.adaptive_pipeline),
             ),
             config: Mutex::new(cfg),
+            last_rejection: Mutex::new(None),
+            sequential_fallback: AtomicBool::new(false),
+            pipeline_blocked: AtomicBool::new(false),
             enabled_flag: AtomicBool::new(enabled),
             required_flag: AtomicBool::new(required),
             has_local_quota_flag: AtomicBool::new(quota_bytes > 0),
@@ -205,14 +212,22 @@ impl ProviderRuntime {
         };
         let resolved = settings.runtime_server(raw.clone());
         if (
+            current.pipeline_mode,
+            current.articles_per_request,
             current.adaptive_pipeline,
             current.max_pipeline_depth,
             current.adaptive_connections,
         ) != (
+            resolved.pipeline_mode,
+            resolved.articles_per_request,
             resolved.adaptive_pipeline,
             resolved.max_pipeline_depth,
             resolved.adaptive_connections,
         ) {
+            self.clear_pipeline_rejections();
+            self.slots.bump_generation();
+            current.pipeline_mode = resolved.pipeline_mode;
+            current.articles_per_request = resolved.articles_per_request;
             current.adaptive_pipeline = resolved.adaptive_pipeline;
             current.max_pipeline_depth = resolved.max_pipeline_depth;
             current.adaptive_connections = resolved.adaptive_connections;
@@ -258,6 +273,7 @@ impl ProviderRuntime {
             self.has_local_quota_flag
                 .store(new_quota_bytes > 0, Ordering::Release);
             *cfg_guard = cfg;
+            self.clear_pipeline_rejections();
             *self.tls_config_cache.lock() = None;
             self.slots.bump_generation();
         }
@@ -315,6 +331,9 @@ impl ProviderRuntime {
         if cfg.name != name {
             return false;
         }
+        if cfg.enabled != enabled {
+            self.clear_pipeline_rejections();
+        }
         cfg.enabled = enabled;
         self.enabled_flag.store(enabled, Ordering::Release);
         if !enabled {
@@ -339,8 +358,49 @@ impl ProviderRuntime {
     }
 
     #[inline]
+    fn clear_pipeline_rejections(&self) {
+        *self.last_rejection.lock() = None;
+        self.sequential_fallback.store(false, Ordering::Release);
+        self.pipeline_blocked.store(false, Ordering::Release);
+    }
+
+    pub(super) fn pipeline_blocked(&self) -> bool {
+        self.pipeline_blocked.load(Ordering::Acquire)
+    }
+
+    // A rejected socket is always discarded. Require two independent refusals
+    // within one minute, ignoring stale sockets from a previous configuration.
+    pub(super) fn retry_pipeline_refusal(&self, generation: u64) -> bool {
+        let cfg = self.config.lock();
+        if generation != self.conn_generation() || self.sequential_fallback.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        if !cfg.adaptive_pipeline || self.pipeline_blocked() {
+            return false;
+        }
+        let now = Instant::now();
+        if !self
+            .last_rejection
+            .lock()
+            .replace(now)
+            .is_some_and(|prev| now.duration_since(prev) <= Duration::from_secs(60))
+        {
+            return true;
+        }
+        if cfg.pipeline_mode == Some(PipelineMode::Pipelined) {
+            self.pipeline_blocked.store(true, Ordering::Release);
+            tracing::warn!(server = %cfg.name, "Pipelining rejected twice; provider suspended until reconfigured");
+            false
+        } else {
+            self.sequential_fallback.store(true, Ordering::Release);
+            tracing::warn!(server = %cfg.name, "Pipelining rejected twice; using sequential requests until reconfigured");
+            true
+        }
+    }
+
     pub(super) fn is_adaptive_pipeline(&self) -> bool {
-        self.adaptive_pipeline.is_adaptive()
+        !self.sequential_fallback.load(Ordering::Acquire) && self.adaptive_pipeline.is_adaptive()
     }
 
     pub(super) fn adaptive_decisions(&self) -> Vec<super::AdaptiveDecision> {
@@ -356,7 +416,10 @@ impl ProviderRuntime {
         let first_byte_rtt_ms =
             (first_byte_ewma_us > 0).then(|| (first_byte_ewma_us as f64 / 100.0).round() / 10.0);
         super::ProviderPipelineStatus {
-            target_depth: self.adaptive_pipeline.target_depth(),
+            target_depth: self.target_pipeline_depth(),
+            pipeline_rejected: self.sequential_fallback.load(Ordering::Acquire)
+                || self.pipeline_blocked(),
+            pipeline_blocked: self.pipeline_blocked(),
             first_byte_ewma_us,
             first_byte_rtt_ms,
             backoff_secs: self
@@ -384,6 +447,9 @@ impl ProviderRuntime {
     }
 
     pub(super) fn target_pipeline_depth(&self) -> usize {
+        if self.sequential_fallback.load(Ordering::Acquire) {
+            return 1;
+        }
         self.adaptive_pipeline.target_depth()
     }
 
@@ -393,6 +459,9 @@ impl ProviderRuntime {
         downstream_backpressured: bool,
         fair_share_cap: Option<usize>,
     ) -> usize {
+        if self.sequential_fallback.load(Ordering::Acquire) {
+            return 1;
+        }
         self.adaptive_pipeline
             .effective_depth_capped(downstream_backpressured, fair_share_cap)
     }
@@ -433,6 +502,7 @@ impl ProviderRuntime {
     #[inline]
     pub(super) fn is_fast_clean_healthy(&self) -> bool {
         self.enabled_flag.load(Ordering::Acquire)
+            && !self.pipeline_blocked()
             && !self.has_local_quota_flag.load(Ordering::Acquire)
             && self.health.is_clean_healthy()
     }
@@ -533,6 +603,11 @@ impl ProviderRuntime {
         if !enabled || !required || !Self::retention_matches(retention_days, post_date) {
             return None;
         }
+        if self.pipeline_blocked() {
+            return Some(
+                "Server rejected pipelining; change request mode or reload configuration".into(),
+            );
+        }
         if let Some(reason) = self
             .health
             .quota_exhaustion_reason(quota_bytes, self.stats.quota_bytes_used())
@@ -620,6 +695,7 @@ impl ProviderRuntime {
             )
         };
         enabled
+            && !self.pipeline_blocked()
             && name != exclude_name
             && !excluded_servers.contains(&name)
             && self
@@ -634,6 +710,7 @@ impl ProviderRuntime {
             (cfg.name.clone(), cfg.enabled, cfg.quota_bytes)
         };
         enabled
+            && !self.pipeline_blocked()
             && name != exclude_name
             && self
                 .health
@@ -645,7 +722,7 @@ impl ProviderRuntime {
             let cfg = self.config.lock();
             (cfg.enabled, cfg.quota_bytes, cfg.retention_days)
         };
-        if !enabled {
+        if !enabled || self.pipeline_blocked() {
             return false;
         }
         if !self.health.check_available_with_quota(
@@ -931,6 +1008,55 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, Notify};
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn pipeline_refusals_are_scoped_to_the_current_provider_generation() {
+        let settings = nzbrush_core::config::Config::default();
+        for mode in [
+            PipelineMode::Auto,
+            PipelineMode::Pipelined,
+            PipelineMode::Sequential,
+            PipelineMode::Fixed,
+        ] {
+            let raw = ServerConfig {
+                enabled: true,
+                pipeline_mode: Some(mode),
+                articles_per_request: Some(6),
+                ..Default::default()
+            };
+            let cfg = settings.runtime_server(raw.clone());
+            let runtime = ProviderRuntime::new(cfg.clone(), None);
+            let generation = runtime.conn_generation();
+            assert_eq!(raw.articles_per_request, Some(6));
+            let depth = if mode == PipelineMode::Sequential {
+                1
+            } else {
+                6
+            };
+            assert_eq!(runtime.pipeline_depth_capped(2, false, None), depth);
+            if matches!(mode, PipelineMode::Fixed | PipelineMode::Sequential) {
+                assert!(!runtime.retry_pipeline_refusal(generation));
+                assert!(!runtime.is_adaptive_pipeline());
+                continue;
+            }
+            assert!(runtime.retry_pipeline_refusal(generation));
+            assert!(!runtime.pipeline_status().pipeline_rejected);
+            let auto = mode == PipelineMode::Auto;
+            assert_eq!(runtime.retry_pipeline_refusal(generation), auto);
+            assert_eq!(runtime.is_available(None), auto);
+            assert!(runtime.pipeline_status().pipeline_rejected);
+            if auto {
+                assert_eq!(runtime.pipeline_depth_capped(2, false, None), 1);
+                assert_eq!(runtime.target_pipeline_depth(), 1);
+            }
+            runtime.replace_config_and_reset(cfg);
+            assert!(runtime.retry_pipeline_refusal(generation));
+            assert!(runtime.retry_pipeline_refusal(runtime.conn_generation()));
+            assert!(!runtime.pipeline_status().pipeline_rejected);
+            assert_eq!(runtime.target_pipeline_depth(), 6);
+            assert!(runtime.is_available(None));
+        }
+    }
 
     #[test]
     fn tuning_defaults_do_not_override_fixed_servers_or_couple_connection_scaling() {

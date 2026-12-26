@@ -315,6 +315,7 @@ impl ProviderPool {
         let mut to_send: Vec<DynamicQueuedItem> = Vec::with_capacity(initial_depth);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
         let mut was_ramp_probe = false;
+        let mut pipelined_reply = false;
 
         let record_pop = |mut q: DynamicQueuedItem, label: &'static str| -> DynamicQueuedItem {
             q.attempts_by_provider[p_idx] += 1;
@@ -337,6 +338,26 @@ impl ProviderPool {
                 break;
             }
 
+            // A different stream may have suspended this provider. Route any
+            // outstanding work to peers through the normal failure path.
+            if provider.pipeline_blocked() {
+                if conn.take().is_some() {
+                    provider.record_conn_closed();
+                }
+                self.recover_dynamic_conn_error(
+                    &env,
+                    false,
+                    false,
+                    NntpError::Protocol("Server rejected pipelining".into()),
+                    None,
+                    &mut local_in_flight,
+                    &mut to_send,
+                    &mut terminal_errors,
+                    &result_tx,
+                )
+                .await;
+                break;
+            }
             // If a high-priority stream needs permits on this provider and we have no commands
             // in flight, immediately return our warm connection + permit and wait until
             // high-priority permit acquisition completes.
@@ -379,6 +400,9 @@ impl ProviderPool {
             }
 
             // Never carry a slow link's penalty across checkout or reconnect.
+            if local_in_flight.is_empty() {
+                pipelined_reply = false;
+            }
             if conn.is_none() || !provider.is_adaptive_pipeline() {
                 conn_adapt = connection_depth::ConnectionDepth::default();
             }
@@ -1031,6 +1055,34 @@ impl ProviderPool {
                 continue;
             }
 
+            // The rejection may be the last response in a multi-command window.
+            let overlapped = pipelined_reply || local_in_flight.len() > 1;
+            pipelined_reply = local_in_flight.len() > 1;
+            if overlapped
+                && outcome.as_ref().is_err_and(|e| e.is_pipeline_refusal())
+                && !control.is_stream_stop_sending()
+                && provider.retry_pipeline_refusal(c.pool_generation())
+            {
+                drop(body_permit);
+                conn = None;
+                active_group = None;
+                prev_reply_done_at = None;
+                pipelined_reply = false;
+                sent_times.clear();
+                provider.record_conn_closed();
+                provider.on_article_tried();
+                provider.on_article_failed();
+                // No BODY was confirmed. Restore the whole window without charging
+                // the article retry budget or losing the head on a 5xx response.
+                to_send.extend(local_in_flight.drain(..));
+                if !self
+                    .requeue_unsent_and_emit(&env, &mut to_send, &mut terminal_errors, &result_tx)
+                    .await
+                {
+                    break;
+                }
+                continue;
+            }
             let status_received_at = conn.as_ref().and_then(|c| c.last_status_received_at());
             let reply_done_at = Instant::now();
             let mut current = local_in_flight.pop_front().unwrap();
@@ -1175,6 +1227,7 @@ impl ProviderPool {
                             tel.record_command_latencies(cmd_elapsed, first_byte_rtt);
                         }
                         let can_topup = healthy
+                            && !provider.pipeline_blocked()
                             && conn.is_some()
                             && !permit.draining()
                             && !control.is_stream_stop_sending()
