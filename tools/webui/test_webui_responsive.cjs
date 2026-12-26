@@ -997,6 +997,9 @@ test("views-config.js renders responsive cards with data-labels across config se
   }
   assert.match(getEl("config-content").innerHTML, /id="srv-depth"[^>]+data-param="max_pipeline_depth"/);
   const serverHtml = getEl("config-content").innerHTML;
+  const modeOptions = serverHtml.match(/<select id="srv-adapt"[^>]*>(.*?)<\/select>/)[1];
+  assert.deepEqual(Array.from(modeOptions.matchAll(/value="([^"]+)"/g), m => m[1]),
+    ["inherit", "1", "pipelined", "sequential", "0"]);
   assert.doesNotMatch(serverHtml, /id="srv-name"|class="pill (danger|warn)"/);
   assert.ok(serverHtml.includes(win.NZB_I18N.t("Required server")));
   assert.ok(serverHtml.includes(win.NZB_I18N.t("Disabled")));

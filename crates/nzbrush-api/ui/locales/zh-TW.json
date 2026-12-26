@@ -1,4 +1,10 @@
 {
+  "NNTP request mode": "NNTP 請求模式",
+  "Pipelined": "強制管線化",
+  "Sequential": "循序請求",
+  "Automatic and Pipelined adapt the depth. After repeated refusals, Automatic switches to Sequential and Pipelined suspends the server until configuration reload.": "自動與強制管線化都會動態調整深度。伺服器多次拒絕管線化時，自動模式會改用循序請求，強制模式會暫停使用該伺服器，直到重新載入設定。",
+  "Pipelining rejected · Server suspended": "拒絕管線化，已暫停使用伺服器",
+  "Pipelining rejected · Sequential": "拒絕管線化，已改用循序請求",
   "View image": "檢視圖片",
   "Zoom out": "縮小",
   "Actual size": "原始大小",

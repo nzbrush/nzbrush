@@ -1,4 +1,10 @@
 {
+  "NNTP request mode": "NNTP 요청 방식",
+  "Pipelined": "파이프라인 강제",
+  "Sequential": "순차 요청",
+  "Automatic and Pipelined adapt the depth. After repeated refusals, Automatic switches to Sequential and Pipelined suspends the server until configuration reload.": "자동 및 강제 모드는 깊이를 조절합니다. 반복해서 거부되면 설정을 다시 불러올 때까지 자동 모드는 순차 요청으로 전환하고 강제 모드는 서버 사용을 중지합니다.",
+  "Pipelining rejected · Server suspended": "파이프라인 거부 · 서버 사용 중지",
+  "Pipelining rejected · Sequential": "파이프라인 거부 · 순차 요청",
   "View image": "이미지 보기",
   "Zoom out": "축소",
   "Actual size": "원본 크기",

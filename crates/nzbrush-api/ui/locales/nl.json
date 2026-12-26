@@ -1,4 +1,10 @@
 {
+  "NNTP request mode": "NNTP-aanvraagmodus",
+  "Pipelined": "Pipelining afdwingen",
+  "Sequential": "Sequentieel",
+  "Automatic and Pipelined adapt the depth. After repeated refusals, Automatic switches to Sequential and Pipelined suspends the server until configuration reload.": "Automatisch en pipelining passen de diepte aan. Bij herhaalde weigering schakelt automatisch over op sequentieel en blokkeert de geforceerde modus de server totdat de configuratie opnieuw is geladen.",
+  "Pipelining rejected · Server suspended": "Pipelining geweigerd · Server geblokkeerd",
+  "Pipelining rejected · Sequential": "Pipelining geweigerd · Sequentieel",
   "View image": "Afbeelding bekijken",
   "Zoom out": "Uitzoomen",
   "Actual size": "Ware grootte",

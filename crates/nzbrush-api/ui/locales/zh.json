@@ -1,4 +1,10 @@
 {
+  "NNTP request mode": "NNTP 请求模式",
+  "Pipelined": "强制流水线",
+  "Sequential": "顺序请求",
+  "Automatic and Pipelined adapt the depth. After repeated refusals, Automatic switches to Sequential and Pipelined suspends the server until configuration reload.": "自动和强制流水线都会动态调整深度。服务商连续拒绝流水线时，自动模式会改用顺序请求，强制流水线模式会暂停使用该服务商，直到重新加载配置。",
+  "Pipelining rejected · Server suspended": "服务商拒绝流水线，已暂停使用",
+  "Pipelining rejected · Sequential": "服务商拒绝流水线，已改用顺序请求",
   "View image": "查看图片",
   "Zoom out": "缩小",
   "Actual size": "原始大小",

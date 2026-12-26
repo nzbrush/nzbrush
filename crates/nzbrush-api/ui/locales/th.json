@@ -1,4 +1,10 @@
 {
+  "NNTP request mode": "โหมดคำขอ NNTP",
+  "Pipelined": "บังคับใช้ไปป์ไลน์",
+  "Sequential": "ทีละคำขอ",
+  "Automatic and Pipelined adapt the depth. After repeated refusals, Automatic switches to Sequential and Pipelined suspends the server until configuration reload.": "โหมดอัตโนมัติและไปป์ไลน์จะปรับความลึก เมื่อถูกปฏิเสธซ้ำ โหมดอัตโนมัติจะส่งทีละคำขอ ส่วนโหมดบังคับจะพักเซิร์ฟเวอร์จนกว่าจะโหลดการตั้งค่าใหม่",
+  "Pipelining rejected · Server suspended": "ปฏิเสธไปป์ไลน์ · พักเซิร์ฟเวอร์",
+  "Pipelining rejected · Sequential": "ปฏิเสธไปป์ไลน์ · ทีละคำขอ",
   "View image": "ดูภาพ",
   "Zoom out": "ซูมออก",
   "Actual size": "ขนาดจริง",

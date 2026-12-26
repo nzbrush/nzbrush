@@ -63,6 +63,7 @@
   function renderServers(host, cfg, lockBanner) {
     const inherit = I18N.t("Inherit global default");
     const policyOptions = [[ "inherit", inherit ], ["1", I18N.t("Enabled")], ["0", I18N.t("Disabled")]];
+    const modes = [["inherit", inherit], ["1", I18N.t("Automatic")], ["pipelined", I18N.t("Pipelined")], ["sequential", I18N.t("Sequential")], ["0", I18N.t("Fixed depth")]];
     const policy = v => v == null ? "inherit" : String(Number(v));
     // Listed in the order the downloader tries them: priority 0 first; equal
     // priorities keep their configured order (Array.prototype.sort is stable).
@@ -117,6 +118,7 @@
                 <td data-label="${esc(I18N.t("Live Conns"))}">
                   <div>${policyTags}</div>
                   <div class="muted">${esc(I18N.t("Active"))}: ${Number(live.serveractiveconn || 0)}/${sv.connections} (${esc(I18N.t("Idle"))} ${Number(live.serveridleconn || 0)}) · ${esc(I18N.formatSpeed(live.serverbps || 0))}</div>
+                  ${live.pipeline?.pipeline_blocked ? `<div class="field-error">${esc(I18N.t("Pipelining rejected · Server suspended"))}</div>` : live.pipeline?.pipeline_rejected ? `<div class="muted">${esc(I18N.t("Pipelining rejected · Sequential"))}</div>` : ""}
                   ${live.servererror ? `<div class="field-error">${esc(live.servererror)}</div>` : ""}
                 </td>
                 <td data-label="${esc(I18N.t("Priority / Policy"))}" class="server-policy">
@@ -167,7 +169,7 @@
             ${uiField({ id: "srv-expire", param: "expire_date", trim: true, label: I18N.t("Expiry Date (YYYY-MM-DD)"), value: editing ? editing.expire_date || "" : "", placeholder: "YYYY-MM-DD" })}
             ${uiField({ id: "srv-quota", param: "quota", trim: true, label: I18N.t("Quota"), help: I18N.t("Quota (e.g. 500G or blank)"), value: editing ? editing.quota || "" : "" })}
             ${uiField({ id: "srv-pipe", param: "articles_per_request", trim: true, type: "number", min: 1, max: 64, placeholder: inherit, label: I18N.t("Pipelining Override"), help: I18N.t("Pipelining Override (blank=default)"), value: editing && editing.articles_per_request != null ? editing.articles_per_request : "" })}
-            ${uiSelect({ id: "srv-adapt", param: "adaptive_pipeline", label: I18N.t("Adaptive pipeline"), options: policyOptions, selected: policy(editing?.adaptive_pipeline) })}
+            ${uiSelect({ id: "srv-adapt", param: "adaptive_pipeline", label: I18N.t("NNTP request mode"), help: I18N.t("Automatic and Pipelined adapt the depth. After repeated refusals, Automatic switches to Sequential and Pipelined suspends the server until configuration reload."), options: modes, selected: ({ auto: "1", fixed: "0" })[editing?.pipeline_mode] ?? editing?.pipeline_mode ?? policy(editing?.adaptive_pipeline) })}
             ${uiField({ id: "srv-depth", param: "max_pipeline_depth", type: "number", min: 1, max: 64, placeholder: inherit, label: I18N.t("Maximum pipeline depth"), value: editing?.max_pipeline_depth || "" })}
             ${uiSelect({ id: "srv-conns-auto", param: "adaptive_connections", label: I18N.t("Adaptive connections"), options: policyOptions, selected: policy(editing?.adaptive_connections) })}
             ${uiSelect({ id: "srv-use-proxy", param: "proxy_name", label: I18N.t("NNTP proxy"), options: [["global", inherit], ["direct", I18N.t("Direct")], ...Array.from(proxyNames, name => [name, name])], selected: editing?.use_proxy === false ? "direct" : editing?.proxy_name || "global" })}
@@ -193,6 +195,15 @@
     `;
 
     const srvForm = document.getElementById("cfg-server-form");
+    const mode = document.getElementById("srv-adapt");
+    if (srvForm && mode) {
+      const syncDepth = () => {
+        document.getElementById("srv-pipe").disabled = mode.value === "sequential";
+        document.getElementById("srv-depth").disabled = mode.value === "sequential";
+      };
+      mode.addEventListener("change", syncDepth);
+      syncDepth();
+    }
     let serverId = editing?.name;
     const buildServerParams = () => {
       const p = APP.collectFormParams(srvForm);

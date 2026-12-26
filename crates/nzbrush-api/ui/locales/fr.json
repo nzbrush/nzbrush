@@ -1,4 +1,10 @@
 {
+  "NNTP request mode": "Mode de requête NNTP",
+  "Pipelined": "Pipeline forcé",
+  "Sequential": "Séquentiel",
+  "Automatic and Pipelined adapt the depth. After repeated refusals, Automatic switches to Sequential and Pipelined suspends the server until configuration reload.": "Les modes automatique et pipeline ajustent la profondeur. Après plusieurs refus, le mode automatique passe en séquentiel et le mode forcé suspend le serveur jusqu’au rechargement de la configuration.",
+  "Pipelining rejected · Server suspended": "Pipeline refusé · Serveur suspendu",
+  "Pipelining rejected · Sequential": "Pipeline refusé · Séquentiel",
   "View image": "Voir l’image",
   "Zoom out": "Zoom arrière",
   "Actual size": "Taille réelle",

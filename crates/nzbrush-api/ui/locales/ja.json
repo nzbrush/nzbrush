@@ -1,4 +1,10 @@
 {
+  "NNTP request mode": "NNTP リクエスト方式",
+  "Pipelined": "パイプラインを強制",
+  "Sequential": "逐次",
+  "Automatic and Pipelined adapt the depth. After repeated refusals, Automatic switches to Sequential and Pipelined suspends the server until configuration reload.": "自動と強制では深度を動的に調整します。拒否が続くと、設定の再読み込みまで自動では逐次方式に切り替え、強制ではサーバーの使用を停止します。",
+  "Pipelining rejected · Server suspended": "パイプライン拒否・サーバー停止中",
+  "Pipelining rejected · Sequential": "パイプライン拒否・逐次に切り替え",
   "View image": "画像を表示",
   "Zoom out": "縮小",
   "Actual size": "原寸大",

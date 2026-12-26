@@ -1,4 +1,10 @@
 {
+  "NNTP request mode": "Режим запросов NNTP",
+  "Pipelined": "Принудительный конвейер",
+  "Sequential": "Последовательно",
+  "Automatic and Pipelined adapt the depth. After repeated refusals, Automatic switches to Sequential and Pipelined suspends the server until configuration reload.": "Оба конвейерных режима регулируют глубину. После повторных отказов авторежим переходит к последовательным запросам, а принудительный режим отключает сервер до перезагрузки настроек.",
+  "Pipelining rejected · Server suspended": "Конвейер отклонён · Сервер отключён",
+  "Pipelining rejected · Sequential": "Конвейер отклонён · Последовательно",
   "View image": "Просмотреть изображение",
   "Zoom out": "Уменьшить",
   "Actual size": "Исходный размер",

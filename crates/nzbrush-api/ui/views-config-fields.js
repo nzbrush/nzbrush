@@ -304,7 +304,7 @@ window.NZB_CONFIG_FIELDS = function createConfigFields(openEditor, invalidateAnd
       ["srv-expire", "expire_date", "Expiry Date (YYYY-MM-DD)"],
       ["srv-quota", "quota", "Quota (e.g. 500G or blank)"],
       ["srv-pipe", "articles_per_request", "Pipelining Override (blank=default)"],
-      ["srv-adapt", "adaptive_pipeline", "Adaptive pipeline"],
+      ["srv-adapt", "adaptive_pipeline", "NNTP request mode"],
       ["srv-depth", "max_pipeline_depth", "Maximum pipeline depth"],
       ["srv-conns-auto", "adaptive_connections", "Adaptive connections"],
       ["srv-notes", "notes", "Notes"],

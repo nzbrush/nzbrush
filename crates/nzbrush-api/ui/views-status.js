@@ -261,6 +261,8 @@
     if (p.first_byte_ewma_us > 0 && sv.serveractiveconn > 0) {
       parts.push(I18N.t("First byte (EWMA): {ms} ms", { ms: Math.ceil(p.first_byte_ewma_us / 1000) }));
     }
+    if (p.pipeline_blocked) parts.push(I18N.t("Pipelining rejected · Server suspended"));
+    else if (p.pipeline_rejected) parts.push(I18N.t("Pipelining rejected · Sequential"));
     if (p.auth_locked) parts.push(I18N.t("Authentication blocked"));
     if (p.backoff_secs > 0) parts.push(I18N.t("Retry in {secs} s", { secs: p.backoff_secs }));
     return '<div class="muted">' + esc(parts.join(" · ")) + '</div>' + providerDecisions(sv);
